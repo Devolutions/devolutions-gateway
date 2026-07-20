@@ -419,13 +419,16 @@ async fn handle_with_credential_injection(
     let mut client_framed = ironrdp_tokio::MovableTokioFramed::new(client_stream);
     let mut server_framed = ironrdp_tokio::MovableTokioFramed::new(server_stream);
 
-    let krb_server_config =
-        crate::rdp_proxy::credential_injection_kerberos_server_config(&conf, client_addr, &credential_injection_kdc)?;
+    let krb_server_config = crate::rdp_credential_injection::credential_injection_kerberos_server_config(
+        &conf,
+        client_addr,
+        &credential_injection_kdc,
+    )?;
 
     let kdc_connector =
         crate::kdc_connector::KdcConnector::new(claims.jet_aid, claims.jet_agent_id, agent_tunnel_handle.clone());
 
-    let client_credssp_fut = crate::rdp_proxy::perform_credssp_as_server(
+    let client_credssp_fut = crate::rdp_credential_injection::perform_credssp_as_server(
         &mut client_framed,
         client_addr.ip(),
         gateway_public_key,
@@ -450,7 +453,7 @@ async fn handle_with_credential_injection(
         None
     };
 
-    let server_credssp_fut = crate::rdp_proxy::perform_credssp_as_client(
+    let server_credssp_fut = crate::rdp_credential_injection::perform_credssp_as_client(
         &mut server_framed,
         destination.host().to_owned(),
         server_public_key,
@@ -468,8 +471,12 @@ async fn handle_with_credential_injection(
 
     // -- Intercept the Connect Confirm PDU, to override the server_security_protocol field -- //
 
-    crate::rdp_proxy::intercept_connect_confirm(&mut client_framed, &mut server_framed, server_security_protocol)
-        .await?;
+    crate::rdp_credential_injection::intercept_connect_confirm(
+        &mut client_framed,
+        &mut server_framed,
+        server_security_protocol,
+    )
+    .await?;
 
     let (mut client_stream, client_leftover) = client_framed.into_inner();
     let (mut server_stream, server_leftover) = server_framed.into_inner();
@@ -541,7 +548,6 @@ pub async fn handle(
         .await
         .context("couldn't read cleanpath PDU")?;
 
-    // Early credential detection: check if we should use RdpProxy instead.
     let token = cleanpath_pdu
         .proxy_auth
         .as_deref()
@@ -558,7 +564,7 @@ pub async fn handle(
         anyhow::ensure!(token == credential_injection_kdc.raw_token(), "token mismatch");
         debug!(
             jti = %credential_injection_kdc.jti(),
-            "Switching to RdpProxy for credential injection (WebSocket)"
+            "Switching to RDP credential injection (WebSocket)"
         );
 
         return handle_with_credential_injection(
