@@ -12,6 +12,7 @@ use transport::{ErasedRead, ErasedWrite};
 use crate::config::Conf;
 use crate::credential_injection_kdc::CredentialService;
 use crate::kdc_connector::KdcConnector;
+use crate::proxy::SessionLifecycle;
 use crate::rdp_credential_injection::RdpCredentialInjection;
 use crate::session::{ConnectionModeDetails, SessionInfo, SessionMessageSender};
 use crate::subscriber::SubscriberSender;
@@ -136,13 +137,14 @@ pub async fn handle(
             .credential_injection_kdc(credential_injection_kdc)
             .sessions(sessions.clone())
             .subscriber_tx(subscriber_tx.clone())
-            .disconnect_interest(None)
-            .session_notify_kill(Some(Arc::clone(&notify_kill)))
             .kdc_connector(KdcConnector::new(
                 session_id,
                 claims.jet_agent_id,
                 agent_tunnel_handle,
             ))
+            .session_lifecycle(SessionLifecycle::AlreadyRegistered {
+                notify_kill: Arc::clone(&notify_kill),
+            })
             .build();
 
         proxy.with_outgoing_stream_handler(credential_injection)
