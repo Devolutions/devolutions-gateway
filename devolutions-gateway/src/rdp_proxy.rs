@@ -9,6 +9,7 @@ use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_pdu::{mcs, nego, x224};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use typed_builder::TypedBuilder;
 
 use crate::config::Conf;
@@ -39,6 +40,8 @@ pub struct RdpProxy<C, S> {
     /// requests should attempt agent-tunnel routing (and any `jet_agent_id` pin from the
     /// parent association token) or always go direct.
     kdc_connector: KdcConnector,
+    #[builder(default)]
+    registered_session_notify_kill: Option<Arc<Notify>>,
 }
 
 impl<A, B> RdpProxy<A, B>
@@ -71,6 +74,7 @@ where
         server_dns_name,
         disconnect_interest,
         kdc_connector,
+        registered_session_notify_kill,
     } = proxy;
 
     let tls_conf = conf.credssp_tls.get().context("CredSSP TLS configuration")?;
@@ -198,6 +202,7 @@ where
         .sessions(sessions)
         .subscriber_tx(subscriber_tx)
         .disconnect_interest(disconnect_interest)
+        .registered_session_notify_kill(registered_session_notify_kill)
         .build()
         .select_dissector_and_forward()
         .await
