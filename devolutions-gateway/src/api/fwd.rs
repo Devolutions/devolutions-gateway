@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::DgwState;
 use crate::config::Conf;
+use crate::credential_injection_kdc::CredentialService;
 use crate::extract::{AssociationToken, BridgeToken};
 use crate::http::HttpError;
 use crate::proxy::Proxy;
@@ -56,6 +57,7 @@ async fn fwd_tcp(
         subscriber_tx,
         shutdown_signal,
         agent_tunnel_handle,
+        credentials,
         ..
     }): State<DgwState>,
     AssociationToken(claims): AssociationToken,
@@ -81,6 +83,7 @@ async fn fwd_tcp(
             source_addr,
             false,
             agent_tunnel_handle,
+            credentials,
         )
         .instrument(span)
     });
@@ -95,6 +98,7 @@ async fn fwd_tls(
         subscriber_tx,
         shutdown_signal,
         agent_tunnel_handle,
+        credentials,
         ..
     }): State<DgwState>,
     AssociationToken(claims): AssociationToken,
@@ -120,6 +124,7 @@ async fn fwd_tls(
             source_addr,
             true,
             agent_tunnel_handle,
+            credentials,
         )
         .instrument(span)
     });
@@ -138,6 +143,7 @@ async fn handle_fwd(
     source_addr: SocketAddr,
     with_tls: bool,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
+    credentials: CredentialService,
 ) {
     let (stream, close_handle) = crate::ws::handle(
         ws,
@@ -161,6 +167,7 @@ async fn handle_fwd(
         .subscriber_tx(subscriber_tx)
         .mode(if with_tls { UpstreamMode::Tls } else { UpstreamMode::Tcp })
         .agent_tunnel_handle(agent_tunnel_handle)
+        .credentials(credentials)
         .build()
         .run()
         .instrument(span.clone())
@@ -191,6 +198,7 @@ struct Forward<S> {
     sessions: SessionMessageSender,
     subscriber_tx: SubscriberSender,
     mode: UpstreamMode,
+    credentials: CredentialService,
     #[builder(default)]
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 }
@@ -216,6 +224,7 @@ where
             sessions,
             subscriber_tx,
             mode,
+            credentials,
             agent_tunnel_handle,
         } = self;
 
@@ -251,6 +260,21 @@ where
             .map_err(ForwardError::BadGateway)?;
 
         tracing::Span::current().record("target", selected_target.to_string());
+
+        // WinRM-over-HTTP credential injection: when a credential mapping was provisioned for this
+        // session, terminate the WinRM HTTP here and swap the client's proxy credentials for the
+        // real target credentials, instead of forwarding the stream opaquely.
+        if claims.jet_ap == ApplicationProtocol::Known(Protocol::WinrmHttpPwsh)
+            && let Some(entry) = credentials.get(claims.jti)
+            && entry.mapping.is_some()
+        {
+            let target_host = selected_target.to_string();
+            info!(%target_host, "WinRM-HTTP forwarding (credential injection)");
+            return crate::winrm_proxy::run(target_host, client_stream, session, entry)
+                .await
+                .context("WinRM credential injection")
+                .map_err(ForwardError::Internal);
+        }
 
         let info = SessionInfo::builder()
             .id(claims.jet_aid)

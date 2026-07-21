@@ -44,6 +44,7 @@ pub mod token;
 pub mod traffic_audit;
 pub mod upstream;
 pub mod utils;
+pub mod winrm_proxy;
 pub mod ws;
 
 use std::sync::Arc;
