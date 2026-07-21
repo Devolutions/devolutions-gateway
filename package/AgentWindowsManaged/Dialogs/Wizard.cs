@@ -52,15 +52,17 @@ internal static class Wizard
 
     private static bool ShouldSkip(Type dialogType, IManagedDialog current)
     {
-        if (dialogType == typeof(AgentTunnelDialog))
+        // ADDLOCAL=ALL is Windows Installer's own "install every feature" keyword and never
+        // literally contains a feature's id, so it must be checked for on its own. Both the
+        // keyword and feature ids are matched case-sensitively, mirroring how the MSI engine
+        // itself resolves ADDLOCAL (see Features.AGENT_TUNNEL_FEATURE.BeingInstall()).
+        if (dialogType == typeof(AgentTunnelDialog) || dialogType == typeof(PsuDialog))
         {
             string addlocal = (current as WixSharp.UI.Forms.ManagedForm)?.MsiRuntime?.Session?["ADDLOCAL"] ?? string.Empty;
-            return !addlocal.Split(',').Select(s => s.Trim()).Contains(Features.AGENT_TUNNEL_FEATURE.Id);
-        }
-        if (dialogType == typeof(PsuDialog))
-        {
-            string addlocal = (current as WixSharp.UI.Forms.ManagedForm)?.MsiRuntime?.Session?["ADDLOCAL"] ?? string.Empty;
-            return !addlocal.Split(',').Select(s => s.Trim()).Contains(Features.PSU_FEATURE.Id);
+            string[] tokens = addlocal.Split(',').Select(s => s.Trim()).ToArray();
+            string featureId = dialogType == typeof(AgentTunnelDialog) ? Features.AGENT_TUNNEL_FEATURE.Id : Features.PSU_FEATURE.Id;
+
+            return !tokens.Contains("ALL") && !tokens.Contains(featureId);
         }
         return false;
     }
