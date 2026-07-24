@@ -26,9 +26,9 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-use crate::credential::{AppCredential, AppCredentialMapping, CleartextAppCredentialMapping};
+use crate::credential::{AppCredential, AppCredentialMapping};
+use crate::provisioning::{ArcProvisioningEntry, ProvisioningStore, WeakProvisioningEntry};
 use crate::target_connection_options::TargetConnectionOptions;
-use crate::token_keyed_store::{ArcTokenKeyedEntry, TokenKeyedStore};
 
 // The reserved `.invalid` TLD (RFC 6761) lets sspi-rs CredSSP server emit "KDC requests" that
 // never leave the process: `intercept_network_request` recognises this hostname and dispatches
@@ -40,7 +40,6 @@ const IN_PROCESS_KDC_HOST: &str = "cred.invalid";
 
 pub(crate) struct CredentialInjectionKdc {
     jti: Uuid,
-    raw_token: String,
     credential_mapping: AppCredentialMapping,
     connection_options: Option<TargetConnectionOptions>,
     target_hostname: String,
@@ -145,7 +144,6 @@ impl CredentialInjectionKdc {
 
         Ok(Self {
             jti,
-            raw_token: provisioning_entry.token.clone(),
             credential_mapping: mapping.clone(),
             connection_options: provisioning_entry.value.connection_options.clone(),
             target_hostname,
@@ -156,10 +154,6 @@ impl CredentialInjectionKdc {
 
     pub(crate) fn jti(&self) -> Uuid {
         self.jti
-    }
-
-    pub(crate) fn raw_token(&self) -> &str {
-        &self.raw_token
     }
 
     pub(crate) fn proxy_credential(&self) -> &AppCredential {
@@ -444,27 +438,26 @@ fn random_32_bytes() -> Vec<u8> {
     bytes
 }
 
-#[derive(Debug)]
-pub(crate) struct ProvisioningEntry {
-    pub mapping: Option<AppCredentialMapping>,
-    pub connection_options: Option<TargetConnectionOptions>,
-}
-
-pub(crate) type ArcProvisioningEntry = ArcTokenKeyedEntry<ProvisioningEntry>;
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum InsertError {
-    #[error(transparent)]
-    InvalidToken(#[from] crate::token_keyed_store::TokenKeyError),
-    #[error("credential encryption failed")]
-    Internal(#[source] anyhow::Error),
-}
-
-/// Coordinates provisioned credentials and credential-injection KDC state.
+/// Owns the Kerberos sessions used by proxy-based credential injection, keyed by association-token
+/// JTI.
+///
+/// This is deliberately separate from the [`ProvisioningStore`]: credentials live there, sessions
+/// live here, and the two are keyed by the same JTI but never reach into each other. Resolution
+/// reads the provisioning store passed in by the caller.
 #[derive(Debug, Clone)]
 pub struct CredentialService {
-    provisioning: TokenKeyedStore<ProvisioningEntry>,
-    sessions: Arc<Mutex<HashMap<Uuid, Arc<CredentialInjectionKdcSession>>>>,
+    sessions: Arc<Mutex<HashMap<Uuid, CachedSession>>>,
+}
+
+/// A cached Kerberos session tagged with the provisioning entry it was derived for.
+///
+/// The weak reference is how we notice re-provisioning without the two stores talking to each other:
+/// a fresh provisioning under the same JTI produces a new entry, so the cached session stops matching
+/// and gets re-derived on the next lookup.
+#[derive(Debug)]
+struct CachedSession {
+    entry: WeakProvisioningEntry,
+    session: Arc<CredentialInjectionKdcSession>,
 }
 
 impl Default for CredentialService {
@@ -476,50 +469,7 @@ impl Default for CredentialService {
 impl CredentialService {
     pub fn new() -> Self {
         Self {
-            provisioning: TokenKeyedStore::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Insert (or replace) a provisioning entry keyed by the token's JTI.
-    ///
-    /// Any previously-cached Kerberos session for the same JTI is dropped: it was derived from
-    /// the prior provisioning and is no longer valid for the new entry. We invalidate even when
-    /// [`TokenKeyedStore::insert`] reports no replacement, because the prior entry may have
-    /// already been evicted by its cleanup task while the session cache entry was still
-    /// awaiting the next `sweep_orphans` tick — without an unconditional drop here, a fresh
-    /// provisioning under the same JTI would reuse stale key material.
-    pub(crate) fn insert(
-        &self,
-        token: String,
-        mapping: Option<CleartextAppCredentialMapping>,
-        connection_options: Option<TargetConnectionOptions>,
-        time_to_live: time::Duration,
-    ) -> Result<Option<ArcProvisioningEntry>, InsertError> {
-        let mapping = mapping
-            .map(CleartextAppCredentialMapping::encrypt)
-            .transpose()
-            .map_err(InsertError::Internal)?;
-        let result = self.provisioning.insert(
-            token,
-            ProvisioningEntry {
-                mapping,
-                connection_options,
-            },
-            time_to_live,
-        )?;
-        self.sessions.lock().remove(&result.jti);
-        Ok(result.previous)
-    }
-
-    /// Look up a provisioning entry by its association-token JTI.
-    pub(crate) fn get(&self, jti: Uuid) -> Option<ArcProvisioningEntry> {
-        self.provisioning.get(jti)
-    }
-
-    pub fn provisioning_cleanup_task(&self) -> impl Task<Output = anyhow::Result<()>> + 'static + use<> {
-        crate::token_keyed_store::CleanupTask {
-            store: self.provisioning.clone(),
         }
     }
 
@@ -528,28 +478,60 @@ impl CredentialService {
     /// Returns the per-call KDC view; the underlying Kerberos session (krbtgt key, acceptor
     /// long-term key, acceptor password) is cached so the in-process KDC and the CredSSP acceptor
     /// see identical key material for the lifetime of the provisioned credentials.
-    pub(crate) fn kdc_for(&self, jti: Uuid) -> Result<CredentialInjectionKdc, CredentialInjectionKdcResolveError> {
-        let provisioning_entry = self.provisioning.get(jti).ok_or_else(|| {
+    pub(crate) fn kdc_for(
+        &self,
+        provisioning: &ProvisioningStore,
+        jti: Uuid,
+    ) -> Result<CredentialInjectionKdc, CredentialInjectionKdcResolveError> {
+        let entry = provisioning.get(jti).ok_or_else(|| {
             warn!(%jti, "KDC token references missing credential-injection state");
             CredentialInjectionKdcResolveError::MissingCredential { jti }
         })?;
+        self.kdc_from_entry(entry, jti)
+    }
 
-        // `TokenKeyedStore::get` does not enforce expiry — entries are evicted asynchronously
-        // by the provisioning cleanup task. Treat a stale entry as already gone so we never build a
-        // KDC against expired credentials.
-        if time::OffsetDateTime::now_utc() >= provisioning_entry.expires_at {
+    /// Look up the credential-injection KDC for an association token, if one was provisioned.
+    ///
+    /// Returns `Ok(None)` when the token was not provisioned for credential injection: either no
+    /// entry exists, or it is a provision-token entry carrying no credential mapping.
+    pub(crate) fn resolve_injection_kdc(
+        &self,
+        provisioning: &ProvisioningStore,
+        jti: Uuid,
+        token: &str,
+    ) -> anyhow::Result<Option<CredentialInjectionKdc>> {
+        let Some(entry) = provisioning.get(jti) else {
+            return Ok(None);
+        };
+        if entry.value.mapping.is_none() {
+            return Ok(None);
+        }
+
+        anyhow::ensure!(token == entry.token, "token mismatch");
+        self.kdc_from_entry(entry, jti).map(Some).map_err(Into::into)
+    }
+
+    fn kdc_from_entry(
+        &self,
+        entry: ArcProvisioningEntry,
+        jti: Uuid,
+    ) -> Result<CredentialInjectionKdc, CredentialInjectionKdcResolveError> {
+        // `TokenKeyedStore::get` does not enforce expiry — entries are evicted asynchronously by the
+        // provisioning cleanup task. Treat a stale entry as already gone so we never build a KDC
+        // against expired credentials.
+        if time::OffsetDateTime::now_utc() >= entry.expires_at {
             warn!(%jti, "KDC token references expired credential-injection state");
             self.sessions.lock().remove(&jti);
             return Err(CredentialInjectionKdcResolveError::ExpiredCredential { jti });
         }
 
-        let mapping = provisioning_entry.value.mapping.as_ref().ok_or_else(|| {
+        let mapping = entry.value.mapping.as_ref().ok_or_else(|| {
             warn!(%jti, "KDC token references non-injection credential state");
             CredentialInjectionKdcResolveError::NonInjectionCredential { jti }
         })?;
 
-        let target_hostname = crate::token::extract_credential_injection_target_hostname(&provisioning_entry.token)
-            .map_err(|source| {
+        let target_hostname =
+            crate::token::extract_credential_injection_target_hostname(&entry.token).map_err(|source| {
                 warn!(
                     %jti,
                     error = format!("{source:#}"),
@@ -559,39 +541,45 @@ impl CredentialService {
             })?;
 
         let proxy_username = app_credential_username(&mapping.proxy).to_owned();
-        // Atomic get-or-insert: holds the lock long enough to guarantee a single Arc<Session>
-        // wins for this JTI even under concurrent `kdc_for` calls. The derivation is fast (a few
-        // hundred bytes of OsRng) so doing it under the lock is acceptable.
+        // Atomic get-or-derive under the lock: guarantees a single session wins per JTI even under
+        // concurrent calls. A cached session is reused only when it was derived for this exact
+        // provisioning entry — a re-provisioning produces a new entry, so its stale session is
+        // dropped and re-derived here. Derivation is fast (a few hundred bytes of OsRng), so holding
+        // the lock across it is acceptable.
         let session = {
             let mut sessions = self.sessions.lock();
-            let session = sessions
-                .entry(jti)
-                .or_insert_with(|| Arc::new(derive_credential_injection_kdc_session(&proxy_username, jti)));
-            Arc::clone(session)
+            let reuse = sessions.get(&jti).and_then(|cached| {
+                cached
+                    .entry
+                    .upgrade()
+                    .filter(|cached_entry| Arc::ptr_eq(cached_entry, &entry))
+                    .map(|_| Arc::clone(&cached.session))
+            });
+            match reuse {
+                Some(session) => session,
+                None => {
+                    let session = Arc::new(derive_credential_injection_kdc_session(&proxy_username, jti));
+                    sessions.insert(
+                        jti,
+                        CachedSession {
+                            entry: Arc::downgrade(&entry),
+                            session: Arc::clone(&session),
+                        },
+                    );
+                    session
+                }
+            }
         };
 
-        CredentialInjectionKdc::from_parts(jti, provisioning_entry, target_hostname, session)
+        CredentialInjectionKdc::from_parts(jti, entry, target_hostname, session)
             .map_err(|source| CredentialInjectionKdcResolveError::BuildKdcConfig { jti, source })
     }
 
+    /// Drop cached sessions whose provisioning entry is gone (evicted or expired).
     fn sweep_orphans(&self) {
-        let stale_jtis: Vec<Uuid> = {
-            let sessions = self.sessions.lock();
-            sessions
-                .keys()
-                .copied()
-                .filter(|jti| self.provisioning.get(*jti).is_none())
-                .collect()
-        };
-
-        if stale_jtis.is_empty() {
-            return;
-        }
-
-        let mut sessions = self.sessions.lock();
-        for jti in stale_jtis {
-            sessions.remove(&jti);
-        }
+        self.sessions
+            .lock()
+            .retain(|_, cached| cached.entry.upgrade().is_some());
     }
 }
 
@@ -670,18 +658,23 @@ mod tests {
         }))
     }
 
-    fn dummy_entry_with_target_username(jti: Uuid, target_username: &str) -> ArcProvisioningEntry {
-        let service = CredentialService::new();
-        service
+    fn provisioned_store(jti: Uuid, target_username: &str, time_to_live: time::Duration) -> ProvisioningStore {
+        let provisioning = ProvisioningStore::new();
+        provisioning
             .insert(
                 association_token(jti),
                 Some(cleartext_mapping_with_target_username(target_username)),
                 None,
-                time::Duration::minutes(5),
+                time_to_live,
             )
             .expect("credential entry inserts");
+        provisioning
+    }
 
-        service.get(jti).expect("provisioning entry is indexed by JTI")
+    fn dummy_entry_with_target_username(jti: Uuid, target_username: &str) -> ArcProvisioningEntry {
+        provisioned_store(jti, target_username, time::Duration::minutes(5))
+            .get(jti)
+            .expect("provisioning entry is indexed by JTI")
     }
 
     fn dummy_entry(jti: Uuid) -> ArcProvisioningEntry {
@@ -732,18 +725,11 @@ mod tests {
         // Negative TTL: entry is born already expired. `TokenKeyedStore::get` does not
         // filter on expiry, so the service's own check is what guarantees we never build a KDC
         // over stale credentials.
-        service
-            .insert(
-                association_token(jti),
-                Some(cleartext_mapping_with_target_username("target")),
-                None,
-                time::Duration::seconds(-1),
-            )
-            .expect("credential entry inserts");
+        let provisioning = provisioned_store(jti, "target", time::Duration::seconds(-1));
 
         assert!(
             matches!(
-                service.kdc_for(jti),
+                service.kdc_for(&provisioning, jti),
                 Err(CredentialInjectionKdcResolveError::ExpiredCredential { .. })
             ),
             "expired credentials must not yield a KDC"
@@ -754,18 +740,10 @@ mod tests {
     fn service_kdc_for_returns_same_session_under_concurrent_calls() {
         let service = CredentialService::new();
         let jti = Uuid::new_v4();
+        let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
 
-        service
-            .insert(
-                association_token(jti),
-                Some(cleartext_mapping_with_target_username("target")),
-                None,
-                time::Duration::minutes(5),
-            )
-            .expect("credential entry inserts");
-
-        let first = service.kdc_for(jti).expect("first call resolves");
-        let second = service.kdc_for(jti).expect("second call resolves");
+        let first = service.kdc_for(&provisioning, jti).expect("first call resolves");
+        let second = service.kdc_for(&provisioning, jti).expect("second call resolves");
 
         // The Kerberos session is the piece that must be stable across calls; the per-call KDC
         // view rebuilds the rest. Compare via the long-term acceptor key as a session-identity
@@ -779,56 +757,44 @@ mod tests {
     }
 
     #[test]
-    fn service_insert_drops_stale_session_even_without_credential_replacement() {
+    fn service_kdc_for_ignores_cached_session_from_a_gone_entry() {
         let service = CredentialService::new();
         let jti = Uuid::new_v4();
 
-        // Simulate the race called out by Codex: a previous provisioning's session is still
-        // cached, but the provisioning entry has already been evicted and `sweep_orphans` has not
-        // run yet. A fresh provisioning
-        // under the same JTI must drop the stale session regardless of whether
-        // `TokenKeyedStore::insert` reports a replacement, otherwise the next `kdc_for`
-        // would reuse the old key material.
+        // Simulate the race called out by Codex: a previous provisioning's session is still cached,
+        // but its provisioning entry is already gone (dead weak reference). A lookup against a fresh
+        // provisioning entry must not reuse that stale session; it must re-derive.
         let stale_session = Arc::new(derive_credential_injection_kdc_session("proxy@example.invalid", jti));
-        service.sessions.lock().insert(jti, Arc::clone(&stale_session));
+        service.sessions.lock().insert(
+            jti,
+            CachedSession {
+                entry: WeakProvisioningEntry::new(),
+                session: Arc::clone(&stale_session),
+            },
+        );
 
-        let previous = service
-            .insert(
-                association_token(jti),
-                Some(cleartext_mapping_with_target_username("target")),
-                None,
-                time::Duration::minutes(5),
-            )
-            .expect("credential entry inserts");
-        assert!(previous.is_none(), "test precondition: no credential replacement");
+        let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
+        let kdc = service.kdc_for(&provisioning, jti).expect("fresh entry resolves");
 
         assert!(
-            !service.sessions.lock().contains_key(&jti),
-            "insert must drop stale session even when no credential replacement occurred"
+            !Arc::ptr_eq(&kdc.session, &stale_session),
+            "a session cached against a gone entry must not be reused"
         );
     }
 
     #[test]
-    fn service_insert_replacement_drops_cached_kerberos_material() {
+    fn service_kdc_for_rederives_session_after_reprovisioning() {
         let service = CredentialService::new();
         let jti = Uuid::new_v4();
+        let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
 
-        service
-            .insert(
-                association_token(jti),
-                Some(cleartext_mapping_with_target_username("target")),
-                None,
-                time::Duration::minutes(5),
-            )
-            .expect("credential entry inserts");
-
-        let first = service.kdc_for(jti).expect("first call resolves");
+        let first = service.kdc_for(&provisioning, jti).expect("first call resolves");
         let first_key = first.session.acceptor.long_term_key.expose_secret().clone();
 
-        // Re-insert under the same JTI: the cached session for the previous entry must be evicted
-        // automatically, otherwise the new KDC would carry stale key material that the freshly
-        // provisioned credentials no longer match.
-        service
+        // Re-provision under the same JTI: this produces a new provisioning entry, so the cached
+        // session no longer matches and must be re-derived, otherwise the new KDC would carry stale
+        // key material that the freshly provisioned credentials no longer match.
+        provisioning
             .insert(
                 association_token(jti),
                 Some(cleartext_mapping_with_target_username("target")),
@@ -837,12 +803,14 @@ mod tests {
             )
             .expect("credential entry re-inserts");
 
-        let second = service.kdc_for(jti).expect("second call resolves with fresh session");
+        let second = service
+            .kdc_for(&provisioning, jti)
+            .expect("second call resolves with fresh session");
         let second_key = second.session.acceptor.long_term_key.expose_secret().clone();
 
         assert_ne!(
             first_key, second_key,
-            "insert-replacement must force a fresh session derivation"
+            "re-provisioning must force a fresh session derivation"
         );
     }
 
@@ -851,28 +819,20 @@ mod tests {
         let service = CredentialService::new();
         let jti = Uuid::new_v4();
 
-        service
-            .insert(
-                association_token(jti),
-                Some(cleartext_mapping_with_target_username("target")),
-                None,
-                time::Duration::minutes(5),
-            )
-            .expect("credential entry inserts");
+        {
+            let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
+            service
+                .kdc_for(&provisioning, jti)
+                .expect("kdc_for populates session cache");
+            assert!(service.sessions.lock().contains_key(&jti), "session cached");
+        }
+        // The provisioning store is dropped here, so its entry is gone and the cached session's weak
+        // reference is now dead.
 
-        service.kdc_for(jti).expect("kdc_for populates session cache");
-        assert!(service.sessions.lock().contains_key(&jti), "session cached");
-
-        // Simulate provisioning eviction with an empty store that shares the original session cache.
-        let orphaned_service = CredentialService {
-            provisioning: TokenKeyedStore::new(),
-            sessions: Arc::clone(&service.sessions),
-        };
-
-        orphaned_service.sweep_orphans();
+        service.sweep_orphans();
         assert!(
-            !orphaned_service.sessions.lock().contains_key(&jti),
-            "sweep must drop sessions whose JTI is no longer in the provisioning store"
+            !service.sessions.lock().contains_key(&jti),
+            "sweep must drop sessions whose provisioning entry is gone"
         );
     }
 
@@ -930,10 +890,11 @@ mod tests {
     #[test]
     fn service_kdc_for_rejects_unknown_jti() {
         let service = CredentialService::new();
+        let provisioning = ProvisioningStore::new();
 
         assert!(
             matches!(
-                service.kdc_for(Uuid::new_v4()),
+                service.kdc_for(&provisioning, Uuid::new_v4()),
                 Err(CredentialInjectionKdcResolveError::MissingCredential { .. })
             ),
             "KDC tokens with jet_cred_id must not fall back to real-KDC forwarding"
@@ -943,15 +904,16 @@ mod tests {
     #[test]
     fn service_kdc_for_rejects_non_injection_entry() {
         let service = CredentialService::new();
+        let provisioning = ProvisioningStore::new();
         let jti = Uuid::new_v4();
 
-        service
+        provisioning
             .insert(association_token(jti), None, None, time::Duration::minutes(5))
             .expect("provision-token entry inserts");
 
         assert!(
             matches!(
-                service.kdc_for(jti),
+                service.kdc_for(&provisioning, jti),
                 Err(CredentialInjectionKdcResolveError::NonInjectionCredential { .. })
             ),
             "KDC tokens with jet_cred_id must require provision-credentials state"
@@ -962,31 +924,27 @@ mod tests {
     fn service_kdc_for_lazily_extracts_target_hostname_from_entry_token() {
         let service = CredentialService::new();
         let jti = Uuid::new_v4();
+        let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
 
-        service
-            .insert(
-                association_token(jti),
-                Some(cleartext_mapping_with_target_username("target")),
-                None,
-                time::Duration::minutes(5),
-            )
-            .expect("credential entry inserts");
-
-        let kdc = service.kdc_for(jti).expect("credential-injection KDC resolves");
+        let kdc = service
+            .kdc_for(&provisioning, jti)
+            .expect("credential-injection KDC resolves");
 
         assert_eq!(kdc.target_hostname, "target.example");
     }
 
     #[test]
-    fn service_exposes_provisioned_target_kdc() {
+    fn provisioning_and_credential_service_share_target_options() {
+        let provisioning = ProvisioningStore::new();
         let service = CredentialService::new();
         let jti = Uuid::new_v4();
+        let token = association_token(jti);
         let krb_kdc = crate::target_addr::TargetAddr::parse("tcp://kdc.example.invalid:88", Some(88))
             .expect("KDC address parses");
 
-        service
+        provisioning
             .insert(
-                association_token(jti),
+                token.clone(),
                 Some(cleartext_mapping_with_target_username("target@example.invalid")),
                 Some(TargetConnectionOptions {
                     krb_kdc: Some(krb_kdc.clone()),
@@ -995,7 +953,20 @@ mod tests {
             )
             .expect("provisioning entry inserts");
 
-        let kdc = service.kdc_for(jti).expect("credential-injection KDC resolves");
+        let entry = provisioning.get(jti).expect("provisioning entry is available directly");
+        assert_eq!(
+            entry
+                .value
+                .connection_options
+                .as_ref()
+                .and_then(|options| options.krb_kdc.as_ref()),
+            Some(&krb_kdc)
+        );
+
+        let kdc = service
+            .resolve_injection_kdc(&provisioning, jti, &token)
+            .expect("credential-injection lookup succeeds")
+            .expect("credential-injection KDC resolves");
 
         assert_eq!(kdc.krb_kdc(), Some(&krb_kdc));
     }

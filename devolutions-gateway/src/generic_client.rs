@@ -9,6 +9,7 @@ use typed_builder::TypedBuilder;
 
 use crate::config::Conf;
 use crate::credential_injection_kdc::CredentialService;
+use crate::provisioning::ProvisioningStore;
 use crate::proxy::Proxy;
 use crate::rdp_pcb::{extract_association_claims, read_pcb};
 use crate::recording::ActiveRecordings;
@@ -28,6 +29,7 @@ pub struct GenericClient<S> {
     subscriber_tx: SubscriberSender,
     active_recordings: Arc<ActiveRecordings>,
     credentials: CredentialService,
+    provisioning: ProvisioningStore,
     #[builder(default)]
     agent_tunnel_handle: Option<Arc<AgentTunnelHandle>>,
 }
@@ -52,6 +54,7 @@ where
             subscriber_tx,
             active_recordings,
             credentials,
+            provisioning,
             agent_tunnel_handle,
         } = self;
 
@@ -152,12 +155,9 @@ where
                 // The provisioning store is keyed on the association token's JTI, so a direct
                 // lookup by `claims.jti` is the primary path.
                 if is_rdp
-                    && let Some(entry) = credentials.get(claims.jti)
-                    && entry.value.mapping.is_some()
+                    && let Some(credential_injection_kdc) =
+                        credentials.resolve_injection_kdc(&provisioning, claims.jti, token)?
                 {
-                    anyhow::ensure!(token == entry.token, "token mismatch");
-                    let credential_injection_kdc = credentials.kdc_for(claims.jti)?;
-
                     info!(
                         jti = %credential_injection_kdc.jti(),
                         "RDP-TLS forwarding with credential injection"

@@ -12,6 +12,7 @@ use tracing::field;
 
 use crate::config::Conf;
 use crate::credential_injection_kdc::{CredentialInjectionKdc, CredentialService};
+use crate::provisioning::ProvisioningStore;
 use crate::proxy::Proxy;
 use crate::recording::ActiveRecordings;
 use crate::session::{ConnectionModeDetails, DisconnectInterest, DisconnectedInfo, SessionInfo, SessionMessageSender};
@@ -521,6 +522,7 @@ pub async fn handle(
     subscriber_tx: SubscriberSender,
     active_recordings: &ActiveRecordings,
     credentials: &CredentialService,
+    provisioning: &ProvisioningStore,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 ) -> anyhow::Result<()> {
     // Special handshake of our RDP extension
@@ -541,11 +543,8 @@ pub async fn handle(
     // proxy-based credential injection mode. Otherwise, we continue the usual
     // clean path procedure. The provisioning store is keyed on the association token's JTI.
     if let Some(jti) = crate::token::extract_jti(token).ok()
-        && let Some(entry) = credentials.get(jti)
-        && entry.value.mapping.is_some()
+        && let Some(credential_injection_kdc) = credentials.resolve_injection_kdc(provisioning, jti, token)?
     {
-        let credential_injection_kdc = credentials.kdc_for(jti)?;
-        anyhow::ensure!(token == credential_injection_kdc.raw_token(), "token mismatch");
         debug!(
             jti = %credential_injection_kdc.jti(),
             "Switching to RdpProxy for credential injection (WebSocket)"
