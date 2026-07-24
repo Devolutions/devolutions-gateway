@@ -149,11 +149,11 @@ where
                 //
                 // RdpProxy is generic over the server stream, so credential injection works
                 // regardless of whether the upstream is direct TCP or tunnelled via an agent.
-                // The credential store is keyed on the association token's JTI, so a direct
+                // The provisioning store is keyed on the association token's JTI, so a direct
                 // lookup by `claims.jti` is the primary path.
                 if is_rdp
                     && let Some(entry) = credentials.get(claims.jti)
-                    && entry.mapping.is_some()
+                    && entry.value.mapping.is_some()
                 {
                     anyhow::ensure!(token == entry.token, "token mismatch");
                     let credential_injection_kdc = credentials.kdc_for(claims.jti)?;

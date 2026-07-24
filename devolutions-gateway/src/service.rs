@@ -350,9 +350,7 @@ async fn spawn_tasks(conf_handle: ConfHandle) -> anyhow::Result<Tasks> {
 
     tasks.register(devolutions_gateway::token::CleanupTask { token_cache });
 
-    tasks.register(devolutions_gateway::credential::CleanupTask {
-        handle: credentials.credential_store().clone(),
-    });
+    tasks.register(credentials.provisioning_cleanup_task());
 
     tasks.register(devolutions_gateway::credential_injection_kdc::CleanupTask { service: credentials });
 
