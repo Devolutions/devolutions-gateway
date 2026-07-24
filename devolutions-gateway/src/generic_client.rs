@@ -8,7 +8,7 @@ use tracing::field;
 use typed_builder::TypedBuilder;
 
 use crate::config::Conf;
-use crate::credential_injection_kdc::CredentialService;
+use crate::credential_injection_kdc::CredentialInjectionKdcService;
 use crate::provisioning::ProvisioningStore;
 use crate::proxy::Proxy;
 use crate::rdp_pcb::{extract_association_claims, read_pcb};
@@ -28,7 +28,7 @@ pub struct GenericClient<S> {
     sessions: SessionMessageSender,
     subscriber_tx: SubscriberSender,
     active_recordings: Arc<ActiveRecordings>,
-    credentials: CredentialService,
+    credential_injection: CredentialInjectionKdcService,
     provisioning: ProvisioningStore,
     #[builder(default)]
     agent_tunnel_handle: Option<Arc<AgentTunnelHandle>>,
@@ -53,7 +53,7 @@ where
             sessions,
             subscriber_tx,
             active_recordings,
-            credentials,
+            credential_injection,
             provisioning,
             agent_tunnel_handle,
         } = self;
@@ -156,7 +156,7 @@ where
                 // lookup by `claims.jti` is the primary path.
                 if is_rdp
                     && let Some(credential_injection_kdc) =
-                        credentials.resolve_injection_kdc(&provisioning, claims.jti, token)?
+                        credential_injection.resolve_injection_kdc(&provisioning, claims.jti, token)?
                 {
                     info!(
                         jti = %credential_injection_kdc.jti(),

@@ -25,7 +25,7 @@ pub async fn handler(
         subscriber_tx,
         recordings,
         shutdown_signal,
-        credentials,
+        credential_injection,
         provisioning,
         agent_tunnel_handle,
         ..
@@ -47,7 +47,7 @@ pub async fn handler(
             subscriber_tx,
             recordings.active_recordings,
             source_addr,
-            credentials,
+            credential_injection,
             provisioning,
             agent_tunnel_handle,
         )
@@ -68,7 +68,7 @@ async fn handle_socket(
     subscriber_tx: SubscriberSender,
     active_recordings: Arc<ActiveRecordings>,
     source_addr: SocketAddr,
-    credentials: crate::credential_injection_kdc::CredentialService,
+    credential_injection: crate::credential_injection_kdc::CredentialInjectionKdcService,
     provisioning: crate::provisioning::ProvisioningStore,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 ) {
@@ -87,7 +87,7 @@ async fn handle_socket(
         sessions,
         subscriber_tx,
         &active_recordings,
-        &credentials,
+        &credential_injection,
         &provisioning,
         agent_tunnel_handle,
     )

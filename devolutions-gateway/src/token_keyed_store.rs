@@ -67,6 +67,10 @@ impl<V> TokenKeyedStore<V> {
         Ok(previous)
     }
 
+    /// Look up an entry by its token JTI.
+    ///
+    /// This may return an entry that is already past its `expires_at`: eviction is asynchronous
+    /// (see [`CleanupTask`]), so a caller that cares about freshness must check `expires_at` itself.
     pub(crate) fn get(&self, jti: Uuid) -> Option<ArcTokenKeyedEntry<V>> {
         self.0.lock().entries.get(&jti).map(Arc::clone)
     }
