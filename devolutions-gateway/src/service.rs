@@ -267,6 +267,7 @@ async fn spawn_tasks(conf_handle: ConfHandle) -> anyhow::Result<Tasks> {
             .await
             .context("failed to initialize traffic audit manager")?;
 
+    let provisioning = devolutions_gateway::provisioning::ProvisioningStore::new();
     let credentials = devolutions_gateway::credential_injection_kdc::CredentialService::new();
 
     let filesystem_monitor_config_cache = devolutions_gateway::api::monitoring::FilesystemConfigCache::new(
@@ -315,6 +316,7 @@ async fn spawn_tasks(conf_handle: ConfHandle) -> anyhow::Result<Tasks> {
         shutdown_signal: tasks.shutdown_signal.clone(),
         recordings: recording_manager_handle.clone(),
         job_queue_handle: job_queue_ctx.job_queue_handle.clone(),
+        provisioning: provisioning.clone(),
         credentials: credentials.clone(),
         monitoring_state,
         traffic_audit_handle: traffic_audit_task.handle(),
@@ -350,7 +352,7 @@ async fn spawn_tasks(conf_handle: ConfHandle) -> anyhow::Result<Tasks> {
 
     tasks.register(devolutions_gateway::token::CleanupTask { token_cache });
 
-    tasks.register(credentials.provisioning_cleanup_task());
+    tasks.register(provisioning.cleanup_task());
 
     tasks.register(devolutions_gateway::credential_injection_kdc::CleanupTask { service: credentials });
 

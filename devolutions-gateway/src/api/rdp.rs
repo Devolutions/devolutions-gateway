@@ -26,6 +26,7 @@ pub async fn handler(
         recordings,
         shutdown_signal,
         credentials,
+        provisioning,
         agent_tunnel_handle,
         ..
     }): State<DgwState>,
@@ -47,6 +48,7 @@ pub async fn handler(
             recordings.active_recordings,
             source_addr,
             credentials,
+            provisioning,
             agent_tunnel_handle,
         )
         .instrument(span)
@@ -67,6 +69,7 @@ async fn handle_socket(
     active_recordings: Arc<ActiveRecordings>,
     source_addr: SocketAddr,
     credentials: crate::credential_injection_kdc::CredentialService,
+    provisioning: crate::provisioning::ProvisioningStore,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 ) {
     let (stream, close_handle) = crate::ws::handle(
@@ -85,6 +88,7 @@ async fn handle_socket(
         subscriber_tx,
         &active_recordings,
         &credentials,
+        &provisioning,
         agent_tunnel_handle,
     )
     .await;

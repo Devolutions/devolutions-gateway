@@ -21,12 +21,6 @@ pub(crate) struct TokenKeyedEntry<V> {
 pub(crate) type ArcTokenKeyedEntry<V> = Arc<TokenKeyedEntry<V>>;
 
 #[derive(Debug)]
-pub(crate) struct InsertResult<V> {
-    pub(crate) jti: Uuid,
-    pub(crate) previous: Option<ArcTokenKeyedEntry<V>>,
-}
-
-#[derive(Debug)]
 struct Store<V> {
     entries: HashMap<Uuid, ArcTokenKeyedEntry<V>>,
 }
@@ -58,7 +52,7 @@ impl<V> TokenKeyedStore<V> {
         token: String,
         value: V,
         time_to_live: time::Duration,
-    ) -> Result<InsertResult<V>, TokenKeyError> {
+    ) -> Result<Option<ArcTokenKeyedEntry<V>>, TokenKeyError> {
         let jti = crate::token::extract_jti(&token)
             .context("failed to extract token ID")
             .map_err(TokenKeyError)?;
@@ -70,7 +64,7 @@ impl<V> TokenKeyedStore<V> {
 
         let previous = self.0.lock().entries.insert(jti, Arc::new(entry));
 
-        Ok(InsertResult { jti, previous })
+        Ok(previous)
     }
 
     pub(crate) fn get(&self, jti: Uuid) -> Option<ArcTokenKeyedEntry<V>> {
@@ -143,12 +137,11 @@ mod tests {
         let store = TokenKeyedStore::new();
         let jti = Uuid::new_v4();
 
-        let result = store
+        let previous = store
             .insert(token(jti), 42u32, time::Duration::minutes(5))
             .expect("entry inserts");
 
-        assert_eq!(result.jti, jti);
-        assert!(result.previous.is_none());
+        assert!(previous.is_none());
         assert_eq!(store.get(jti).expect("entry is indexed").value, 42);
     }
 
