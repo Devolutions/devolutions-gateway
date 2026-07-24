@@ -209,6 +209,7 @@ Class | Method | HTTP request | Description
  - [Model.SetConfigResponse](docs/SetConfigResponse.md)
  - [Model.SubProvisionerKey](docs/SubProvisionerKey.md)
  - [Model.Subscriber](docs/Subscriber.md)
+ - [Model.TargetConnectionOptions](docs/TargetConnectionOptions.md)
  - [Model.TrafficEventResponse](docs/TrafficEventResponse.md)
  - [Model.TransportProtocolResponse](docs/TransportProtocolResponse.md)
 

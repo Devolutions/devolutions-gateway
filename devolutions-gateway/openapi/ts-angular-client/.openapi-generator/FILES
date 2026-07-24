@@ -59,6 +59,7 @@ model/sessionTokenSignRequest.ts
 model/setConfigResponse.ts
 model/subProvisionerKey.ts
 model/subscriber.ts
+model/targetConnectionOptions.ts
 model/trafficEventResponse.ts
 model/transportProtocolResponse.ts
 ng-package.json

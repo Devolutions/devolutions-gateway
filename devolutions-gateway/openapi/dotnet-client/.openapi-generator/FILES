@@ -51,6 +51,7 @@ docs/SessionsApi.md
 docs/SetConfigResponse.md
 docs/SubProvisionerKey.md
 docs/Subscriber.md
+docs/TargetConnectionOptions.md
 docs/TrafficApi.md
 docs/TrafficEventResponse.md
 docs/TransportProtocolResponse.md
@@ -128,5 +129,6 @@ src/Devolutions.Gateway.Client/Model/SessionTokenSignRequest.cs
 src/Devolutions.Gateway.Client/Model/SetConfigResponse.cs
 src/Devolutions.Gateway.Client/Model/SubProvisionerKey.cs
 src/Devolutions.Gateway.Client/Model/Subscriber.cs
+src/Devolutions.Gateway.Client/Model/TargetConnectionOptions.cs
 src/Devolutions.Gateway.Client/Model/TrafficEventResponse.cs
 src/Devolutions.Gateway.Client/Model/TransportProtocolResponse.cs

@@ -38,5 +38,6 @@ export * from './sessionTokenSignRequest';
 export * from './setConfigResponse';
 export * from './subProvisionerKey';
 export * from './subscriber';
+export * from './targetConnectionOptions';
 export * from './trafficEventResponse';
 export * from './transportProtocolResponse';

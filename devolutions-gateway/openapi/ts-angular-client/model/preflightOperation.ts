@@ -9,9 +9,14 @@
  */
 import { AppCredential } from './appCredential';
 import { PreflightOperationKind } from './preflightOperationKind';
+import { TargetConnectionOptions } from './targetConnectionOptions';
 
 
 export interface PreflightOperation { 
+    /**
+     * Options used by the Gateway when connecting to the target.  Optional for "provision-credentials" kind.
+     */
+    connection_options?: TargetConnectionOptions | null;
     /**
      * The hostname to perform DNS resolution on.  Required for \"resolve-host\" kind.
      */

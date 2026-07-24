@@ -11,8 +11,7 @@ use uuid::Uuid;
 
 use crate::DgwState;
 use crate::config::Conf;
-use crate::credential::InsertError;
-use crate::credential_injection_kdc::CredentialService;
+use crate::credential_injection_kdc::{CredentialService, InsertError};
 use crate::extract::PreflightScope;
 use crate::http::HttpError;
 use crate::session::SessionMessageSender;
@@ -47,6 +46,7 @@ struct ProvisionCredentialsParams {
     token: String,
     #[serde(flatten)]
     mapping: crate::credential::CleartextAppCredentialMapping,
+    connection_options: Option<crate::target_connection_options::TargetConnectionOptions>,
     time_to_live: Option<u32>,
 }
 
@@ -311,17 +311,18 @@ async fn handle_operation(
         }
         OP_PROVISION_TOKEN | OP_PROVISION_CREDENTIALS => {
             let is_provision_credentials = operation.kind.as_str() == OP_PROVISION_CREDENTIALS;
-            let (token, time_to_live, mapping) = if operation.kind.as_str() == OP_PROVISION_TOKEN {
+            let (token, time_to_live, mapping, connection_options) = if operation.kind.as_str() == OP_PROVISION_TOKEN {
                 let ProvisionTokenParams { token, time_to_live } =
                     from_params(operation.params).map_err(PreflightError::invalid_params)?;
-                (token, time_to_live, None)
+                (token, time_to_live, None, None)
             } else {
                 let ProvisionCredentialsParams {
                     token,
                     mapping,
+                    connection_options,
                     time_to_live,
                 } = from_params(operation.params).map_err(PreflightError::invalid_params)?;
-                (token, time_to_live, Some(mapping))
+                (token, time_to_live, Some(mapping), connection_options)
             };
 
             let time_to_live = time_to_live
@@ -340,7 +341,7 @@ async fn handle_operation(
 
             // Provision-credentials tokens must be valid association tokens with the credential
             // injection shape (JTI + dst_hst + no dst_alt). Fail-fast at preflight so the request
-            // never reaches the credential store with malformed input.
+            // never reaches the provisioning store with malformed input.
             if is_provision_credentials {
                 crate::token::validate_credential_injection_association_token(&token)
                     .inspect_err(|error| {
@@ -359,7 +360,7 @@ async fn handle_operation(
             }
 
             let previous_entry = credentials
-                .insert(token, mapping, time_to_live)
+                .insert(token, mapping, connection_options, time_to_live)
                 .inspect_err(|error| warn!(%operation.id, error = format!("{error:#}"), "Failed to insert credentials"))
                 .map_err(|error| match error {
                     InsertError::InvalidToken(error) => {
@@ -378,7 +379,7 @@ async fn handle_operation(
                     operation_id: operation.id,
                     kind: PreflightOutputKind::Alert {
                         status: PreflightAlertStatus::Info,
-                        message: "an existing credential entry was replaced".to_owned(),
+                        message: "an existing provisioning entry was replaced".to_owned(),
                     },
                 });
             }
