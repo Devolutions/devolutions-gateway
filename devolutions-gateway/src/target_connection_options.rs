@@ -3,9 +3,9 @@ use serde::{Deserialize as _, de};
 use crate::target_addr::TargetAddr;
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct TargetConnectionOptions {
+pub(crate) struct TargetConnectionOptions {
     #[serde(default, deserialize_with = "deserialize_optional_krb_kdc")]
-    pub krb_kdc: Option<TargetAddr>,
+    pub(crate) krb_kdc: Option<TargetAddr>,
 }
 
 pub(crate) fn is_supported_krb_kdc_scheme(scheme: &str) -> bool {

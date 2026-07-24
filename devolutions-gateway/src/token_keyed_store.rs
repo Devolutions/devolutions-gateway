@@ -9,21 +9,21 @@ use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid token")]
-pub struct TokenKeyError(#[source] anyhow::Error);
+pub(crate) struct TokenKeyError(#[source] anyhow::Error);
 
 #[derive(Debug)]
-pub struct TokenKeyedEntry<V> {
-    pub token: String,
-    pub value: V,
-    pub expires_at: time::OffsetDateTime,
+pub(crate) struct TokenKeyedEntry<V> {
+    pub(crate) token: String,
+    pub(crate) value: V,
+    pub(crate) expires_at: time::OffsetDateTime,
 }
 
-pub type ArcTokenKeyedEntry<V> = Arc<TokenKeyedEntry<V>>;
+pub(crate) type ArcTokenKeyedEntry<V> = Arc<TokenKeyedEntry<V>>;
 
 #[derive(Debug)]
-pub struct InsertResult<V> {
-    pub jti: Uuid,
-    pub previous: Option<ArcTokenKeyedEntry<V>>,
+pub(crate) struct InsertResult<V> {
+    pub(crate) jti: Uuid,
+    pub(crate) previous: Option<ArcTokenKeyedEntry<V>>,
 }
 
 #[derive(Debug)]
@@ -32,7 +32,7 @@ struct Store<V> {
 }
 
 #[derive(Debug)]
-pub struct TokenKeyedStore<V>(Arc<Mutex<Store<V>>>);
+pub(crate) struct TokenKeyedStore<V>(Arc<Mutex<Store<V>>>);
 
 impl<V> Clone for TokenKeyedStore<V> {
     fn clone(&self) -> Self {
@@ -47,13 +47,13 @@ impl<V> Default for TokenKeyedStore<V> {
 }
 
 impl<V> TokenKeyedStore<V> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(Store {
             entries: HashMap::new(),
         })))
     }
 
-    pub fn insert(
+    pub(crate) fn insert(
         &self,
         token: String,
         value: V,
@@ -73,7 +73,7 @@ impl<V> TokenKeyedStore<V> {
         Ok(InsertResult { jti, previous })
     }
 
-    pub fn get(&self, jti: Uuid) -> Option<ArcTokenKeyedEntry<V>> {
+    pub(crate) fn get(&self, jti: Uuid) -> Option<ArcTokenKeyedEntry<V>> {
         self.0.lock().entries.get(&jti).map(Arc::clone)
     }
 
@@ -82,8 +82,8 @@ impl<V> TokenKeyedStore<V> {
     }
 }
 
-pub struct CleanupTask<V> {
-    pub store: TokenKeyedStore<V>,
+pub(crate) struct CleanupTask<V> {
+    pub(crate) store: TokenKeyedStore<V>,
 }
 
 #[async_trait]

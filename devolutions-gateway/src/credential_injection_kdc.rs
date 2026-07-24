@@ -453,7 +453,7 @@ pub(crate) struct ProvisioningEntry {
 pub(crate) type ArcProvisioningEntry = ArcTokenKeyedEntry<ProvisioningEntry>;
 
 #[derive(Debug, thiserror::Error)]
-pub enum InsertError {
+pub(crate) enum InsertError {
     #[error(transparent)]
     InvalidToken(#[from] crate::token_keyed_store::TokenKeyError),
     #[error("credential encryption failed")]
