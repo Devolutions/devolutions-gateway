@@ -1,33 +1,50 @@
-use serde::{Deserialize as _, de};
-
 use crate::target_addr::TargetAddr;
 
-#[derive(Debug, Clone, Default, Deserialize)]
+/// How the Gateway's internal client should reach the target, provisioned alongside the credentials.
+///
+/// The KDC scheme is validated at construction, so the rest of the code can trust `krb_kdc` without
+/// re-checking it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawTargetConnectionOptions")]
 pub(crate) struct TargetConnectionOptions {
-    #[serde(default, deserialize_with = "deserialize_optional_krb_kdc")]
-    pub(crate) krb_kdc: Option<TargetAddr>,
+    krb_kdc: Option<TargetAddr>,
+}
+
+impl TargetConnectionOptions {
+    pub(crate) fn new(krb_kdc: Option<TargetAddr>) -> Result<Self, UnsupportedKdcScheme> {
+        if let Some(krb_kdc) = &krb_kdc
+            && !is_supported_krb_kdc_scheme(krb_kdc.scheme())
+        {
+            return Err(UnsupportedKdcScheme(krb_kdc.scheme().to_owned()));
+        }
+        Ok(Self { krb_kdc })
+    }
+
+    pub(crate) fn krb_kdc(&self) -> Option<&TargetAddr> {
+        self.krb_kdc.as_ref()
+    }
 }
 
 pub(crate) fn is_supported_krb_kdc_scheme(scheme: &str) -> bool {
     matches!(scheme, "tcp" | "udp")
 }
 
-fn deserialize_optional_krb_kdc<'de, D>(deserializer: D) -> Result<Option<TargetAddr>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let krb_kdc = Option::<TargetAddr>::deserialize(deserializer)?;
+#[derive(Debug, thiserror::Error)]
+#[error("unsupported KDC protocol: {0}")]
+pub(crate) struct UnsupportedKdcScheme(String);
 
-    if let Some(krb_kdc) = &krb_kdc
-        && !is_supported_krb_kdc_scheme(krb_kdc.scheme())
-    {
-        return Err(de::Error::custom(format!(
-            "unsupported KDC protocol: {}",
-            krb_kdc.scheme()
-        )));
+#[derive(Deserialize)]
+struct RawTargetConnectionOptions {
+    #[serde(default)]
+    krb_kdc: Option<TargetAddr>,
+}
+
+impl TryFrom<RawTargetConnectionOptions> for TargetConnectionOptions {
+    type Error = UnsupportedKdcScheme;
+
+    fn try_from(raw: RawTargetConnectionOptions) -> Result<Self, Self::Error> {
+        Self::new(raw.krb_kdc)
     }
-
-    Ok(krb_kdc)
 }
 
 #[cfg(test)]
@@ -43,7 +60,7 @@ mod tests {
             .expect("supported KDC protocol should deserialize");
 
             assert_eq!(
-                options.krb_kdc.expect("KDC address should be present").as_str(),
+                options.krb_kdc().expect("KDC address should be present").as_str(),
                 krb_kdc
             );
         }
@@ -57,5 +74,11 @@ mod tests {
         .expect_err("unsupported KDC protocol should be rejected");
 
         assert!(error.to_string().contains("unsupported KDC protocol: https"));
+    }
+
+    #[test]
+    fn new_rejects_unsupported_scheme_for_in_crate_callers() {
+        let krb_kdc = TargetAddr::parse("https://dc.example.com:443", Some(443)).expect("addr parses");
+        assert!(TargetConnectionOptions::new(Some(krb_kdc)).is_err());
     }
 }

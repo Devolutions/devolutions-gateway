@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tracing::field;
 
 use crate::config::Conf;
-use crate::credential_injection_kdc::{CredentialInjectionKdc, CredentialService};
+use crate::credential_injection_kdc::{CredentialInjectionKdc, CredentialInjectionKdcService};
 use crate::provisioning::ProvisioningStore;
 use crate::proxy::Proxy;
 use crate::recording::ActiveRecordings;
@@ -521,7 +521,7 @@ pub async fn handle(
     sessions: SessionMessageSender,
     subscriber_tx: SubscriberSender,
     active_recordings: &ActiveRecordings,
-    credentials: &CredentialService,
+    credential_injection: &CredentialInjectionKdcService,
     provisioning: &ProvisioningStore,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 ) -> anyhow::Result<()> {
@@ -543,7 +543,7 @@ pub async fn handle(
     // proxy-based credential injection mode. Otherwise, we continue the usual
     // clean path procedure. The provisioning store is keyed on the association token's JTI.
     if let Some(jti) = crate::token::extract_jti(token).ok()
-        && let Some(credential_injection_kdc) = credentials.resolve_injection_kdc(provisioning, jti, token)?
+        && let Some(credential_injection_kdc) = credential_injection.resolve_injection_kdc(provisioning, jti, token)?
     {
         debug!(
             jti = %credential_injection_kdc.jti(),

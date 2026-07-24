@@ -165,7 +165,7 @@ impl CredentialInjectionKdc {
     }
 
     pub(crate) fn krb_kdc(&self) -> Option<&crate::target_addr::TargetAddr> {
-        self.connection_options.as_ref()?.krb_kdc.as_ref()
+        self.connection_options.as_ref()?.krb_kdc()
     }
 
     /// Selects the CredSSP acceptor backend Gateway should present to the RDP client.
@@ -445,7 +445,7 @@ fn random_32_bytes() -> Vec<u8> {
 /// live here, and the two are keyed by the same JTI but never reach into each other. Resolution
 /// reads the provisioning store passed in by the caller.
 #[derive(Debug, Clone)]
-pub struct CredentialService {
+pub struct CredentialInjectionKdcService {
     sessions: Arc<Mutex<HashMap<Uuid, CachedSession>>>,
 }
 
@@ -460,13 +460,13 @@ struct CachedSession {
     session: Arc<CredentialInjectionKdcSession>,
 }
 
-impl Default for CredentialService {
+impl Default for CredentialInjectionKdcService {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CredentialService {
+impl CredentialInjectionKdcService {
     pub fn new() -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -541,11 +541,8 @@ impl CredentialService {
             })?;
 
         let proxy_username = app_credential_username(&mapping.proxy).to_owned();
-        // Atomic get-or-derive under the lock: guarantees a single session wins per JTI even under
-        // concurrent calls. A cached session is reused only when it was derived for this exact
-        // provisioning entry — a re-provisioning produces a new entry, so its stale session is
-        // dropped and re-derived here. Derivation is fast (a few hundred bytes of OsRng), so holding
-        // the lock across it is acceptable.
+        // Hold the lock across derive so one session wins per JTI; reuse only if the cached session
+        // was derived for this exact entry (re-provisioning yields a new entry, forcing a re-derive).
         let session = {
             let mut sessions = self.sessions.lock();
             let reuse = sessions.get(&jti).and_then(|cached| {
@@ -584,7 +581,7 @@ impl CredentialService {
 }
 
 pub struct CleanupTask {
-    pub service: CredentialService,
+    pub service: CredentialInjectionKdcService,
 }
 
 #[async_trait]
@@ -600,7 +597,7 @@ impl Task for CleanupTask {
 }
 
 #[instrument(skip_all)]
-async fn cleanup_task(service: CredentialService, mut shutdown_signal: ShutdownSignal) {
+async fn cleanup_task(service: CredentialInjectionKdcService, mut shutdown_signal: ShutdownSignal) {
     use tokio::time::{Duration, sleep};
 
     const TASK_INTERVAL: Duration = Duration::from_secs(60 * 15); // 15 minutes
@@ -719,7 +716,7 @@ mod tests {
 
     #[test]
     fn service_kdc_for_rejects_expired_credential_entry() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let jti = Uuid::new_v4();
 
         // Negative TTL: entry is born already expired. `TokenKeyedStore::get` does not
@@ -738,7 +735,7 @@ mod tests {
 
     #[test]
     fn service_kdc_for_returns_same_session_under_concurrent_calls() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let jti = Uuid::new_v4();
         let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
 
@@ -758,7 +755,7 @@ mod tests {
 
     #[test]
     fn service_kdc_for_ignores_cached_session_from_a_gone_entry() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let jti = Uuid::new_v4();
 
         // Simulate the race called out by Codex: a previous provisioning's session is still cached,
@@ -784,7 +781,7 @@ mod tests {
 
     #[test]
     fn service_kdc_for_rederives_session_after_reprovisioning() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let jti = Uuid::new_v4();
         let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
 
@@ -816,7 +813,7 @@ mod tests {
 
     #[test]
     fn service_sweep_orphans_drops_sessions_with_no_credential_entry() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let jti = Uuid::new_v4();
 
         {
@@ -889,7 +886,7 @@ mod tests {
 
     #[test]
     fn service_kdc_for_rejects_unknown_jti() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let provisioning = ProvisioningStore::new();
 
         assert!(
@@ -903,7 +900,7 @@ mod tests {
 
     #[test]
     fn service_kdc_for_rejects_non_injection_entry() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let provisioning = ProvisioningStore::new();
         let jti = Uuid::new_v4();
 
@@ -922,7 +919,7 @@ mod tests {
 
     #[test]
     fn service_kdc_for_lazily_extracts_target_hostname_from_entry_token() {
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let jti = Uuid::new_v4();
         let provisioning = provisioned_store(jti, "target", time::Duration::minutes(5));
 
@@ -936,7 +933,7 @@ mod tests {
     #[test]
     fn provisioning_and_credential_service_share_target_options() {
         let provisioning = ProvisioningStore::new();
-        let service = CredentialService::new();
+        let service = CredentialInjectionKdcService::new();
         let jti = Uuid::new_v4();
         let token = association_token(jti);
         let krb_kdc = crate::target_addr::TargetAddr::parse("tcp://kdc.example.invalid:88", Some(88))
@@ -946,9 +943,7 @@ mod tests {
             .insert(
                 token.clone(),
                 Some(cleartext_mapping_with_target_username("target@example.invalid")),
-                Some(TargetConnectionOptions {
-                    krb_kdc: Some(krb_kdc.clone()),
-                }),
+                Some(TargetConnectionOptions::new(Some(krb_kdc.clone())).expect("supported KDC scheme")),
                 time::Duration::minutes(5),
             )
             .expect("provisioning entry inserts");
@@ -959,7 +954,7 @@ mod tests {
                 .value
                 .connection_options
                 .as_ref()
-                .and_then(|options| options.krb_kdc.as_ref()),
+                .and_then(|options| options.krb_kdc()),
             Some(&krb_kdc)
         );
 
