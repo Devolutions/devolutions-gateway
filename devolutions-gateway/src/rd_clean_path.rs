@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tracing::field;
 
 use crate::config::Conf;
-use crate::credential_injection_kdc::{CredentialInjection, SyntheticKdcRegistry};
+use crate::credential_injection::{CredentialInjection, SyntheticKdcRegistry};
 use crate::provisioning::ProvisioningStore;
 use crate::proxy::Proxy;
 use crate::recording::ActiveRecordings;

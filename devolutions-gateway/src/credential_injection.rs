@@ -1,10 +1,8 @@
-//! In-memory Kerberos KDC used by proxy-based credential injection.
+//! Proxy-based credential injection using Kerberos or NTLM.
 //!
-//! This module owns the Kerberos side of credential injection end-to-end:
-//! per-session fake-KDC material, the registry of live sessions, KDC proxy handling, and the
-//! in-process KDC requests emitted by the server-side CredSSP acceptor.
-//! Callers should only decide whether credential injection applies; once it does, this
-//! component owns the Kerberos-specific behavior.
+//! This module selects the authentication protocol and owns the credentials used by the proxy.
+//! For Kerberos, it also owns per-session fake-KDC material, the registry of live sessions,
+//! KDC proxy handling, and in-process KDC requests from the server-side CredSSP acceptor.
 
 use std::collections::HashMap;
 use std::fmt;

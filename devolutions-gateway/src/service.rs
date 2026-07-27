@@ -268,7 +268,7 @@ async fn spawn_tasks(conf_handle: ConfHandle) -> anyhow::Result<Tasks> {
             .context("failed to initialize traffic audit manager")?;
 
     let provisioning = devolutions_gateway::provisioning::ProvisioningStore::new();
-    let synthetic_kdc_registry = devolutions_gateway::credential_injection_kdc::SyntheticKdcRegistry::new();
+    let synthetic_kdc_registry = devolutions_gateway::credential_injection::SyntheticKdcRegistry::new();
 
     let filesystem_monitor_config_cache = devolutions_gateway::api::monitoring::FilesystemConfigCache::new(
         config::get_data_dir().join("monitors_cache.json"),

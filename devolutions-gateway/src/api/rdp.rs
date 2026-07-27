@@ -68,7 +68,7 @@ async fn handle_socket(
     subscriber_tx: SubscriberSender,
     active_recordings: Arc<ActiveRecordings>,
     source_addr: SocketAddr,
-    synthetic_kdc_registry: crate::credential_injection_kdc::SyntheticKdcRegistry,
+    synthetic_kdc_registry: crate::credential_injection::SyntheticKdcRegistry,
     provisioning: crate::provisioning::ProvisioningStore,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 ) {
