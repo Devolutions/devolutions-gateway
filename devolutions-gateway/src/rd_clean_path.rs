@@ -418,12 +418,10 @@ async fn handle_with_credential_injection(
 
     let disconnect_interest = DisconnectInterest::from_reconnection_policy(claims.jet_reuse);
 
-    crate::rdp_proxy::RdpCredsspProxy::builder()
+    let credssp_session = crate::rdp_proxy::CredsspSession::builder()
         .conf(conf)
         .session_info(info)
-        .client_stream(client_stream)
         .client_addr(client_addr)
-        .server_stream(server_stream)
         .server_addr(server_addr)
         .credential_injection(credential_injection)
         .sessions(sessions)
@@ -431,13 +429,18 @@ async fn handle_with_credential_injection(
         .server_dns_name(destination.host().to_owned())
         .disconnect_interest(disconnect_interest)
         .kdc_connector(kdc_connector)
+        .build();
+
+    let prepared = crate::rdp_proxy::PreparedCredssp::builder()
+        .client_stream(client_stream)
+        .server_stream(server_stream)
         .gateway_public_key(gateway_public_key)
         .server_public_key(server_public_key)
         .client_security_protocol(client_security_protocol)
         .server_security_protocol(server_security_protocol)
-        .build()
-        .run()
-        .await
+        .build();
+
+    credssp_session.run(prepared).await
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -496,7 +499,8 @@ pub async fn handle(
             &target_hostname,
             conf.debug.enable_unstable && conf.debug.kerberos_credential_injection,
         )?;
-        let _synthetic_kdc_registration = credential_injection.register_synthetic_kdc(synthetic_kdc_registry);
+
+        let credential_injection = credential_injection.maybe_register_synthetic_kdc(synthetic_kdc_registry);
 
         debug!(
             jti = %credential_injection.jti(),

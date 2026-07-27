@@ -45,6 +45,16 @@ pub(crate) struct KerberosCredentialInjection {
     credentials: AppCredentials,
     target_kdc: TargetAddr,
     synthetic_kdc: Arc<SyntheticKdcSession>,
+    // Holds the synthetic KDC published in the registry for this session. It lives as long as this
+    // injection (moved into the RDP proxy), so the client's KKDCP lookups resolve for the whole
+    // session; dropping it unpublishes the KDC. `None` until registered.
+    registration: Option<SyntheticKdcRegistration>,
+}
+
+impl KerberosCredentialInjection {
+    pub(crate) fn synthetic_kdc(&self) -> Arc<SyntheticKdcSession> {
+        Arc::clone(&self.synthetic_kdc)
+    }
 }
 
 pub(crate) struct NtlmCredentialInjection {
@@ -114,13 +124,38 @@ impl fmt::Debug for CredentialInjection {
     }
 }
 
+pub(crate) enum CredentialInjectionInitializationResult {
+    Kerberos(KerberosCredentialInjection),
+    Ntlm(NtlmCredentialInjection),
+}
+
+impl CredentialInjectionInitializationResult {
+    pub(crate) fn maybe_register_synthetic_kdc(self, registry: &SyntheticKdcRegistry) -> CredentialInjection {
+        match self {
+            Self::Kerberos(mut injection) => {
+                // Keep the registration alive for the session: it rides inside the returned
+                // injection (moved into the RDP proxy). Dropping it here would immediately
+                // unpublish the synthetic KDC and the client's KKDCP lookups would fail.
+                let session = injection.synthetic_kdc();
+                injection.registration = Some(registry.register(session));
+                debug!(
+                    jti = %injection.jti,
+                    "registered synthetic KDC for credential-injection session"
+                );
+                CredentialInjection::Kerberos(injection)
+            }
+            Self::Ntlm(injection) => CredentialInjection::Ntlm(injection),
+        }
+    }
+}
+
 impl CredentialInjection {
     pub(crate) fn from_provisioned(
         jti: Uuid,
         provisioned_connection: ProvisionedConnection,
         target_hostname: &str,
         kerberos_enabled: bool,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<CredentialInjectionInitializationResult> {
         anyhow::ensure!(
             target_hostname.eq_ignore_ascii_case(&provisioned_connection.target_hostname),
             "credential-injection target mismatch"
@@ -149,14 +184,20 @@ impl CredentialInjection {
                 .context("Kerberos credential injection requires target connection option krb_kdc")?;
             let synthetic_kdc = SyntheticKdcSession::new(jti, target_hostname, &credentials.proxy)?;
 
-            Ok(Self::Kerberos(KerberosCredentialInjection {
+            Ok(CredentialInjectionInitializationResult::Kerberos(
+                KerberosCredentialInjection {
+                    jti,
+                    credentials,
+                    target_kdc,
+                    synthetic_kdc: Arc::new(synthetic_kdc),
+                    registration: None,
+                },
+            ))
+        } else {
+            Ok(CredentialInjectionInitializationResult::Ntlm(NtlmCredentialInjection {
                 jti,
                 credentials,
-                target_kdc,
-                synthetic_kdc: Arc::new(synthetic_kdc),
             }))
-        } else {
-            Ok(Self::Ntlm(NtlmCredentialInjection { jti, credentials }))
         }
     }
 
@@ -197,13 +238,6 @@ impl CredentialInjection {
                 },
             ))),
             Self::Ntlm(_) => Ok(None),
-        }
-    }
-
-    pub(crate) fn register_synthetic_kdc(&self, registry: &SyntheticKdcRegistry) -> Option<SyntheticKdcRegistration> {
-        match self {
-            Self::Kerberos(injection) => Some(registry.register(Arc::clone(&injection.synthetic_kdc))),
-            Self::Ntlm(_) => None,
         }
     }
 
@@ -579,8 +613,8 @@ mod tests {
         .expect("Kerberos injection");
 
         match injection {
-            CredentialInjection::Kerberos(injection) => assert_eq!(injection.target_kdc, kdc),
-            CredentialInjection::Ntlm(_) => panic!("expected Kerberos injection"),
+            CredentialInjectionInitializationResult::Kerberos(injection) => assert_eq!(injection.target_kdc, kdc),
+            CredentialInjectionInitializationResult::Ntlm(_) => panic!("expected Kerberos injection"),
         }
     }
 
@@ -592,7 +626,8 @@ mod tests {
             "target.example",
             true,
         )
-        .expect_err("missing KDC must abort, never fall back to NTLM");
+        .err()
+        .expect("missing KDC must abort, never fall back to NTLM");
         assert!(format!("{error:#}").contains("requires target connection option krb_kdc"));
     }
 
@@ -605,7 +640,7 @@ mod tests {
             true,
         )
         .expect("NTLM injection");
-        assert!(matches!(injection, CredentialInjection::Ntlm(_)));
+        assert!(matches!(injection, CredentialInjectionInitializationResult::Ntlm(_)));
     }
 
     #[test]
@@ -621,7 +656,7 @@ mod tests {
             false,
         )
         .expect("NTLM injection");
-        assert!(matches!(injection, CredentialInjection::Ntlm(_)));
+        assert!(matches!(injection, CredentialInjectionInitializationResult::Ntlm(_)));
     }
 
     #[test]
@@ -632,7 +667,8 @@ mod tests {
             "other.example",
             true,
         )
-        .expect_err("target hostname mismatch must fail closed");
+        .err()
+        .expect("target hostname mismatch must fail closed");
         assert!(format!("{error:#}").contains("target mismatch"));
     }
 
