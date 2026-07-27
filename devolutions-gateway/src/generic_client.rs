@@ -8,7 +8,7 @@ use tracing::field;
 use typed_builder::TypedBuilder;
 
 use crate::config::Conf;
-use crate::credential_injection_kdc::{CredentialInjection, SyntheticKdcRegistry};
+use crate::credential_injection::{CredentialInjection, SyntheticKdcRegistry};
 use crate::provisioning::ProvisioningStore;
 use crate::proxy::Proxy;
 use crate::rdp_pcb::{extract_association_claims, read_pcb};

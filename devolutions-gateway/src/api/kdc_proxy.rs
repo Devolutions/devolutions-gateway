@@ -5,7 +5,7 @@ use picky_krb::messages::KdcProxyMessage;
 use uuid::Uuid;
 
 use crate::DgwState;
-use crate::credential_injection_kdc::{SyntheticKdcInterception, kdc_proxy_message_realm};
+use crate::credential_injection::{SyntheticKdcInterception, kdc_proxy_message_realm};
 use crate::extract::KdcToken;
 use crate::http::HttpError;
 use crate::kdc_connector::KdcConnector;

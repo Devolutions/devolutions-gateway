@@ -14,7 +14,7 @@ use typed_builder::TypedBuilder;
 use super::send_pdu;
 use crate::config::Conf;
 use crate::credential::AppCredential;
-use crate::credential_injection_kdc::{CredentialInjection, SyntheticKdcInterception};
+use crate::credential_injection::{CredentialInjection, SyntheticKdcInterception};
 use crate::kdc_connector::KdcConnector;
 use crate::proxy::Proxy;
 use crate::session::{DisconnectInterest, SessionInfo, SessionMessageSender};
