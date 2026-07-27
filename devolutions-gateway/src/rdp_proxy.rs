@@ -13,9 +13,7 @@ use typed_builder::TypedBuilder;
 
 use crate::config::Conf;
 use crate::credential::AppCredential;
-use crate::credential_injection_kdc::{
-    CredentialInjectionClientAcceptorProtocol, CredentialInjectionKdc, CredentialInjectionKdcInterception,
-};
+use crate::credential_injection_kdc::{CredentialInjection, SyntheticKdcInterception};
 use crate::kdc_connector::KdcConnector;
 use crate::proxy::Proxy;
 use crate::session::{DisconnectInterest, SessionInfo, SessionMessageSender};
@@ -29,7 +27,7 @@ pub struct RdpProxy<C, S> {
     client_addr: SocketAddr,
     server_stream: S,
     server_addr: SocketAddr,
-    credential_injection_kdc: CredentialInjectionKdc,
+    credential_injection: CredentialInjection,
     client_stream_leftover_bytes: bytes::BytesMut,
     sessions: SessionMessageSender,
     subscriber_tx: SubscriberSender,
@@ -39,6 +37,26 @@ pub struct RdpProxy<C, S> {
     /// requests should attempt agent-tunnel routing (and any `jet_agent_id` pin from the
     /// parent association token) or always go direct.
     kdc_connector: KdcConnector,
+}
+
+#[derive(TypedBuilder)]
+pub(crate) struct RdpCredsspProxy<C, S> {
+    conf: Arc<Conf>,
+    session_info: SessionInfo,
+    client_stream: C,
+    client_addr: SocketAddr,
+    server_stream: S,
+    server_addr: SocketAddr,
+    credential_injection: CredentialInjection,
+    sessions: SessionMessageSender,
+    subscriber_tx: SubscriberSender,
+    server_dns_name: String,
+    disconnect_interest: Option<DisconnectInterest>,
+    kdc_connector: KdcConnector,
+    gateway_public_key: Vec<u8>,
+    server_public_key: Vec<u8>,
+    client_security_protocol: nego::SecurityProtocol,
+    server_security_protocol: nego::SecurityProtocol,
 }
 
 impl<A, B> RdpProxy<A, B>
@@ -64,7 +82,7 @@ where
         client_addr,
         server_stream,
         server_addr,
-        credential_injection_kdc,
+        credential_injection,
         client_stream_leftover_bytes,
         sessions,
         subscriber_tx,
@@ -92,7 +110,7 @@ where
     let handshake_result = dual_handshake_until_tls_upgrade(
         &mut client_framed,
         &mut server_framed,
-        credential_injection_kdc.target_credential(),
+        credential_injection.target_credential(),
     )
     .await?;
 
@@ -116,81 +134,117 @@ where
     let gateway_public_key = crate::tls::extract_public_key(gateway_cert_chain.first().context("no leaf")?)
         .context("extract Gateway public key")?;
 
-    // -- Perform the CredSSP authentication with the client (acting as a server) and the server (acting as a client) -- //
-
-    let mut client_framed = ironrdp_tokio::MovableTokioFramed::new(client_stream);
-    let mut server_framed = ironrdp_tokio::MovableTokioFramed::new(server_stream);
-
-    let krb_configs =
-        credential_injection_kerberos_configs(&conf, client_addr, &gateway_hostname, &credential_injection_kdc)?;
-
-    let client_credssp_fut = perform_credssp_as_server(
-        &mut client_framed,
-        client_addr.ip(),
-        gateway_public_key,
-        handshake_result.client_security_protocol,
-        credential_injection_kdc.proxy_credential(),
-        krb_configs.server,
-        &credential_injection_kdc,
-        &kdc_connector,
-    );
-
-    let server_credssp_fut = perform_credssp_as_client(
-        &mut server_framed,
-        server_dns_name,
-        server_public_key,
-        handshake_result.server_security_protocol,
-        credential_injection_kdc.target_credential(),
-        krb_configs.client,
-        &kdc_connector,
-    );
-
-    let (client_credssp_res, server_credssp_res) = tokio::join!(client_credssp_fut, server_credssp_fut);
-    client_credssp_res.context("CredSSP with client")?;
-    server_credssp_res.context("CredSSP with server")?;
-
-    // -- Intercept the Connect Confirm PDU, to override the server_security_protocol field -- //
-
-    intercept_connect_confirm(
-        &mut client_framed,
-        &mut server_framed,
-        handshake_result.server_security_protocol,
-    )
-    .await?;
-
-    let (mut client_stream, client_leftover) = client_framed.into_inner();
-    let (mut server_stream, server_leftover) = server_framed.into_inner();
-
-    // -- At this point, proceed to the usual two-way forwarding -- //
-
-    info!("RDP-TLS forwarding (credential injection)");
-
-    client_stream
-        .write_all(&server_leftover)
-        .await
-        .context("write server leftover to client")?;
-
-    server_stream
-        .write_all(&client_leftover)
-        .await
-        .context("write client leftover to server")?;
-
-    Proxy::builder()
+    RdpCredsspProxy::builder()
         .conf(conf)
         .session_info(session_info)
-        .address_a(client_addr)
-        .transport_a(client_stream)
-        .address_b(server_addr)
-        .transport_b(server_stream)
+        .client_stream(client_stream)
+        .client_addr(client_addr)
+        .server_stream(server_stream)
+        .server_addr(server_addr)
+        .credential_injection(credential_injection)
         .sessions(sessions)
         .subscriber_tx(subscriber_tx)
+        .server_dns_name(server_dns_name)
         .disconnect_interest(disconnect_interest)
+        .kdc_connector(kdc_connector)
+        .gateway_public_key(gateway_public_key)
+        .server_public_key(server_public_key)
+        .client_security_protocol(handshake_result.client_security_protocol)
+        .server_security_protocol(handshake_result.server_security_protocol)
         .build()
-        .select_dissector_and_forward()
+        .run()
         .await
-        .context("RDP-TLS traffic proxying failed")?;
+}
 
-    Ok(())
+impl<C, S> RdpCredsspProxy<C, S>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    pub(crate) async fn run(self) -> anyhow::Result<()> {
+        let Self {
+            conf,
+            session_info,
+            client_stream,
+            client_addr,
+            server_stream,
+            server_addr,
+            credential_injection,
+            sessions,
+            subscriber_tx,
+            server_dns_name,
+            disconnect_interest,
+            kdc_connector,
+            gateway_public_key,
+            server_public_key,
+            client_security_protocol,
+            server_security_protocol,
+        } = self;
+
+        let mut client_framed = ironrdp_tokio::MovableTokioFramed::new(client_stream);
+        let mut server_framed = ironrdp_tokio::MovableTokioFramed::new(server_stream);
+
+        let (server_kerberos_config, client_kerberos_config) = credential_injection
+            .kerberos_configs(client_addr, &conf.hostname)?
+            .unzip();
+
+        let client_credssp_fut = perform_credssp_as_server(
+            &mut client_framed,
+            client_addr.ip(),
+            gateway_public_key,
+            client_security_protocol,
+            credential_injection.proxy_credential(),
+            server_kerberos_config,
+            &credential_injection,
+            &kdc_connector,
+        );
+
+        let server_credssp_fut = perform_credssp_as_client(
+            &mut server_framed,
+            server_dns_name,
+            server_public_key,
+            server_security_protocol,
+            credential_injection.target_credential(),
+            client_kerberos_config,
+            &kdc_connector,
+        );
+
+        let (client_credssp_res, server_credssp_res) = tokio::join!(client_credssp_fut, server_credssp_fut);
+        client_credssp_res.context("CredSSP with client")?;
+        server_credssp_res.context("CredSSP with server")?;
+
+        intercept_connect_confirm(&mut client_framed, &mut server_framed, server_security_protocol).await?;
+
+        let (mut client_stream, client_leftover) = client_framed.into_inner();
+        let (mut server_stream, server_leftover) = server_framed.into_inner();
+
+        info!("RDP-TLS forwarding (credential injection)");
+
+        client_stream
+            .write_all(&server_leftover)
+            .await
+            .context("write server leftover to client")?;
+
+        server_stream
+            .write_all(&client_leftover)
+            .await
+            .context("write client leftover to server")?;
+
+        Proxy::builder()
+            .conf(conf)
+            .session_info(session_info)
+            .address_a(client_addr)
+            .transport_a(client_stream)
+            .address_b(server_addr)
+            .transport_b(server_stream)
+            .sessions(sessions)
+            .subscriber_tx(subscriber_tx)
+            .disconnect_interest(disconnect_interest)
+            .build()
+            .select_dissector_and_forward()
+            .await
+            .context("RDP-TLS traffic proxying failed")
+    }
 }
 
 #[derive(Debug)]
@@ -200,7 +254,7 @@ struct HandshakeResult {
 }
 
 #[instrument(level = "debug", ret, skip_all)]
-pub(crate) async fn intercept_connect_confirm<C, S>(
+async fn intercept_connect_confirm<C, S>(
     client_framed: &mut ironrdp_tokio::MovableTokioFramed<C>,
     server_framed: &mut ironrdp_tokio::MovableTokioFramed<S>,
     server_security_protocol: nego::SecurityProtocol,
@@ -350,55 +404,8 @@ where
     handshake_result
 }
 
-/// Kerberos configs for the two CredSSP legs of a credential-injection session.
-///
-/// `server` drives the client-facing acceptor (Gateway-as-server); `client` drives the
-/// target-facing leg (Gateway-as-client). `None` on a leg means that leg authenticates over NTLM.
-pub(crate) struct CredentialInjectionKerberosConfigs {
-    pub server: Option<sspi::KerberosServerConfig>,
-    pub client: Option<ironrdp_connector::credssp::KerberosConfig>,
-}
-
-/// Whether a credential-injection session speaks Kerberos (vs NTLM). `None` means the feature is
-/// disabled; otherwise the target credential determines the package for both CredSSP legs.
-fn injection_uses_kerberos(protocol: Option<CredentialInjectionClientAcceptorProtocol>) -> bool {
-    matches!(protocol, Some(CredentialInjectionClientAcceptorProtocol::Kerberos))
-}
-
-/// Build the Kerberos config for both CredSSP legs from the single [`injection_uses_kerberos`]
-/// decision. Everything else is NTLM on both legs.
-pub(crate) fn credential_injection_kerberos_configs(
-    conf: &Conf,
-    client_addr: SocketAddr,
-    gateway_hostname: &str,
-    credential_injection_kdc: &CredentialInjectionKdc,
-) -> anyhow::Result<CredentialInjectionKerberosConfigs> {
-    let protocol = (conf.debug.enable_unstable && conf.debug.kerberos_credential_injection)
-        .then(|| credential_injection_kdc.client_acceptor_protocol())
-        .transpose()?;
-
-    if !injection_uses_kerberos(protocol) {
-        return Ok(CredentialInjectionKerberosConfigs {
-            server: None,
-            client: None,
-        });
-    }
-
-    let krb_kdc = credential_injection_kdc
-        .krb_kdc()
-        .context("Kerberos credential injection requires target connection option krb_kdc")?;
-
-    Ok(CredentialInjectionKerberosConfigs {
-        server: Some(credential_injection_kdc.server_kerberos_config(client_addr)?),
-        client: Some(ironrdp_connector::credssp::KerberosConfig {
-            kdc_proxy_url: Some(url::Url::try_from(krb_kdc).context("convert target KDC address to URL")?),
-            hostname: gateway_hostname.to_owned(),
-        }),
-    })
-}
-
 #[instrument(name = "server_credssp", level = "debug", ret, skip_all)]
-pub(crate) async fn perform_credssp_as_client<S>(
+async fn perform_credssp_as_client<S>(
     framed: &mut ironrdp_tokio::Framed<S>,
     server_name: String,
     server_public_key: Vec<u8>,
@@ -470,7 +477,7 @@ where
 
 async fn resolve_server_generator(
     generator: &mut CredsspServerProcessGenerator<'_>,
-    credential_injection_kdc: &CredentialInjectionKdc,
+    credential_injection: &CredentialInjection,
     kdc_connector: &KdcConnector,
 ) -> Result<sspi::credssp::ServerState, sspi::credssp::ServerError> {
     let mut state = generator.start();
@@ -478,14 +485,14 @@ async fn resolve_server_generator(
     loop {
         match state {
             GeneratorState::Suspended(request) => {
-                let response = match credential_injection_kdc.intercept_network_request(&request) {
-                    Ok(CredentialInjectionKdcInterception::Intercepted(response)) => Ok(response),
-                    Ok(CredentialInjectionKdcInterception::NotInjectionRequest) => {
-                        kdc_connector.send_network_request(&request).await
-                    }
-                    Ok(CredentialInjectionKdcInterception::NotInjectionRealm(mismatch)) => Err(anyhow::anyhow!(
+                let response = match credential_injection.intercept_network_request(&request) {
+                    Ok(SyntheticKdcInterception::Intercepted(response)) => Ok(response),
+                    Ok(SyntheticKdcInterception::NotInjectionRealm(mismatch)) => Err(anyhow::anyhow!(
                         "kdc request realm does not match credential-injection session realm: {mismatch}"
                     )),
+                    Ok(SyntheticKdcInterception::NotInjectionRequest) => {
+                        kdc_connector.send_network_request(&request).await
+                    }
                     Err(error) => Err(error),
                 }
                 .map_err(|err| sspi::credssp::ServerError {
@@ -525,14 +532,14 @@ async fn resolve_client_generator(
 
 #[expect(clippy::too_many_arguments)]
 #[instrument(name = "client_credssp", level = "debug", ret, skip_all)]
-pub(crate) async fn perform_credssp_as_server<S>(
+async fn perform_credssp_as_server<S>(
     framed: &mut ironrdp_tokio::Framed<S>,
     client_addr: IpAddr,
     gateway_public_key: Vec<u8>,
     security_protocol: nego::SecurityProtocol,
     credentials: &AppCredential,
     kerberos_server_config: Option<sspi::KerberosServerConfig>,
-    credential_injection_kdc: &CredentialInjectionKdc,
+    credential_injection: &CredentialInjection,
     kdc_connector: &KdcConnector,
 ) -> anyhow::Result<()>
 where
@@ -554,7 +561,7 @@ where
         gateway_public_key,
         credentials,
         kerberos_server_config,
-        credential_injection_kdc,
+        credential_injection,
         kdc_connector,
     )
     .await;
@@ -583,7 +590,7 @@ where
         public_key: Vec<u8>,
         credentials: &AppCredential,
         kerberos_server_config: Option<sspi::KerberosServerConfig>,
-        credential_injection_kdc: &CredentialInjectionKdc,
+        credential_injection: &CredentialInjection,
         kdc_connector: &KdcConnector,
     ) -> anyhow::Result<()>
     where
@@ -626,7 +633,7 @@ where
 
             let result = {
                 let mut generator = sequence.process_ts_request(ts_request);
-                resolve_server_generator(&mut generator, credential_injection_kdc, kdc_connector).await
+                resolve_server_generator(&mut generator, credential_injection, kdc_connector).await
             }; // drop generator
 
             buf.clear();
@@ -655,21 +662,4 @@ where
     let payload = ironrdp_core::encode_vec(pdu).context("failed to encode PDU")?;
     framed.write_all(&payload).await.context("failed to write PDU")?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The two CredSSP legs are built from this single decision, so agreement is guaranteed by
-    // construction. These cases pin the decision itself (the bug was the two legs deciding
-    // independently): Kerberos requires BOTH opt-in flags AND a domain-qualified target.
-    #[test]
-    fn injection_uses_kerberos_requires_optin_and_domain_qualified_target() {
-        use CredentialInjectionClientAcceptorProtocol::{Kerberos, Ntlm};
-
-        assert!(injection_uses_kerberos(Some(Kerberos)));
-        assert!(!injection_uses_kerberos(Some(Ntlm)));
-        assert!(!injection_uses_kerberos(None));
-    }
 }
