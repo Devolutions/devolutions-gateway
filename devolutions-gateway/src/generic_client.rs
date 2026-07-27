@@ -153,8 +153,10 @@ where
                         selected_target.host(),
                         conf.debug.enable_unstable && conf.debug.kerberos_credential_injection,
                     )?;
-                    let _synthetic_kdc_registration =
-                        credential_injection.register_synthetic_kdc(&synthetic_kdc_registry);
+
+                    let credential_injection =
+                        credential_injection.maybe_register_synthetic_kdc(&synthetic_kdc_registry);
+
                     info!(
                         jti = %credential_injection.jti(),
                         "RDP-TLS forwarding with credential injection"
@@ -166,21 +168,24 @@ where
                         agent_tunnel_handle.clone(),
                     );
 
-                    // NOTE: In the future, we could imagine performing proxy-based recording as well using RdpProxy.
-                    return crate::rdp_proxy::RdpProxy::builder()
+                    let credssp_session = crate::rdp_proxy::CredsspSession::builder()
                         .conf(conf)
                         .session_info(info)
                         .client_addr(client_addr)
-                        .client_stream(client_stream)
                         .server_addr(server_addr)
-                        .server_stream(server_stream)
+                        .credential_injection(credential_injection)
                         .sessions(sessions)
                         .subscriber_tx(subscriber_tx)
-                        .credential_injection(credential_injection)
-                        .client_stream_leftover_bytes(leftover_bytes)
                         .server_dns_name(selected_target.host().to_owned())
                         .disconnect_interest(disconnect_interest)
                         .kdc_connector(kdc_connector)
+                        .build();
+
+                    return crate::rdp_proxy::RdpProxy::builder()
+                        .session(credssp_session)
+                        .client_stream(client_stream)
+                        .server_stream(server_stream)
+                        .client_stream_leftover_bytes(leftover_bytes)
                         .build()
                         .run()
                         .await
