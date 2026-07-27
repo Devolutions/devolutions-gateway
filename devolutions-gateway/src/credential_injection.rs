@@ -34,7 +34,14 @@ use crate::target_addr::TargetAddr;
 const IN_PROCESS_KDC_HOST: &str = "cred.invalid";
 
 pub(crate) enum CredentialInjection {
-    Kerberos(KerberosCredentialInjection),
+    // The registration proves the synthetic KDC is published in the registry: holding a
+    // `Kerberos` value means the KDC is live for the client's KKDCP lookups. It unpublishes on
+    // drop, so it rides inside the value that the RDP proxy owns for the whole session.
+    Kerberos(
+        KerberosCredentialInjection,
+        #[expect(dead_code, reason = "held only for its RAII Drop, which unpublishes the KDC at session end")]
+        SyntheticKdcRegistration,
+    ),
     Ntlm(NtlmCredentialInjection),
 }
 
@@ -43,10 +50,6 @@ pub(crate) struct KerberosCredentialInjection {
     credentials: AppCredentials,
     target_kdc: TargetAddr,
     synthetic_kdc: Arc<SyntheticKdcSession>,
-    // Holds the synthetic KDC published in the registry for this session. It lives as long as this
-    // injection (moved into the RDP proxy), so the client's KKDCP lookups resolve for the whole
-    // session; dropping it unpublishes the KDC. `None` until registered.
-    registration: Option<SyntheticKdcRegistration>,
 }
 
 impl KerberosCredentialInjection {
@@ -107,7 +110,7 @@ pub(crate) enum SyntheticKdcInterception {
 impl fmt::Debug for CredentialInjection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Kerberos(injection) => f
+            Self::Kerberos(injection, _) => f
                 .debug_struct("CredentialInjection::Kerberos")
                 .field("jti", &injection.jti)
                 .field("target_hostname", &injection.synthetic_kdc.target_hostname)
@@ -130,17 +133,16 @@ pub(crate) enum CredentialInjectionInitializationResult {
 impl CredentialInjectionInitializationResult {
     pub(crate) fn maybe_register_synthetic_kdc(self, registry: &SyntheticKdcRegistry) -> CredentialInjection {
         match self {
-            Self::Kerberos(mut injection) => {
-                // Keep the registration alive for the session: it rides inside the returned
-                // injection (moved into the RDP proxy). Dropping it here would immediately
-                // unpublish the synthetic KDC and the client's KKDCP lookups would fail.
-                let session = injection.synthetic_kdc();
-                injection.registration = Some(registry.register(session));
+            Self::Kerberos(injection) => {
+                // The registration rides inside the returned CredentialInjection (owned by the RDP
+                // proxy), so the synthetic KDC stays published for the whole session and the
+                // client's KKDCP lookups resolve; it unpublishes on drop when the session ends.
+                let registration = registry.register(injection.synthetic_kdc());
                 debug!(
                     jti = %injection.jti,
                     "registered synthetic KDC for credential-injection session"
                 );
-                CredentialInjection::Kerberos(injection)
+                CredentialInjection::Kerberos(injection, registration)
             }
             Self::Ntlm(injection) => CredentialInjection::Ntlm(injection),
         }
@@ -188,7 +190,6 @@ impl CredentialInjection {
                     credentials,
                     target_kdc,
                     synthetic_kdc: Arc::new(synthetic_kdc),
-                    registration: None,
                 },
             ))
         } else {
@@ -201,21 +202,21 @@ impl CredentialInjection {
 
     pub(crate) fn jti(&self) -> Uuid {
         match self {
-            Self::Kerberos(injection) => injection.jti,
+            Self::Kerberos(injection, _) => injection.jti,
             Self::Ntlm(injection) => injection.jti,
         }
     }
 
     pub(crate) fn proxy_credential(&self) -> &AppCredential {
         match self {
-            Self::Kerberos(injection) => &injection.credentials.proxy,
+            Self::Kerberos(injection, _) => &injection.credentials.proxy,
             Self::Ntlm(injection) => &injection.credentials.proxy,
         }
     }
 
     pub(crate) fn target_credential(&self) -> &AppCredential {
         match self {
-            Self::Kerberos(injection) => &injection.credentials.target,
+            Self::Kerberos(injection, _) => &injection.credentials.target,
             Self::Ntlm(injection) => &injection.credentials.target,
         }
     }
@@ -226,7 +227,7 @@ impl CredentialInjection {
         gateway_hostname: &str,
     ) -> anyhow::Result<Option<(sspi::KerberosServerConfig, ironrdp_connector::credssp::KerberosConfig)>> {
         match self {
-            Self::Kerberos(injection) => Ok(Some((
+            Self::Kerberos(injection, _) => Ok(Some((
                 injection.synthetic_kdc.server_kerberos_config(client_addr)?,
                 ironrdp_connector::credssp::KerberosConfig {
                     kdc_proxy_url: Some(
@@ -244,7 +245,7 @@ impl CredentialInjection {
         request: &NetworkRequest,
     ) -> anyhow::Result<SyntheticKdcInterception> {
         match self {
-            Self::Kerberos(injection) => injection.synthetic_kdc.intercept_network_request(request),
+            Self::Kerberos(injection, _) => injection.synthetic_kdc.intercept_network_request(request),
             Self::Ntlm(_) => Ok(SyntheticKdcInterception::NotInjectionRequest),
         }
     }
