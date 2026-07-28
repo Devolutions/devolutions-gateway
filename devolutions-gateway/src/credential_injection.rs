@@ -39,7 +39,10 @@ pub(crate) enum CredentialInjection {
     // drop, so it rides inside the value that the RDP proxy owns for the whole session.
     Kerberos(
         KerberosCredentialInjection,
-        #[expect(dead_code, reason = "held only for its RAII Drop, which unpublishes the KDC at session end")]
+        #[expect(
+            dead_code,
+            reason = "held only for its RAII Drop, which unpublishes the KDC at session end"
+        )]
         SyntheticKdcRegistration,
     ),
     Ntlm(NtlmCredentialInjection),
