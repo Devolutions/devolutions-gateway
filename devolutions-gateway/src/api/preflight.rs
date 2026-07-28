@@ -22,6 +22,7 @@ const OP_GET_RUNNING_SESSION_COUNT: &str = "get-running-session-count";
 const OP_GET_RECORDING_STORAGE_HEALTH: &str = "get-recording-storage-health";
 const OP_PROVISION_TOKEN: &str = "provision-token";
 const OP_PROVISION_CREDENTIALS: &str = "provision-credentials";
+const OP_PROVISION_CONNECTION_OPTIONS: &str = "provision-connection-options";
 const OP_RESOLVE_HOST: &str = "resolve-host";
 
 const DEFAULT_TTL: Duration = Duration::minutes(15);
@@ -46,7 +47,13 @@ struct ProvisionCredentialsParams {
     token: String,
     #[serde(flatten)]
     credentials: crate::credential::CleartextAppCredentials,
-    connection_options: Option<crate::target_connection_options::TargetConnectionOptions>,
+    time_to_live: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProvisionConnectionOptionsParams {
+    token: String,
+    connection_options: crate::target_connection_options::TargetConnectionOptions,
     time_to_live: Option<u32>,
 }
 
@@ -330,7 +337,6 @@ async fn handle_operation(
             let ProvisionCredentialsParams {
                 token,
                 credentials,
-                connection_options,
                 time_to_live,
             } = from_params(operation.params).map_err(PreflightError::invalid_params)?;
             let time_to_live = validate_time_to_live(time_to_live)?;
@@ -351,7 +357,7 @@ async fn handle_operation(
                 })?;
 
             let replaced = provisioning
-                .insert(token_data, credentials, connection_options, time_to_live)
+                .insert_credentials(token_data, credentials, time_to_live)
                 .inspect_err(|error| warn!(%operation.id, error = format!("{error:#}"), "Failed to insert credentials"))
                 .map_err(|_| {
                     PreflightError::new(
@@ -365,7 +371,39 @@ async fn handle_operation(
                     operation_id: operation.id,
                     kind: PreflightOutputKind::Alert {
                         status: PreflightAlertStatus::Info,
-                        message: "an existing provisioning entry was replaced".to_owned(),
+                        message: "existing provisioned credentials were replaced".to_owned(),
+                    },
+                });
+            }
+
+            outputs.push(PreflightOutput {
+                operation_id: operation.id,
+                kind: PreflightOutputKind::Ack,
+            });
+        }
+        OP_PROVISION_CONNECTION_OPTIONS => {
+            let ProvisionConnectionOptionsParams {
+                token,
+                connection_options,
+                time_to_live,
+            } = from_params(operation.params).map_err(PreflightError::invalid_params)?;
+            let time_to_live = validate_time_to_live(time_to_live)?;
+
+            // Connection options are generic routing metadata, not credential-injection state, so
+            // they only need a JTI to key by — not the full credential-injection token shape that
+            // provision-credentials requires.
+            let jti = crate::token::extract_jti(&token).map_err(|error| {
+                PreflightError::new(PreflightAlertStatus::InvalidParams, format!("invalid token: {error:#}"))
+            })?;
+
+            let replaced = provisioning.insert_connection_options(jti, connection_options, time_to_live);
+
+            if replaced {
+                outputs.push(PreflightOutput {
+                    operation_id: operation.id,
+                    kind: PreflightOutputKind::Alert {
+                        status: PreflightAlertStatus::Info,
+                        message: "existing provisioned connection options were replaced".to_owned(),
                     },
                 });
             }

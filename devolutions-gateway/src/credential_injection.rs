@@ -168,7 +168,6 @@ impl CredentialInjection {
             credentials,
             connection_options,
             target_hostname,
-            expires_at: _,
         } = provisioned_connection;
 
         let uses_kerberos = if kerberos_enabled {
@@ -548,16 +547,11 @@ mod tests {
         .expect("credentials encrypt")
     }
 
-    fn provisioned(
-        target_username: &str,
-        krb_kdc: Option<TargetAddr>,
-        time_to_live: time::Duration,
-    ) -> ProvisionedConnection {
+    fn provisioned(target_username: &str, krb_kdc: Option<TargetAddr>) -> ProvisionedConnection {
         ProvisionedConnection {
             credentials: app_credentials("proxy@example.invalid", target_username),
             connection_options: krb_kdc.map(|kdc| TargetConnectionOptions::new(Some(kdc)).expect("connection options")),
             target_hostname: "target.example".to_owned(),
-            expires_at: time::OffsetDateTime::now_utc() + time_to_live,
         }
     }
 
@@ -604,11 +598,7 @@ mod tests {
         let kdc = target_kdc();
         let injection = CredentialInjection::from_provisioned(
             Uuid::new_v4(),
-            provisioned(
-                "administrator@example.invalid",
-                Some(kdc.clone()),
-                time::Duration::minutes(5),
-            ),
+            provisioned("administrator@example.invalid", Some(kdc.clone())),
             "target.example",
             true,
         )
@@ -624,7 +614,7 @@ mod tests {
     fn from_provisioned_hard_errors_when_kerberos_target_has_no_kdc() {
         let error = CredentialInjection::from_provisioned(
             Uuid::new_v4(),
-            provisioned("administrator@example.invalid", None, time::Duration::minutes(5)),
+            provisioned("administrator@example.invalid", None),
             "target.example",
             true,
         )
@@ -637,7 +627,7 @@ mod tests {
     fn from_provisioned_selects_ntlm_for_domainless_target() {
         let injection = CredentialInjection::from_provisioned(
             Uuid::new_v4(),
-            provisioned("Administrator", None, time::Duration::minutes(5)),
+            provisioned("Administrator", None),
             "target.example",
             true,
         )
@@ -649,11 +639,7 @@ mod tests {
     fn from_provisioned_selects_ntlm_when_kerberos_disabled() {
         let injection = CredentialInjection::from_provisioned(
             Uuid::new_v4(),
-            provisioned(
-                "administrator@example.invalid",
-                Some(target_kdc()),
-                time::Duration::minutes(5),
-            ),
+            provisioned("administrator@example.invalid", Some(target_kdc())),
             "target.example",
             false,
         )
@@ -665,7 +651,7 @@ mod tests {
     fn from_provisioned_rejects_target_hostname_mismatch() {
         let error = CredentialInjection::from_provisioned(
             Uuid::new_v4(),
-            provisioned("Administrator", None, time::Duration::minutes(5)),
+            provisioned("Administrator", None),
             "other.example",
             true,
         )
