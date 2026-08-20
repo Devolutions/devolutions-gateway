@@ -7524,6 +7524,8 @@ dependencies = [
  "fastrand",
  "futures-util",
  "ipnetwork",
+ "ironrdp-core 0.2.1",
+ "ironrdp-pdu",
  "libsql",
  "mcp-proxy",
  "network-scanner",
