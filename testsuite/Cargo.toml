@@ -46,9 +46,13 @@ agent-tunnel-libsql.path = "../crates/agent-tunnel-libsql"
 gateway-db.path = "../crates/gateway-db"
 hex = "0.4"
 ipnetwork = "0.20"
+ironrdp-acceptor = "0.10"
+ironrdp-connector = "0.10"
 ironrdp-core = { version = "0.2", features = ["std"] }
 ironrdp-pdu = { version = "0.9", features = ["std"] }
+ironrdp-tokio = "0.10"
 jmux-proto = { path = "../crates/jmux-proto" }
+kdc = "0.1"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 mcp-proxy.path = "../crates/mcp-proxy"
 network-scanner = { path = "../crates/network-scanner", features = ["test-utils"] }
@@ -56,6 +60,7 @@ network-scanner-proto = { path = "../crates/network-scanner-proto" }
 nonempty = "0.12"
 private-fs.path = "../crates/private-fs"
 picky = { version = "7.0.0-rc.25", default-features = false, features = ["jose"] }
+picky-krb = "0.12"
 proxy-socks = { path = "../crates/proxy-socks" }
 quinn = { version = "0.11", default-features = false, features = ["bloom", "log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
@@ -73,6 +78,7 @@ tokio-rustls = "0.26"
 uuid = { version = "1", features = ["v4"] }
 video-streamer.path = "../crates/video-streamer"
 webm-iterable = "0.7"
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Sets POSIX ACLs in the private-fs tests, which `setfacl` would need a package for.
