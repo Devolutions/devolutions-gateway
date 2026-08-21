@@ -7536,6 +7536,7 @@ dependencies = [
  "network-scanner-proto",
  "nonempty",
  "picky",
+ "picky-asn1-der",
  "picky-krb",
  "proxy-socks",
  "quinn",
