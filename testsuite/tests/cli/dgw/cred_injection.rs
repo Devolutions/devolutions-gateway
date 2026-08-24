@@ -673,7 +673,7 @@ async fn domainless_target_stays_ntlm_even_with_krb_kdc() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn kerberos_opt_out_uses_ntlm_for_domain_user() -> anyhow::Result<()> {
+async fn kerberos_injection_does_not_need_debug_flags() -> anyhow::Result<()> {
     let target = FakeRdpTarget::start().await?;
     let mut gateway = GatewayProc::start(false).await?;
 
@@ -692,8 +692,8 @@ async fn kerberos_opt_out_uses_ntlm_for_domain_user() -> anyhow::Result<()> {
     let _client = connect_rdp_client(gateway.config.tcp_port(), &token).await?;
     let logs = gateway.logs.wait_contains(INJECT_LOG).await?;
     assert!(
-        logs.contains("kerberos=false"),
-        "Kerberos injection opt-out must NTLM even with a domain username; logs:\n{logs}"
+        logs.contains("kerberos=true"),
+        "Kerberos injection must run without debug flags; logs:\n{logs}"
     );
 
     let _ = gateway.process.start_kill();

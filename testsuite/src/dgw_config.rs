@@ -45,7 +45,7 @@ pub struct DgwConfig {
     /// Enable unstable features.
     #[builder(default = false)]
     enable_unstable: bool,
-    /// Enable Kerberos credential injection (also requires `enable_unstable`).
+    /// Ignored debug flag kept so older test configs still serialize.
     #[builder(default = false)]
     kerberos_credential_injection: bool,
     /// Override the recording path in the gateway config.
