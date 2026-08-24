@@ -8,6 +8,7 @@ use crate::extract::{AgentManagementDeleteAccess, AgentManagementReadAccess};
 use crate::http::HttpError;
 
 #[derive(Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EnrollRequest {
     /// Agent-generated UUID (the agent owns its identity).
     pub agent_id: Uuid,
@@ -19,6 +20,7 @@ pub struct EnrollRequest {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EnrollResponse {
     /// Assigned agent ID.
     pub agent_id: Uuid,
@@ -31,6 +33,48 @@ pub struct EnrollResponse {
     /// SHA-256 hash of the server certificate's SPKI (hex-encoded).
     /// Used by the agent to pin the server's public key.
     pub server_spki_sha256: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AgentDomainAdvertisement {
+    pub domain: String,
+    pub auto_detected: bool,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AgentInfo {
+    pub agent_id: Uuid,
+    pub name: String,
+    pub cert_fingerprint: String,
+    pub is_online: bool,
+    pub last_seen_ms: u64,
+    pub subnets: Vec<String>,
+    pub domains: Vec<AgentDomainAdvertisement>,
+    pub route_epoch: u64,
+}
+
+impl From<agent_tunnel::registry::AgentInfo> for AgentInfo {
+    fn from(info: agent_tunnel::registry::AgentInfo) -> Self {
+        Self {
+            agent_id: info.agent_id,
+            name: info.name,
+            cert_fingerprint: info.cert_fingerprint,
+            is_online: info.is_online,
+            last_seen_ms: info.last_seen_ms,
+            subnets: info.subnets,
+            domains: info
+                .domains
+                .into_iter()
+                .map(|domain| AgentDomainAdvertisement {
+                    domain: domain.domain.to_string(),
+                    auto_detected: domain.auto_detected,
+                })
+                .collect(),
+            route_epoch: info.route_epoch,
+        }
+    }
 }
 
 pub fn make_router<S>(state: DgwState) -> Router<S> {
@@ -48,7 +92,22 @@ pub fn make_router<S>(state: DgwState) -> Router<S> {
 ///
 /// The agent generates its own key pair and sends a CSR. The gateway signs it
 /// and returns the certificate. The private key never leaves the agent.
-async fn enroll_agent(
+#[cfg_attr(feature = "openapi", utoipa::path(
+    post,
+    operation_id = "EnrollAgent",
+    tag = "Agent",
+    path = "/jet/tunnel/enroll",
+    request_body(content = EnrollRequest, description = "Agent identity and certificate signing request", content_type = "application/json"),
+    responses(
+        (status = 200, description = "Agent enrolled", body = EnrollResponse),
+        (status = 400, description = "Invalid agent name, request body, or certificate signing request"),
+        (status = 401, description = "Invalid or missing enrollment token"),
+        (status = 409, description = "Agent ID already registered"),
+        (status = 500, description = "Unexpected server error"),
+    ),
+    security(("enrollment_token" = [])),
+))]
+pub(crate) async fn enroll_agent(
     crate::extract::EnrollmentToken(token_claims): crate::extract::EnrollmentToken,
     State(DgwState {
         conf_handle,
@@ -109,29 +168,65 @@ async fn enroll_agent(
 }
 
 /// List connected agents and their status.
-async fn list_agents(
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    operation_id = "ListAgents",
+    tag = "Agent",
+    path = "/jet/tunnel/agents",
+    responses(
+        (status = 200, description = "Connected agents", body = [AgentInfo]),
+        (status = 401, description = "Invalid or missing authorization token"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 500, description = "Unexpected server error"),
+    ),
+    security(("scope_token" = ["gateway.agent.read"])),
+))]
+pub(crate) async fn list_agents(
     State(DgwState {
         agent_tunnel_handle, ..
     }): State<DgwState>,
     _access: AgentManagementReadAccess,
-) -> Result<Json<Vec<agent_tunnel::registry::AgentInfo>>, HttpError> {
+) -> Result<Json<Vec<AgentInfo>>, HttpError> {
     let handle = agent_tunnel_handle
         .as_ref()
         .ok_or_else(|| HttpError::not_found().msg("agent tunnel not configured"))?;
 
-    let agents = handle.registry().agent_infos().await;
+    let agents = handle
+        .registry()
+        .agent_infos()
+        .await
+        .into_iter()
+        .map(AgentInfo::from)
+        .collect();
 
     Ok(Json(agents))
 }
 
 /// Get a single agent by ID.
-async fn get_agent(
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    operation_id = "GetAgent",
+    tag = "Agent",
+    path = "/jet/tunnel/agents/{agent_id}",
+    params(
+        ("agent_id" = Uuid, Path, description = "Agent ID")
+    ),
+    responses(
+        (status = 200, description = "Agent status", body = AgentInfo),
+        (status = 401, description = "Invalid or missing authorization token"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Agent not found"),
+        (status = 500, description = "Unexpected server error"),
+    ),
+    security(("scope_token" = ["gateway.agent.read"])),
+))]
+pub(crate) async fn get_agent(
     _access: AgentManagementReadAccess,
     State(DgwState {
         agent_tunnel_handle, ..
     }): State<DgwState>,
     Path(agent_id): Path<Uuid>,
-) -> Result<Json<agent_tunnel::registry::AgentInfo>, HttpError> {
+) -> Result<Json<AgentInfo>, HttpError> {
     let handle = agent_tunnel_handle
         .as_ref()
         .ok_or_else(|| HttpError::not_found().msg("agent tunnel not configured"))?;
@@ -142,11 +237,28 @@ async fn get_agent(
         .await
         .ok_or_else(|| HttpError::not_found().msg("agent not found"))?;
 
-    Ok(Json(info))
+    Ok(Json(info.into()))
 }
 
 /// Delete (unregister) an agent by ID.
-async fn delete_agent(
+#[cfg_attr(feature = "openapi", utoipa::path(
+    delete,
+    operation_id = "DeleteAgent",
+    tag = "Agent",
+    path = "/jet/tunnel/agents/{agent_id}",
+    params(
+        ("agent_id" = Uuid, Path, description = "Agent ID")
+    ),
+    responses(
+        (status = 204, description = "Agent deleted"),
+        (status = 401, description = "Invalid or missing authorization token"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 404, description = "Agent not found"),
+        (status = 500, description = "Unexpected server error"),
+    ),
+    security(("scope_token" = ["gateway.agent.delete"])),
+))]
+pub(crate) async fn delete_agent(
     _access: AgentManagementDeleteAccess,
     State(DgwState {
         agent_tunnel_handle, ..
