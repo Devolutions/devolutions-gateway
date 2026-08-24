@@ -7524,7 +7524,6 @@ dependencies = [
  "fastrand",
  "futures-util",
  "ipnetwork",
- "ironrdp-acceptor",
  "ironrdp-connector",
  "ironrdp-core 0.2.1",
  "ironrdp-pdu",
