@@ -57,7 +57,7 @@ pub fn parse_enrollment_jwt(jwt: &str) -> Result<EnrollmentJwtClaims> {
 }
 
 /// Request body for enrollment API
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct EnrollRequest {
     /// Agent-generated UUID (the agent owns its identity)
     agent_id: Uuid,
@@ -128,8 +128,9 @@ pub async fn enroll_agent(
 
     // Generate key pair and CSR locally — the private key never leaves this machine.
     let (key_pem, csr_pem) = generate_key_and_csr(&agent_name)?;
+    let agent_id = Uuid::new_v4();
 
-    let enroll_response = request_enrollment(gateway_url, enrollment_token, &csr_pem).await?;
+    let enroll_response = request_enrollment(gateway_url, enrollment_token, agent_id, &csr_pem).await?;
     persist_enrollment_response(
         agent_name,
         advertise_subnets,
@@ -156,32 +157,66 @@ fn generate_key_and_csr(agent_name: &str) -> Result<(String, String)> {
     Ok((key_pem, csr_pem))
 }
 
-async fn request_enrollment(gateway_url: &str, enrollment_token: &str, csr_pem: &str) -> Result<EnrollResponse> {
+async fn request_enrollment(
+    gateway_url: &str,
+    enrollment_token: &str,
+    agent_id: Uuid,
+    csr_pem: &str,
+) -> Result<EnrollResponse> {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
     let client = reqwest::Client::new();
     let enroll_url = format!("{}/jet/tunnel/enroll", gateway_url.trim_end_matches('/'));
+    let request = EnrollRequest {
+        agent_id,
+        csr_pem: csr_pem.to_owned(),
+        agent_hostname: hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .filter(|h| !h.is_empty()),
+    };
+    let mut last_error = None;
 
-    let response = client
-        .post(&enroll_url)
-        .bearer_auth(enrollment_token)
-        .json(&EnrollRequest {
-            agent_id: Uuid::new_v4(),
-            csr_pem: csr_pem.to_owned(),
-            agent_hostname: hostname::get()
-                .ok()
-                .and_then(|h| h.into_string().ok())
-                .filter(|h| !h.is_empty()),
-        })
-        .send()
-        .await
-        .context("failed to send enrollment request")?;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let response = match client
+            .post(&enroll_url)
+            .bearer_auth(enrollment_token)
+            .json(&request)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(anyhow::Error::new(error).context("send enrollment request"));
+                if attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+                continue;
+            }
+        };
+        let status = response.status();
+        if status.is_success() {
+            match response.json().await {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    last_error = Some(anyhow::Error::new(error).context("decode enrollment response"));
+                }
+            }
+        } else {
+            let error_text = response.text().await.context("read failed enrollment response")?;
+            if !status.is_server_error() {
+                bail!("enrollment failed with status {status}: {error_text}");
+            }
+            last_error = Some(anyhow::anyhow!("enrollment failed with status {status}: {error_text}"));
+        }
 
-    let status = response.status();
-    if !status.is_success() {
-        let error_text = response.text().await.unwrap_or_default();
-        bail!("enrollment failed with status {}: {}", status, error_text);
+        if attempt < MAX_ATTEMPTS {
+            tokio::time::sleep(RETRY_DELAY).await;
+        }
     }
 
-    response.json().await.context("failed to parse enrollment response")
+    Err(last_error.expect("an enrollment attempt was made"))
 }
 
 fn persist_enrollment_response(
