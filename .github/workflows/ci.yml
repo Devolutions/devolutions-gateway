@@ -528,7 +528,7 @@ jobs:
           }
 
       ## Required by the RDCleanPath credential-injection tests in the testsuite.
-      ## Keep the version in sync with IRONRDP_AGENT_VERSION in testsuite/src/rdp_injection/agent.rs.
+      ## Keep the version in sync with IRONRDP_AGENT_VERSION in testsuite/src/ironrdp_agent.rs.
       - name: Cache ironrdp-agent
         id: cache-ironrdp-agent
         uses: actions/cache@v4
