@@ -10,7 +10,13 @@
 
 
 export interface AgentDomainAdvertisement { 
+    /**
+     * Whether the Agent discovered the domain automatically.
+     */
     auto_detected: boolean;
+    /**
+     * Domain route advertised by the Agent.
+     */
     domain: string;
 }
 
