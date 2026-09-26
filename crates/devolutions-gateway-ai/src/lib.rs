@@ -4,17 +4,18 @@
 //! No rig type is part of the public API, so a rig upgrade only touches this crate.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use rig_core::client::CompletionClient as _;
 use rig_core::completion::{AssistantContent, CompletionError, CompletionModel};
-use rig_core::providers::{anthropic, openai};
+use rig_core::providers::{anthropic, ollama, openai};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use tracing::{debug, warn};
 use url::Url;
 
-/// Version of the prompt used by [`AiUtility::describe_session_actions`].
+/// Version of the prompt used by [`AiClient::describe_session_actions`].
 ///
 /// Bump it whenever [`SESSION_ACTIONS_PROMPT`] changes, so readers of the results know which prompt produced them.
 pub const PROMPT_VERSION: &str = "session-actions-1";
@@ -39,27 +40,38 @@ Rules:
 - Never copy passwords, secrets, or tokens. Write "[redacted]" instead.
 - If the user did nothing, write nothing."#;
 
-/// Dialect spoken by the AI provider endpoint.
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4_096;
+
+/// AI provider behind an [`AiClient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WireFormat {
-    /// OpenAI chat completions (`POST {base_url}/chat/completions`, Bearer key).
+pub enum Provider {
+    /// OpenAI chat completions; the default base URL is `https://api.openai.com/v1/`.
+    OpenAi,
+    /// Anthropic Messages; the default base URL is `https://api.anthropic.com/v1/`.
+    Anthropic,
+    /// Native Ollama chat API; the base URL (the server root, such as `http://localhost:11434/`) is required.
     ///
-    /// Also spoken by Mistral, Ollama, and the OpenAI-compatible Gemini endpoint.
-    OpenAiChat,
-    /// Anthropic Messages (`POST {base_url}/v1/messages`, `x-api-key` and `anthropic-version`).
-    AnthropicMessages,
+    /// The API key is optional: without one, no authorization header is sent.
+    Ollama,
+    /// Mistral chat completions; the default base URL is `https://api.mistral.ai/v1/`.
+    Mistral,
+    /// Any endpoint speaking OpenAI chat completions, such as Gemini or Azure OpenAI; the base URL is required.
+    OpenAiCompatible,
 }
 
-/// Provider settings used for every call made by an [`AiUtility`].
-#[derive(Debug, Clone)]
-pub struct AiSettings {
-    pub wire_format: WireFormat,
-    /// Base URL of the provider, such as `https://api.openai.com/v1/` or `https://api.anthropic.com/v1/`.
-    pub base_url: Url,
-    /// Model identifier, passed to the provider as is.
-    pub model: String,
-    pub api_key: SecretString,
-    pub max_output_tokens: u32,
+impl Provider {
+    fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("https://api.openai.com/v1/"),
+            Self::Anthropic => Some("https://api.anthropic.com/v1/"),
+            Self::Mistral => Some("https://api.mistral.ai/v1/"),
+            Self::Ollama | Self::OpenAiCompatible => None,
+        }
+    }
+
+    fn requires_api_key(self) -> bool {
+        !matches!(self, Self::Ollama)
+    }
 }
 
 /// One user action found in a session transcript.
@@ -72,6 +84,25 @@ pub struct Action {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// Error returned by [`AiClientBuilder::build`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BuildError {
+    #[error("AI provider is missing")]
+    MissingProvider,
+    #[error("AI model is missing")]
+    MissingModel,
+    #[error("API key is missing for AI provider {0:?}")]
+    MissingApiKey(Provider),
+    #[error("base URL is missing for AI provider {0:?}")]
+    MissingBaseUrl(Provider),
+    #[error("HTTP client is missing")]
+    MissingHttpClient,
+    /// The provider client rejected the settings; `message` never contains the API key.
+    #[error("invalid AI client settings: {message}")]
+    InvalidSettings { message: String },
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -82,59 +113,180 @@ pub enum Error {
     NoValidAction { invalid_lines: usize },
 }
 
-/// Runs purpose-level AI requests against one provider.
-#[derive(Debug, Clone)]
-pub struct AiUtility {
-    http_client: reqwest::Client,
-    settings: AiSettings,
+/// Builds an [`AiClient`]; every setting is checked by [`AiClientBuilder::build`].
+#[derive(Debug, Default)]
+pub struct AiClientBuilder {
+    provider: Option<Provider>,
+    model: Option<String>,
+    api_key: Option<SecretString>,
+    base_url: Option<Url>,
+    http_client: Option<reqwest::Client>,
 }
 
-impl AiUtility {
-    /// Creates a utility that sends its requests through `http_client`, so the caller's proxy and TLS policy apply.
-    pub fn new(http_client: reqwest::Client, settings: AiSettings) -> Self {
-        Self { http_client, settings }
+impl AiClientBuilder {
+    #[must_use]
+    pub fn provider(mut self, provider: Provider) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Model identifier, passed to the provider as is.
+    #[must_use]
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Required by every provider except [`Provider::Ollama`].
+    #[must_use]
+    pub fn api_key(mut self, api_key: impl Into<SecretString>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Overrides the provider default; required for [`Provider::Ollama`] and [`Provider::OpenAiCompatible`].
+    #[must_use]
+    pub fn base_url(mut self, base_url: Url) -> Self {
+        self.base_url = Some(base_url);
+        self
+    }
+
+    /// Client used for every request, so the caller's proxy and TLS policy apply.
+    #[must_use]
+    pub fn http_client(mut self, http_client: reqwest::Client) -> Self {
+        self.http_client = Some(http_client);
+        self
+    }
+
+    pub fn build(self) -> Result<AiClient, BuildError> {
+        let provider = self.provider.ok_or(BuildError::MissingProvider)?;
+
+        let model = self
+            .model
+            .filter(|model| !model.trim().is_empty())
+            .ok_or(BuildError::MissingModel)?;
+
+        let api_key = self.api_key.filter(|api_key| !api_key.expose_secret().is_empty());
+        if provider.requires_api_key() && api_key.is_none() {
+            return Err(BuildError::MissingApiKey(provider));
+        }
+
+        let base_url = resolve_base_url(provider, self.base_url)?;
+        let http_client = self.http_client.ok_or(BuildError::MissingHttpClient)?;
+
+        let key = api_key.as_ref().map_or("", |api_key| api_key.expose_secret());
+        let invalid_settings = |error: rig_core::http_client::Error| BuildError::InvalidSettings {
+            message: redact(error.to_string(), key),
+        };
+
+        let backend = match provider {
+            Provider::OpenAi | Provider::Mistral | Provider::OpenAiCompatible => Backend::OpenAiChat(
+                openai::CompletionsClient::builder()
+                    .api_key(key)
+                    .base_url(base_url.as_str())
+                    .http_client(http_client)
+                    .build()
+                    .map_err(invalid_settings)?,
+            ),
+            Provider::Anthropic => Backend::AnthropicMessages(
+                anthropic::Client::builder()
+                    .api_key(key)
+                    .base_url(base_url.as_str())
+                    .http_client(http_client)
+                    .build()
+                    .map_err(invalid_settings)?,
+            ),
+            Provider::Ollama => Backend::Ollama(
+                ollama::Client::builder()
+                    .api_key(key)
+                    .base_url(base_url.as_str())
+                    .http_client(http_client)
+                    .build()
+                    .map_err(invalid_settings)?,
+            ),
+        };
+
+        Ok(AiClient {
+            provider,
+            model,
+            base_url,
+            api_key,
+            backend,
+        })
+    }
+}
+
+fn resolve_base_url(provider: Provider, base_url: Option<Url>) -> Result<Url, BuildError> {
+    match (base_url, provider.default_base_url()) {
+        (Some(base_url), _) => Ok(base_url),
+        (None, Some(default)) => Ok(Url::parse(default).expect("default base URLs are valid")),
+        (None, None) => Err(BuildError::MissingBaseUrl(provider)),
+    }
+}
+
+#[derive(Clone)]
+enum Backend {
+    OpenAiChat(openai::CompletionsClient),
+    AnthropicMessages(anthropic::Client),
+    Ollama(ollama::Client),
+}
+
+/// Runs purpose-level AI requests against one provider.
+#[derive(Clone)]
+pub struct AiClient {
+    provider: Provider,
+    model: String,
+    base_url: Url,
+    api_key: Option<SecretString>,
+    backend: Backend,
+}
+
+impl fmt::Debug for AiClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiClient")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url.as_str())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AiClient {
+    pub fn builder() -> AiClientBuilder {
+        AiClientBuilder::default()
     }
 
     /// Asks the model which actions the user performed in a session transcript.
     ///
     /// Each line of `input` must start with the elapsed time in seconds between square brackets, such as `[12.5] ls`.
-    /// Invalid lines in the model answer are skipped with a warning.
-    /// It is an error only when the answer has lines but none of them is a valid action.
-    pub async fn describe_session_actions(&self, input: &str) -> Result<Vec<Action>, Error> {
-        let answer = self.complete(SESSION_ACTIONS_PROMPT, input).await?;
-        parse_actions(&answer)
+    pub fn describe_session_actions<'a>(&'a self, input: &'a str) -> DescribeSessionActions<'a> {
+        DescribeSessionActions {
+            client: self,
+            input,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+        }
     }
 
-    async fn complete(&self, preamble: &str, input: &str) -> Result<String, Error> {
-        let settings = &self.settings;
-        let api_key = settings.api_key.expose_secret();
-
+    async fn complete(&self, preamble: &str, input: &str, max_output_tokens: u32) -> Result<String, Error> {
         debug!(
-            wire_format = ?settings.wire_format,
-            model = %settings.model,
-            base_url = %settings.base_url,
+            provider = ?self.provider,
+            model = %self.model,
+            base_url = %self.base_url,
             input_len = input.len(),
+            max_output_tokens,
             "Send AI completion request"
         );
 
-        let result = match settings.wire_format {
-            WireFormat::OpenAiChat => {
-                let client = openai::CompletionsClient::builder()
-                    .api_key(api_key)
-                    .base_url(settings.base_url.as_str())
-                    .http_client(self.http_client.clone())
-                    .build()
-                    .map_err(|error| request_error(None, &error, api_key))?;
-                complete_with(client.completion_model(&settings.model), preamble, input, settings).await
+        let model = self.model.as_str();
+        let result = match &self.backend {
+            Backend::OpenAiChat(client) => {
+                complete_with(client.completion_model(model), preamble, input, max_output_tokens).await
             }
-            WireFormat::AnthropicMessages => {
-                let client = anthropic::Client::builder()
-                    .api_key(api_key)
-                    .base_url(settings.base_url.as_str())
-                    .http_client(self.http_client.clone())
-                    .build()
-                    .map_err(|error| request_error(None, &error, api_key))?;
-                complete_with(client.completion_model(&settings.model), preamble, input, settings).await
+            Backend::AnthropicMessages(client) => {
+                complete_with(client.completion_model(model), preamble, input, max_output_tokens).await
+            }
+            Backend::Ollama(client) => {
+                complete_with(client.completion_model(model), preamble, input, max_output_tokens).await
             }
         };
 
@@ -142,9 +294,36 @@ impl AiUtility {
             request_error(
                 error.provider_response_status().map(|status| status.as_u16()),
                 &error,
-                api_key,
+                self.api_key.as_ref().map_or("", |api_key| api_key.expose_secret()),
             )
         })
+    }
+}
+
+/// Request built by [`AiClient::describe_session_actions`].
+#[must_use = "the request is sent only by `send`"]
+#[derive(Debug)]
+pub struct DescribeSessionActions<'a> {
+    client: &'a AiClient,
+    input: &'a str,
+    max_output_tokens: u32,
+}
+
+impl DescribeSessionActions<'_> {
+    /// Upper bound of tokens in the answer; the default is 4096.
+    pub fn max_output_tokens(mut self, max_output_tokens: u32) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    /// Invalid lines in the model answer are skipped with a warning.
+    /// It is an error only when the answer has lines but none of them is a valid action.
+    pub async fn send(self) -> Result<Vec<Action>, Error> {
+        let answer = self
+            .client
+            .complete(SESSION_ACTIONS_PROMPT, self.input, self.max_output_tokens)
+            .await?;
+        parse_actions(&answer)
     }
 }
 
@@ -152,12 +331,12 @@ async fn complete_with<M: CompletionModel + Clone>(
     model: M,
     preamble: &str,
     input: &str,
-    settings: &AiSettings,
+    max_output_tokens: u32,
 ) -> Result<String, CompletionError> {
     let response = model
         .completion_request(input)
         .preamble(preamble.to_owned())
-        .max_tokens(u64::from(settings.max_output_tokens))
+        .max_tokens(u64::from(max_output_tokens))
         .send()
         .await?;
 
@@ -337,15 +516,40 @@ mod tests {
 
     #[test]
     fn debug_redacts_api_key() {
-        let settings = AiSettings {
-            wire_format: WireFormat::OpenAiChat,
-            base_url: Url::parse("https://api.openai.com/v1/").unwrap(),
-            model: "gpt-test".to_owned(),
-            api_key: SecretString::from("sk-very-secret"),
-            max_output_tokens: 100,
-        };
+        let builder = AiClient::builder()
+            .provider(Provider::OpenAi)
+            .model("gpt-test")
+            .api_key("sk-very-secret");
 
-        assert!(!format!("{settings:?}").contains("sk-very-secret"));
+        assert!(!format!("{builder:?}").contains("sk-very-secret"));
+    }
+
+    #[test]
+    fn default_base_urls() {
+        for (provider, expected) in [
+            (Provider::OpenAi, "https://api.openai.com/v1/"),
+            (Provider::Anthropic, "https://api.anthropic.com/v1/"),
+            (Provider::Mistral, "https://api.mistral.ai/v1/"),
+        ] {
+            assert_eq!(resolve_base_url(provider, None).unwrap().as_str(), expected);
+        }
+
+        for provider in [Provider::Ollama, Provider::OpenAiCompatible] {
+            assert!(matches!(
+                resolve_base_url(provider, None),
+                Err(BuildError::MissingBaseUrl(missing)) if missing == provider
+            ));
+        }
+    }
+
+    #[test]
+    fn base_url_overrides_default() {
+        let custom = Url::parse("https://proxy.example/anthropic/").unwrap();
+
+        assert_eq!(
+            resolve_base_url(Provider::Anthropic, Some(custom.clone())).unwrap(),
+            custom
+        );
     }
 
     #[test]
