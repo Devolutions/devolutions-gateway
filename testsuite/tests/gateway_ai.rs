@@ -4,9 +4,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::post;
-use devolutions_gateway_ai::{AiSettings, AiUtility, WireFormat};
+use devolutions_gateway_ai::{AiClient, BuildError, Provider};
 use parking_lot::Mutex;
-use secrecy::SecretString;
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -46,19 +45,20 @@ async fn spawn_provider(status: StatusCode, response: serde_json::Value) -> (Url
     (Url::parse(&format!("http://{addr}/v1/")).unwrap(), captured)
 }
 
-fn utility(wire_format: WireFormat, base_url: Url) -> AiUtility {
+fn http_client() -> reqwest::Client {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
 
-    AiUtility::new(
-        reqwest::Client::builder().no_proxy().build().unwrap(),
-        AiSettings {
-            wire_format,
-            base_url,
-            model: MODEL.to_owned(),
-            api_key: SecretString::from(API_KEY),
-            max_output_tokens: 1234,
-        },
-    )
+fn client(provider: Provider, base_url: Url) -> AiClient {
+    AiClient::builder()
+        .provider(provider)
+        .model(MODEL)
+        .api_key(API_KEY)
+        .base_url(base_url)
+        .http_client(http_client())
+        .build()
+        .unwrap()
 }
 
 fn openai_response(content: &str) -> serde_json::Value {
@@ -111,8 +111,10 @@ fn body_contains(body: &serde_json::Value, needle: &str) -> bool {
 async fn openai_chat_request_and_response() {
     let (base_url, captured) = spawn_provider(StatusCode::OK, openai_response(ANSWER)).await;
 
-    let actions = utility(WireFormat::OpenAiChat, base_url)
+    let actions = client(Provider::OpenAi, base_url)
         .describe_session_actions("[1.5] ls")
+        .max_output_tokens(1234)
+        .send()
         .await
         .unwrap();
 
@@ -134,8 +136,10 @@ async fn openai_chat_request_and_response() {
 async fn anthropic_messages_request_and_response() {
     let (base_url, captured) = spawn_provider(StatusCode::OK, anthropic_response(ANSWER)).await;
 
-    let actions = utility(WireFormat::AnthropicMessages, base_url)
+    let actions = client(Provider::Anthropic, base_url)
         .describe_session_actions("[1.5] ls")
+        .max_output_tokens(1234)
+        .send()
         .await
         .unwrap();
 
@@ -156,8 +160,9 @@ async fn provider_error_is_redacted() {
     let body = serde_json::json!({ "error": { "message": format!("Incorrect API key provided: {API_KEY}") } });
     let (base_url, _captured) = spawn_provider(StatusCode::UNAUTHORIZED, body).await;
 
-    let error = utility(WireFormat::OpenAiChat, base_url)
+    let error = client(Provider::OpenAi, base_url)
         .describe_session_actions("[0] whoami")
+        .send()
         .await
         .unwrap_err();
 
@@ -167,4 +172,186 @@ async fn provider_error_is_redacted() {
     );
     assert!(!error.to_string().contains(API_KEY), "{error}");
     assert!(!format!("{error:?}").contains(API_KEY), "{error:?}");
+}
+
+fn ollama_response(content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": MODEL,
+        "created_at": "2026-01-01T00:00:00Z",
+        "message": { "role": "assistant", "content": content },
+        "done": true,
+        "done_reason": "stop"
+    })
+}
+
+#[tokio::test]
+async fn ollama_without_key_sends_no_auth_header() {
+    let (base_url, captured) = spawn_provider(StatusCode::OK, ollama_response(ANSWER)).await;
+    let server_root = base_url.join("/").unwrap();
+
+    let ai = AiClient::builder()
+        .provider(Provider::Ollama)
+        .model(MODEL)
+        .base_url(server_root)
+        .http_client(http_client())
+        .build()
+        .unwrap();
+
+    let actions = ai
+        .describe_session_actions("[1.5] ls")
+        .max_output_tokens(1234)
+        .send()
+        .await
+        .unwrap();
+
+    assert_parsed_actions(&actions);
+
+    let request = captured.lock().take().unwrap();
+    assert_eq!(request.path, "/api/chat");
+    assert_eq!(header(&request.headers, "authorization"), None);
+    assert_eq!(header(&request.headers, "x-api-key"), None);
+    assert_eq!(request.body["model"], MODEL);
+    assert!(body_contains(&request.body, "[1.5] ls"));
+    assert!(body_contains(&request.body, "1234"));
+}
+
+#[tokio::test]
+async fn openai_compatible_uses_the_given_base_url() {
+    let (base_url, captured) = spawn_provider(StatusCode::OK, openai_response(ANSWER)).await;
+
+    let actions = client(Provider::OpenAiCompatible, base_url)
+        .describe_session_actions("[1.5] ls")
+        .send()
+        .await
+        .unwrap();
+
+    assert_parsed_actions(&actions);
+
+    let request = captured.lock().take().unwrap();
+    assert_eq!(request.path, "/v1/chat/completions");
+    assert_eq!(
+        header(&request.headers, "authorization"),
+        Some(format!("Bearer {API_KEY}").as_str())
+    );
+}
+
+fn complete_builder(provider: Provider) -> devolutions_gateway_ai::AiClientBuilder {
+    AiClient::builder()
+        .provider(provider)
+        .model(MODEL)
+        .api_key(API_KEY)
+        .base_url(Url::parse("http://127.0.0.1:1/v1/").unwrap())
+        .http_client(http_client())
+}
+
+#[test]
+fn build_requires_provider() {
+    let result = AiClient::builder()
+        .model(MODEL)
+        .api_key(API_KEY)
+        .http_client(http_client())
+        .build();
+
+    assert!(matches!(result, Err(BuildError::MissingProvider)), "{result:?}");
+}
+
+#[test]
+fn build_requires_model() {
+    let result = AiClient::builder()
+        .provider(Provider::OpenAi)
+        .api_key(API_KEY)
+        .http_client(http_client())
+        .build();
+    assert!(matches!(result, Err(BuildError::MissingModel)), "{result:?}");
+
+    let result = complete_builder(Provider::OpenAi).model("  ").build();
+    assert!(matches!(result, Err(BuildError::MissingModel)), "{result:?}");
+}
+
+#[test]
+fn build_requires_key_for_hosted_providers() {
+    for provider in [
+        Provider::OpenAi,
+        Provider::Anthropic,
+        Provider::Mistral,
+        Provider::OpenAiCompatible,
+    ] {
+        let result = AiClient::builder()
+            .provider(provider)
+            .model(MODEL)
+            .base_url(Url::parse("http://127.0.0.1:1/v1/").unwrap())
+            .http_client(http_client())
+            .build();
+        assert!(
+            matches!(result, Err(BuildError::MissingApiKey(missing)) if missing == provider),
+            "{provider:?}: {result:?}"
+        );
+
+        let result = complete_builder(provider).api_key("").build();
+        assert!(
+            matches!(result, Err(BuildError::MissingApiKey(missing)) if missing == provider),
+            "{provider:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn build_requires_base_url_without_default() {
+    for provider in [Provider::Ollama, Provider::OpenAiCompatible] {
+        let result = AiClient::builder()
+            .provider(provider)
+            .model(MODEL)
+            .api_key(API_KEY)
+            .http_client(http_client())
+            .build();
+
+        assert!(
+            matches!(result, Err(BuildError::MissingBaseUrl(missing)) if missing == provider),
+            "{provider:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn build_uses_default_base_url() {
+    for provider in [Provider::OpenAi, Provider::Anthropic, Provider::Mistral] {
+        let result = AiClient::builder()
+            .provider(provider)
+            .model(MODEL)
+            .api_key(API_KEY)
+            .http_client(http_client())
+            .build();
+
+        assert!(result.is_ok(), "{provider:?}: {result:?}");
+    }
+}
+
+#[test]
+fn build_requires_http_client() {
+    let result = AiClient::builder()
+        .provider(Provider::OpenAi)
+        .model(MODEL)
+        .api_key(API_KEY)
+        .build();
+
+    assert!(matches!(result, Err(BuildError::MissingHttpClient)), "{result:?}");
+}
+
+#[test]
+fn build_ollama_without_key() {
+    let result = AiClient::builder()
+        .provider(Provider::Ollama)
+        .model(MODEL)
+        .base_url(Url::parse("http://127.0.0.1:11434/").unwrap())
+        .http_client(http_client())
+        .build();
+
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn client_debug_does_not_show_key() {
+    let ai = complete_builder(Provider::Anthropic).build().unwrap();
+
+    assert!(!format!("{ai:?}").contains(API_KEY));
 }
