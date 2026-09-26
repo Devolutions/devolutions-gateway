@@ -455,10 +455,6 @@ impl RecordingMessageSender {
     }
 
     /// Adds a log to a finished session that has a recording, and returns the log file name.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the ai-log task, which comes in a later change")
-    )]
     pub(crate) async fn add_log(&self, id: Uuid, contents: Vec<u8>) -> anyhow::Result<Result<String, AddLogError>> {
         let (tx, rx) = oneshot::channel();
         self.channel

@@ -288,7 +288,7 @@ async fn secrets_are_dropped_when_the_task_finishes() {
 
     let record = harness.record(snapshot.id).await;
     assert_eq!(record.state, TaskState::Failed);
-    assert_eq!(record.error.as_deref(), Some("ai-log task not implemented yet"));
+    assert_eq!(record.error.as_deref(), Some("session has no recording"));
     assert!(!record.params.contains(API_KEY), "{}", record.params);
 }
 

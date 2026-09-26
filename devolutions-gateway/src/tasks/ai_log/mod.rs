@@ -1,5 +1,8 @@
 //! `ai-log` task: describes what the user did in one session and stores the result as a new log of that session.
 
+mod slog;
+mod transcript;
+
 use devolutions_gateway_ai::{AiClient, BuildError, Provider};
 use secrecy::SecretString;
 use url::Url;
@@ -7,6 +10,14 @@ use uuid::Uuid;
 
 use super::{EphemeralTask, RetryPolicy, SECRETS_LOST_ERROR, StartError, TaskCtx, TaskError, TaskKind};
 use crate::DgwState;
+use crate::recording::AddLogError;
+
+/// Input tokens sent in one AI request, estimated at 4 characters per token.
+pub const MAX_INPUT_TOKENS_PER_REQUEST: usize = 100_000;
+
+const CHARS_PER_TOKEN: usize = 4;
+
+const RECORDING_ACTIVE_ERROR: &str = "session is still recording";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,8 +86,13 @@ pub enum AiLogSubstate {
     Preparing,
 }
 
+/// Result of a successful `ai-log` task.
 #[derive(Debug, Serialize)]
-pub enum AiLogOutput {}
+#[serde(rename_all = "camelCase")]
+pub struct AiLogOutput {
+    /// Name of the new log in the session manifest, such as `log-0.slog`.
+    pub file_name: String,
+}
 
 pub enum AiLogTask {}
 
@@ -94,10 +110,59 @@ impl TaskKind for AiLogTask {
             return Err(TaskError::Permanent(SECRETS_LOST_ERROR.to_owned()));
         };
 
-        let _client = build_client(&ctx.params, Some(api_key), &ctx.state)
+        let client = build_client(&ctx.params, Some(api_key), &ctx.state)
             .map_err(|error| TaskError::Permanent(error.message()))?;
 
-        Err(TaskError::Permanent("ai-log task not implemented yet".to_owned()))
+        let session_id = ctx.target.session_id;
+
+        if ctx.state.recordings.active_recordings.contains(session_id) {
+            return Err(TaskError::Permanent(RECORDING_ACTIVE_ERROR.to_owned()));
+        }
+
+        let recording_dir = ctx
+            .state
+            .conf_handle
+            .get_conf()
+            .recording_path
+            .join(session_id.to_string());
+
+        let (manifest, transcript) = tokio::task::spawn_blocking(move || transcript::read_session(&recording_dir))
+            .await
+            .map_err(|_| TaskError::Permanent("failed to read the recording".to_owned()))?
+            .map_err(|error| TaskError::Permanent(error.to_string()))?;
+
+        let chunks = transcript::chunks(&transcript, MAX_INPUT_TOKENS_PER_REQUEST * CHARS_PER_TOKEN);
+        let total = chunks.len();
+
+        info!(session.id = %session_id, transcript_len = transcript.len(), chunks = total, "Describe the session actions");
+
+        let mut actions = Vec::new();
+
+        for chunk in chunks {
+            let mut request = client.describe_session_actions(chunk);
+
+            if let Some(max_output_tokens) = ctx.params.max_output_tokens {
+                request = request.max_output_tokens(max_output_tokens);
+            }
+
+            actions.extend(request.send().await.map_err(|error| classify_ai_error(&error))?);
+        }
+
+        actions.sort_by_key(|action| action.offset);
+
+        let log = slog::write(manifest.start_time, manifest.duration, &ctx.params.model, &actions)
+            .map_err(|error| TaskError::Permanent(format!("failed to write the log: {error:#}")))?;
+
+        let file_name = match ctx.state.recordings.add_log(session_id, log.into_bytes()).await {
+            Ok(Ok(file_name)) => file_name,
+            Ok(Err(AddLogError::Recording)) => return Err(TaskError::Permanent(RECORDING_ACTIVE_ERROR.to_owned())),
+            Ok(Err(error)) => return Err(TaskError::Permanent(format!("failed to add the log: {error:#}"))),
+            Err(error) => return Err(TaskError::Permanent(format!("failed to add the log: {error:#}"))),
+        };
+
+        info!(session.id = %session_id, file_name, actions = actions.len(), "Session log generated");
+
+        Ok(AiLogOutput { file_name })
     }
 }
 
@@ -206,10 +271,6 @@ fn build_error_code(error: &BuildError) -> &'static str {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the ai-log runner, which comes in a later change")
-)]
 fn classify_ai_error(error: &devolutions_gateway_ai::Error) -> TaskError {
     let message = error.to_string();
 
