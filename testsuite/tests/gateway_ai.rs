@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_utility::{AiSettings, AiUtility, WireFormat};
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::routing::post;
+use devolutions_gateway_ai::{AiSettings, AiUtility, WireFormat};
 use parking_lot::Mutex;
 use secrecy::SecretString;
 use tokio::net::TcpListener;
@@ -89,7 +89,7 @@ fn anthropic_response(text: &str) -> serde_json::Value {
     })
 }
 
-fn assert_parsed_actions(actions: &[ai_utility::Action]) {
+fn assert_parsed_actions(actions: &[devolutions_gateway_ai::Action]) {
     assert_eq!(actions.len(), 2);
     assert_eq!(actions[0].offset, Duration::from_millis(1500));
     assert_eq!(actions[0].description, "Listed files");
@@ -162,7 +162,7 @@ async fn provider_error_is_redacted() {
         .unwrap_err();
 
     assert!(
-        matches!(error, ai_utility::Error::Request { status: Some(401), .. }),
+        matches!(error, devolutions_gateway_ai::Error::Request { status: Some(401), .. }),
         "{error:?}"
     );
     assert!(!error.to_string().contains(API_KEY), "{error}");
