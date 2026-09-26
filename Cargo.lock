@@ -172,20 +172,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ai-utility"
-version = "0.0.0"
-dependencies = [
- "reqwest 0.13.5",
- "rig-core",
- "secrecy",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "aide"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1937,6 +1923,20 @@ dependencies = [
  "x509-cert 0.3.0",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "devolutions-gateway-ai"
+version = "0.0.0"
+dependencies = [
+ "reqwest 0.13.5",
+ "rig-core",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -7781,13 +7781,13 @@ dependencies = [
  "agent-tunnel",
  "agent-tunnel-libsql",
  "agent-tunnel-proto",
- "ai-utility",
  "anyhow",
  "assert_cmd",
  "axum 0.8.9",
  "base64 0.23.1",
  "camino",
  "devolutions-gateway",
+ "devolutions-gateway-ai",
  "devolutions-gateway-task",
  "dynosaur",
  "escargot",

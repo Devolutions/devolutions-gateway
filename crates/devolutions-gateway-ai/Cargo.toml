@@ -1,5 +1,5 @@
 [package]
-name = "ai-utility"
+name = "devolutions-gateway-ai"
 version = "0.0.0"
 edition = "2024"
 authors = ["Devolutions Inc. <infos@devolutions.net>"]
