@@ -84,6 +84,8 @@ impl From<AiProvider> for Provider {
 pub enum AiLogSubstate {
     #[default]
     Preparing,
+    /// Transcript chunks sent to the AI provider so far, out of `total`.
+    Describing { done: usize, total: usize },
 }
 
 /// Result of a successful `ai-log` task.
@@ -138,7 +140,9 @@ impl TaskKind for AiLogTask {
 
         let mut actions = Vec::new();
 
-        for chunk in chunks {
+        for (done, chunk) in chunks.into_iter().enumerate() {
+            ctx.progress.set(&AiLogSubstate::Describing { done, total }).await;
+
             let mut request = client.describe_session_actions(chunk);
 
             if let Some(max_output_tokens) = ctx.params.max_output_tokens {
@@ -339,6 +343,16 @@ mod tests {
         );
         assert!(!format!("{settings:?}").contains(API_KEY));
         assert!(!format!("{api_key:?}").contains(API_KEY));
+    }
+
+    #[test]
+    fn describing_substate_reports_chunk_progress() {
+        let substate = serde_json::to_value(AiLogSubstate::Describing { done: 1, total: 3 }).expect("serializable");
+
+        assert_eq!(
+            substate,
+            serde_json::json!({ "step": "describing", "done": 1, "total": 3 })
+        );
     }
 
     #[test]
