@@ -29,19 +29,19 @@ const BUFFER_WRITER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct JrecFile {
-    file_name: String,
-    start_time: i64,
-    duration: i64,
+pub(crate) struct JrecFile {
+    pub(crate) file_name: String,
+    pub(crate) start_time: i64,
+    pub(crate) duration: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct JrecManifest {
+pub(crate) struct JrecManifest {
     session_id: Uuid,
-    start_time: i64,
-    duration: i64,
-    files: Vec<JrecFile>,
+    pub(crate) start_time: i64,
+    pub(crate) duration: i64,
+    pub(crate) files: Vec<JrecFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     logs: Vec<JrecLog>,
 }
@@ -62,7 +62,7 @@ impl JrecManifest {
         })
     }
 
-    fn read_from_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+    pub(crate) fn read_from_file(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let json = std::fs::read(path)?;
         let manifest = serde_json::from_slice(&json)?;
         Ok(manifest)
@@ -290,6 +290,22 @@ enum RecordingManagerMessage {
         id: Uuid,
         channel: oneshot::Sender<Arc<Notify>>,
     },
+    AddLog {
+        id: Uuid,
+        contents: Vec<u8>,
+        channel: oneshot::Sender<Result<String, AddLogError>>,
+    },
+}
+
+/// Why a generated log was not added to a session.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AddLogError {
+    #[error("session has no recording")]
+    NotFound,
+    #[error("session is still recording")]
+    Recording,
+    #[error(transparent)]
+    Io(anyhow::Error),
 }
 
 impl fmt::Debug for RecordingManagerMessage {
@@ -325,6 +341,15 @@ impl fmt::Debug for RecordingManagerMessage {
             RecordingManagerMessage::ListFiles { id, channel: _ } => {
                 f.debug_struct("ListFiles").field("id", id).finish()
             }
+            RecordingManagerMessage::AddLog {
+                id,
+                contents,
+                channel: _,
+            } => f
+                .debug_struct("AddLog")
+                .field("id", id)
+                .field("len", &contents.len())
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -427,6 +452,25 @@ impl RecordingMessageSender {
             })
             .await?;
         Ok(rx.await?)
+    }
+
+    /// Adds a log to a finished session that has a recording, and returns the log file name.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the ai-log task, which comes in a later change")
+    )]
+    pub(crate) async fn add_log(&self, id: Uuid, contents: Vec<u8>) -> anyhow::Result<Result<String, AddLogError>> {
+        let (tx, rx) = oneshot::channel();
+        self.channel
+            .send(RecordingManagerMessage::AddLog {
+                id,
+                contents,
+                channel: tx,
+            })
+            .await
+            .ok()
+            .context("couldn't send AddLog message")?;
+        rx.await.context("couldn't receive the added log")
     }
 
     pub(crate) async fn list_files(&self, recording_id: Uuid) -> anyhow::Result<Vec<Utf8PathBuf>> {
@@ -772,6 +816,52 @@ impl RecordingManagerTask {
         }
     }
 
+    async fn handle_add_log(&mut self, id: Uuid, contents: Vec<u8>) -> Result<String, AddLogError> {
+        // The manifest of an ongoing recording is rewritten on disconnect, which would drop the new entry.
+        if self.ongoing_recordings.contains_key(&id) {
+            return Err(AddLogError::Recording);
+        }
+
+        let recording_path = self.recordings_path.join(id.to_string());
+        let manifest_path = recording_path.join("recording.json");
+
+        if !manifest_path.exists() {
+            return Err(AddLogError::NotFound);
+        }
+
+        let mut manifest = JrecManifest::read_from_file(&manifest_path)
+            .context("read manifest from disk")
+            .map_err(AddLogError::Io)?;
+
+        if !manifest.has_recording() {
+            return Err(AddLogError::NotFound);
+        }
+
+        let file_name = format!(
+            "log-{}.{}",
+            manifest.logs.len(),
+            RecordingFileType::SessionRecordingLog.extension()
+        );
+
+        fs::write(recording_path.join(&file_name), contents)
+            .await
+            .with_context(|| format!("write {file_name}"))
+            .map_err(AddLogError::Io)?;
+
+        manifest.logs.push(JrecLog {
+            file_name: file_name.clone(),
+        });
+
+        manifest
+            .save_to_file(&manifest_path)
+            .context("override existing manifest")
+            .map_err(AddLogError::Io)?;
+
+        info!(session.id = %id, file_name, "Added a log to the recording");
+
+        Ok(file_name)
+    }
+
     fn subscribe(&mut self, id: Uuid) -> anyhow::Result<Arc<Notify>> {
         debug!(%id, "Subscribing to ongoing recording");
         if !self.ongoing_recordings.contains_key(&id) {
@@ -888,6 +978,10 @@ async fn recording_manager_task(
                             Err(e) => error!(error = format!("{e:#}"), "subscribe to session end notification"),
                         }
                     },
+                    RecordingManagerMessage::AddLog { id, contents, channel } => {
+                        let result = manager.handle_add_log(id, contents).await;
+                        let _ = channel.send(result);
+                    }
                     RecordingManagerMessage::ListFiles { id, channel } => {
                         match manager.ongoing_recordings.get(&id) {
                             Some(recording) => {
@@ -1168,6 +1262,54 @@ mod tests {
 
         let file_names: Vec<_> = files.iter().filter_map(|path| path.file_name()).collect();
         assert_eq!(file_names, ["recording-0.webm"]);
+    }
+
+    #[tokio::test]
+    async fn added_logs_are_appended_to_logs() {
+        let harness = Harness::start();
+        let id = Uuid::new_v4();
+        harness.write_manifest(id, MASTER_MANIFEST);
+        let files_before = harness.read_manifest(id)["files"].clone();
+
+        let first = harness.sender.add_log(id, b"first\n".to_vec()).await.expect("sent");
+        let second = harness.sender.add_log(id, b"second\n".to_vec()).await.expect("sent");
+
+        assert_eq!(first.expect("added"), "log-0.slog");
+        assert_eq!(second.expect("added"), "log-1.slog");
+        let manifest = harness.read_manifest(id);
+        assert_eq!(manifest["files"], files_before);
+        assert_eq!(
+            manifest["logs"],
+            json!([{ "fileName": "log-0.slog" }, { "fileName": "log-1.slog" }])
+        );
+        let dir = harness.recordings_path.join(id.to_string());
+        assert_eq!(std::fs::read(dir.join("log-0.slog")).expect("log-0"), b"first\n");
+        assert_eq!(std::fs::read(dir.join("log-1.slog")).expect("log-1"), b"second\n");
+    }
+
+    #[tokio::test]
+    async fn adding_a_log_to_an_ongoing_recording_is_refused() {
+        let harness = Harness::start();
+        let id = Uuid::new_v4();
+        harness.connect(id, RecordingFileType::Asciicast).await;
+
+        let result = harness.sender.add_log(id, b"log\n".to_vec()).await.expect("sent");
+        assert!(matches!(result, Err(AddLogError::Recording)), "{result:?}");
+
+        assert!(harness.read_manifest(id).get("logs").is_none());
+    }
+
+    #[tokio::test]
+    async fn adding_a_log_needs_a_recording() {
+        let harness = Harness::start();
+
+        let missing = harness.sender.add_log(Uuid::new_v4(), Vec::new()).await.expect("sent");
+        assert!(matches!(missing, Err(AddLogError::NotFound)), "{missing:?}");
+
+        let id = Uuid::new_v4();
+        harness.write_manifest(id, &MASTER_MANIFEST.replace("recording-0.webm", "recording-0.slog"));
+        let log_only = harness.sender.add_log(id, Vec::new()).await.expect("sent");
+        assert!(matches!(log_only, Err(AddLogError::NotFound)), "{log_only:?}");
     }
 
     #[test]
