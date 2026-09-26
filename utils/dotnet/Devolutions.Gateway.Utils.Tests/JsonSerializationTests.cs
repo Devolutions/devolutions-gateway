@@ -209,6 +209,16 @@ public class JsonSerializationTests
     }
 
     [Fact]
+    public void ScopeClaimsTasksRead()
+    {
+        const string EXPECTED = """{"scope":"gateway.tasks.read","jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
+
+        var claims = new ScopeClaims(gatewayId, AccessScope.GatewayTasksRead);
+        string result = JsonSerializer.Serialize(claims);
+        Assert.Equal(EXPECTED, result);
+    }
+
+    [Fact]
     public void TaskClaimsForAiLog()
     {
         const string EXPECTED = """{"jet_task":{"kind":"ai-log","payload":{"session_id":"3e7c1854-f1eb-42d2-b9cb-9303036e50da","provider":"openai","model":"gpt-5-mini","secret_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}},"jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
