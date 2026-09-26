@@ -62,7 +62,8 @@ pub enum Provider {
 }
 
 impl Provider {
-    fn default_base_url(self) -> Option<&'static str> {
+    /// Base URL used when none is set on the builder.
+    pub fn default_base_url(self) -> Option<&'static str> {
         match self {
             Self::OpenAi => Some("https://api.openai.com/v1/"),
             Self::Anthropic => Some("https://api.anthropic.com/v1/"),
