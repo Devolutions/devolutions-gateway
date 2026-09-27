@@ -601,12 +601,20 @@ fn read_manifest(session_dir: &Path) -> Value {
 
 /// A mock OpenAI-compatible provider that answers every request with the same action and keeps the request bodies.
 async fn spawn_ai_provider() -> (String, Arc<Mutex<Vec<Value>>>) {
+    spawn_truncating_ai_provider(|_| false).await
+}
+
+/// Like [`spawn_ai_provider`], but answers as cut at the token limit when `truncated` says so for the request body.
+async fn spawn_truncating_ai_provider(
+    truncated: impl Fn(&str) -> bool + Clone + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
 
     let app = Router::new().fallback(axum::routing::post({
         let requests = Arc::clone(&requests);
         move |body: String| {
             let requests = Arc::clone(&requests);
+            let finish_reason = if truncated(&body) { "length" } else { "stop" };
             async move {
                 requests
                     .lock()
@@ -620,7 +628,7 @@ async fn spawn_ai_provider() -> (String, Arc<Mutex<Vec<Value>>>) {
                     "choices": [{
                         "index": 0,
                         "message": { "role": "assistant", "content": AI_ANSWER },
-                        "finish_reason": "stop"
+                        "finish_reason": finish_reason
                     }],
                     "usage": { "prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30 }
                 }))
@@ -706,9 +714,87 @@ async fn ai_log_task_appends_a_generated_log_to_the_session() {
     gateway.stop().await;
 
     assert_database_holds_settings_but_not_the_key(dir.path());
-    for log in ["log-0.slog", "log-1.slog"] {
-        assert!(!contains(&std::fs::read(session_dir.join(log)).unwrap(), API_KEY));
+    assert_no_file_holds_the_key(dir.path());
+    assert_workspaces_are_gone(dir.path());
+}
+
+fn assert_no_file_holds_the_key(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_no_file_holds_the_key(&path);
+        } else {
+            assert!(!contains(&std::fs::read(&path).unwrap(), API_KEY), "{}", path.display());
+        }
     }
+}
+
+fn assert_workspaces_are_gone(dir: &Path) {
+    let workspaces = dir.join("recordings").join(devolutions_gateway::tasks::WORKSPACES_DIR);
+    let left = std::fs::read_dir(&workspaces).map_or(0, |entries| entries.count());
+    assert_eq!(left, 0, "{}", workspaces.display());
+}
+
+/// A finished session whose transcript is `lines` lines of about 100 bytes, marked `line <n>`.
+fn write_long_session(dir: &Path, lines: usize) -> (Uuid, PathBuf) {
+    let mut cast = String::from("{\"version\": 2}\n");
+    for line in 0..lines {
+        cast.push_str(&format!("[{line}.0,\"o\",\"line {line} {}\\r\\n\"]\n", "x".repeat(80)));
+    }
+
+    write_session(dir, &[("recording-0.cast", &cast)])
+}
+
+#[tokio::test]
+async fn ai_log_task_splits_a_chunk_whose_answer_is_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session_id, session_dir) = write_long_session(dir.path(), 60);
+    let (base_url, requests) =
+        spawn_truncating_ai_provider(|body| body.contains("] line 0 ") && body.contains("] line 59 ")).await;
+    let gateway = Gateway::start(dir.path(), Jobs::Run).await.unwrap();
+
+    let finished = run_ai_log(&gateway.app, session_id, &base_url).await;
+    assert_eq!(finished["state"], "success", "{finished}");
+
+    let requests = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 3, "the whole chunk, then its two halves");
+    assert!(requests[1].contains("] line 0 ") && !requests[1].contains("] line 59 "));
+    assert!(!requests[2].contains("] line 0 ") && requests[2].contains("] line 59 "));
+
+    let log = std::fs::read_to_string(session_dir.join("log-0.slog")).unwrap();
+    assert_eq!(log.lines().filter(|line| line.contains("session.action")).count(), 2);
+
+    wait_for_queued_jobs(dir.path(), 0).await;
+    gateway.stop().await;
+    assert_workspaces_are_gone(dir.path());
+}
+
+#[tokio::test]
+async fn ai_log_task_fails_when_even_a_short_part_is_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session_id, session_dir) = write_long_session(dir.path(), 60);
+    let (base_url, requests) = spawn_truncating_ai_provider(|_| true).await;
+    let gateway = Gateway::start(dir.path(), Jobs::Run).await.unwrap();
+
+    let finished = run_ai_log(&gateway.app, session_id, &base_url).await;
+
+    assert_eq!(finished["state"], "failed");
+    assert_eq!(finished["error"], devolutions_gateway::tasks::ai_log::TRUNCATED_ERROR);
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        3,
+        "6 KB, then 3 KB, then 1.5 KB, below the split floor"
+    );
+    assert!(read_manifest(&session_dir).get("logs").is_none());
+
+    wait_for_queued_jobs(dir.path(), 0).await;
+    gateway.stop().await;
+    assert_workspaces_are_gone(dir.path());
 }
 
 #[tokio::test]

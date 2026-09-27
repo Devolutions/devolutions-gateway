@@ -1,145 +1,225 @@
-//! Turns the terminal recordings of a session into the transcript sent to the AI.
+//! Turns the terminal recordings of a session into transcript chunk files sent to the AI.
 //!
 //! Each transcript line reads `[<seconds since the session start>] <text>`.
+//! Recordings are read as a stream, so memory use depends on the chunk size, not on the recording size.
 
-use camino::Utf8Path;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write as _};
 
-use crate::recording::JrecManifest;
+use camino::{Utf8Path, Utf8PathBuf};
+
+use crate::recording::FinishedRecording;
 use crate::token::RecordingFileType;
 
 /// Longest text kept from one terminal line, in characters.
 const MAX_LINE_CHARS: usize = 500;
 
+/// Longest asciicast event read; a longer one is skipped.
+const MAX_CAST_EVENT_LEN: usize = 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TranscriptError {
-    #[error("session has no recording")]
-    NoRecording,
     #[error("unsupported recording type: {0}")]
     Unsupported(&'static str),
+    #[error("session has no terminal recording")]
+    NoTerminalRecording,
     #[error("failed to read {file_name}: {reason}")]
     Invalid { file_name: String, reason: String },
+    #[error("failed to write the transcript: {0}")]
+    Write(io::Error),
 }
 
-/// Reads the manifest of a finished session and builds the transcript of its terminal recordings.
-pub(crate) fn read_session(recording_dir: &Utf8Path) -> Result<(JrecManifest, String), TranscriptError> {
-    let manifest_path = recording_dir.join("recording.json");
+pub(crate) fn chunk_path(workspace: &Utf8Path, index: usize) -> Utf8PathBuf {
+    workspace.join(format!("chunk-{index:04}.txt"))
+}
 
-    if !manifest_path.exists() {
-        return Err(TranscriptError::NoRecording);
-    }
+/// Writes the transcript of the terminal recordings of `recording` into chunk files of at most `max_len` bytes,
+/// cut on line boundaries, and returns the number of chunks.
+pub(crate) fn write_chunks(
+    recording: &FinishedRecording,
+    workspace: &Utf8Path,
+    max_len: usize,
+) -> Result<usize, TranscriptError> {
+    let manifest = &recording.manifest;
 
-    let manifest = JrecManifest::read_from_file(&manifest_path).map_err(|error| TranscriptError::Invalid {
-        file_name: "recording.json".to_owned(),
-        reason: format!("{error:#}"),
-    })?;
-
-    let mut transcript = Transcript::default();
+    let mut transcript = Transcript::new(ChunkWriter::new(workspace, max_len));
     let mut has_terminal_recording = false;
     let mut unsupported = None;
 
-    for file in &manifest.files {
-        let file_type = Utf8Path::new(&file.file_name)
+    for file in manifest.files() {
+        let file_type = Utf8Path::new(file.file_name())
             .extension()
             .and_then(RecordingFileType::from_extension);
 
-        let invalid = |reason: String| TranscriptError::Invalid {
-            file_name: file.file_name.clone(),
-            reason,
+        let to_transcript_error = |error: CastError| match error {
+            CastError::Read(reason) => TranscriptError::Invalid {
+                file_name: file.file_name().to_owned(),
+                reason,
+            },
+            CastError::Write(error) => TranscriptError::Write(error),
         };
 
-        let cast = match file_type {
-            Some(RecordingFileType::Asciicast) => {
-                let bytes = std::fs::read(recording_dir.join(&file.file_name)).map_err(|e| invalid(e.to_string()))?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-            Some(RecordingFileType::TRP) => {
-                let bytes = std::fs::read(recording_dir.join(&file.file_name)).map_err(|e| invalid(e.to_string()))?;
-                terminal_streamer::trp_decoder::decode_to_asciicast(&bytes).map_err(|e| invalid(format!("{e:#}")))?
-            }
+        let offset = u32::try_from(file.start_time().saturating_sub(manifest.start_time()).max(0)).unwrap_or(u32::MAX);
+        let offset = f64::from(offset);
+
+        let open = || {
+            File::open(recording.dir.join(file.file_name()))
+                .map(BufReader::new)
+                .map_err(|error| to_transcript_error(CastError::Read(error.to_string())))
+        };
+
+        match file_type {
+            Some(RecordingFileType::Asciicast) => transcript.add_cast(open()?, offset).map_err(to_transcript_error)?,
+            Some(RecordingFileType::TRP) => transcript.add_trp(open()?, offset).map_err(to_transcript_error)?,
             Some(RecordingFileType::WebM) => {
                 unsupported.get_or_insert("webm");
                 continue;
             }
             Some(RecordingFileType::SessionRecordingLog) | None => continue,
-        };
+        }
 
-        let offset = u32::try_from(file.start_time.saturating_sub(manifest.start_time).max(0)).unwrap_or(u32::MAX);
-
-        transcript.add_cast(&cast, f64::from(offset)).map_err(invalid)?;
         has_terminal_recording = true;
     }
 
     if !has_terminal_recording {
-        return Err(unsupported.map_or(TranscriptError::NoRecording, TranscriptError::Unsupported));
+        return Err(unsupported.map_or(TranscriptError::NoTerminalRecording, TranscriptError::Unsupported));
     }
 
-    Ok((manifest, transcript.text))
+    transcript.chunks.finish().map_err(TranscriptError::Write)
 }
 
-/// Splits a transcript on line boundaries into chunks of at most `max_len` bytes.
-pub(crate) fn chunks(transcript: &str, max_len: usize) -> Vec<&str> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut end = 0;
+enum CastError {
+    Read(String),
+    Write(io::Error),
+}
 
-    for line in transcript.split_inclusive('\n') {
-        if end > start && end - start + line.len() > max_len {
-            chunks.push(&transcript[start..end]);
-            start = end;
+/// Writes lines into numbered chunk files, starting a new file when the next line would not fit.
+struct ChunkWriter {
+    workspace: Utf8PathBuf,
+    max_len: usize,
+    count: usize,
+    current: Option<BufWriter<File>>,
+    current_len: usize,
+}
+
+impl ChunkWriter {
+    fn new(workspace: &Utf8Path, max_len: usize) -> Self {
+        Self {
+            workspace: workspace.to_owned(),
+            max_len,
+            count: 0,
+            current: None,
+            current_len: 0,
+        }
+    }
+
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
+        if self.current.is_some() && self.current_len + line.len() > self.max_len {
+            self.close_current()?;
         }
 
-        end += line.len();
+        let current = match &mut self.current {
+            Some(current) => current,
+            None => {
+                let file = File::create(chunk_path(&self.workspace, self.count))?;
+                self.count += 1;
+                self.current_len = 0;
+                self.current.insert(BufWriter::new(file))
+            }
+        };
+
+        current.write_all(line.as_bytes())?;
+        self.current_len += line.len();
+
+        Ok(())
     }
 
-    if end > start {
-        chunks.push(&transcript[start..end]);
+    fn close_current(&mut self) -> io::Result<()> {
+        if let Some(current) = self.current.take() {
+            current
+                .into_inner()
+                .map_err(io::IntoInnerError::into_error)?
+                .sync_all()?;
+        }
+
+        Ok(())
     }
 
-    chunks
+    fn finish(mut self) -> io::Result<usize> {
+        self.close_current()?;
+        Ok(self.count)
+    }
 }
 
-#[derive(Default)]
 struct Transcript {
-    text: String,
+    chunks: ChunkWriter,
     last_line: String,
 }
 
 impl Transcript {
-    /// Adds the terminal output of an asciicast v2 or v3 recording that started `offset` seconds into the session.
-    fn add_cast(&mut self, cast: &str, offset: f64) -> Result<(), String> {
-        let mut lines = cast.lines().filter(|line| !line.trim().is_empty());
+    fn new(chunks: ChunkWriter) -> Self {
+        Self {
+            chunks,
+            last_line: String::new(),
+        }
+    }
 
-        let header = lines.next().ok_or("empty asciicast")?;
-        let header: serde_json::Value =
-            serde_json::from_str(header).map_err(|error| format!("invalid asciicast header: {error}"))?;
+    /// Adds the terminal output of an asciicast v2 or v3 recording that started `offset` seconds into the session.
+    fn add_cast(&mut self, mut cast: impl BufRead, offset: f64) -> Result<(), CastError> {
+        let mut line = Vec::new();
+        let read_error = |error: io::Error| CastError::Read(error.to_string());
+
+        let header = loop {
+            if !read_event(&mut cast, &mut line).map_err(read_error)? {
+                return Err(CastError::Read("empty asciicast".to_owned()));
+            }
+
+            if !line.trim_ascii().is_empty() {
+                break serde_json::from_slice::<serde_json::Value>(&line)
+                    .map_err(|error| CastError::Read(format!("invalid asciicast header: {error}")))?;
+            }
+        };
+
         let relative_times = header["version"].as_u64() == Some(3);
 
         let mut terminal = TerminalText::default();
         let mut time = 0.0;
 
-        for line in lines {
-            // Only the output is used: typed passwords are not echoed there, but they are in the input events.
-            let Ok((event_time, code, data)) = serde_json::from_str::<(f64, String, String)>(line) else {
+        while read_event(&mut cast, &mut line).map_err(read_error)? {
+            // Only the output is used: typed passwords are usually not echoed, but printed secrets still reach the AI.
+            let Ok((event_time, code, data)) = serde_json::from_slice::<(f64, String, String)>(&line) else {
                 continue;
             };
 
             time = if relative_times { time + event_time } else { event_time };
 
             if code == "o" {
-                terminal.feed(offset + time, &data, self);
+                terminal.feed(offset + time, &data, self).map_err(CastError::Write)?;
             }
         }
 
-        terminal.end_line(self);
-
-        Ok(())
+        terminal.end_line(self).map_err(CastError::Write)
     }
 
-    fn push_line(&mut self, time: f64, text: &str) {
+    /// Adds the terminal output of a TRP recording that started `offset` seconds into the session.
+    fn add_trp(&mut self, trp: impl io::Read, offset: f64) -> Result<(), CastError> {
+        let mut terminal = TerminalText::default();
+
+        for output in terminal_streamer::trp_decoder::TrpOutputReader::new(trp) {
+            let output = output.map_err(|error| CastError::Read(error.to_string()))?;
+            terminal
+                .feed(offset + output.time, &output.text, self)
+                .map_err(CastError::Write)?;
+        }
+
+        terminal.end_line(self).map_err(CastError::Write)
+    }
+
+    fn push_line(&mut self, time: f64, text: &str) -> io::Result<()> {
         let text = text.trim();
 
         if text.is_empty() || text == self.last_line {
-            return;
+            return Ok(());
         }
 
         let text = match text.char_indices().nth(MAX_LINE_CHARS) {
@@ -147,8 +227,48 @@ impl Transcript {
             None => text,
         };
 
-        self.text.push_str(&format!("[{time:.1}] {text}\n"));
+        self.chunks.write_line(&format!("[{time:.1}] {text}\n"))?;
         text.clone_into(&mut self.last_line);
+
+        Ok(())
+    }
+}
+
+/// Reads the next asciicast event into `line`, skipping events longer than [`MAX_CAST_EVENT_LEN`].
+fn read_event(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    let limit = u64::try_from(MAX_CAST_EVENT_LEN).unwrap_or(u64::MAX);
+
+    loop {
+        line.clear();
+
+        if io::Read::take(&mut *reader, limit).read_until(b'\n', line)? == 0 {
+            return Ok(false);
+        }
+
+        if line.len() < MAX_CAST_EVENT_LEN || line.ends_with(b"\n") {
+            return Ok(true);
+        }
+
+        warn!(max_len = MAX_CAST_EVENT_LEN, "Skipped an oversized asciicast event");
+        skip_line(reader)?;
+    }
+}
+
+fn skip_line(reader: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let buffer = reader.fill_buf()?;
+
+        if buffer.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(end) = buffer.iter().position(|&byte| byte == b'\n') {
+            reader.consume(end + 1);
+            return Ok(());
+        }
+
+        let len = buffer.len();
+        reader.consume(len);
     }
 }
 
@@ -173,12 +293,12 @@ struct TerminalText {
 }
 
 impl TerminalText {
-    fn feed(&mut self, time: f64, data: &str, transcript: &mut Transcript) {
+    fn feed(&mut self, time: f64, data: &str, transcript: &mut Transcript) -> io::Result<()> {
         for c in data.chars() {
             self.state = match (self.state, c) {
                 (EscapeState::Text, '\x1b') => EscapeState::Escape,
                 (EscapeState::Text, '\n') => {
-                    self.end_line(transcript);
+                    self.end_line(transcript)?;
                     EscapeState::Text
                 }
                 (EscapeState::Text, '\r') => {
@@ -212,6 +332,8 @@ impl TerminalText {
                 (EscapeState::OperatingSystemCommand, _) => EscapeState::OperatingSystemCommand,
             };
         }
+
+        Ok(())
     }
 
     fn put(&mut self, c: char, time: f64) {
@@ -223,28 +345,46 @@ impl TerminalText {
         }
 
         self.line_start.get_or_insert(time);
-        self.line.push(c);
+
+        // Text past the kept length is dropped anyway, so a line that never ends cannot grow without bound.
+        if self.line.len() < MAX_LINE_CHARS * 4 {
+            self.line.push(c);
+        }
     }
 
-    fn end_line(&mut self, transcript: &mut Transcript) {
+    fn end_line(&mut self, transcript: &mut Transcript) -> io::Result<()> {
         self.carriage_return = false;
 
         if let Some(start) = self.line_start.take() {
-            transcript.push_line(start, &self.line);
+            transcript.push_line(start, &self.line)?;
         }
 
         self.line.clear();
+
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
+    fn read_chunks(dir: &Utf8Path, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| std::fs::read_to_string(chunk_path(dir, index)).expect("chunk file"))
+            .collect()
+    }
+
     fn transcript_of(cast: &str, offset: f64) -> String {
-        let mut transcript = Transcript::default();
-        transcript.add_cast(cast, offset).expect("valid cast");
-        transcript.text
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = Utf8Path::from_path(dir.path()).expect("UTF-8");
+        let mut transcript = Transcript::new(ChunkWriter::new(dir, usize::MAX));
+        assert!(transcript.add_cast(cast.as_bytes(), offset).is_ok());
+        let count = transcript.chunks.finish().expect("written");
+        read_chunks(dir, count).concat()
     }
 
     const CAST: &str = r#"{"version": 2, "width": 80, "height": 24}
@@ -298,13 +438,100 @@ mod tests {
     }
 
     #[test]
-    fn chunks_keep_whole_lines_within_the_budget() {
-        let transcript = "[1.0] aaaa\n[2.0] bbbb\n[3.0] cccc\n";
+    fn oversized_cast_events_are_skipped() {
+        let cast = format!(
+            "{{\"version\": 2}}\n[0,\"o\",\"{}\"]\n[1,\"o\",\"kept\\r\\n\"]\n",
+            "x".repeat(MAX_CAST_EVENT_LEN)
+        );
 
-        assert_eq!(chunks(transcript, 22), ["[1.0] aaaa\n[2.0] bbbb\n", "[3.0] cccc\n"]);
-        assert_eq!(chunks(transcript, 1000), [transcript]);
-        assert_eq!(chunks(transcript, 5), ["[1.0] aaaa\n", "[2.0] bbbb\n", "[3.0] cccc\n"]);
-        assert!(chunks("", 10).is_empty());
+        assert_eq!(transcript_of(&cast, 0.0), "[1.0] kept\n");
+    }
+
+    #[test]
+    fn chunks_keep_whole_lines_within_the_budget() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = Utf8Path::from_path(dir.path()).expect("UTF-8");
+        let mut chunks = ChunkWriter::new(dir, 22);
+        for line in ["[1.0] aaaa\n", "[2.0] bbbb\n", "[3.0] cccc\n"] {
+            chunks.write_line(line).expect("written");
+        }
+
+        let count = chunks.finish().expect("written");
+
+        assert_eq!(read_chunks(dir, count), ["[1.0] aaaa\n[2.0] bbbb\n", "[3.0] cccc\n"]);
+        assert_eq!(ChunkWriter::new(dir, 22).finish().expect("nothing written"), 0);
+    }
+
+    /// Generates a large cast lazily and records how many events were read when the first chunk file was complete.
+    struct LazyCast {
+        next_event: usize,
+        events: usize,
+        pending: Vec<u8>,
+        second_chunk: Utf8PathBuf,
+        read_when_first_chunk_done: Arc<AtomicUsize>,
+    }
+
+    impl io::Read for LazyCast {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pending.is_empty() {
+                if self.next_event == self.events {
+                    return Ok(0);
+                }
+
+                if self.second_chunk.exists() {
+                    let _ = self.read_when_first_chunk_done.compare_exchange(
+                        0,
+                        self.next_event,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
+
+                self.pending = if self.next_event == 0 {
+                    b"{\"version\": 2}\n".to_vec()
+                } else {
+                    let event = self.next_event;
+                    format!("[{event}.0,\"o\",\"line {event} of a long session\\r\\n\"]\n").into_bytes()
+                };
+                self.next_event += 1;
+            }
+
+            let n = buf.len().min(self.pending.len());
+            buf[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn large_casts_are_streamed_into_bounded_chunk_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = Utf8Path::from_path(dir.path()).expect("UTF-8");
+        let read_when_first_chunk_done = Arc::new(AtomicUsize::new(0));
+        let events = 20_000;
+        let cast = LazyCast {
+            next_event: 0,
+            events,
+            pending: Vec::new(),
+            second_chunk: chunk_path(dir, 1),
+            read_when_first_chunk_done: Arc::clone(&read_when_first_chunk_done),
+        };
+
+        let mut transcript = Transcript::new(ChunkWriter::new(dir, 4096));
+        assert!(transcript.add_cast(BufReader::with_capacity(64, cast), 0.0).is_ok());
+        let count = transcript.chunks.finish().expect("written");
+
+        assert!(count > 100, "{count}");
+        for chunk in read_chunks(dir, count) {
+            assert!(chunk.len() <= 4096);
+            assert!(chunk.ends_with('\n'));
+        }
+
+        let read = read_when_first_chunk_done.load(Ordering::Relaxed);
+        assert!(
+            read > 0 && read < events / 50,
+            "first chunk done after {read} of {events} events"
+        );
     }
 
     fn session_dir(manifest: &str, files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -318,7 +545,11 @@ mod tests {
 
     fn read(dir: &tempfile::TempDir) -> Result<String, TranscriptError> {
         let path = Utf8Path::from_path(dir.path()).expect("utf8 path");
-        read_session(path).map(|(_, transcript)| transcript)
+        let recording = FinishedRecording::read_for_test(path);
+        let workspace = path.join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let count = write_chunks(&recording, &workspace, usize::MAX)?;
+        Ok(read_chunks(&workspace, count).concat())
     }
 
     #[test]
@@ -360,12 +591,5 @@ mod tests {
             read(&dir).expect_err("webm only").to_string(),
             "unsupported recording type: webm"
         );
-    }
-
-    #[test]
-    fn missing_sessions_have_no_recording() {
-        let dir = tempfile::tempdir().expect("temp dir");
-
-        assert!(matches!(read(&dir), Err(TranscriptError::NoRecording)));
     }
 }

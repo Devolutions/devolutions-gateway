@@ -40,54 +40,61 @@ impl<'a> Entry<'a> {
     }
 }
 
-/// Builds the log of a session that started at `start_time` (unix seconds) and lasted `duration` seconds.
-///
-/// `actions` must be sorted by offset.
-pub(crate) fn write(start_time: i64, duration: i64, model: &str, actions: &[Action]) -> anyhow::Result<String> {
-    let end_offset = Duration::from_secs(u64::try_from(duration).unwrap_or(0));
+/// Writes the log of a session entry by entry, so the actions never have to be all in memory.
+pub(crate) struct SlogWriter<W> {
+    out: W,
+    start_time: i64,
+    seq: usize,
+}
 
-    let mut entries = Vec::with_capacity(actions.len() + 2);
+impl<W: std::io::Write> SlogWriter<W> {
+    /// Writes `session.start` for a session that started at `start_time` (unix seconds).
+    pub(crate) fn start(out: W, start_time: i64, model: &str) -> anyhow::Result<Self> {
+        let mut writer = Self {
+            out,
+            start_time,
+            seq: 0,
+        };
 
-    entries.push(Entry {
-        source: Some("ai"),
-        model: Some(model),
-        prompt_version: Some(PROMPT_VERSION),
-        ..Entry::new(
-            0,
-            timestamp(start_time, Duration::ZERO)?,
-            "session.start",
-            "Session started",
-        )
-    });
+        let timestamp = timestamp(start_time, Duration::ZERO)?;
+        writer.write(Entry {
+            source: Some("ai"),
+            model: Some(model),
+            prompt_version: Some(PROMPT_VERSION),
+            ..Entry::new(0, timestamp, "session.start", "Session started")
+        })?;
 
-    for action in actions {
-        entries.push(Entry {
+        Ok(writer)
+    }
+
+    /// Actions must come in offset order.
+    pub(crate) fn action(&mut self, action: &Action) -> anyhow::Result<()> {
+        let timestamp = timestamp(self.start_time, action.offset)?;
+        self.write(Entry {
             object: action.object.as_deref(),
             parameters: Some(&action.parameters).filter(|parameters| !parameters.is_empty()),
-            ..Entry::new(
-                entries.len(),
-                timestamp(start_time, action.offset)?,
-                "session.action",
-                &action.description,
-            )
-        });
+            ..Entry::new(self.seq, timestamp, "session.action", &action.description)
+        })
     }
 
-    entries.push(Entry::new(
-        entries.len(),
-        timestamp(start_time, end_offset)?,
-        "session.end",
-        "Session ended",
-    ));
-
-    let mut slog = String::new();
-
-    for entry in entries {
-        slog.push_str(&serde_json::to_string(&entry)?);
-        slog.push('\n');
+    /// Writes `session.end` for a session that lasted `duration` seconds.
+    pub(crate) fn finish(mut self, duration: i64) -> anyhow::Result<W> {
+        let end_offset = Duration::from_secs(u64::try_from(duration).unwrap_or(0));
+        let timestamp = timestamp(self.start_time, end_offset)?;
+        self.write(Entry::new(self.seq, timestamp, "session.end", "Session ended"))?;
+        self.out.flush()?;
+        Ok(self.out)
     }
 
-    Ok(slog)
+    fn write(&mut self, entry: Entry<'_>) -> anyhow::Result<()> {
+        serde_json::to_writer(&mut self.out, &entry)?;
+        self.out.write_all(
+            b"
+",
+        )?;
+        self.seq += 1;
+        Ok(())
+    }
 }
 
 /// ISO 8601 UTC time with milliseconds, like the other `.slog` writers.
@@ -112,6 +119,14 @@ fn timestamp(start_time: i64, offset: Duration) -> anyhow::Result<String> {
 mod tests {
     use super::*;
 
+    fn write(start_time: i64, duration: i64, actions: &[Action]) -> String {
+        let mut writer = SlogWriter::start(Vec::new(), start_time, "gpt-test").expect("started");
+        for action in actions {
+            writer.action(action).expect("written");
+        }
+        String::from_utf8(writer.finish(duration).expect("finished")).expect("UTF-8")
+    }
+
     fn action(offset_ms: u64, description: &str, object: Option<&str>, parameters: &[(&str, &str)]) -> Action {
         Action {
             offset: Duration::from_millis(offset_ms),
@@ -131,7 +146,7 @@ mod tests {
             action(62_250, "Closed the shell", None, &[]),
         ];
 
-        let slog = write(1_787_255_035, 90, "gpt-test", &actions).expect("valid log");
+        let slog = write(1_787_255_035, 90, &actions);
 
         let expected = [
             r#"{"timestamp":"2026-08-20T19:43:55.000Z","seq":0,"event":"session.start","description":"Session started","source":"ai","model":"gpt-test","promptVersion":"session-actions-1"}"#,
@@ -144,7 +159,7 @@ mod tests {
 
     #[test]
     fn a_session_without_actions_still_starts_and_ends() {
-        let slog = write(0, 5, "gpt-test", &[]).expect("valid log");
+        let slog = write(0, 5, &[]);
 
         let events: Vec<serde_json::Value> = slog
             .lines()
