@@ -86,6 +86,9 @@ pub struct MockHandles {
 impl DgwState {
     #[doc(hidden)]
     pub fn mock(json_config: &str) -> anyhow::Result<(Self, MockHandles)> {
+        // The real service installs it in `main`; HTTP clients panic without one.
+        tls::install_default_crypto_provider();
+
         let conf_handle = config::ConfHandle::mock(json_config)?;
         let token_cache = Arc::new(token::new_token_cache());
         let jrl = Arc::new(parking_lot::Mutex::new(token::JrlTokenClaims::default()));
