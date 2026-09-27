@@ -136,7 +136,10 @@ impl EphemeralTask for AiLogTask {
                 code
             }
             ClientError::HttpClient(error) => {
-                error!(%error, "Failed to build the HTTP client for the AI provider");
+                error!(
+                    error = format!("{error:#}"),
+                    "Failed to build the HTTP client for the AI provider"
+                );
                 TaskErrorCode::Internal
             }
         })?;
@@ -147,14 +150,14 @@ impl EphemeralTask for AiLogTask {
 
 enum ClientError {
     Build(BuildError),
-    HttpClient(reqwest::Error),
+    HttpClient(anyhow::Error),
 }
 
 impl ClientError {
     fn message(&self) -> String {
         match self {
             ClientError::Build(error) => error.to_string(),
-            ClientError::HttpClient(error) => format!("failed to build the HTTP client: {error}"),
+            ClientError::HttpClient(error) => format!("failed to build the HTTP client: {error:#}"),
         }
     }
 }
