@@ -68,7 +68,8 @@ pub struct DgwState {
     pub monitoring_state: Arc<network_monitor::State>,
     pub traffic_audit_handle: traffic_audit::TrafficAuditHandle,
     pub agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
-    pub tasks: tasks::TaskService,
+    /// Set only when the unstable task system is enabled.
+    pub tasks: Option<tasks::TaskService>,
 }
 
 #[doc(hidden)]
@@ -84,6 +85,9 @@ pub struct MockHandles {
 impl DgwState {
     #[doc(hidden)]
     pub fn mock(json_config: &str) -> anyhow::Result<(Self, MockHandles)> {
+        // The real service installs it in `main`; HTTP clients panic without one.
+        tls::install_default_crypto_provider();
+
         let conf_handle = config::ConfHandle::mock(json_config)?;
         let token_cache = Arc::new(token::new_token_cache());
         let jrl = Arc::new(parking_lot::Mutex::new(token::JrlTokenClaims::default()));
@@ -111,7 +115,7 @@ impl DgwState {
             synthetic_kdc_registry,
             monitoring_state,
             agent_tunnel_handle: None,
-            tasks: tasks::TaskService::mock(),
+            tasks: None,
         };
 
         let handles = MockHandles {
