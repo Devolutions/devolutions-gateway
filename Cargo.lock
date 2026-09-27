@@ -7811,7 +7811,6 @@ dependencies = [
  "rustls 0.23.43",
  "rustls-pemfile 2.2.0",
  "rustls-pki-types",
- "secrecy",
  "serde",
  "serde_json",
  "sysevent",
