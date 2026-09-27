@@ -15,9 +15,12 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 use url::Url;
 
+pub use reqwest;
+pub use secrecy;
+
 /// Version of the prompt used by [`AiClient::describe_session_actions`].
 ///
-/// Bump it whenever [`SESSION_ACTIONS_PROMPT`] changes, so readers of the results know which prompt produced them.
+/// Bump it whenever the session actions prompt changes, so readers of the results know which prompt produced them.
 pub const PROMPT_VERSION: &str = "session-actions-1";
 
 const SESSION_ACTIONS_PROMPT: &str = r#"You read the transcript of a remote session and list what the user did.
@@ -55,7 +58,7 @@ pub enum Provider {
     Ollama,
     /// Mistral chat completions; the default base URL is `https://api.mistral.ai/v1/`.
     Mistral,
-    /// Any endpoint speaking OpenAI chat completions, such as Gemini or Azure OpenAI; the base URL is required.
+    /// Any endpoint speaking OpenAI chat completions, such as Gemini; the base URL is required.
     OpenAiCompatible,
 }
 
@@ -78,10 +81,13 @@ impl Provider {
 /// One user action found in a session transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
-    /// Elapsed time since the start of the session.
+    /// Elapsed time since the start of the session, as reported by the model.
     pub offset: Duration,
+    /// Short past-tense sentence naming the action, never empty.
     pub description: String,
+    /// Main thing acted on, such as a file path, host, service, or account; never an empty string.
     pub object: Option<String>,
+    /// Important details, such as the exact command, keyed by name.
     pub parameters: BTreeMap<String, String>,
 }
 
@@ -100,16 +106,23 @@ pub enum BuildError {
     #[error("HTTP client is missing")]
     MissingHttpClient,
     /// The provider client rejected the settings; `message` never contains the API key.
+    ///
+    /// The underlying error is not kept as `source()`, because its chain could expose the key unredacted.
     #[error("invalid AI client settings: {message}")]
     InvalidSettings { message: String },
 }
 
+/// Error returned by [`DescribeSessionActions::send`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// The provider request failed; `message` never contains the API key.
+    ///
+    /// `status` is the HTTP status of the provider answer, when there is one.
+    /// The underlying error is not kept as `source()`, because its chain could expose the key unredacted.
     #[error("AI provider request failed: {message}")]
     Request { status: Option<u16>, message: String },
+    /// The answer has lines, but none of them is a valid action.
     #[error("AI response has no valid action line ({invalid_lines} invalid lines)")]
     NoValidAction { invalid_lines: usize },
 }
@@ -303,11 +316,21 @@ impl AiClient {
 
 /// Request built by [`AiClient::describe_session_actions`].
 #[must_use = "the request is sent only by `send`"]
-#[derive(Debug)]
 pub struct DescribeSessionActions<'a> {
     client: &'a AiClient,
     input: &'a str,
     max_output_tokens: u32,
+}
+
+// The transcript holds session data, so only its length is printed.
+impl fmt::Debug for DescribeSessionActions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DescribeSessionActions")
+            .field("client", self.client)
+            .field("input_len", &self.input.len())
+            .field("max_output_tokens", &self.max_output_tokens)
+            .finish()
+    }
 }
 
 impl DescribeSessionActions<'_> {
@@ -523,6 +546,22 @@ mod tests {
             .api_key("sk-very-secret");
 
         assert!(!format!("{builder:?}").contains("sk-very-secret"));
+    }
+
+    #[test]
+    fn describe_session_actions_debug_hides_input() {
+        let client = AiClient::builder()
+            .provider(Provider::Ollama)
+            .model("llama-test")
+            .base_url(Url::parse("http://localhost:11434/").unwrap())
+            .http_client(reqwest::Client::new())
+            .build()
+            .unwrap();
+
+        let debug = format!("{:?}", client.describe_session_actions("[1] secret-command"));
+
+        assert!(!debug.contains("secret-command"));
+        assert!(debug.contains("input_len: 18"));
     }
 
     #[test]
