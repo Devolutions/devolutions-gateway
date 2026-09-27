@@ -7,16 +7,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+pub use reqwest;
 use rig_core::client::CompletionClient as _;
-use rig_core::completion::{AssistantContent, CompletionError, CompletionModel};
+use rig_core::completion::{AssistantContent, CompletionError, CompletionModel, FinishReason};
 use rig_core::providers::{anthropic, ollama, openai};
+pub use secrecy;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use tracing::{debug, warn};
 use url::Url;
-
-pub use reqwest;
-pub use secrecy;
 
 /// Version of the prompt used by [`AiClient::describe_session_actions`].
 ///
@@ -125,6 +124,9 @@ pub enum Error {
     /// The answer has lines, but none of them is a valid action.
     #[error("AI response has no valid action line ({invalid_lines} invalid lines)")]
     NoValidAction { invalid_lines: usize },
+    /// The answer reached the output token limit, so its last actions are missing.
+    #[error("AI response was cut at the output token limit")]
+    Truncated,
 }
 
 /// Builds an [`AiClient`]; every setting is checked by [`AiClientBuilder::build`].
@@ -281,7 +283,7 @@ impl AiClient {
         }
     }
 
-    async fn complete(&self, preamble: &str, input: &str, max_output_tokens: u32) -> Result<String, Error> {
+    async fn complete(&self, preamble: &str, input: &str, max_output_tokens: u32) -> Result<Completion, Error> {
         debug!(
             provider = ?self.provider,
             model = %self.model,
@@ -342,12 +344,19 @@ impl DescribeSessionActions<'_> {
 
     /// Invalid lines in the model answer are skipped with a warning.
     /// It is an error only when the answer has lines but none of them is a valid action.
+    ///
+    /// An answer cut at the output token limit is [`Error::Truncated`]: send a shorter input instead.
     pub async fn send(self) -> Result<Vec<Action>, Error> {
-        let answer = self
+        let completion = self
             .client
             .complete(SESSION_ACTIONS_PROMPT, self.input, self.max_output_tokens)
             .await?;
-        parse_actions(&answer)
+
+        if completion.truncated {
+            return Err(Error::Truncated);
+        }
+
+        parse_actions(&completion.text)
     }
 }
 
@@ -356,13 +365,15 @@ async fn complete_with<M: CompletionModel + Clone>(
     preamble: &str,
     input: &str,
     max_output_tokens: u32,
-) -> Result<String, CompletionError> {
+) -> Result<Completion, CompletionError> {
     let response = model
         .completion_request(input)
         .preamble(preamble.to_owned())
         .max_tokens(u64::from(max_output_tokens))
         .send()
         .await?;
+
+    let truncated = response.finish_reason() == Some(FinishReason::Length);
 
     let text = response
         .choice
@@ -374,9 +385,14 @@ async fn complete_with<M: CompletionModel + Clone>(
         .collect::<Vec<_>>()
         .join("\n");
 
-    debug!(output_len = text.len(), "Received AI completion");
+    debug!(output_len = text.len(), truncated, "Received AI completion");
 
-    Ok(text)
+    Ok(Completion { text, truncated })
+}
+
+struct Completion {
+    text: String,
+    truncated: bool,
 }
 
 fn request_error(status: Option<u16>, error: &dyn std::error::Error, api_key: &str) -> Error {
