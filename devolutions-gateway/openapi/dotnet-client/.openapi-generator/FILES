@@ -11,6 +11,7 @@ docs/AgentInfo.md
 docs/AgentStatus.md
 docs/AiLogSubstate.md
 docs/AiLogSubstateOneOf.md
+docs/AiLogSubstateOneOf1.md
 docs/AppCredential.md
 docs/AppCredentialKind.md
 docs/AppTokenContentType.md
@@ -127,6 +128,7 @@ src/Devolutions.Gateway.Client/Model/AgentInfo.cs
 src/Devolutions.Gateway.Client/Model/AgentStatus.cs
 src/Devolutions.Gateway.Client/Model/AiLogSubstate.cs
 src/Devolutions.Gateway.Client/Model/AiLogSubstateOneOf.cs
+src/Devolutions.Gateway.Client/Model/AiLogSubstateOneOf1.cs
 src/Devolutions.Gateway.Client/Model/AppCredential.cs
 src/Devolutions.Gateway.Client/Model/AppCredentialKind.cs
 src/Devolutions.Gateway.Client/Model/AppTokenContentType.cs

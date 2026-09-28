@@ -29,6 +29,7 @@ model/agentInfo.ts
 model/agentStatus.ts
 model/aiLogSubstate.ts
 model/aiLogSubstateOneOf.ts
+model/aiLogSubstateOneOf1.ts
 model/appCredential.ts
 model/appCredentialKind.ts
 model/appTokenContentType.ts
