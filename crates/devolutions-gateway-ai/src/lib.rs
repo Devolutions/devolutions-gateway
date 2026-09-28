@@ -7,16 +7,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+pub use reqwest;
 use rig_core::client::CompletionClient as _;
 use rig_core::completion::{AssistantContent, CompletionError, CompletionModel};
 use rig_core::providers::{anthropic, ollama, openai};
+pub use secrecy;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use tracing::{debug, warn};
 use url::Url;
-
-pub use reqwest;
-pub use secrecy;
 
 /// Version of the prompt used by [`AiClient::describe_session_actions`].
 ///
@@ -549,6 +548,9 @@ mod tests {
 
     #[test]
     fn describe_session_actions_debug_hides_input() {
+        // Workspace builds enable reqwest's `rustls-no-provider`, so building a client needs one installed.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
         let client = AiClient::builder()
             .provider(Provider::Ollama)
             .model("llama-test")
