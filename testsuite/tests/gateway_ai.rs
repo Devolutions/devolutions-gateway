@@ -301,3 +301,26 @@ fn client_debug_does_not_show_key() {
 
     assert!(!format!("{ai:?}").contains(API_KEY));
 }
+
+#[tokio::test]
+async fn answers_cut_at_the_token_limit_are_truncated() {
+    let mut openai = openai_response(ANSWER);
+    openai["choices"][0]["finish_reason"] = "length".into();
+    let mut anthropic = anthropic_response(ANSWER);
+    anthropic["stop_reason"] = "max_tokens".into();
+
+    for (provider, response) in [(Provider::OpenAi, openai), (Provider::Anthropic, anthropic)] {
+        let (base_url, _captured) = spawn_provider(StatusCode::OK, response).await;
+
+        let error = client(provider, base_url)
+            .describe_session_actions("[1.5] ls")
+            .send()
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, devolutions_gateway_ai::Error::Truncated),
+            "{provider:?}: {error}"
+        );
+    }
+}
