@@ -566,6 +566,9 @@ mod tests {
 
     #[test]
     fn describe_session_actions_debug_hides_input() {
+        // Workspace builds enable reqwest's `rustls-no-provider`, so building a client needs one installed.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
         let client = AiClient::builder()
             .provider(Provider::Ollama)
             .model("llama-test")

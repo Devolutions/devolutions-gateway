@@ -1933,6 +1933,7 @@ version = "0.0.0"
 dependencies = [
  "reqwest 0.13.5",
  "rig-core",
+ "rustls 0.23.43",
  "secrecy",
  "serde",
  "serde_json",
