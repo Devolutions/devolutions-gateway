@@ -113,6 +113,9 @@ pub enum Error {
     /// The answer has lines, but none of them is a valid action.
     #[error("AI response has no valid action line ({invalid_lines} invalid lines)")]
     NoValidAction { invalid_lines: usize },
+    /// The answer reached the output token limit, so its last actions are missing.
+    #[error("AI response was cut at the output token limit")]
+    Truncated,
 }
 
 /// Builds an [`AiClient`]; every setting is checked by [`AiClientBuilder::build`].
@@ -229,7 +232,7 @@ impl AiClient {
         }
     }
 
-    async fn complete(&self, system: &str, input: &str, max_output_tokens: u32) -> Result<String, Error> {
+    async fn complete(&self, system: &str, input: &str, max_output_tokens: u32) -> Result<Completion, Error> {
         debug!(
             provider = ?self.provider,
             model = %self.model,
@@ -304,33 +307,44 @@ impl AiClient {
             });
         }
 
-        let text = match self.provider {
+        let completion = match self.provider {
             Provider::OpenAi | Provider::Mistral | Provider::OpenAiCompatible => {
                 let response: ChatResponse = parse_response(&body)?;
-                response
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|choice| choice.message.content)
-                    .unwrap_or_default()
+                let choice = response.choices.into_iter().next();
+                Completion {
+                    truncated: choice
+                        .as_ref()
+                        .is_some_and(|choice| choice.finish_reason.as_deref() == Some("length")),
+                    text: choice.and_then(|choice| choice.message.content).unwrap_or_default(),
+                }
             }
             Provider::Anthropic => {
                 let response: MessagesResponse = parse_response(&body)?;
-                response
-                    .content
-                    .into_iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text),
-                        ContentBlock::Other => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                Completion {
+                    truncated: response.stop_reason.as_deref() == Some("max_tokens"),
+                    text: response
+                        .content
+                        .into_iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text),
+                            ContentBlock::Other => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(
+                            "
+",
+                        ),
+                }
             }
         };
 
-        debug!(output_len = text.len(), "Received AI completion");
+        debug!(
+            output_len = completion.text.len(),
+            truncated = completion.truncated,
+            "Received AI completion"
+        );
 
-        Ok(text)
+        Ok(completion)
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -370,13 +384,25 @@ impl DescribeSessionActions<'_> {
 
     /// Invalid lines in the model answer are skipped with a warning.
     /// It is an error only when the answer has lines but none of them is a valid action.
+    ///
+    /// An answer cut at the output token limit is [`Error::Truncated`]: send a shorter input instead.
     pub async fn send(self) -> Result<Vec<Action>, Error> {
-        let answer = self
+        let completion = self
             .client
             .complete(SESSION_ACTIONS_PROMPT, self.input, self.max_output_tokens)
             .await?;
-        parse_actions(&answer)
+
+        if completion.truncated {
+            return Err(Error::Truncated);
+        }
+
+        parse_actions(&completion.text)
     }
+}
+
+struct Completion {
+    text: String,
+    truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -404,6 +430,7 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatAnswer,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -423,6 +450,7 @@ struct MessagesRequest<'a> {
 #[derive(Deserialize)]
 struct MessagesResponse {
     content: Vec<ContentBlock>,
+    stop_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
