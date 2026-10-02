@@ -128,15 +128,25 @@ where
                 };
 
                 // Checkout before dialing so missing Kerberos material cannot open an upstream socket.
+                #[cfg(feature = "lab-signals")]
+                let kerberos_enabled = std::env::var("SESSION_ACTION_LAB_FORCE_NTLM").as_deref() != Ok("1");
+                #[cfg(not(feature = "lab-signals"))]
+                let kerberos_enabled = true;
                 let credential_injection = if inject {
                     Some(
-                        CredentialInjection::checkout(&provisioning, &synthetic_kdc_registry, claims.jti, token, true)
-                            .with_context(|| {
-                                format!(
-                                    "credential-injection material for {} is missing or expired; re-provision to retry",
-                                    claims.jti
-                                )
-                            })?,
+                        CredentialInjection::checkout(
+                            &provisioning,
+                            &synthetic_kdc_registry,
+                            claims.jti,
+                            token,
+                            kerberos_enabled,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "credential-injection material for {} is missing or expired; re-provision to retry",
+                                claims.jti
+                            )
+                        })?,
                     )
                 } else {
                     None
