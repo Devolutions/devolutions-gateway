@@ -15,6 +15,7 @@ workspace = true
 [features]
 default = []
 openapi = ["dep:utoipa"]
+lab-signals = []
 
 [dependencies]
 

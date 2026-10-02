@@ -4,6 +4,8 @@
 
 mod agent_tunnel;
 mod cli;
+#[cfg(feature = "lab-signals")]
+mod lab_signals;
 mod mcp_proxy;
 mod network_scanner;
 #[cfg(windows)]

@@ -54,6 +54,28 @@ where
     where
         D: Dissector + Send + 'static,
     {
+        #[cfg(feature = "lab-signals")]
+        if let Ok(path) = std::env::var("SESSION_ACTION_SIGNAL_AUDIT") {
+            let (client, server) = crate::interceptor::lab_signals::LabSignals::pair(&path)?;
+            let mut a = Interceptor::new(self.transport_a);
+            a.inspectors.push(Box::new(client));
+            let mut b = Interceptor::new(self.transport_b);
+            b.inspectors.push(Box::new(server));
+            return Proxy {
+                transport_a: a,
+                transport_b: b,
+                conf: self.conf,
+                session_info: self.session_info,
+                address_a: self.address_a,
+                address_b: self.address_b,
+                sessions: self.sessions,
+                subscriber_tx: self.subscriber_tx,
+                buffer_size: self.buffer_size,
+                disconnect_interest: self.disconnect_interest,
+            }
+            .forward()
+            .await;
+        }
         if let Some(capture_path) = self.conf.debug.capture_path.as_deref() {
             let format = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]-[hour]-[minute]-[second]")
                 .expect("valid hardcoded format");

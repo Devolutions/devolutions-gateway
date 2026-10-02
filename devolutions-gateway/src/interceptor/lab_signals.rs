@@ -1,0 +1,210 @@
+//! Lab-only synthetic signal observer. No raw transport or arbitrary text is persisted.
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use super::{Inspector, PeerSide};
+
+pub struct LabSignals {
+    side: PeerSide,
+    output: Arc<Mutex<File>>,
+    pending: Vec<u8>,
+    channels: HashMap<u16, Vec<u8>>,
+    sequence: usize,
+    clock: Instant,
+    opaque_logged: bool,
+}
+
+impl LabSignals {
+    pub fn pair(path: &str) -> anyhow::Result<(Self, Self)> {
+        let output = Arc::new(Mutex::new(OpenOptions::new().create(true).append(true).open(path)?));
+        let clock = Instant::now();
+        let make = |side| Self {
+            side,
+            output: Arc::clone(&output),
+            pending: Vec::new(),
+            channels: HashMap::new(),
+            sequence: 0,
+            clock,
+            opaque_logged: false,
+        };
+        Ok((make(PeerSide::Client), make(PeerSide::Server)))
+    }
+
+    fn emit(&self, kind: &str, literal: &str, channel: Option<u16>) -> anyhow::Result<()> {
+        let row = serde_json::json!({"kind":kind,"literal":literal,"channel":channel,"side":format!("{:?}",self.side),
+            "elapsed_ms":self.clock.elapsed().as_millis(),"scope":"lab synthetic whitelist only; not command completion"});
+        let mut output = self
+            .output
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lab signal writer poisoned"))?;
+        writeln!(output, "{row}")?;
+        output.flush()?;
+        Ok(())
+    }
+
+    fn fastpath(&mut self, packet: &[u8], offset: usize) -> anyhow::Result<()> {
+        if !matches!(self.side, PeerSide::Client) || packet[0] & 0xc3 != 0 {
+            return Ok(());
+        }
+        let mut position = offset;
+        let mut count = usize::from((packet[0] >> 2) & 15);
+        if count == 0 {
+            let Some(value) = packet.get(position) else {
+                return Ok(());
+            };
+            count = usize::from(*value);
+            position += 1;
+        }
+        for _ in 0..count {
+            let Some(header) = packet.get(position).copied() else {
+                return Ok(());
+            };
+            position += 1;
+            let kind = header >> 5;
+            let size = match kind {
+                0 | 3 => 1,
+                1 | 2 => 6,
+                4 => 2,
+                _ => return Ok(()),
+            };
+            let Some(data) = packet.get(position..position + size) else {
+                return Ok(());
+            };
+            position += size;
+            if kind == 0 && header & 3 == 0 {
+                let approved = [0x2e, 0x12, 0x26, 0x1e, 0x13, 0x1c];
+                self.sequence = if data[0] == approved[self.sequence] {
+                    self.sequence + 1
+                } else {
+                    usize::from(data[0] == approved[0])
+                };
+                if self.sequence == approved.len() {
+                    self.emit("synthetic-fastpath-input", "celar+Enter", None)?;
+                    self.sequence = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn channel(&mut self, packet: &[u8]) -> anyhow::Result<()> {
+        if packet.len() < 15 || packet.get(4..7) != Some(&[2, 0xf0, 0x80]) || !matches!(packet[7], 0x64 | 0x68) {
+            return Ok(());
+        }
+        let channel = u16::from_be_bytes([packet[10], packet[11]]);
+        if channel == 1003 {
+            return Ok(());
+        } // Global channel may include authentication/client-info data.
+        let first = packet[13];
+        let (length, offset) = if first & 0x80 == 0 {
+            (usize::from(first), 14)
+        } else {
+            (usize::from(first & 0x7f) * 256 + usize::from(packet[14]), 15)
+        };
+        let Some(data) = packet.get(offset..offset + length) else {
+            return Ok(());
+        };
+        if data.len() < 8 {
+            return Ok(());
+        }
+        let total = u32::from_le_bytes(data[0..4].try_into()?) as usize;
+        let flags = u32::from_le_bytes(data[4..8].try_into()?);
+        if total > 65536 || flags & 0x0020_0000 != 0 {
+            self.channels.remove(&channel);
+            return Ok(());
+        }
+        if flags & 1 != 0 {
+            self.channels.insert(channel, Vec::new());
+        }
+        let buffer = self.channels.entry(channel).or_default();
+        buffer.extend_from_slice(&data[8..]);
+        if buffer.len() > total {
+            self.channels.remove(&channel);
+            return Ok(());
+        }
+        if flags & 2 == 0 {
+            return Ok(());
+        }
+        let Some(buffer) = self.channels.remove(&channel) else {
+            return Ok(());
+        };
+        if buffer.len() != total || buffer.len() < 8 {
+            return Ok(());
+        }
+        let kind = u16::from_le_bytes([buffer[0], buffer[1]]);
+        let status = u16::from_le_bytes([buffer[2], buffer[3]]);
+        let payload_length = u32::from_le_bytes(buffer[4..8].try_into()?) as usize;
+        if kind != 5 || status & 1 == 0 || payload_length != buffer.len() - 8 {
+            return Ok(());
+        }
+        let marker: Vec<u8> = "SYNTHETIC_CLIPRDR_550e8400\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        if buffer[8..] == marker {
+            self.emit(
+                "synthetic-cliprdr-response",
+                "SYNTHETIC_CLIPRDR_550e8400",
+                Some(channel),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Inspector for LabSignals {
+    fn inspect_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        self.pending.extend_from_slice(data);
+        if self.pending.len() > 1_048_576 {
+            self.pending.clear();
+            return Ok(());
+        }
+        loop {
+            if self.pending.len() < 2 {
+                break;
+            }
+            if matches!(self.pending[0], 20..=23) && self.pending[1] == 3 {
+                if !self.opaque_logged {
+                    self.emit("opaque-tls-transport", "no plaintext signal claim", None)?;
+                    self.opaque_logged = true;
+                }
+                self.pending.clear();
+                break;
+            }
+            let tpkt = self.pending[0] == 3 && self.pending[1] == 0;
+            let (length, offset) = if tpkt {
+                if self.pending.len() < 4 {
+                    break;
+                }
+                (usize::from(u16::from_be_bytes([self.pending[2], self.pending[3]])), 4)
+            } else if self.pending[1] & 0x80 == 0 {
+                (usize::from(self.pending[1]), 2)
+            } else {
+                if self.pending.len() < 3 {
+                    break;
+                }
+                (
+                    usize::from(self.pending[1] & 0x7f) * 256 + usize::from(self.pending[2]),
+                    3,
+                )
+            };
+            if length < offset || length > 65535 {
+                self.pending.clear();
+                break;
+            }
+            if self.pending.len() < length {
+                break;
+            }
+            let packet: Vec<u8> = self.pending.drain(..length).collect();
+            if tpkt {
+                self.channel(&packet)?;
+            } else {
+                self.fastpath(&packet, offset)?;
+            }
+        }
+        Ok(())
+    }
+}

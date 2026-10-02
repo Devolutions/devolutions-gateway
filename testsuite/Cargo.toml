@@ -6,6 +6,9 @@ description = "Devolutions Gateway Rust test suite"
 publish = false
 autotests = false
 
+[features]
+lab-signals = ["devolutions-gateway/lab-signals"]
+
 [lib]
 doctest = false
 test = false

@@ -6,6 +6,8 @@ use pin_project_lite::pin_project;
 use tap::prelude::*;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+#[cfg(feature = "lab-signals")]
+pub mod lab_signals;
 pub mod pcap;
 pub mod plugin_recording;
 
@@ -38,12 +40,13 @@ where
     ) -> task::Poll<io::Result<()>> {
         let this = self.project();
 
+        let previous_len = buf.filled().len();
         match futures::ready!(this.inner.poll_read(cx, buf)) {
             Ok(()) => {}
             Err(e) => return task::Poll::Ready(Err(e)),
         }
 
-        let filled = buf.filled();
+        let filled = &buf.filled()[previous_len..];
 
         for inspector in this.inspectors {
             if let Err(e) = inspector.inspect_bytes(filled) {
