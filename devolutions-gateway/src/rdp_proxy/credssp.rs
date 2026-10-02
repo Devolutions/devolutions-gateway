@@ -174,6 +174,27 @@ where
     trace!(message = ?received_connect_initial, "Received Connect Initial PDU from client");
 
     let mut gcc_blocks = received_connect_initial.conference_create_request.into_gcc_blocks();
+    #[cfg(feature = "lab-signals")]
+    if let Ok(path) = std::env::var("SESSION_ACTION_SIGNAL_AUDIT") {
+        use std::io::Write as _;
+        let names: Vec<&str> = gcc_blocks
+            .network
+            .as_ref()
+            .map(|network| {
+                network
+                    .channels
+                    .iter()
+                    .filter_map(|channel| channel.name.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"kind":"negotiated-client-channel-names","names":names,"scope":"protocol names only, no authentication fields"})
+        )?;
+    }
     gcc_blocks.core.optional_data.server_selected_protocol = Some(server_security_protocol);
     // Update the conference request with modified gcc_blocks.
     received_connect_initial.conference_create_request = ironrdp_pdu::gcc::ConferenceCreateRequest::new(gcc_blocks)?;
