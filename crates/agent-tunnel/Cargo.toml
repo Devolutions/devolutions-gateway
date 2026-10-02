@@ -27,6 +27,7 @@ parking_lot = "0.12"
 
 # Errors / tracing
 anyhow = "1"
+thiserror = "2"
 tracing = "0.1"
 
 # Data

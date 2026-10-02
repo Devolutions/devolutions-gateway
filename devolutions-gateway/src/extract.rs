@@ -451,7 +451,7 @@ where
 
 /// Grants read access to agent management endpoints.
 ///
-/// Accepts a scope token with `AgentRead` or `Wildcard` scope.
+/// Accepts a scope token with `AgentRead`, `AgentManage`, or `Wildcard` scope.
 #[derive(Clone, Copy)]
 pub struct AgentManagementReadAccess;
 
@@ -469,11 +469,40 @@ where
 
         match claims {
             AccessTokenClaims::Scope(scope) => match scope.scope {
-                AccessScope::Wildcard | AccessScope::AgentRead => Ok(Self),
+                AccessScope::Wildcard | AccessScope::AgentRead | AccessScope::AgentManage => Ok(Self),
                 _ => Err(HttpError::forbidden()
-                    .msg("invalid scope for agent management read (require one of: gateway.agent.read, *)")),
+                    .msg("invalid scope for agent management read (require one of: gateway.agent.read, gateway.agent.manage, *)")),
             },
             _ => Err(HttpError::forbidden().msg("scope token required for agent management read")),
+        }
+    }
+}
+
+/// Grants control-plane access to Agent management event and command endpoints.
+///
+/// Accepts scope tokens with `AgentManage` or `Wildcard` scope.
+#[derive(Clone, Copy)]
+pub struct AgentManagementAccess;
+
+impl<S> FromRequestParts<S> for AgentManagementAccess
+where
+    S: Send + Sync,
+{
+    type Rejection = HttpError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let claims = Extension::<AccessTokenClaims>::from_request_parts(parts, state)
+            .await
+            .map_err(HttpError::internal().err())?
+            .0;
+
+        match claims {
+            AccessTokenClaims::Scope(scope) => match scope.scope {
+                AccessScope::Wildcard | AccessScope::AgentManage => Ok(Self),
+                _ => Err(HttpError::forbidden()
+                    .msg("invalid scope for agent management control (require one of: gateway.agent.manage, *)")),
+            },
+            _ => Err(HttpError::forbidden().msg("scope token required for agent management control")),
         }
     }
 }

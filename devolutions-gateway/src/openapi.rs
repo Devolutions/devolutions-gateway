@@ -42,6 +42,10 @@ use crate::config::dto::{DataEncoding, PubKeyFormat, Subscriber};
         crate::api::tunnel::list_agents,
         crate::api::tunnel::get_agent,
         crate::api::tunnel::delete_agent,
+        crate::api::agent_management::claim_management_events,
+        crate::api::agent_management::send_management_command,
+        crate::api::agent_management::cancel_management_command,
+        crate::api::agent_management::acknowledge_management_event,
     ),
     components(schemas(
         crate::api::health::Identity,
@@ -108,6 +112,11 @@ use crate::config::dto::{DataEncoding, PubKeyFormat, Subscriber};
         crate::api::tunnel::AgentDomainAdvertisement,
         crate::api::tunnel::AgentStatus,
         crate::api::tunnel::AgentInfo,
+        crate::api::agent_management::ClaimManagementEventsRequest,
+        crate::api::agent_management::ManagementEvent,
+        crate::api::agent_management::ManagementEventKind,
+        crate::api::agent_management::ManagementCommandRequest,
+        crate::api::agent_management::ManagementCommandKind,
     )),
     modifiers(&SecurityAddon),
 )]

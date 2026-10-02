@@ -12,11 +12,15 @@ use std::time::Duration;
 use agent_tunnel_proto::{ConnectRequest, ConnectResponse, ControlMessage, ControlStream, SessionStream};
 use anyhow::Context as _;
 use async_trait::async_trait;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use uuid::Uuid;
 
 use super::authorization::{AcceptedAgent, DynAgentAuthorizationStore, EnrollmentAttempt, EnrollmentOutcome};
 use super::cert::CaManager;
+use super::management::{
+    MANAGEMENT_COMMAND_QUEUE_CAPACITY, ManagementCommand, ManagementEvent, ManagementHub, ManagementSendError,
+    PublishResult,
+};
 use super::registry::{AgentPeer, AgentRegistry};
 use super::stream::TunnelStream;
 
@@ -34,12 +38,15 @@ pub struct AgentTunnelHandle {
     ca_manager: Arc<CaManager>,
     authorization_store: DynAgentAuthorizationStore,
     lifecycle: Arc<Mutex<()>>,
+    management_hub: Arc<ManagementHub>,
 }
 
 #[derive(Clone)]
 struct RegisteredAgentConnection {
     instance_id: Uuid,
     connection: quinn::Connection,
+    management_tx: mpsc::Sender<ControlMessage>,
+    management_protocol_version: Option<u16>,
 }
 
 impl AgentTunnelHandle {
@@ -77,11 +84,86 @@ impl AgentTunnelHandle {
             .remove(&agent_id)
             .map(|registered| registered.connection);
         self.registry.unregister(&agent_id).await;
+        self.management_hub.remove_agent(agent_id).await;
         if let Some(connection) = connection {
             connection.close(0u32.into(), b"agent-deleted");
         }
 
         Ok(Some(deleted))
+    }
+
+    pub async fn management_protocol_version(&self, agent_id: Uuid) -> Option<u16> {
+        self.agent_connections
+            .read()
+            .await
+            .get(&agent_id)
+            .and_then(|connection| connection.management_protocol_version)
+    }
+
+    pub async fn claim_management_events(&self, limit: usize) -> Vec<ManagementEvent> {
+        self.management_hub.claim(limit).await
+    }
+
+    pub async fn send_management_command(
+        &self,
+        agent_id: Uuid,
+        command: ManagementCommand,
+    ) -> Result<(), ManagementSendError> {
+        self.send_management_message(
+            agent_id,
+            ControlMessage::management_command(
+                command.attempt_id,
+                command.kind,
+                command.issued_at_ms,
+                command.expires_at_ms,
+                command.timeout_ms,
+                command.max_output_bytes,
+                command.payload_sha256,
+                command.payload,
+            ),
+        )
+        .await
+    }
+
+    pub async fn cancel_management_command(&self, agent_id: Uuid, attempt_id: Uuid) -> Result<(), ManagementSendError> {
+        self.send_management_message(agent_id, ControlMessage::management_cancel(attempt_id))
+            .await
+    }
+
+    pub async fn acknowledge_management_event(
+        &self,
+        agent_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<bool, ManagementSendError> {
+        if !self.management_hub.contains(agent_id, message_id).await {
+            return Ok(false);
+        }
+
+        self.send_management_message(agent_id, ControlMessage::management_ack(message_id))
+            .await?;
+        Ok(self.management_hub.acknowledge(agent_id, message_id).await)
+    }
+
+    async fn send_management_message(
+        &self,
+        agent_id: Uuid,
+        message: ControlMessage,
+    ) -> Result<(), ManagementSendError> {
+        let connection = self
+            .agent_connections
+            .read()
+            .await
+            .get(&agent_id)
+            .cloned()
+            .ok_or(ManagementSendError::NotConnected)?;
+        if connection.management_protocol_version != Some(agent_tunnel_proto::MANAGEMENT_PROTOCOL_VERSION) {
+            return Err(ManagementSendError::ProtocolUnavailable);
+        }
+
+        connection.management_tx.try_send(message).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => ManagementSendError::QueueFull,
+            mpsc::error::TrySendError::Closed(_) => ManagementSendError::ControlStreamClosed,
+        })
     }
 
     /// Open a proxy stream through a connected agent.
@@ -149,6 +231,7 @@ pub struct AgentTunnelListener {
     ca_manager: Arc<CaManager>,
     authorization_store: DynAgentAuthorizationStore,
     lifecycle: Arc<Mutex<()>>,
+    management_hub: Arc<ManagementHub>,
 }
 
 impl AgentTunnelListener {
@@ -193,6 +276,7 @@ impl AgentTunnelListener {
         let registry = Arc::new(AgentRegistry::new());
         let agent_connections = Arc::new(RwLock::new(HashMap::new()));
         let lifecycle = Arc::new(Mutex::new(()));
+        let management_hub = Arc::new(ManagementHub::new());
 
         let handle = AgentTunnelHandle {
             registry: Arc::clone(&registry),
@@ -200,6 +284,7 @@ impl AgentTunnelListener {
             ca_manager: Arc::clone(&ca_manager),
             authorization_store: Arc::clone(&authorization_store),
             lifecycle: Arc::clone(&lifecycle),
+            management_hub: Arc::clone(&management_hub),
         };
 
         let listener = Self {
@@ -209,6 +294,7 @@ impl AgentTunnelListener {
             ca_manager,
             authorization_store,
             lifecycle,
+            management_hub,
         };
 
         Ok((listener, handle))
@@ -252,6 +338,7 @@ impl devolutions_gateway_task::Task for AgentTunnelListener {
                     let ca_manager = Arc::clone(&self.ca_manager);
                     let authorization_store = Arc::clone(&self.authorization_store);
                     let lifecycle = Arc::clone(&self.lifecycle);
+                    let management_hub = Arc::clone(&self.management_hub);
 
                     conn_handles.spawn(run_agent_connection(
                         registry,
@@ -259,6 +346,7 @@ impl devolutions_gateway_task::Task for AgentTunnelListener {
                         ca_manager,
                         authorization_store,
                         lifecycle,
+                        management_hub,
                         incoming,
                     ));
                 }
@@ -284,6 +372,7 @@ async fn run_agent_connection(
     ca_manager: Arc<CaManager>,
     authorization_store: DynAgentAuthorizationStore,
     lifecycle: Arc<Mutex<()>>,
+    management_hub: Arc<ManagementHub>,
     incoming: quinn::Incoming,
 ) {
     let peer_addr = incoming.remote_address();
@@ -292,6 +381,7 @@ async fn run_agent_connection(
         info!(%peer_addr, "Accepting new QUIC connection");
 
         let conn = incoming.await.context("QUIC handshake failed")?;
+        let management_protocol_version = negotiated_management_protocol_version(&conn)?;
 
         // Extract peer certificate to identify the agent.
         let peer_identity = conn.peer_identity().context("no peer identity after handshake")?;
@@ -328,11 +418,14 @@ async fn run_agent_connection(
 
         let peer = Arc::new(AgentPeer::new(agent_id, agent_name.clone(), fingerprint));
         registry.register(Arc::clone(&peer)).await;
+        let (management_tx, management_rx) = mpsc::channel(MANAGEMENT_COMMAND_QUEUE_CAPACITY);
         let previous = agent_connections.write().await.insert(
             agent_id,
             RegisteredAgentConnection {
                 instance_id,
                 connection: conn.clone(),
+                management_tx,
+                management_protocol_version,
             },
         );
         if let Some(previous) = previous {
@@ -341,7 +434,16 @@ async fn run_agent_connection(
         drop(lifecycle_guard);
 
         // Accept the first bidirectional stream as the control stream.
-        let control_result = run_control_loop(&conn, &peer, client_spki_sha256, &ca_manager).await;
+        let control_result = run_control_loop(
+            &conn,
+            &peer,
+            client_spki_sha256,
+            &ca_manager,
+            management_protocol_version,
+            management_rx,
+            &management_hub,
+        )
+        .await;
 
         // Agent disconnected — clean up.
         info!(%agent_id, "Agent QUIC connection closed");
@@ -376,6 +478,9 @@ async fn run_control_loop(
     peer: &AgentPeer,
     client_spki_sha256: [u8; 32],
     ca_manager: &CaManager,
+    management_protocol_version: Option<u16>,
+    mut management_rx: mpsc::Receiver<ControlMessage>,
+    management_hub: &ManagementHub,
 ) -> anyhow::Result<()> {
     let mut ctrl: ControlStream<_, _> = conn.accept_bi().await.context("accept control stream")?.into();
     let agent_id = peer.agent_id;
@@ -397,6 +502,9 @@ async fn run_control_loop(
                         break;
                     }
                 };
+                if conn.close_reason().is_some() {
+                    break;
+                }
 
                 handle_control_message(
                     peer,
@@ -404,8 +512,14 @@ async fn run_control_loop(
                     client_spki_sha256,
                     &mut ctrl,
                     msg,
+                    management_protocol_version,
+                    management_hub,
                 )
                 .await;
+            }
+
+            Some(message) = management_rx.recv() => {
+                ctrl.send(&message).await.context("send management control message")?;
             }
 
             // Detect connection close.
@@ -425,14 +539,25 @@ async fn handle_control_message<S: tokio::io::AsyncWrite + Unpin, R: tokio::io::
     client_spki_sha256: [u8; 32],
     ctrl: &mut ControlStream<S, R>,
     msg: ControlMessage,
+    management_protocol_version: Option<u16>,
+    management_hub: &ManagementHub,
 ) {
     let agent_id = peer.agent_id;
     let agent_name = &peer.name;
     let protocol_version = msg.protocol_version();
-    if agent_tunnel_proto::validate_protocol_version(protocol_version)
+    let validation = if msg.is_management() {
+        agent_tunnel_proto::validate_management_protocol_version(protocol_version)
+    } else {
+        agent_tunnel_proto::validate_protocol_version(protocol_version)
+    };
+    if validation
         .inspect_err(|e| warn!(%agent_id, %protocol_version, %e, "Ignoring control message: unsupported version"))
         .is_err()
     {
+        return;
+    }
+    if msg.is_management() && management_protocol_version != Some(agent_tunnel_proto::MANAGEMENT_PROTOCOL_VERSION) {
+        warn!(%agent_id, "Ignoring management message received without v2 ALPN");
         return;
     }
 
@@ -513,6 +638,55 @@ async fn handle_control_message<S: tokio::io::AsyncWrite + Unpin, R: tokio::io::
         ControlMessage::CertRenewalResponse { .. } => {
             debug!(%agent_id, "Unexpected CertRenewalResponse from agent");
         }
+        ControlMessage::ManagementEvent {
+            message_id,
+            kind,
+            payload,
+            ..
+        } => {
+            let result = management_hub
+                .publish(ManagementEvent {
+                    agent_id,
+                    message_id,
+                    kind,
+                    payload,
+                    received_at_ms: agent_tunnel_proto::current_time_millis(),
+                })
+                .await;
+            match result {
+                PublishResult::Accepted => debug!(%agent_id, %message_id, ?kind, "Queued Agent management event"),
+                PublishResult::Duplicate => {
+                    debug!(%agent_id, %message_id, ?kind, "Ignored duplicate Agent management event")
+                }
+                PublishResult::Conflict => {
+                    warn!(%agent_id, %message_id, ?kind, "Rejected conflicting Agent management event")
+                }
+                PublishResult::Full => warn!(%agent_id, %message_id, ?kind, "Agent management event queue is full"),
+            }
+            peer.touch();
+        }
+        ControlMessage::ManagementAck { .. }
+        | ControlMessage::ManagementCommand { .. }
+        | ControlMessage::ManagementCancel { .. } => {
+            debug!(%agent_id, "Unexpected management message from agent");
+        }
+    }
+}
+
+fn negotiated_management_protocol_version(conn: &quinn::Connection) -> anyhow::Result<Option<u16>> {
+    let handshake = conn.handshake_data().context("missing QUIC handshake data")?;
+    let handshake = handshake
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .map_err(|_| anyhow::anyhow!("unexpected QUIC handshake data type"))?;
+    let protocol = handshake.protocol.context("missing negotiated Agent tunnel ALPN")?;
+    management_protocol_version_for_alpn(&protocol)
+}
+
+fn management_protocol_version_for_alpn(protocol: &[u8]) -> anyhow::Result<Option<u16>> {
+    match protocol {
+        agent_tunnel_proto::ALPN_PROTOCOL_V1 => Ok(None),
+        agent_tunnel_proto::ALPN_PROTOCOL_V2 => Ok(Some(agent_tunnel_proto::MANAGEMENT_PROTOCOL_VERSION)),
+        _ => anyhow::bail!("unsupported Agent tunnel ALPN {}", String::from_utf8_lossy(protocol)),
     }
 }
 
@@ -580,6 +754,7 @@ mod tests {
         let data_dir = Utf8PathBuf::from_path_buf(temp_dir.clone()).expect("temporary path is UTF-8");
         let ca_manager = CaManager::load_or_generate(&data_dir).expect("generate test CA");
         let mut control = ControlStream::new(tokio::io::sink(), tokio::io::empty());
+        let management_hub = ManagementHub::new();
         let subnet: Ipv4Network = "10.0.0.0/8".parse().expect("parse test subnet");
 
         handle_control_message(
@@ -588,11 +763,89 @@ mod tests {
             [0; 32],
             &mut control,
             ControlMessage::route_advertise(9, vec![subnet], Vec::new()),
+            None,
+            &management_hub,
         )
         .await;
 
         assert_eq!(old_peer.route_state().epoch, 9);
         assert_eq!(replacement_peer.route_state().epoch, 0);
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn v2_management_event_is_queued_for_the_control_plane() {
+        let agent_id = Uuid::new_v4();
+        let message_id = Uuid::new_v4();
+        let peer = AgentPeer::new(agent_id, String::from("agent"), String::from("cert"));
+        let temp_dir = std::env::temp_dir().join(format!("dgw-management-event-test-{}", Uuid::new_v4()));
+        let data_dir = Utf8PathBuf::from_path_buf(temp_dir.clone()).expect("temporary path is UTF-8");
+        let ca_manager = CaManager::load_or_generate(&data_dir).expect("generate test CA");
+        let mut control = ControlStream::new(tokio::io::sink(), tokio::io::empty());
+        let management_hub = ManagementHub::new();
+
+        handle_control_message(
+            &peer,
+            &ca_manager,
+            [0; 32],
+            &mut control,
+            ControlMessage::management_event(
+                message_id,
+                agent_tunnel_proto::ManagementEventKind::InventorySnapshot,
+                b"inventory".to_vec(),
+            ),
+            Some(agent_tunnel_proto::MANAGEMENT_PROTOCOL_VERSION),
+            &management_hub,
+        )
+        .await;
+
+        let events = management_hub.claim(1).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].agent_id, agent_id);
+        assert_eq!(events[0].message_id, message_id);
+        assert_eq!(events[0].payload, b"inventory");
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn management_event_without_v2_alpn_is_rejected() {
+        let agent_id = Uuid::new_v4();
+        let peer = AgentPeer::new(agent_id, String::from("agent"), String::from("cert"));
+        let temp_dir = std::env::temp_dir().join(format!("dgw-management-v1-test-{}", Uuid::new_v4()));
+        let data_dir = Utf8PathBuf::from_path_buf(temp_dir.clone()).expect("temporary path is UTF-8");
+        let ca_manager = CaManager::load_or_generate(&data_dir).expect("generate test CA");
+        let mut control = ControlStream::new(tokio::io::sink(), tokio::io::empty());
+        let management_hub = ManagementHub::new();
+
+        handle_control_message(
+            &peer,
+            &ca_manager,
+            [0; 32],
+            &mut control,
+            ControlMessage::management_event(
+                Uuid::new_v4(),
+                agent_tunnel_proto::ManagementEventKind::AgentHello,
+                Vec::new(),
+            ),
+            None,
+            &management_hub,
+        )
+        .await;
+
+        assert!(management_hub.claim(1).await.is_empty());
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn alpn_maps_only_v2_to_management_protocol() {
+        assert_eq!(
+            management_protocol_version_for_alpn(agent_tunnel_proto::ALPN_PROTOCOL_V1).expect("v1 ALPN"),
+            None
+        );
+        assert_eq!(
+            management_protocol_version_for_alpn(agent_tunnel_proto::ALPN_PROTOCOL_V2).expect("v2 ALPN"),
+            Some(agent_tunnel_proto::MANAGEMENT_PROTOCOL_VERSION)
+        );
+        assert!(management_protocol_version_for_alpn(b"gw-agent-tunnel/99").is_err());
     }
 }

@@ -11,6 +11,7 @@ pub mod enrollment;
 pub mod log;
 pub mod psu_agent;
 pub mod remote_desktop;
+mod rmm;
 pub mod tunnel;
 mod tunnel_helpers;
 

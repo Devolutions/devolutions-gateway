@@ -374,7 +374,10 @@ impl CaManager {
             .with_single_cert(server_cert_chain, server_private_key)
             .context("build rustls ServerConfig")?;
 
-        tls_config.alpn_protocols = vec![agent_tunnel_proto::ALPN_PROTOCOL.to_vec()];
+        tls_config.alpn_protocols = vec![
+            agent_tunnel_proto::ALPN_PROTOCOL_V2.to_vec(),
+            agent_tunnel_proto::ALPN_PROTOCOL_V1.to_vec(),
+        ];
 
         Ok(tls_config)
     }
@@ -577,6 +580,17 @@ mod tests {
             .expect("server cert should succeed");
         assert!(server_cert_path.exists());
         assert!(server_key_path.exists());
+
+        let tls = ca
+            .build_server_tls_config("test-gateway.local")
+            .expect("build server TLS config");
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![
+                agent_tunnel_proto::ALPN_PROTOCOL_V2.to_vec(),
+                agent_tunnel_proto::ALPN_PROTOCOL_V1.to_vec(),
+            ]
+        );
 
         // Cleanup.
         let _ = std::fs::remove_dir_all(&temp_dir);

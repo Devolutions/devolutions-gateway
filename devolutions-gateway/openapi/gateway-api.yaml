@@ -7,7 +7,7 @@ info:
     email: infos@devolutions.net
   license:
     name: MIT/Apache-2.0
-  version: 2026.2.4
+  version: 2026.3.0
 paths:
   /jet/config:
     patch:
@@ -1057,6 +1057,115 @@ paths:
       security:
       - scope_token:
         - gateway.agent.delete
+  /jet/tunnel/agents/{agent_id}/management/commands:
+    post:
+      tags:
+      - Agent
+      operationId: SendAgentManagementCommand
+      parameters:
+      - name: agent_id
+        in: path
+        description: Agent ID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManagementCommandRequest'
+        required: true
+      responses:
+        '202':
+          description: Command queued for the Agent
+        '400':
+          description: Invalid command
+        '401':
+          description: Invalid or missing authorization token
+        '403':
+          description: Insufficient permissions
+        '404':
+          description: Agent tunnel not configured
+        '429':
+          description: Agent command queue is full
+        '503':
+          description: Agent is offline or did not negotiate management protocol v2
+      security:
+      - scope_token:
+        - gateway.agent.manage
+  /jet/tunnel/agents/{agent_id}/management/commands/{attempt_id}/cancel:
+    post:
+      tags:
+      - Agent
+      operationId: CancelAgentManagementCommand
+      parameters:
+      - name: agent_id
+        in: path
+        description: Agent ID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: attempt_id
+        in: path
+        description: Execution Attempt ID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '202':
+          description: Cancellation queued for the Agent
+        '401':
+          description: Invalid or missing authorization token
+        '403':
+          description: Insufficient permissions
+        '404':
+          description: Agent tunnel not configured
+        '429':
+          description: Agent command queue is full
+        '503':
+          description: Agent is offline or did not negotiate management protocol v2
+      security:
+      - scope_token:
+        - gateway.agent.manage
+  /jet/tunnel/agents/{agent_id}/management/events/{message_id}/ack:
+    post:
+      tags:
+      - Agent
+      operationId: AcknowledgeAgentManagementEvent
+      parameters:
+      - name: agent_id
+        in: path
+        description: Agent ID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: message_id
+        in: path
+        description: Management event ID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Event acknowledged or already absent
+        '401':
+          description: Invalid or missing authorization token
+        '403':
+          description: Insufficient permissions
+        '404':
+          description: Agent tunnel not configured
+        '429':
+          description: Agent command queue is full
+        '503':
+          description: Agent is offline or did not negotiate management protocol v2
+      security:
+      - scope_token:
+        - gateway.agent.manage
   /jet/tunnel/enroll:
     post:
       tags:
@@ -1093,6 +1202,37 @@ paths:
           description: Unexpected server error
       security:
       - enrollment_token: []
+  /jet/tunnel/management/events/claim:
+    post:
+      tags:
+      - Agent
+      operationId: ClaimAgentManagementEvents
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimManagementEventsRequest'
+        required: true
+      responses:
+        '200':
+          description: Claimed Agent management events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ManagementEvent'
+        '400':
+          description: Invalid claim limit
+        '401':
+          description: Invalid or missing authorization token
+        '403':
+          description: Insufficient permissions
+        '404':
+          description: Agent tunnel not configured
+      security:
+      - scope_token:
+        - gateway.agent.manage
   /jet/update:
     get:
       tags:
@@ -1326,6 +1466,7 @@ components:
       - gateway.net.monitor.drain
       - gateway.agent.delete
       - gateway.agent.read
+      - gateway.agent.manage
     AckRequest:
       type: object
       required:
@@ -1367,6 +1508,7 @@ components:
       type: object
       required:
       - agent_id
+      - enrollment_jti
       - name
       - status
       properties:
@@ -1380,11 +1522,21 @@ components:
             $ref: '#/components/schemas/AgentDomainAdvertisement'
           description: Domain routes currently advertised by the Agent.
           nullable: true
+        enrollment_jti:
+          type: string
+          format: uuid
+          description: Enrollment token identity that created this Agent.
         last_seen:
           type: string
           format: date-time
           description: Time of the Agent's last heartbeat.
           nullable: true
+        management_protocol_version:
+          type: integer
+          format: int32
+          description: Negotiated Agent management protocol version, or null for a legacy/offline connection.
+          nullable: true
+          minimum: 0
         name:
           type: string
           description: Unique management name assigned during enrollment.
@@ -1452,6 +1604,15 @@ components:
         subject:
           type: string
           description: The username used to request the app token.
+    ClaimManagementEventsRequest:
+      type: object
+      required:
+      - limit
+      properties:
+        limit:
+          type: integer
+          format: int32
+          minimum: 0
     ClaimedTrafficEvent:
       allOf:
       - $ref: '#/components/schemas/TrafficEventResponse'
@@ -1768,6 +1929,79 @@ components:
         internal_url:
           type: string
           description: URL to use on local network
+    ManagementCommandKind:
+      type: string
+      enum:
+      - collect_inventory
+      - collect_health
+      - run_script
+    ManagementCommandRequest:
+      type: object
+      required:
+      - attempt_id
+      - kind
+      - issued_at_ms
+      - expires_at_ms
+      - timeout_ms
+      - max_output_bytes
+      - payload_base64
+      properties:
+        attempt_id:
+          type: string
+          format: uuid
+        expires_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        issued_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        kind:
+          $ref: '#/components/schemas/ManagementCommandKind'
+        max_output_bytes:
+          type: integer
+          format: int32
+          minimum: 0
+        payload_base64:
+          type: string
+        timeout_ms:
+          type: integer
+          format: int64
+          minimum: 0
+    ManagementEvent:
+      type: object
+      required:
+      - agent_id
+      - message_id
+      - kind
+      - payload_base64
+      - received_at_ms
+      properties:
+        agent_id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/ManagementEventKind'
+        message_id:
+          type: string
+          format: uuid
+        payload_base64:
+          type: string
+        received_at_ms:
+          type: integer
+          format: int64
+          minimum: 0
+    ManagementEventKind:
+      type: string
+      enum:
+      - agent_hello
+      - inventory_snapshot
+      - metric_batch
+      - protocol_readiness
+      - task_ack
+      - task_progress
+      - task_result
     MonitorDefinition:
       type: object
       required:

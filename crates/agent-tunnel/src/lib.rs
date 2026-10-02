@@ -9,6 +9,7 @@ extern crate tracing;
 pub mod authorization;
 pub mod cert;
 pub mod listener;
+pub mod management;
 pub mod registry;
 pub mod routing;
 pub mod stream;

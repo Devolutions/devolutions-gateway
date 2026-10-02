@@ -64,6 +64,10 @@ pub enum AgentStatus {
 pub struct AgentInfo {
     /// Stable Agent identity.
     pub agent_id: Uuid,
+    /// Enrollment token identity that created this Agent.
+    pub enrollment_jti: Uuid,
+    /// Negotiated Agent management protocol version, or null for a legacy/offline connection.
+    pub management_protocol_version: Option<u16>,
     /// Unique management name assigned during enrollment.
     pub name: String,
     /// Current tunnel connection status.
@@ -82,6 +86,7 @@ pub fn make_router<S>(state: DgwState) -> Router<S> {
         .route("/enroll", axum::routing::post(enroll_agent))
         .route("/agents", axum::routing::get(list_agents))
         .route("/agents/{agent_id}", axum::routing::get(get_agent).delete(delete_agent))
+        .merge(super::agent_management::make_router(state.clone()))
         .with_state(state)
 }
 
@@ -239,10 +244,13 @@ fn last_seen_ms_to_datetime(last_seen_ms: u64) -> Option<OffsetDateTime> {
 fn agent_info(
     accepted: agent_tunnel::authorization::AcceptedAgent,
     runtime: Option<agent_tunnel::registry::AgentInfo>,
+    management_protocol_version: Option<u16>,
 ) -> AgentInfo {
     let Some(runtime) = runtime else {
         return AgentInfo {
             agent_id: accepted.agent_id,
+            enrollment_jti: accepted.enrollment_jti,
+            management_protocol_version,
             name: accepted.name,
             status: AgentStatus::Offline,
             last_seen: None,
@@ -253,6 +261,8 @@ fn agent_info(
 
     AgentInfo {
         agent_id: accepted.agent_id,
+        enrollment_jti: accepted.enrollment_jti,
+        management_protocol_version,
         name: accepted.name,
         status: if runtime.is_online {
             AgentStatus::Online
@@ -305,7 +315,8 @@ pub(crate) async fn list_agents(
     let mut agents = Vec::with_capacity(accepted_agents.len());
     for accepted in accepted_agents {
         let runtime = handle.registry().agent_info(&accepted.agent_id).await;
-        agents.push(agent_info(accepted, runtime));
+        let management_protocol_version = handle.management_protocol_version(accepted.agent_id).await;
+        agents.push(agent_info(accepted, runtime, management_protocol_version));
     }
 
     Ok(Json(agents))
@@ -346,8 +357,9 @@ pub(crate) async fn get_agent(
         .map_err(HttpError::internal().with_msg("query accepted Agent").err())?
         .ok_or_else(|| HttpError::not_found().msg("agent not found"))?;
     let runtime = handle.registry().agent_info(&agent_id).await;
+    let management_protocol_version = handle.management_protocol_version(agent_id).await;
 
-    Ok(Json(agent_info(accepted, runtime)))
+    Ok(Json(agent_info(accepted, runtime, management_protocol_version)))
 }
 
 /// Delete an accepted agent by ID.
@@ -397,6 +409,7 @@ mod tests {
     fn accepted_agent(agent_id: Uuid) -> agent_tunnel::authorization::AcceptedAgent {
         agent_tunnel::authorization::AcceptedAgent {
             agent_id,
+            enrollment_jti: Uuid::from_u128(0x1234),
             name: String::from("montreal-office"),
             client_spki_sha256: [0x11; 32],
         }
@@ -416,8 +429,17 @@ mod tests {
             route_epoch: 1,
         };
 
-        let info = agent_info(accepted_agent(agent_id), Some(runtime));
+        let info = agent_info(
+            accepted_agent(agent_id),
+            Some(runtime),
+            Some(agent_tunnel::management::MANAGEMENT_PROTOCOL_VERSION),
+        );
 
+        assert_eq!(info.enrollment_jti, Uuid::from_u128(0x1234));
+        assert_eq!(
+            info.management_protocol_version,
+            Some(agent_tunnel::management::MANAGEMENT_PROTOCOL_VERSION)
+        );
         assert_eq!(info.status, AgentStatus::Unresponsive);
         assert_eq!(
             info.last_seen,
@@ -431,7 +453,7 @@ mod tests {
     fn agent_never_seen_has_no_last_seen() {
         let agent_id = Uuid::new_v4();
 
-        let info = agent_info(accepted_agent(agent_id), None);
+        let info = agent_info(accepted_agent(agent_id), None, None);
 
         assert_eq!(info.status, AgentStatus::Offline);
         assert_eq!(info.last_seen, None);
