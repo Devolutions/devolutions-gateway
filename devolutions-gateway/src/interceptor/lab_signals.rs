@@ -274,6 +274,23 @@ impl Inspector for LabSignals {
                 break;
             }
             let packet: Vec<u8> = self.pending.drain(..length).collect();
+            let approved: Vec<u8> = self
+                .clipboard_marker
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            if let Some(marker_offset) = packet.windows(approved.len()).position(|window| window == approved) {
+                let channel = if tpkt && packet.len() >= 12 && matches!(packet[7], 0x64 | 0x68) {
+                    Some(u16::from_be_bytes([packet[10], packet[11]]))
+                } else {
+                    None
+                };
+                self.emit(
+                    "approved-marker-packet-metadata",
+                    &format!("tpkt-{tpkt}-length-{length}-marker-offset-{marker_offset}"),
+                    channel,
+                )?;
+            }
             let category = if tpkt {
                 format!("tpkt-opcode-{:02x}", packet.get(7).copied().unwrap_or_default())
             } else {
