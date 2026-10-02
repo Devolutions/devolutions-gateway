@@ -18,9 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cadeau::xmf::vpx::{
-    VpxCodec, VpxDecoder, VpxEncoder, VpxEncoderDeadline, VpxImage, VpxRateControl, VpxRateControlMode, is_key_frame,
-};
+use cadeau::xmf::vpx::{VpxCodec, VpxDecoder, VpxEncoder, VpxImage, is_key_frame};
 use webm_iterable::errors::TagIteratorError;
 use webm_iterable::matroska_spec::{Block, Master, MatroskaSpec, SimpleBlock};
 use webm_iterable::{WebmIterator, WebmWriter, WriteOptions};
@@ -191,57 +189,34 @@ struct VariantSpec {
     threshold: Option<u32>,
     refine: u32,
     bitrate_kbps: u32,
-    /// None = `XmfVpxEncoder_Create` (today's CBR + realtime). Some = `XmfVpxEncoder_CreateEx`.
-    rate_control: Option<VpxRateControl>,
+    /// Both None = `XmfVpxEncoder_Create` (today's CBR + realtime). Either set = `XmfVpxEncoder_CreateEx`.
+    min_quantizer: Option<u8>,
+    max_quantizer: Option<u8>,
 }
 
 /// Parses a variant name made of `-`-separated tokens:
 /// `all` (keep all) | `t<N>` (threshold) | `r<N>` (refine) | `br<N>` / `br<N>x` (bitrate multiple of the input)
-/// | `cbr` / `vbr` / `cq<N>` / `q<N>` (rate control + cq_level) | `qmin<N>` / `qmax<N>` | `good` (good-quality
-/// deadline) | `cpu<N>` | `kf<N>` (kf_max_dist frames).
-fn rc_of(spec: &mut VariantSpec) -> &mut VpxRateControl {
-    spec.rate_control.get_or_insert_with(Default::default)
-}
-
+/// | `qmin<N>` / `qmax<N>` (encoder quantizer range, cadeau `VpxEncoderBuilder::min_quantizer/max_quantizer`).
 fn parse_variant(name: &str, in_kbps: u32) -> anyhow::Result<VariantSpec> {
     let mut spec = VariantSpec {
         name: name.to_owned(),
         threshold: None,
         refine: 0,
         bitrate_kbps: in_kbps,
-        rate_control: None,
+        min_quantizer: None,
+        max_quantizer: None,
     };
     let mut threshold_set = false;
     for token in name.split('-') {
         let num = |prefix: &str| -> anyhow::Result<u32> { Ok(token[prefix.len()..].trim_end_matches('x').parse()?) };
         if token == "all" {
             threshold_set = true;
-        } else if token == "cbr" {
-            rc_of(&mut spec).mode = VpxRateControlMode::Cbr;
-        } else if token == "vbr" {
-            rc_of(&mut spec).mode = VpxRateControlMode::Vbr;
-        } else if token == "good" {
-            rc_of(&mut spec).deadline = VpxEncoderDeadline::GoodQuality;
         } else if token.starts_with("qmin") {
-            rc_of(&mut spec).min_quantizer = Some(u8::try_from(num("qmin")?)?);
+            spec.min_quantizer = Some(u8::try_from(num("qmin")?)?);
         } else if token.starts_with("qmax") {
-            rc_of(&mut spec).max_quantizer = Some(u8::try_from(num("qmax")?)?);
-        } else if token.starts_with("cq") {
-            let level = u8::try_from(num("cq")?)?;
-            let r = rc_of(&mut spec);
-            r.mode = VpxRateControlMode::Cq;
-            r.cq_level = Some(level);
-        } else if token.starts_with("cpu") {
-            rc_of(&mut spec).cpu_used = Some(i8::try_from(num("cpu")?)?);
-        } else if token.starts_with("kf") {
-            rc_of(&mut spec).kf_max_dist = Some(num("kf")?);
+            spec.max_quantizer = Some(u8::try_from(num("qmax")?)?);
         } else if token.starts_with("br") {
             spec.bitrate_kbps = in_kbps * num("br")?;
-        } else if token.starts_with('q') {
-            let level = u8::try_from(num("q")?)?;
-            let r = rc_of(&mut spec);
-            r.mode = VpxRateControlMode::Q;
-            r.cq_level = Some(level);
         } else if token.starts_with('t') {
             spec.threshold = Some(num("t")?);
             threshold_set = true;
@@ -327,8 +302,11 @@ impl Variant {
             .height(input.height)
             .threads(1)
             .bitrate(spec.bitrate_kbps);
-        if let Some(rc) = spec.rate_control {
-            builder = builder.rate_control(rc);
+        if let Some(q) = spec.min_quantizer {
+            builder = builder.min_quantizer(q);
+        }
+        if let Some(q) = spec.max_quantizer {
+            builder = builder.max_quantizer(q);
         }
         let encoder = builder.build().context("build encoder")?;
         let raw_path = out_dir.join(format!("{name}__{}.raw.webm", spec.name));
