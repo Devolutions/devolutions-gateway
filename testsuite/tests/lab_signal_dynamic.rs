@@ -3,7 +3,7 @@ use devolutions_gateway::interceptor::lab_signals::LabSignals;
 
 fn packet(payload: &[u8], server: bool) -> Vec<u8> {
     let mut data = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
-    data.extend_from_slice(&3_u32.to_le_bytes());
+    data.extend_from_slice(&3u32.to_le_bytes());
     data.extend_from_slice(payload);
     let mut packet = vec![
         3,

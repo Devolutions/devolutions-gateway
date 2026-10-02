@@ -40,7 +40,7 @@ fn lab_signals_reassembles_only_the_approved_cliprdr_response() {
     let mut message = vec![5, 0, 1, 0];
     message.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
     message.extend_from_slice(&text);
-    for (part, flags) in [(&message[..12], 1_u32), (&message[12..], 2_u32)] {
+    for (part, flags) in [(&message[..12], 1u32), (&message[12..], 2u32)] {
         let mut data = u32::try_from(message.len()).unwrap().to_le_bytes().to_vec();
         data.extend_from_slice(&flags.to_le_bytes());
         data.extend_from_slice(part);

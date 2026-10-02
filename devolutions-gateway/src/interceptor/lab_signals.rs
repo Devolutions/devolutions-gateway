@@ -111,15 +111,15 @@ impl LabSignals {
     }
 
     fn channel(&mut self, packet: &[u8]) -> anyhow::Result<()> {
-        if matches!(self.side, PeerSide::Server) && packet.get(7).copied() == Some(0x7f) {
-            if let Ok(x224) = ironrdp_core::decode::<ironrdp_pdu::x224::X224<ironrdp_pdu::x224::X224Data<'_>>>(packet) {
-                if let Ok(response) = ironrdp_core::decode::<ironrdp_pdu::mcs::ConnectResponse>(&x224.0.data) {
-                    let ids = response.channel_ids();
-                    let category = format!("server-static-channel-ids-{ids:?}");
-                    if self.categories.insert(category.clone()) {
-                        self.emit("protocol-category", &category, None)?;
-                    }
-                }
+        if matches!(self.side, PeerSide::Server)
+            && packet.get(7).copied() == Some(0x7f)
+            && let Ok(x224) = ironrdp_core::decode::<ironrdp_pdu::x224::X224<ironrdp_pdu::x224::X224Data<'_>>>(packet)
+            && let Ok(response) = ironrdp_core::decode::<ironrdp_pdu::mcs::ConnectResponse>(&x224.0.data)
+        {
+            let ids = response.channel_ids();
+            let category = format!("server-static-channel-ids-{ids:?}");
+            if self.categories.insert(category.clone()) {
+                self.emit("protocol-category", &category, None)?;
             }
         }
         if packet.len() < 15 || packet.get(4..7) != Some(&[2, 0xf0, 0x80]) || !matches!(packet[7], 0x64 | 0x68) {
@@ -231,7 +231,7 @@ impl LabSignals {
                 _ => return None,
             };
             let input = bytes.get(..size)?;
-            let mut value = [0_u8; 4];
+            let mut value = [0u8; 4];
             value[..size].copy_from_slice(input);
             Some((u32::from_le_bytes(value), size))
         }
@@ -293,10 +293,10 @@ impl LabSignals {
                         return Ok(());
                     }
                     collected.extend_from_slice(payload);
-                    if collected.len() == *total {
-                        if let Some((_, message)) = self.dynamic_fragments.remove(&key) {
-                            self.clipboard_message(channel, &message, "synthetic-dynamic-cliprdr-response")?;
-                        }
+                    if collected.len() == *total
+                        && let Some((_, message)) = self.dynamic_fragments.remove(&key)
+                    {
+                        self.clipboard_message(channel, &message, "synthetic-dynamic-cliprdr-response")?;
                     }
                 } else if payload.len() <= 65536 {
                     self.clipboard_message(channel, payload, "synthetic-dynamic-cliprdr-response")?;
