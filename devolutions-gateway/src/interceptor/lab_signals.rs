@@ -7,13 +7,19 @@ use std::time::Instant;
 
 use super::{Inspector, PeerSide};
 
+#[derive(Clone, Copy)]
+enum DynamicProtocol {
+    Clipboard,
+    Rail,
+}
+
 pub struct LabSignals {
     side: PeerSide,
     output: Arc<Mutex<File>>,
     pending: Vec<u8>,
     channels: HashMap<u16, Vec<u8>>,
     decompressors: HashMap<u16, ironrdp_bulk::BulkCompressor>,
-    clipboard_dvcs: Arc<Mutex<std::collections::HashSet<(u16, u32)>>>,
+    dynamic_protocols: Arc<Mutex<HashMap<(u16, u32), DynamicProtocol>>>,
     dynamic_fragments: HashMap<(u16, u32), (usize, Vec<u8>)>,
     sequence: usize,
     clock: Instant,
@@ -34,7 +40,7 @@ impl LabSignals {
     pub fn pair_with_channels(path: &str, names: &[String]) -> anyhow::Result<(Self, Self)> {
         let output = Arc::new(Mutex::new(OpenOptions::new().create(true).append(true).open(path)?));
         let clock = Instant::now();
-        let clipboard_dvcs = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let dynamic_protocols = Arc::new(Mutex::new(HashMap::new()));
         let static_channels = Arc::new(Mutex::new(HashMap::new()));
         let clipboard_marker = std::env::var("SESSION_ACTION_LAB_CLIPBOARD_MARKER")
             .ok()
@@ -46,7 +52,7 @@ impl LabSignals {
             pending: Vec::new(),
             channels: HashMap::new(),
             decompressors: HashMap::new(),
-            clipboard_dvcs: Arc::clone(&clipboard_dvcs),
+            dynamic_protocols: Arc::clone(&dynamic_protocols),
             dynamic_fragments: HashMap::new(),
             sequence: 0,
             clock,
@@ -329,31 +335,40 @@ impl LabSignals {
                     Some(channel),
                 )?;
             }
-            if matches!(payload, b"Microsoft::Windows::RDS::Clipboard\0" | b"cliprdr\0") {
+            let protocol = match payload {
+                b"Microsoft::Windows::RDS::Clipboard\0" | b"cliprdr\0" => Some(DynamicProtocol::Clipboard),
+                b"rail\0" => Some(DynamicProtocol::Rail),
+                _ => None,
+            };
+            if let Some(protocol) = protocol {
                 let mut registered = self
-                    .clipboard_dvcs
+                    .dynamic_protocols
                     .lock()
                     .map_err(|_| anyhow::anyhow!("lab channel registry poisoned"))?;
                 if registered.len() < 32 {
-                    registered.insert(key);
+                    registered.insert(key, protocol);
                 }
                 drop(registered);
                 self.emit(
-                    "negotiated-dynamic-clipboard-channel",
+                    match protocol {
+                        DynamicProtocol::Clipboard => "negotiated-dynamic-clipboard-channel",
+                        DynamicProtocol::Rail => "negotiated-dynamic-rail-channel",
+                    },
                     &format!("{} id={id}", std::str::from_utf8(&payload[..payload.len() - 1])?),
                     Some(channel),
                 )?;
             }
             return Ok(());
         }
-        if !self
-            .clipboard_dvcs
+        let protocol = self
+            .dynamic_protocols
             .lock()
             .map_err(|_| anyhow::anyhow!("lab channel registry poisoned"))?
-            .contains(&key)
-        {
+            .get(&key)
+            .copied();
+        let Some(protocol) = protocol else {
             return Ok(());
-        }
+        };
         match header >> 4 {
             2 => {
                 let Some((total, width)) = field(payload, (header >> 2) & 3) else {
@@ -368,7 +383,7 @@ impl LabSignals {
                 self.dynamic_fragments.insert(key, (total, payload.to_vec()));
                 if total == payload.len() {
                     self.dynamic_fragments.remove(&key);
-                    self.clipboard_message(channel, payload, "synthetic-dynamic-cliprdr-response")?;
+                    self.dynamic_message(protocol, channel, payload)?;
                 }
             }
             3 => {
@@ -381,14 +396,14 @@ impl LabSignals {
                     if collected.len() == *total
                         && let Some((_, message)) = self.dynamic_fragments.remove(&key)
                     {
-                        self.clipboard_message(channel, &message, "synthetic-dynamic-cliprdr-response")?;
+                        self.dynamic_message(protocol, channel, &message)?;
                     }
                 } else if payload.len() <= 65536 {
-                    self.clipboard_message(channel, payload, "synthetic-dynamic-cliprdr-response")?;
+                    self.dynamic_message(protocol, channel, payload)?;
                 }
             }
             4 => {
-                self.clipboard_dvcs
+                self.dynamic_protocols
                     .lock()
                     .map_err(|_| anyhow::anyhow!("lab channel registry poisoned"))?
                     .remove(&key);
@@ -397,13 +412,22 @@ impl LabSignals {
             6 | 7 => {
                 self.emit(
                     "unsupported-dynamic-compression",
-                    "no clipboard decode claim",
+                    "no protocol decode claim",
                     Some(channel),
                 )?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn dynamic_message(&self, protocol: DynamicProtocol, channel: u16, payload: &[u8]) -> anyhow::Result<()> {
+        match protocol {
+            DynamicProtocol::Clipboard => {
+                self.clipboard_message(channel, payload, "synthetic-dynamic-cliprdr-response")
+            }
+            DynamicProtocol::Rail => self.rail_message(channel, payload),
+        }
     }
 }
 

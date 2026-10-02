@@ -108,3 +108,17 @@ fn lab_signal_rail_does_not_record_unapproved_program_or_mislabel_clipboard_chan
     assert!(!rows.contains("synthetic-rail-execute-result"));
     assert!(!rows.contains("PRIVATE_PROGRAM"));
 }
+
+#[test]
+fn lab_signal_rail_dynamic_response_requires_actual_rail_registration() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("signals.jsonl");
+    let (_, mut server) = LabSignals::pair(path.to_str().unwrap()).unwrap();
+    server.inspect_bytes(&packet(b"\x10\x0erail\0", true)).unwrap();
+    let mut data = vec![0x30, 14];
+    data.extend_from_slice(&execute_result("||powershell", 0));
+    server.inspect_bytes(&packet(&data, true)).unwrap();
+    let rows = std::fs::read_to_string(path).unwrap();
+    assert!(rows.contains("negotiated-dynamic-rail-channel"));
+    assert!(rows.contains("||powershell result=0 raw=0"));
+}
