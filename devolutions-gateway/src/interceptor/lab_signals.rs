@@ -16,6 +16,7 @@ pub struct LabSignals {
     sequence: usize,
     clock: Instant,
     opaque_logged: bool,
+    clipboard_marker: String,
     categories: std::collections::HashSet<String>,
 }
 
@@ -23,6 +24,10 @@ impl LabSignals {
     pub fn pair(path: &str) -> anyhow::Result<(Self, Self)> {
         let output = Arc::new(Mutex::new(OpenOptions::new().create(true).append(true).open(path)?));
         let clock = Instant::now();
+        let clipboard_marker = std::env::var("SESSION_ACTION_LAB_CLIPBOARD_MARKER")
+            .ok()
+            .filter(|value| value.starts_with("SYNTHETIC_CLIPRDR_") && value.len() <= 96)
+            .unwrap_or_else(|| "SYNTHETIC_CLIPRDR_550e8400".to_owned());
         let make = |side| Self {
             side,
             output: Arc::clone(&output),
@@ -32,6 +37,7 @@ impl LabSignals {
             sequence: 0,
             clock,
             opaque_logged: false,
+            clipboard_marker: clipboard_marker.clone(),
             categories: std::collections::HashSet::new(),
         };
         Ok((make(PeerSide::Client), make(PeerSide::Server)))
@@ -185,16 +191,12 @@ impl LabSignals {
         if kind != 5 || status & 1 == 0 || payload_length != buffer.len() - 8 {
             return Ok(());
         }
-        let marker: Vec<u8> = "SYNTHETIC_CLIPRDR_550e8400\0"
+        let marker: Vec<u8> = format!("{}\0", self.clipboard_marker)
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         if buffer[8..] == marker {
-            self.emit(
-                "synthetic-cliprdr-response",
-                "SYNTHETIC_CLIPRDR_550e8400",
-                Some(channel),
-            )?;
+            self.emit("synthetic-cliprdr-response", &self.clipboard_marker, Some(channel))?;
         }
         Ok(())
     }
