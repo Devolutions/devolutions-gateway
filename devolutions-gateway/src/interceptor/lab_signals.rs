@@ -244,7 +244,7 @@ impl LabSignals {
         let key = (channel, id);
         let mut payload = &buffer[1 + size..];
         if header >> 4 == 1 && matches!(self.side, PeerSide::Server) {
-            if payload == b"Microsoft::Windows::RDS::Clipboard\0" {
+            if matches!(payload, b"Microsoft::Windows::RDS::Clipboard\0" | b"cliprdr\0") {
                 let mut registered = self
                     .clipboard_dvcs
                     .lock()
@@ -255,7 +255,7 @@ impl LabSignals {
                 drop(registered);
                 self.emit(
                     "negotiated-dynamic-clipboard-channel",
-                    &format!("Microsoft::Windows::RDS::Clipboard id={id}"),
+                    &format!("{} id={id}", std::str::from_utf8(&payload[..payload.len() - 1])?),
                     Some(channel),
                 )?;
             }

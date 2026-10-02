@@ -49,7 +49,7 @@ fn lab_signal_dynamic_clipboard_is_registered_then_reassembled_across_both_peers
     let path = directory.path().join("signals.jsonl");
     let (mut client, mut server) = LabSignals::pair(path.to_str().unwrap()).unwrap();
     let mut create = vec![0x18, 5];
-    create.extend_from_slice(b"Microsoft::Windows::RDS::Clipboard\0");
+    create.extend_from_slice(b"cliprdr\0");
     server.inspect_bytes(&packet(&create, true)).unwrap();
     let message = message();
     let mut first = vec![0x20, 5, u8::try_from(message.len()).unwrap()];
