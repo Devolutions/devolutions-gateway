@@ -799,6 +799,7 @@ impl RecordingManagerTask {
 
         ongoing.stream_state.send_modify(|state| {
             state.active = None;
+            state.ended = true;
             state.revision = state.revision.saturating_add(1);
         });
 

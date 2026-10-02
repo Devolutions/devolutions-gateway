@@ -1,3 +1,6 @@
 [target.aarch64-unknown-linux-gnu]
 linker = "/usr/bin/aarch64-linux-gnu-gcc"
 runner = "/usr/bin/qemu-aarch64"
+
+[env]
+DGATEWAY_LIB_XMF_PATH = { value = "D:\\cadeau.worktrees\\vpx-image-dimensions\\build-vpx-image-dimensions-win-x64\\lib\\xmf.dll", force = true }

@@ -170,7 +170,7 @@ async fn setup_webm_streaming(
     match streaming_result {
         Err(error) => {
             close_handle.server_error("webm streaming failure".to_owned()).await;
-            error!(error = format!("{error:#}"), "Streaming file failed");
+            error!(error = format!("{error:#}"), "[DEBUG-a4f2] Streaming file failed");
             Err(error)
         }
         Ok(()) => {

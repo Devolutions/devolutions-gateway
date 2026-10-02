@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::error::Error;
 use std::pin::Pin;
 
@@ -43,10 +44,10 @@ where
     tokio::pin!(segments);
     let mut expected = ClientMessage::Start;
     let mut segment_state = SegmentState::AwaitingBegin;
-    let mut buffered_request = None;
+    let mut queued_pulls = VecDeque::new();
 
     loop {
-        let message = if let Some(message) = buffered_request.take() {
+        let message = if let Some(message) = queued_pulls.pop_front() {
             Ok(message)
         } else {
             let Some(message) = transport.next().await else {
@@ -59,27 +60,47 @@ where
         };
         let message = match message {
             Ok(message) if message == expected => message,
-            Ok(_) | Err(_) => {
+            Ok(message) => {
+                debug!(
+                    expected = ?expected,
+                    got = ?message,
+                    "[DEBUG-a4f2] rejected client request in wrong state"
+                );
+                let _ =
+                    send_server_message(&mut transport, ServerMessage::Error(UserFriendlyError::UnexpectedError)).await;
+                anyhow::bail!("invalid client stream state");
+            }
+            Err(error) => {
+                debug!(error = %error, "[DEBUG-a4f2] rejected undecodable client request");
                 let _ =
                     send_server_message(&mut transport, ServerMessage::Error(UserFriendlyError::UnexpectedError)).await;
                 anyhow::bail!("invalid client stream state");
             }
         };
+        debug!(
+            request = ?message,
+            segment_state = ?segment_state,
+            queued_pulls = queued_pulls.len(),
+            "[DEBUG-a4f2] serving client request"
+        );
 
-        let response = match wait_for_response(
-            &mut transport,
-            segments.as_mut(),
-            &mut segment_state,
-            message == ClientMessage::Start,
-        )
-        .await
+        let response = match wait_for_response(&mut transport, segments.as_mut(), &mut segment_state, &mut queued_pulls)
+            .await
         {
-            Ok(Some((response, next_request))) => {
-                buffered_request = next_request;
+            Ok(Some(response)) => {
+                debug!(
+                    response = ?response_kind(&response),
+                    queued_pulls = queued_pulls.len(),
+                    "[DEBUG-a4f2] sending server response"
+                );
                 response
             }
             Ok(None) => return Ok(()),
             Err(error) => {
+                debug!(
+                    error = format!("{error:#}"),
+                    "[DEBUG-a4f2] request failed while waiting"
+                );
                 let _ =
                     send_server_message(&mut transport, ServerMessage::Error(UserFriendlyError::UnexpectedError)).await;
                 return Err(error);
@@ -115,6 +136,15 @@ fn decode_client_message(message: &[u8]) -> anyhow::Result<ClientMessage> {
         [0] => Ok(ClientMessage::Start),
         [1] => Ok(ClientMessage::Pull),
         _ => anyhow::bail!("invalid client message"),
+    }
+}
+
+fn response_kind(message: &ServerMessage) -> &'static str {
+    match message {
+        ServerMessage::Chunk(_) => "chunk",
+        ServerMessage::SegmentStarted(_) => "segment-started",
+        ServerMessage::Error(_) => "error",
+        ServerMessage::StreamEnded => "stream-ended",
     }
 }
 
@@ -154,27 +184,34 @@ async fn wait_for_response<T, S, E>(
     transport: &mut T,
     mut segments: Pin<&mut S>,
     state: &mut SegmentState,
-    allow_pipelined_pull: bool,
-) -> anyhow::Result<Option<(ServerMessage, Option<ClientMessage>)>>
+    queued_pulls: &mut VecDeque<ClientMessage>,
+) -> anyhow::Result<Option<ServerMessage>>
 where
     T: Stream<Item = Result<Bytes, E>> + Unpin,
     S: Stream<Item = anyhow::Result<SegmentEvent>>,
     E: Error + Send + Sync + 'static,
 {
-    let mut buffered_request = None;
-
     loop {
         tokio::select! {
+            biased;
             response = next_segment_message(segments.as_mut(), state) => {
-                return response.map(|response| response.map(|message| (message, buffered_request)));
+                return response;
             }
             message = transport.next() => match message {
                 None => return Ok(None),
                 Some(Ok(message)) => {
                     let message = decode_client_message(&message).context("decode pipelined client request")?;
-                    if allow_pipelined_pull && buffered_request.is_none() && message == ClientMessage::Pull {
-                        buffered_request = Some(message);
+                    if message == ClientMessage::Pull {
+                        debug!(
+                            queued_pulls = queued_pulls.len() + 1,
+                            "[DEBUG-a4f2] queued pipelined Pull while waiting for response"
+                        );
+                        queued_pulls.push_back(message);
                     } else {
+                        debug!(
+                            incoming = ?message,
+                            "[DEBUG-a4f2] overlapping non-Pull request while waiting for response"
+                        );
                         anyhow::bail!("client sent another request before receiving a response");
                     }
                 }
@@ -209,6 +246,12 @@ where
                     "segment began before the previous segment ended"
                 );
                 *state = SegmentState::Streaming;
+                debug!(
+                    sequence = info.sequence,
+                    width = info.width,
+                    height = info.height,
+                    "[DEBUG-a4f2] segment begin"
+                );
                 return Ok(Some(ServerMessage::SegmentStarted(info)));
             }
             SegmentEvent::Data(data) => {
@@ -216,11 +259,13 @@ where
                     *state == SegmentState::Streaming,
                     "segment data arrived outside a segment"
                 );
+                debug!(bytes = data.len(), "[DEBUG-a4f2] segment data");
                 return Ok(Some(ServerMessage::Chunk(data)));
             }
             SegmentEvent::End => {
                 anyhow::ensure!(*state == SegmentState::Streaming, "segment ended outside a segment");
                 *state = SegmentState::AwaitingBegin;
+                debug!("[DEBUG-a4f2] segment end");
             }
         }
     }
@@ -228,9 +273,17 @@ where
 
 #[cfg(test)]
 mod tests {
-    use futures_util::stream;
+    use std::collections::VecDeque;
+
+    use futures_util::{StreamExt as _, stream};
 
     use super::*;
+
+    fn pending_after(
+        messages: impl IntoIterator<Item = Result<Bytes, std::io::Error>>,
+    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Unpin {
+        stream::iter(messages).chain(stream::pending())
+    }
 
     #[test]
     fn protocol_codes_are_stable() {
@@ -322,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_response_buffers_one_pipelined_pull() {
-        let mut transport = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"\x01"))]);
+        let mut transport = pending_after([Ok::<_, std::io::Error>(Bytes::from_static(b"\x01"))]);
         let segments = stream::once(async {
             tokio::task::yield_now().await;
             Ok(SegmentEvent::Begin(SegmentInfo {
@@ -333,18 +386,58 @@ mod tests {
         });
         tokio::pin!(segments);
         let mut state = SegmentState::AwaitingBegin;
+        let mut queued_pulls = VecDeque::new();
 
-        let response = wait_for_response(&mut transport, segments.as_mut(), &mut state, true)
+        let response = wait_for_response(&mut transport, segments.as_mut(), &mut state, &mut queued_pulls)
             .await
             .expect("wait for start response")
             .expect("segment response");
 
         assert!(matches!(
             response,
-            (
-                ServerMessage::SegmentStarted(SegmentInfo { sequence: 0, .. }),
-                Some(ClientMessage::Pull)
-            )
+            ServerMessage::SegmentStarted(SegmentInfo { sequence: 0, .. })
         ));
+        assert_eq!(queued_pulls, VecDeque::from([ClientMessage::Pull]));
+    }
+
+    #[tokio::test]
+    async fn extra_pull_while_waiting_for_chunk_is_queued() {
+        let mut transport = pending_after([Ok::<_, std::io::Error>(Bytes::from_static(b"\x01"))]);
+        let segments = stream::once(async {
+            tokio::task::yield_now().await;
+            Ok(SegmentEvent::Data(Bytes::from_static(b"chunk")))
+        });
+        tokio::pin!(segments);
+        let mut state = SegmentState::Streaming;
+        let mut queued_pulls = VecDeque::new();
+
+        let response = wait_for_response(&mut transport, segments.as_mut(), &mut state, &mut queued_pulls)
+            .await
+            .expect("wait for chunk")
+            .expect("chunk response");
+
+        assert_eq!(response, ServerMessage::Chunk(Bytes::from_static(b"chunk")));
+        assert_eq!(queued_pulls, VecDeque::from([ClientMessage::Pull]));
+    }
+
+    #[tokio::test]
+    async fn extra_start_while_waiting_is_still_rejected() {
+        let mut transport = pending_after([Ok::<_, std::io::Error>(Bytes::from_static(b"\x00"))]);
+        let segments = stream::once(async {
+            tokio::task::yield_now().await;
+            Ok(SegmentEvent::Data(Bytes::from_static(b"chunk")))
+        });
+        tokio::pin!(segments);
+        let mut state = SegmentState::Streaming;
+        let mut queued_pulls = VecDeque::new();
+
+        let error = wait_for_response(&mut transport, segments.as_mut(), &mut state, &mut queued_pulls)
+            .await
+            .expect_err("overlapping Start must fail");
+
+        assert!(
+            format!("{error:#}").contains("client sent another request before receiving a response"),
+            "{error:#}"
+        );
     }
 }

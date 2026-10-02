@@ -282,16 +282,16 @@ export class ShadowPlayer extends HTMLElement {
     this.awaitingResponse = false;
 
     if (message.type === 'segment-started') {
-      await this.startSegment(message);
       this.sendRequest(websocket, 'pull');
+      await this.startSegment(message);
       return;
     }
     if (message.type === 'chunk') {
       if (!this.receivingClip) {
         throw new Error('Received a chunk before a segment started');
       }
-      await this.receivingClip.append(message.data);
       this.sendRequest(websocket, 'pull');
+      await this.receivingClip.append(message.data);
       return;
     }
     if (message.type === 'error') {
