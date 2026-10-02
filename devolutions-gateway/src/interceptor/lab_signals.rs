@@ -15,6 +15,7 @@ pub struct LabSignals {
     sequence: usize,
     clock: Instant,
     opaque_logged: bool,
+    categories: std::collections::HashSet<String>,
 }
 
 impl LabSignals {
@@ -29,6 +30,7 @@ impl LabSignals {
             sequence: 0,
             clock,
             opaque_logged: false,
+            categories: std::collections::HashSet::new(),
         };
         Ok((make(PeerSide::Client), make(PeerSide::Server)))
     }
@@ -95,6 +97,10 @@ impl LabSignals {
             return Ok(());
         }
         let channel = u16::from_be_bytes([packet[10], packet[11]]);
+        let category = format!("mcs-channel-{channel}");
+        if self.categories.insert(category.clone()) {
+            self.emit("protocol-category", &category, Some(channel))?;
+        }
         if channel == 1003 {
             return Ok(());
         } // Global channel may include authentication/client-info data.
@@ -199,6 +205,14 @@ impl Inspector for LabSignals {
                 break;
             }
             let packet: Vec<u8> = self.pending.drain(..length).collect();
+            let category = if tpkt {
+                format!("tpkt-opcode-{:02x}", packet.get(7).copied().unwrap_or_default())
+            } else {
+                format!("fastpath-header-{:02x}", packet[0])
+            };
+            if self.categories.insert(category.clone()) {
+                self.emit("protocol-category", &category, None)?;
+            }
             if tpkt {
                 self.channel(&packet)?;
             } else {
