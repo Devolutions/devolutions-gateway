@@ -15,7 +15,7 @@ workspace = true
 [features]
 default = []
 openapi = ["dep:utoipa"]
-lab-signals = []
+lab-signals = ["dep:ironrdp-bulk"]
 
 [dependencies]
 
@@ -39,6 +39,7 @@ sysevent-codes.path = "../crates/sysevent-codes"
 agent-tunnel = { path = "../crates/agent-tunnel" }
 agent-tunnel-libsql = { path = "../crates/agent-tunnel-libsql" }
 ironrdp-pdu = { version = "0.9", features = ["std"] }
+ironrdp-bulk = { version = "=0.1.1", optional = true }
 ironrdp-core = { version = "0.2", features = ["std"] }
 ironrdp-rdcleanpath = "0.2"
 ironrdp-tokio = "0.10"

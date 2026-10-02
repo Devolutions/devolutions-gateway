@@ -12,6 +12,7 @@ pub struct LabSignals {
     output: Arc<Mutex<File>>,
     pending: Vec<u8>,
     channels: HashMap<u16, Vec<u8>>,
+    decompressors: HashMap<u16, ironrdp_bulk::BulkCompressor>,
     sequence: usize,
     clock: Instant,
     opaque_logged: bool,
@@ -27,6 +28,7 @@ impl LabSignals {
             output: Arc::clone(&output),
             pending: Vec::new(),
             channels: HashMap::new(),
+            decompressors: HashMap::new(),
             sequence: 0,
             clock,
             opaque_logged: false,
@@ -123,15 +125,32 @@ impl LabSignals {
         if self.categories.insert(category.clone()) {
             self.emit("protocol-category", &category, Some(channel))?;
         }
-        if total > 65536 || flags & 0x0020_0000 != 0 {
+        if total > 65536 {
             self.channels.remove(&channel);
             return Ok(());
         }
         if flags & 1 != 0 {
             self.channels.insert(channel, Vec::new());
         }
+        let chunk = if flags & 0x00e0_0000 != 0 {
+            let decoder = match self.decompressors.entry(channel) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ironrdp_bulk::BulkCompressor::new(ironrdp_bulk::CompressionType::Rdp5)?)
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            };
+            match decoder.decompress(&data[8..], (flags >> 16) & 0xff) {
+                Ok(value) => value.to_vec(),
+                Err(_) => {
+                    self.channels.remove(&channel);
+                    return Ok(());
+                }
+            }
+        } else {
+            data[8..].to_vec()
+        };
         let buffer = self.channels.entry(channel).or_default();
-        buffer.extend_from_slice(&data[8..]);
+        buffer.extend_from_slice(&chunk);
         if buffer.len() > total {
             self.channels.remove(&channel);
             return Ok(());
@@ -146,6 +165,10 @@ impl LabSignals {
             return Ok(());
         }
         let kind = u16::from_le_bytes([buffer[0], buffer[1]]);
+        let category = format!("channel-message-type-{kind}-bytes-{}", buffer.len());
+        if self.categories.insert(category.clone()) {
+            self.emit("protocol-category", &category, Some(channel))?;
+        }
         let status = u16::from_le_bytes([buffer[2], buffer[3]]);
         let payload_length = u32::from_le_bytes(buffer[4..8].try_into()?) as usize;
         if kind != 5 || status & 1 == 0 || payload_length != buffer.len() - 8 {
