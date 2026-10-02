@@ -511,6 +511,8 @@ pub enum AccessScope {
     AgentDelete,
     #[serde(rename = "gateway.agent.read")]
     AgentRead,
+    #[serde(rename = "gateway.agent.manage")]
+    AgentManage,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

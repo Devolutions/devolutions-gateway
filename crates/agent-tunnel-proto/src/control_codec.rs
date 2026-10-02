@@ -5,9 +5,12 @@
 
 use bytes::{Buf as _, BufMut as _, Bytes, BytesMut};
 use ipnetwork::Ipv4Network;
+use uuid::Uuid;
 
 use crate::codec::{self, Decode, Encode};
-use crate::control::{CertRenewalResult, ControlMessage, DomainAdvertisement, DomainName};
+use crate::control::{
+    CertRenewalResult, ControlMessage, DomainAdvertisement, DomainName, ManagementCommandKind, ManagementEventKind,
+};
 use crate::error::ProtoError;
 
 // Wire format message type tags.
@@ -16,6 +19,10 @@ const TAG_HEARTBEAT: u8 = 0x02;
 const TAG_HEARTBEAT_ACK: u8 = 0x03;
 const TAG_CERT_RENEWAL_REQUEST: u8 = 0x04;
 const TAG_CERT_RENEWAL_RESPONSE: u8 = 0x05;
+const TAG_MANAGEMENT_EVENT: u8 = 0x10;
+const TAG_MANAGEMENT_ACK: u8 = 0x11;
+const TAG_MANAGEMENT_COMMAND: u8 = 0x12;
+const TAG_MANAGEMENT_CANCEL: u8 = 0x13;
 
 // CertRenewalResult sub-tags.
 const TAG_CERT_SUCCESS: u8 = 0x00;
@@ -69,6 +76,56 @@ impl Encode for ControlMessage {
                 buf.put_u8(TAG_CERT_RENEWAL_RESPONSE);
                 buf.put_u16(*protocol_version);
                 encode_cert_renewal_result(buf, result);
+            }
+            Self::ManagementEvent {
+                protocol_version,
+                message_id,
+                kind,
+                payload,
+            } => {
+                buf.put_u8(TAG_MANAGEMENT_EVENT);
+                buf.put_u16(*protocol_version);
+                put_uuid(buf, message_id);
+                buf.put_u8(*kind as u8);
+                put_bytes(buf, payload);
+            }
+            Self::ManagementAck {
+                protocol_version,
+                message_id,
+            } => {
+                buf.put_u8(TAG_MANAGEMENT_ACK);
+                buf.put_u16(*protocol_version);
+                put_uuid(buf, message_id);
+            }
+            Self::ManagementCommand {
+                protocol_version,
+                attempt_id,
+                kind,
+                issued_at_ms,
+                expires_at_ms,
+                timeout_ms,
+                max_output_bytes,
+                payload_sha256,
+                payload,
+            } => {
+                buf.put_u8(TAG_MANAGEMENT_COMMAND);
+                buf.put_u16(*protocol_version);
+                put_uuid(buf, attempt_id);
+                buf.put_u8(*kind as u8);
+                buf.put_u64(*issued_at_ms);
+                buf.put_u64(*expires_at_ms);
+                buf.put_u64(*timeout_ms);
+                buf.put_u32(*max_output_bytes);
+                buf.put_slice(payload_sha256);
+                put_bytes(buf, payload);
+            }
+            Self::ManagementCancel {
+                protocol_version,
+                attempt_id,
+            } => {
+                buf.put_u8(TAG_MANAGEMENT_CANCEL);
+                buf.put_u16(*protocol_version);
+                put_uuid(buf, attempt_id);
             }
         }
     }
@@ -131,9 +188,90 @@ impl Decode for ControlMessage {
                     result,
                 })
             }
+            TAG_MANAGEMENT_EVENT => {
+                codec::ensure_remaining(buf.remaining(), 2, "ManagementEvent version")?;
+                let protocol_version = buf.get_u16();
+                let message_id = get_uuid(&mut buf, "ManagementEvent message ID")?;
+                codec::ensure_remaining(buf.remaining(), 1, "ManagementEvent kind")?;
+                let kind = ManagementEventKind::try_from(buf.get_u8())?;
+                let payload = get_bytes(&mut buf, "ManagementEvent payload")?;
+                Ok(Self::ManagementEvent {
+                    protocol_version,
+                    message_id,
+                    kind,
+                    payload,
+                })
+            }
+            TAG_MANAGEMENT_ACK => {
+                codec::ensure_remaining(buf.remaining(), 2, "ManagementAck version")?;
+                let protocol_version = buf.get_u16();
+                let message_id = get_uuid(&mut buf, "ManagementAck message ID")?;
+                Ok(Self::ManagementAck {
+                    protocol_version,
+                    message_id,
+                })
+            }
+            TAG_MANAGEMENT_COMMAND => {
+                codec::ensure_remaining(buf.remaining(), 2, "ManagementCommand version")?;
+                let protocol_version = buf.get_u16();
+                let attempt_id = get_uuid(&mut buf, "ManagementCommand attempt ID")?;
+                codec::ensure_remaining(buf.remaining(), 1 + 8 + 8 + 8 + 4 + 32, "ManagementCommand fields")?;
+                let kind = ManagementCommandKind::try_from(buf.get_u8())?;
+                let issued_at_ms = buf.get_u64();
+                let expires_at_ms = buf.get_u64();
+                let timeout_ms = buf.get_u64();
+                let max_output_bytes = buf.get_u32();
+                let mut payload_sha256 = [0; 32];
+                buf.copy_to_slice(&mut payload_sha256);
+                let payload = get_bytes(&mut buf, "ManagementCommand payload")?;
+                Ok(Self::ManagementCommand {
+                    protocol_version,
+                    attempt_id,
+                    kind,
+                    issued_at_ms,
+                    expires_at_ms,
+                    timeout_ms,
+                    max_output_bytes,
+                    payload_sha256,
+                    payload,
+                })
+            }
+            TAG_MANAGEMENT_CANCEL => {
+                codec::ensure_remaining(buf.remaining(), 2, "ManagementCancel version")?;
+                let protocol_version = buf.get_u16();
+                let attempt_id = get_uuid(&mut buf, "ManagementCancel attempt ID")?;
+                Ok(Self::ManagementCancel {
+                    protocol_version,
+                    attempt_id,
+                })
+            }
             _ => Err(ProtoError::UnknownTag { tag }),
         }
     }
+}
+
+fn put_uuid(buf: &mut BytesMut, value: &Uuid) {
+    buf.put_slice(value.as_bytes());
+}
+
+fn get_uuid(buf: &mut Bytes, expected: &'static str) -> Result<Uuid, ProtoError> {
+    codec::ensure_remaining(buf.remaining(), 16, expected)?;
+    let mut bytes = [0; 16];
+    buf.copy_to_slice(&mut bytes);
+    Ok(Uuid::from_bytes(bytes))
+}
+
+fn put_bytes(buf: &mut BytesMut, value: &[u8]) {
+    let len = u32::try_from(value.len()).expect("control message payload length should fit in u32");
+    buf.put_u32(len);
+    buf.put_slice(value);
+}
+
+fn get_bytes(buf: &mut Bytes, expected: &'static str) -> Result<Vec<u8>, ProtoError> {
+    codec::ensure_remaining(buf.remaining(), 4, "byte payload length")?;
+    let len = buf.get_u32() as usize;
+    codec::ensure_remaining(buf.remaining(), len, expected)?;
+    Ok(buf.split_to(len).to_vec())
 }
 
 // ---------------------------------------------------------------------------

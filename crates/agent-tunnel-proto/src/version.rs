@@ -1,8 +1,14 @@
-/// ALPN protocol identifier for the QUIC agent tunnel, including version suffix.
-pub const ALPN_PROTOCOL: &[u8] = b"gw-agent-tunnel/1";
+/// ALPN protocol identifier used by the current QUIC agent tunnel runtime.
+pub const ALPN_PROTOCOL: &[u8] = ALPN_PROTOCOL_V1;
+
+pub const ALPN_PROTOCOL_V1: &[u8] = b"gw-agent-tunnel/1";
+pub const ALPN_PROTOCOL_V2: &[u8] = b"gw-agent-tunnel/2";
 
 /// Current protocol version.
 pub const CURRENT_PROTOCOL_VERSION: u16 = 1;
+
+/// Protocol version reserved for management messages.
+pub const MANAGEMENT_PROTOCOL_VERSION: u16 = 2;
 
 /// Minimum protocol version that is still accepted.
 pub const MIN_SUPPORTED_VERSION: u16 = 1;
@@ -14,6 +20,17 @@ pub fn validate_protocol_version(version: u16) -> Result<(), crate::error::Proto
             received: version,
             min: MIN_SUPPORTED_VERSION,
             max: CURRENT_PROTOCOL_VERSION,
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_management_protocol_version(version: u16) -> Result<(), crate::error::ProtoError> {
+    if version != MANAGEMENT_PROTOCOL_VERSION {
+        return Err(crate::error::ProtoError::UnsupportedVersion {
+            received: version,
+            min: MANAGEMENT_PROTOCOL_VERSION,
+            max: MANAGEMENT_PROTOCOL_VERSION,
         });
     }
     Ok(())
@@ -36,5 +53,21 @@ mod tests {
     #[test]
     fn reject_future_version() {
         assert!(validate_protocol_version(CURRENT_PROTOCOL_VERSION + 1).is_err());
+    }
+
+    #[test]
+    fn management_protocol_uses_distinct_v2_alpn() {
+        assert_eq!(MANAGEMENT_PROTOCOL_VERSION, 2);
+        assert_eq!(ALPN_PROTOCOL, ALPN_PROTOCOL_V1);
+        assert_eq!(ALPN_PROTOCOL_V1, b"gw-agent-tunnel/1");
+        assert_eq!(ALPN_PROTOCOL_V2, b"gw-agent-tunnel/2");
+        assert_ne!(ALPN_PROTOCOL_V1, ALPN_PROTOCOL_V2);
+    }
+
+    #[test]
+    fn management_protocol_accepts_only_v2() {
+        assert!(validate_management_protocol_version(MANAGEMENT_PROTOCOL_VERSION).is_ok());
+        assert!(validate_management_protocol_version(CURRENT_PROTOCOL_VERSION).is_err());
+        assert!(validate_management_protocol_version(MANAGEMENT_PROTOCOL_VERSION + 1).is_err());
     }
 }

@@ -118,6 +118,7 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "socket2 0.5.10",
+ "thiserror 2.0.20",
  "time",
  "tokio 1.52.3",
  "tracing",

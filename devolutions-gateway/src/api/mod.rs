@@ -1,3 +1,4 @@
+pub mod agent_management;
 pub mod config;
 pub mod diagnostics;
 pub mod fwd;

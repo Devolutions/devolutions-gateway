@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_tunnel::AgentTunnelHandle;
+use agent_tunnel::management::{ManagementCommand, ManagementCommandKind, ManagementEventKind, ManagementSendError};
 use agent_tunnel::registry::AgentRegistry;
 use agent_tunnel_proto::{
     CertRenewalResult, ConnectResponse, ControlMessage, ControlStream, DomainAdvertisement, DomainName,
@@ -106,6 +107,126 @@ async fn assert_round_trip(mut upstream: UpstreamLeg, payload: &[u8]) {
         .await
         .expect("read upstream response");
     assert_eq!(response, payload);
+}
+
+#[tokio::test]
+async fn management_v2_relays_events_commands_acknowledgements_and_cancellation() {
+    let listener = bind_test_listener().await;
+    let (agent_id, connection) = listener.connect_management_agent("management-agent").await;
+    let mut control: ControlStream<_, _> = connection.open_bi().await.expect("open control stream").into();
+    let message_id = Uuid::new_v4();
+    control
+        .send(&ControlMessage::management_event(
+            message_id,
+            ManagementEventKind::InventorySnapshot,
+            b"inventory".to_vec(),
+        ))
+        .await
+        .expect("send management event");
+
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(event) = listener.handle.claim_management_events(1).await.into_iter().next() {
+                break event;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("management event was not relayed");
+    assert_eq!(event.agent_id, agent_id);
+    assert_eq!(event.message_id, message_id);
+    assert_eq!(event.payload, b"inventory");
+    assert_eq!(
+        listener.handle.management_protocol_version(agent_id).await,
+        Some(agent_tunnel_proto::MANAGEMENT_PROTOCOL_VERSION)
+    );
+
+    assert!(
+        listener
+            .handle
+            .acknowledge_management_event(agent_id, message_id)
+            .await
+            .expect("queue management acknowledgement")
+    );
+    let acknowledgement = tokio::time::timeout(Duration::from_secs(5), control.recv())
+        .await
+        .expect("management acknowledgement timed out")
+        .expect("receive management acknowledgement");
+    assert_eq!(acknowledgement, ControlMessage::management_ack(message_id));
+
+    let attempt_id = Uuid::new_v4();
+    listener
+        .handle
+        .send_management_command(
+            agent_id,
+            ManagementCommand {
+                attempt_id,
+                kind: ManagementCommandKind::RunScript,
+                issued_at_ms: 10,
+                expires_at_ms: 20,
+                timeout_ms: 5,
+                max_output_bytes: 1024,
+                payload_sha256: [0xAA; 32],
+                payload: b"Write-Output ready".to_vec(),
+            },
+        )
+        .await
+        .expect("queue management command");
+    let command = tokio::time::timeout(Duration::from_secs(5), control.recv())
+        .await
+        .expect("management command timed out")
+        .expect("receive management command");
+    assert!(matches!(
+        command,
+        ControlMessage::ManagementCommand {
+            attempt_id: received_attempt_id,
+            kind: ManagementCommandKind::RunScript,
+            ..
+        } if received_attempt_id == attempt_id
+    ));
+
+    listener
+        .handle
+        .cancel_management_command(agent_id, attempt_id)
+        .await
+        .expect("queue management cancellation");
+    let cancellation = tokio::time::timeout(Duration::from_secs(5), control.recv())
+        .await
+        .expect("management cancellation timed out")
+        .expect("receive management cancellation");
+    assert_eq!(cancellation, ControlMessage::management_cancel(attempt_id));
+
+    connection.close(0u32.into(), b"test done");
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_agent_cannot_receive_management_commands() {
+    let listener = bind_test_listener().await;
+    let (agent_id, connection) = listener.connect_agent("legacy-agent").await;
+    let _control = advertise_routes(&connection, listener.handle.registry(), agent_id, 1, vec![], vec![]).await;
+    let error = listener
+        .handle
+        .send_management_command(
+            agent_id,
+            ManagementCommand {
+                attempt_id: Uuid::new_v4(),
+                kind: ManagementCommandKind::CollectInventory,
+                issued_at_ms: 10,
+                expires_at_ms: 20,
+                timeout_ms: 5,
+                max_output_bytes: 1024,
+                payload_sha256: [0; 32],
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .expect_err("legacy Agent must reject management command");
+    assert!(matches!(error, ManagementSendError::ProtocolUnavailable));
+
+    connection.close(0u32.into(), b"test done");
+    listener.shutdown().await;
 }
 
 #[tokio::test]

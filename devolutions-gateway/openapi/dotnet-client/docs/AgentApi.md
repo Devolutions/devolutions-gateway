@@ -4,10 +4,306 @@ All URIs are relative to *http://localhost*
 
 | Method | HTTP request | Description |
 |--------|--------------|-------------|
+| [**AcknowledgeAgentManagementEvent**](AgentApi.md#acknowledgeagentmanagementevent) | **POST** /jet/tunnel/agents/{agent_id}/management/events/{message_id}/ack |  |
+| [**CancelAgentManagementCommand**](AgentApi.md#cancelagentmanagementcommand) | **POST** /jet/tunnel/agents/{agent_id}/management/commands/{attempt_id}/cancel |  |
+| [**ClaimAgentManagementEvents**](AgentApi.md#claimagentmanagementevents) | **POST** /jet/tunnel/management/events/claim |  |
 | [**DeleteAgent**](AgentApi.md#deleteagent) | **DELETE** /jet/tunnel/agents/{agent_id} | Delete an accepted agent by ID. |
 | [**EnrollAgent**](AgentApi.md#enrollagent) | **POST** /jet/tunnel/enroll | Enroll a new agent. |
 | [**GetAgent**](AgentApi.md#getagent) | **GET** /jet/tunnel/agents/{agent_id} | Get a single agent by ID. |
 | [**ListAgents**](AgentApi.md#listagents) | **GET** /jet/tunnel/agents | List accepted agents and their current status. |
+| [**SendAgentManagementCommand**](AgentApi.md#sendagentmanagementcommand) | **POST** /jet/tunnel/agents/{agent_id}/management/commands |  |
+
+<a id="acknowledgeagentmanagementevent"></a>
+# **AcknowledgeAgentManagementEvent**
+> void AcknowledgeAgentManagementEvent (Guid agentId, Guid messageId)
+
+
+
+### Example
+```csharp
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Http;
+using Devolutions.Gateway.Client.Api;
+using Devolutions.Gateway.Client.Client;
+using Devolutions.Gateway.Client.Model;
+
+namespace Example
+{
+    public class AcknowledgeAgentManagementEventExample
+    {
+        public static void Main()
+        {
+            Configuration config = new Configuration();
+            config.BasePath = "http://localhost";
+            // Configure Bearer token for authorization: scope_token
+            config.AccessToken = "YOUR_BEARER_TOKEN";
+
+            // create instances of HttpClient, HttpClientHandler to be reused later with different Api classes
+            HttpClient httpClient = new HttpClient();
+            HttpClientHandler httpClientHandler = new HttpClientHandler();
+            var apiInstance = new AgentApi(httpClient, config, httpClientHandler);
+            var agentId = "agentId_example";  // Guid | Agent ID
+            var messageId = "messageId_example";  // Guid | Management event ID
+
+            try
+            {
+                apiInstance.AcknowledgeAgentManagementEvent(agentId, messageId);
+            }
+            catch (ApiException  e)
+            {
+                Debug.Print("Exception when calling AgentApi.AcknowledgeAgentManagementEvent: " + e.Message);
+                Debug.Print("Status Code: " + e.ErrorCode);
+                Debug.Print(e.StackTrace);
+            }
+        }
+    }
+}
+```
+
+#### Using the AcknowledgeAgentManagementEventWithHttpInfo variant
+This returns an ApiResponse object which contains the response data, status code and headers.
+
+```csharp
+try
+{
+    apiInstance.AcknowledgeAgentManagementEventWithHttpInfo(agentId, messageId);
+}
+catch (ApiException e)
+{
+    Debug.Print("Exception when calling AgentApi.AcknowledgeAgentManagementEventWithHttpInfo: " + e.Message);
+    Debug.Print("Status Code: " + e.ErrorCode);
+    Debug.Print(e.StackTrace);
+}
+```
+
+### Parameters
+
+| Name | Type | Description | Notes |
+|------|------|-------------|-------|
+| **agentId** | **Guid** | Agent ID |  |
+| **messageId** | **Guid** | Management event ID |  |
+
+### Return type
+
+void (empty response body)
+
+### Authorization
+
+[scope_token](../README.md#scope_token)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: Not defined
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+| **204** | Event acknowledged or already absent |  -  |
+| **401** | Invalid or missing authorization token |  -  |
+| **403** | Insufficient permissions |  -  |
+| **404** | Agent tunnel not configured |  -  |
+| **429** | Agent command queue is full |  -  |
+| **503** | Agent is offline or did not negotiate management protocol v2 |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+<a id="cancelagentmanagementcommand"></a>
+# **CancelAgentManagementCommand**
+> void CancelAgentManagementCommand (Guid agentId, Guid attemptId)
+
+
+
+### Example
+```csharp
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Http;
+using Devolutions.Gateway.Client.Api;
+using Devolutions.Gateway.Client.Client;
+using Devolutions.Gateway.Client.Model;
+
+namespace Example
+{
+    public class CancelAgentManagementCommandExample
+    {
+        public static void Main()
+        {
+            Configuration config = new Configuration();
+            config.BasePath = "http://localhost";
+            // Configure Bearer token for authorization: scope_token
+            config.AccessToken = "YOUR_BEARER_TOKEN";
+
+            // create instances of HttpClient, HttpClientHandler to be reused later with different Api classes
+            HttpClient httpClient = new HttpClient();
+            HttpClientHandler httpClientHandler = new HttpClientHandler();
+            var apiInstance = new AgentApi(httpClient, config, httpClientHandler);
+            var agentId = "agentId_example";  // Guid | Agent ID
+            var attemptId = "attemptId_example";  // Guid | Execution Attempt ID
+
+            try
+            {
+                apiInstance.CancelAgentManagementCommand(agentId, attemptId);
+            }
+            catch (ApiException  e)
+            {
+                Debug.Print("Exception when calling AgentApi.CancelAgentManagementCommand: " + e.Message);
+                Debug.Print("Status Code: " + e.ErrorCode);
+                Debug.Print(e.StackTrace);
+            }
+        }
+    }
+}
+```
+
+#### Using the CancelAgentManagementCommandWithHttpInfo variant
+This returns an ApiResponse object which contains the response data, status code and headers.
+
+```csharp
+try
+{
+    apiInstance.CancelAgentManagementCommandWithHttpInfo(agentId, attemptId);
+}
+catch (ApiException e)
+{
+    Debug.Print("Exception when calling AgentApi.CancelAgentManagementCommandWithHttpInfo: " + e.Message);
+    Debug.Print("Status Code: " + e.ErrorCode);
+    Debug.Print(e.StackTrace);
+}
+```
+
+### Parameters
+
+| Name | Type | Description | Notes |
+|------|------|-------------|-------|
+| **agentId** | **Guid** | Agent ID |  |
+| **attemptId** | **Guid** | Execution Attempt ID |  |
+
+### Return type
+
+void (empty response body)
+
+### Authorization
+
+[scope_token](../README.md#scope_token)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: Not defined
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+| **202** | Cancellation queued for the Agent |  -  |
+| **401** | Invalid or missing authorization token |  -  |
+| **403** | Insufficient permissions |  -  |
+| **404** | Agent tunnel not configured |  -  |
+| **429** | Agent command queue is full |  -  |
+| **503** | Agent is offline or did not negotiate management protocol v2 |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+<a id="claimagentmanagementevents"></a>
+# **ClaimAgentManagementEvents**
+> List&lt;ManagementEvent&gt; ClaimAgentManagementEvents (ClaimManagementEventsRequest claimManagementEventsRequest)
+
+
+
+### Example
+```csharp
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Http;
+using Devolutions.Gateway.Client.Api;
+using Devolutions.Gateway.Client.Client;
+using Devolutions.Gateway.Client.Model;
+
+namespace Example
+{
+    public class ClaimAgentManagementEventsExample
+    {
+        public static void Main()
+        {
+            Configuration config = new Configuration();
+            config.BasePath = "http://localhost";
+            // Configure Bearer token for authorization: scope_token
+            config.AccessToken = "YOUR_BEARER_TOKEN";
+
+            // create instances of HttpClient, HttpClientHandler to be reused later with different Api classes
+            HttpClient httpClient = new HttpClient();
+            HttpClientHandler httpClientHandler = new HttpClientHandler();
+            var apiInstance = new AgentApi(httpClient, config, httpClientHandler);
+            var claimManagementEventsRequest = new ClaimManagementEventsRequest(); // ClaimManagementEventsRequest |
+
+            try
+            {
+                List<ManagementEvent> result = apiInstance.ClaimAgentManagementEvents(claimManagementEventsRequest);
+                Debug.WriteLine(result);
+            }
+            catch (ApiException  e)
+            {
+                Debug.Print("Exception when calling AgentApi.ClaimAgentManagementEvents: " + e.Message);
+                Debug.Print("Status Code: " + e.ErrorCode);
+                Debug.Print(e.StackTrace);
+            }
+        }
+    }
+}
+```
+
+#### Using the ClaimAgentManagementEventsWithHttpInfo variant
+This returns an ApiResponse object which contains the response data, status code and headers.
+
+```csharp
+try
+{
+    ApiResponse<List<ManagementEvent>> response = apiInstance.ClaimAgentManagementEventsWithHttpInfo(claimManagementEventsRequest);
+    Debug.Write("Status Code: " + response.StatusCode);
+    Debug.Write("Response Headers: " + response.Headers);
+    Debug.Write("Response Body: " + response.Data);
+}
+catch (ApiException e)
+{
+    Debug.Print("Exception when calling AgentApi.ClaimAgentManagementEventsWithHttpInfo: " + e.Message);
+    Debug.Print("Status Code: " + e.ErrorCode);
+    Debug.Print(e.StackTrace);
+}
+```
+
+### Parameters
+
+| Name | Type | Description | Notes |
+|------|------|-------------|-------|
+| **claimManagementEventsRequest** | [**ClaimManagementEventsRequest**](ClaimManagementEventsRequest.md) |  |  |
+
+### Return type
+
+[**List&lt;ManagementEvent&gt;**](ManagementEvent.md)
+
+### Authorization
+
+[scope_token](../README.md#scope_token)
+
+### HTTP request headers
+
+ - **Content-Type**: application/json
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+| **200** | Claimed Agent management events |  -  |
+| **400** | Invalid claim limit |  -  |
+| **401** | Invalid or missing authorization token |  -  |
+| **403** | Insufficient permissions |  -  |
+| **404** | Agent tunnel not configured |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
 <a id="deleteagent"></a>
 # **DeleteAgent**
@@ -398,6 +694,104 @@ This endpoint does not need any parameter.
 | **401** | Invalid or missing authorization token |  -  |
 | **403** | Insufficient permissions |  -  |
 | **500** | Unexpected server error |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+<a id="sendagentmanagementcommand"></a>
+# **SendAgentManagementCommand**
+> void SendAgentManagementCommand (Guid agentId, ManagementCommandRequest managementCommandRequest)
+
+
+
+### Example
+```csharp
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Http;
+using Devolutions.Gateway.Client.Api;
+using Devolutions.Gateway.Client.Client;
+using Devolutions.Gateway.Client.Model;
+
+namespace Example
+{
+    public class SendAgentManagementCommandExample
+    {
+        public static void Main()
+        {
+            Configuration config = new Configuration();
+            config.BasePath = "http://localhost";
+            // Configure Bearer token for authorization: scope_token
+            config.AccessToken = "YOUR_BEARER_TOKEN";
+
+            // create instances of HttpClient, HttpClientHandler to be reused later with different Api classes
+            HttpClient httpClient = new HttpClient();
+            HttpClientHandler httpClientHandler = new HttpClientHandler();
+            var apiInstance = new AgentApi(httpClient, config, httpClientHandler);
+            var agentId = "agentId_example";  // Guid | Agent ID
+            var managementCommandRequest = new ManagementCommandRequest(); // ManagementCommandRequest |
+
+            try
+            {
+                apiInstance.SendAgentManagementCommand(agentId, managementCommandRequest);
+            }
+            catch (ApiException  e)
+            {
+                Debug.Print("Exception when calling AgentApi.SendAgentManagementCommand: " + e.Message);
+                Debug.Print("Status Code: " + e.ErrorCode);
+                Debug.Print(e.StackTrace);
+            }
+        }
+    }
+}
+```
+
+#### Using the SendAgentManagementCommandWithHttpInfo variant
+This returns an ApiResponse object which contains the response data, status code and headers.
+
+```csharp
+try
+{
+    apiInstance.SendAgentManagementCommandWithHttpInfo(agentId, managementCommandRequest);
+}
+catch (ApiException e)
+{
+    Debug.Print("Exception when calling AgentApi.SendAgentManagementCommandWithHttpInfo: " + e.Message);
+    Debug.Print("Status Code: " + e.ErrorCode);
+    Debug.Print(e.StackTrace);
+}
+```
+
+### Parameters
+
+| Name | Type | Description | Notes |
+|------|------|-------------|-------|
+| **agentId** | **Guid** | Agent ID |  |
+| **managementCommandRequest** | [**ManagementCommandRequest**](ManagementCommandRequest.md) |  |  |
+
+### Return type
+
+void (empty response body)
+
+### Authorization
+
+[scope_token](../README.md#scope_token)
+
+### HTTP request headers
+
+ - **Content-Type**: application/json
+ - **Accept**: Not defined
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+| **202** | Command queued for the Agent |  -  |
+| **400** | Invalid command |  -  |
+| **401** | Invalid or missing authorization token |  -  |
+| **403** | Insufficient permissions |  -  |
+| **404** | Agent tunnel not configured |  -  |
+| **429** | Agent command queue is full |  -  |
+| **503** | Agent is offline or did not negotiate management protocol v2 |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

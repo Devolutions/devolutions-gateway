@@ -13,6 +13,7 @@ docs/AppCredential.md
 docs/AppCredentialKind.md
 docs/AppTokenContentType.md
 docs/AppTokenSignRequest.md
+docs/ClaimManagementEventsRequest.md
 docs/ClaimedTrafficEvent.md
 docs/ClockDiagnostic.md
 docs/ConfigApi.md
@@ -37,6 +38,10 @@ docs/JrecApi.md
 docs/JrlApi.md
 docs/JrlInfo.md
 docs/ListenerUrls.md
+docs/ManagementCommandKind.md
+docs/ManagementCommandRequest.md
+docs/ManagementEvent.md
+docs/ManagementEventKind.md
 docs/MonitorDefinition.md
 docs/MonitorDefinitionProbeTypeError.md
 docs/MonitorResult.md
@@ -121,6 +126,7 @@ src/Devolutions.Gateway.Client/Model/AppCredential.cs
 src/Devolutions.Gateway.Client/Model/AppCredentialKind.cs
 src/Devolutions.Gateway.Client/Model/AppTokenContentType.cs
 src/Devolutions.Gateway.Client/Model/AppTokenSignRequest.cs
+src/Devolutions.Gateway.Client/Model/ClaimManagementEventsRequest.cs
 src/Devolutions.Gateway.Client/Model/ClaimedTrafficEvent.cs
 src/Devolutions.Gateway.Client/Model/ClockDiagnostic.cs
 src/Devolutions.Gateway.Client/Model/ConfigDiagnostic.cs
@@ -139,6 +145,10 @@ src/Devolutions.Gateway.Client/Model/Identity.cs
 src/Devolutions.Gateway.Client/Model/InterfaceInfo.cs
 src/Devolutions.Gateway.Client/Model/JrlInfo.cs
 src/Devolutions.Gateway.Client/Model/ListenerUrls.cs
+src/Devolutions.Gateway.Client/Model/ManagementCommandKind.cs
+src/Devolutions.Gateway.Client/Model/ManagementCommandRequest.cs
+src/Devolutions.Gateway.Client/Model/ManagementEvent.cs
+src/Devolutions.Gateway.Client/Model/ManagementEventKind.cs
 src/Devolutions.Gateway.Client/Model/MonitorDefinition.cs
 src/Devolutions.Gateway.Client/Model/MonitorDefinitionProbeTypeError.cs
 src/Devolutions.Gateway.Client/Model/MonitorResult.cs

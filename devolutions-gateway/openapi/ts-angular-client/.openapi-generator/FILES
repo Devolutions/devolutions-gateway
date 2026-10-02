@@ -30,6 +30,7 @@ model/appCredential.ts
 model/appCredentialKind.ts
 model/appTokenContentType.ts
 model/appTokenSignRequest.ts
+model/claimManagementEventsRequest.ts
 model/claimedTrafficEvent.ts
 model/clockDiagnostic.ts
 model/configDiagnostic.ts
@@ -48,6 +49,10 @@ model/identity.ts
 model/interfaceInfo.ts
 model/jrlInfo.ts
 model/listenerUrls.ts
+model/managementCommandKind.ts
+model/managementCommandRequest.ts
+model/managementEvent.ts
+model/managementEventKind.ts
 model/models.ts
 model/monitorDefinition.ts
 model/monitorDefinitionProbeTypeError.ts
