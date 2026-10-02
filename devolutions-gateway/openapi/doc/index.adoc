@@ -1,6 +1,6 @@
 = devolutions-gateway
 infos@devolutions.net
-2026.2.4
+2026.3.0
 :toc: left
 :numbered:
 :toclevels: 4
@@ -1278,6 +1278,10 @@ Retrieves a recording file for a given session
 
 ===== Content Type
 
+* video/webm
+* application/x-asciicast
+* application/x-ndjson
+* application/json
 * application/octet-stream
 
 ===== Responses
@@ -3371,6 +3375,7 @@ endif::internal-generation[]
 | gateway.net.monitor.drain
 | gateway.agent.delete
 | gateway.agent.read
+| gateway.agent.manage
 
 |===
 
@@ -3480,10 +3485,10 @@ endif::internal-generation[]
 
 | agent_id
 | X
-| 
-|   UUID  
+|
+|   UUID
 | Stable Agent identity.
-| uuid    
+| uuid
 
 | domains
 | 
@@ -3491,6 +3496,13 @@ endif::internal-generation[]
 |   List   of <<AgentDomainAdvertisement>>
 | Domain routes currently advertised by the Agent.
 |     
+
+| enrollment_jti
+| X
+|
+|   UUID
+| Enrollment token identity that created this Agent.
+| uuid
 
 | last_seen
 | 
@@ -5719,6 +5731,4 @@ and whose values are update information.
 |     
 
 |===
-
-
 

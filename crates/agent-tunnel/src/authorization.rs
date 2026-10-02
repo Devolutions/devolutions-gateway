@@ -9,6 +9,7 @@ pub type DynAgentAuthorizationStore = Arc<dyn AgentAuthorizationStore>;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AcceptedAgent {
     pub agent_id: Uuid,
+    pub enrollment_jti: Uuid,
     pub name: String,
     pub client_spki_sha256: SpkiSha256,
 }

@@ -64,6 +64,8 @@ pub enum AgentStatus {
 pub struct AgentInfo {
     /// Stable Agent identity.
     pub agent_id: Uuid,
+    /// Enrollment token identity that created this Agent.
+    pub enrollment_jti: Uuid,
     /// Unique management name assigned during enrollment.
     pub name: String,
     /// Current tunnel connection status.
@@ -243,6 +245,7 @@ fn agent_info(
     let Some(runtime) = runtime else {
         return AgentInfo {
             agent_id: accepted.agent_id,
+            enrollment_jti: accepted.enrollment_jti,
             name: accepted.name,
             status: AgentStatus::Offline,
             last_seen: None,
@@ -253,6 +256,7 @@ fn agent_info(
 
     AgentInfo {
         agent_id: accepted.agent_id,
+        enrollment_jti: accepted.enrollment_jti,
         name: accepted.name,
         status: if runtime.is_online {
             AgentStatus::Online
@@ -397,6 +401,7 @@ mod tests {
     fn accepted_agent(agent_id: Uuid) -> agent_tunnel::authorization::AcceptedAgent {
         agent_tunnel::authorization::AcceptedAgent {
             agent_id,
+            enrollment_jti: Uuid::from_u128(0x1234),
             name: String::from("montreal-office"),
             client_spki_sha256: [0x11; 32],
         }
@@ -418,6 +423,7 @@ mod tests {
 
         let info = agent_info(accepted_agent(agent_id), Some(runtime));
 
+        assert_eq!(info.enrollment_jti, Uuid::from_u128(0x1234));
         assert_eq!(info.status, AgentStatus::Unresponsive);
         assert_eq!(
             info.last_seen,

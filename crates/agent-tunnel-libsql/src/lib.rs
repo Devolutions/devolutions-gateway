@@ -259,9 +259,15 @@ impl LibSqlAgentAuthorizationStore {
         let client_spki_sha256 = spki
             .try_into()
             .map_err(|_| anyhow::anyhow!("accepted Agent SPKI SHA-256 has an invalid length"))?;
+        let enrollment_jti = row
+            .get::<String>(3)
+            .context("decode accepted Agent enrollment JTI")?
+            .parse()
+            .context("parse accepted Agent enrollment JTI")?;
 
         Ok(AcceptedAgent {
             agent_id,
+            enrollment_jti,
             name,
             client_spki_sha256,
         })
@@ -273,6 +279,7 @@ impl AgentAuthorizationStore for LibSqlAgentAuthorizationStore {
     async fn enroll(&self, attempt: EnrollmentAttempt) -> anyhow::Result<EnrollmentOutcome> {
         let accepted = AcceptedAgent {
             agent_id: attempt.agent_id,
+            enrollment_jti: attempt.token_id,
             name: attempt.name.clone(),
             client_spki_sha256: attempt.client_spki_sha256,
         };
@@ -314,7 +321,7 @@ impl AgentAuthorizationStore for LibSqlAgentAuthorizationStore {
 
             let existing_agent = conn
                 .query(
-                    "SELECT agent_id, name, client_spki_sha256
+                    "SELECT agent_id, name, client_spki_sha256, enrollment_jti
                      FROM accepted_agents
                      WHERE enrollment_jti = ?1",
                     params![attempt.token_id.to_string()],
@@ -419,7 +426,7 @@ impl AgentAuthorizationStore for LibSqlAgentAuthorizationStore {
         let conn = self.conn.lock().await;
         let row = conn
             .query(
-                "SELECT agent_id, name, client_spki_sha256
+                "SELECT agent_id, name, client_spki_sha256, enrollment_jti
                  FROM accepted_agents
                  WHERE agent_id = ?1 AND client_spki_sha256 = ?2",
                 params![agent_id.to_string(), client_spki_sha256.to_vec()],
@@ -437,7 +444,7 @@ impl AgentAuthorizationStore for LibSqlAgentAuthorizationStore {
         let conn = self.conn.lock().await;
         let row = conn
             .query(
-                "SELECT agent_id, name, client_spki_sha256
+                "SELECT agent_id, name, client_spki_sha256, enrollment_jti
                  FROM accepted_agents
                  WHERE agent_id = ?1",
                 params![agent_id.to_string()],
@@ -455,7 +462,7 @@ impl AgentAuthorizationStore for LibSqlAgentAuthorizationStore {
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT agent_id, name, client_spki_sha256
+                "SELECT agent_id, name, client_spki_sha256, enrollment_jti
                  FROM accepted_agents
                  ORDER BY name COLLATE NOCASE, agent_id",
                 (),
@@ -495,7 +502,6 @@ impl AgentAuthorizationStore for LibSqlAgentAuthorizationStore {
         };
 
         let accepted = Self::accepted_agent_from_row(&row)?;
-        let enrollment_jti = row.get::<String>(3).context("decode deleted Agent enrollment JTI")?;
 
         tx.execute(
             "INSERT OR IGNORE INTO deleted_agent_keys (client_spki_sha256, agent_id)
@@ -512,7 +518,7 @@ impl AgentAuthorizationStore for LibSqlAgentAuthorizationStore {
         .context("delete accepted Agent")?;
         tx.execute(
             "UPDATE enrollment_attempts SET deleted = 1 WHERE jti = ?1",
-            params![enrollment_jti],
+            params![accepted.enrollment_jti.to_string()],
         )
         .await
         .context("prevent deleted Agent enrollment replay")?;

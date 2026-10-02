@@ -23,11 +23,17 @@ pub(crate) mod session_codec;
 pub mod stream;
 pub mod version;
 
-pub use control::{CertRenewalResult, ControlMessage, DomainAdvertisement, DomainName, MAX_CONTROL_MESSAGE_SIZE};
+pub use control::{
+    CertRenewalResult, ControlMessage, DomainAdvertisement, DomainName, MAX_CONTROL_MESSAGE_SIZE,
+    ManagementCommandKind, ManagementEventKind,
+};
 pub use error::ProtoError;
 pub use session::{ConnectRequest, ConnectResponse, MAX_SESSION_MESSAGE_SIZE};
 pub use stream::{ControlStream, FramedRecv, FramedSend, SessionStream};
-pub use version::{ALPN_PROTOCOL, CURRENT_PROTOCOL_VERSION, MIN_SUPPORTED_VERSION, validate_protocol_version};
+pub use version::{
+    ALPN_PROTOCOL, ALPN_PROTOCOL_V1, ALPN_PROTOCOL_V2, CURRENT_PROTOCOL_VERSION, MANAGEMENT_PROTOCOL_VERSION,
+    MIN_SUPPORTED_VERSION, validate_protocol_version,
+};
 
 /// Maximum time the Gateway keeps an Agent route online without a liveness message.
 pub const AGENT_OFFLINE_TIMEOUT_SECS: u64 = 90;

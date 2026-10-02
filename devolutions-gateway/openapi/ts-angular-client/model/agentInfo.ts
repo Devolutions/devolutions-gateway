@@ -21,6 +21,10 @@ export interface AgentInfo {
      */
     domains?: Array<AgentDomainAdvertisement> | null;
     /**
+     * Enrollment token identity that created this Agent.
+     */
+    enrollment_jti: string;
+    /**
      * Time of the Agent\'s last heartbeat.
      */
     last_seen?: string | null;

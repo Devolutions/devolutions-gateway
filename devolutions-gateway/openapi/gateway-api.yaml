@@ -7,7 +7,7 @@ info:
     email: infos@devolutions.net
   license:
     name: MIT/Apache-2.0
-  version: 2026.2.4
+  version: 2026.3.0
 paths:
   /jet/config:
     patch:
@@ -1326,6 +1326,7 @@ components:
       - gateway.net.monitor.drain
       - gateway.agent.delete
       - gateway.agent.read
+      - gateway.agent.manage
     AckRequest:
       type: object
       required:
@@ -1367,6 +1368,7 @@ components:
       type: object
       required:
       - agent_id
+      - enrollment_jti
       - name
       - status
       properties:
@@ -1380,6 +1382,10 @@ components:
             $ref: '#/components/schemas/AgentDomainAdvertisement'
           description: Domain routes currently advertised by the Agent.
           nullable: true
+        enrollment_jti:
+          type: string
+          format: uuid
+          description: Enrollment token identity that created this Agent.
         last_seen:
           type: string
           format: date-time

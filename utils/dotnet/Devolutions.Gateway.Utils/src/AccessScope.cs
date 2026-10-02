@@ -30,6 +30,7 @@ public struct AccessScope
     public static AccessScope GatewayNetMonitorDrain = new AccessScope("gateway.net.monitor.drain");
     public static AccessScope GatewayAgentDelete = new AccessScope("gateway.agent.delete");
     public static AccessScope GatewayAgentRead = new AccessScope("gateway.agent.read");
+    public static AccessScope GatewayAgentManage = new AccessScope("gateway.agent.manage");
 
     public override string? ToString()
     {

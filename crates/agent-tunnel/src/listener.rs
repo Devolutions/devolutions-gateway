@@ -513,6 +513,12 @@ async fn handle_control_message<S: tokio::io::AsyncWrite + Unpin, R: tokio::io::
         ControlMessage::CertRenewalResponse { .. } => {
             debug!(%agent_id, "Unexpected CertRenewalResponse from agent");
         }
+        ControlMessage::ManagementEvent { .. }
+        | ControlMessage::ManagementAck { .. }
+        | ControlMessage::ManagementCommand { .. }
+        | ControlMessage::ManagementCancel { .. } => {
+            debug!(%agent_id, "Unexpected management message from agent");
+        }
     }
 }
 

@@ -146,6 +146,21 @@ public class JsonSerializationTests
     }
 
     [Fact]
+    public void AssociationClaimsWithAgentPin()
+    {
+        const string EXPECTED = """{"dst_hst":"tcp://hello.world","jet_ap":"rdp","jet_cm":"fwd","jet_aid":"3e7c1854-f1eb-42d2-b9cb-9303036e50da","jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815","jet_agent_id":"2dd6fb87-5340-4a85-9e96-d383ebef8a41"}""";
+
+        var claims = new AssociationClaims(
+            gatewayId,
+            "hello.world",
+            ApplicationProtocol.Rdp,
+            sessionId,
+            AgentId: Guid.Parse("2dd6fb87-5340-4a85-9e96-d383ebef8a41"));
+        string result = JsonSerializer.Serialize(claims);
+        Assert.Equal(EXPECTED, result);
+    }
+
+    [Fact]
     public void AssociationClaimsWithAlternateDestinations()
     {
         const string EXPECTED = """{"dst_hst":"tcp://hello.world","dst_alt":["tcp://another-host:4222"],"jet_ap":"rdp","jet_cm":"fwd","jet_aid":"3e7c1854-f1eb-42d2-b9cb-9303036e50da","jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
@@ -182,6 +197,16 @@ public class JsonSerializationTests
         const string EXPECTED = """{"scope":"gateway.agent.read","jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
 
         var claims = new ScopeClaims(gatewayId, AccessScope.GatewayAgentRead);
+        string result = JsonSerializer.Serialize(claims);
+        Assert.Equal(EXPECTED, result);
+    }
+
+    [Fact]
+    public void ScopeClaimsAgentManage()
+    {
+        const string EXPECTED = """{"scope":"gateway.agent.manage","jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
+
+        var claims = new ScopeClaims(gatewayId, AccessScope.GatewayAgentManage);
         string result = JsonSerializer.Serialize(claims);
         Assert.Equal(EXPECTED, result);
     }
