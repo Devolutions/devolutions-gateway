@@ -8,6 +8,8 @@
 //! Usage:
 //!   dedup_transcode <xmf-lib> <input.webm> <out-dir> <name> [--only <v1,v2>] [--explore] [--no-psnr] [--kf-ms <ms>]
 //!
+//! Variant names are parsed into settings, e.g. `t12-r0-q10-good` (see `parse_variant`).
+//!
 //! Writes `<out-dir>/<name>__<variant>.webm` and `<out-dir>/<name>.json`.
 
 use std::fmt::Write as _;
@@ -16,7 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cadeau::xmf::vpx::{VpxCodec, VpxDecoder, VpxEncoder, VpxImage, is_key_frame};
+use cadeau::xmf::vpx::{
+    VpxCodec, VpxDecoder, VpxEncoder, VpxEncoderDeadline, VpxImage, VpxRateControl, VpxRateControlMode, is_key_frame,
+};
 use webm_iterable::errors::TagIteratorError;
 use webm_iterable::matroska_spec::{Block, Master, MatroskaSpec, SimpleBlock};
 use webm_iterable::{WebmIterator, WebmWriter, WriteOptions};
@@ -33,6 +37,8 @@ const PSNR_SAMPLE_MS: u64 = 1000;
 const PSNR_CAP: f64 = 99.0;
 /// Picked after the `--explore` pass on web-idle-r1 and rdp-active-r1.
 const DEFAULT_VARIANTS: &str = "all-br1,t12-r0-br1,t12-r5-br4x,t4-r0-br1,t4-r5-br4x";
+/// A previous run looped on `next_frame()` and wrote 106 GB. Abort any variant whose output grows past this.
+const MAX_OUTPUT_BYTES: u64 = 200 * 1024 * 1024;
 
 struct Frame {
     abs_ms: u64,
@@ -185,6 +191,68 @@ struct VariantSpec {
     threshold: Option<u32>,
     refine: u32,
     bitrate_kbps: u32,
+    /// None = `XmfVpxEncoder_Create` (today's CBR + realtime). Some = `XmfVpxEncoder_CreateEx`.
+    rate_control: Option<VpxRateControl>,
+}
+
+/// Parses a variant name made of `-`-separated tokens:
+/// `all` (keep all) | `t<N>` (threshold) | `r<N>` (refine) | `br<N>` / `br<N>x` (bitrate multiple of the input)
+/// | `cbr` / `vbr` / `cq<N>` / `q<N>` (rate control + cq_level) | `qmin<N>` / `qmax<N>` | `good` (good-quality
+/// deadline) | `cpu<N>` | `kf<N>` (kf_max_dist frames).
+fn rc_of(spec: &mut VariantSpec) -> &mut VpxRateControl {
+    spec.rate_control.get_or_insert_with(Default::default)
+}
+
+fn parse_variant(name: &str, in_kbps: u32) -> anyhow::Result<VariantSpec> {
+    let mut spec = VariantSpec {
+        name: name.to_owned(),
+        threshold: None,
+        refine: 0,
+        bitrate_kbps: in_kbps,
+        rate_control: None,
+    };
+    let mut threshold_set = false;
+    for token in name.split('-') {
+        let num = |prefix: &str| -> anyhow::Result<u32> { Ok(token[prefix.len()..].trim_end_matches('x').parse()?) };
+        if token == "all" {
+            threshold_set = true;
+        } else if token == "cbr" {
+            rc_of(&mut spec).mode = VpxRateControlMode::Cbr;
+        } else if token == "vbr" {
+            rc_of(&mut spec).mode = VpxRateControlMode::Vbr;
+        } else if token == "good" {
+            rc_of(&mut spec).deadline = VpxEncoderDeadline::GoodQuality;
+        } else if token.starts_with("qmin") {
+            rc_of(&mut spec).min_quantizer = Some(u8::try_from(num("qmin")?)?);
+        } else if token.starts_with("qmax") {
+            rc_of(&mut spec).max_quantizer = Some(u8::try_from(num("qmax")?)?);
+        } else if token.starts_with("cq") {
+            let level = u8::try_from(num("cq")?)?;
+            let r = rc_of(&mut spec);
+            r.mode = VpxRateControlMode::Cq;
+            r.cq_level = Some(level);
+        } else if token.starts_with("cpu") {
+            rc_of(&mut spec).cpu_used = Some(i8::try_from(num("cpu")?)?);
+        } else if token.starts_with("kf") {
+            rc_of(&mut spec).kf_max_dist = Some(num("kf")?);
+        } else if token.starts_with("br") {
+            spec.bitrate_kbps = in_kbps * num("br")?;
+        } else if token.starts_with('q') {
+            let level = u8::try_from(num("q")?)?;
+            let r = rc_of(&mut spec);
+            r.mode = VpxRateControlMode::Q;
+            r.cq_level = Some(level);
+        } else if token.starts_with('t') {
+            spec.threshold = Some(num("t")?);
+            threshold_set = true;
+        } else if token.starts_with('r') {
+            spec.refine = num("r")?;
+        } else {
+            anyhow::bail!("unknown variant token {token} in {name}");
+        }
+    }
+    anyhow::ensure!(threshold_set, "variant {name} needs `all` or `t<N>`");
+    Ok(spec)
 }
 
 struct Variant {
@@ -251,16 +319,18 @@ fn write_headers<W: std::io::Write>(w: &mut WebmWriter<W>, input: &Input) -> any
 
 impl Variant {
     fn new(spec: VariantSpec, input: &Input, out_dir: &Path, name: &str) -> anyhow::Result<Self> {
-        let encoder = VpxEncoder::builder()
+        let mut builder = VpxEncoder::builder()
             .timebase_num(1)
             .timebase_den(1000)
             .codec(input.codec)
             .width(input.width)
             .height(input.height)
             .threads(1)
-            .bitrate(spec.bitrate_kbps)
-            .build()
-            .context("build encoder")?;
+            .bitrate(spec.bitrate_kbps);
+        if let Some(rc) = spec.rate_control {
+            builder = builder.rate_control(rc);
+        }
+        let encoder = builder.build().context("build encoder")?;
         let raw_path = out_dir.join(format!("{name}__{}.raw.webm", spec.name));
         let final_path = out_dir.join(format!("{name}__{}.webm", spec.name));
         let mut writer = WebmWriter::new(BufWriter::new(std::fs::File::create(&raw_path)?));
@@ -339,6 +409,12 @@ impl Variant {
         // XMF's GetEncodedFrame does not drain: calling it in a loop returns the same frame forever.
         // Call it once per encode_frame, like video-streamer's reencode path does.
         if let Some(frame) = self.encoder.next_frame()? {
+            self.out_bytes_raw += frame.len() as u64;
+            anyhow::ensure!(
+                self.out_bytes_raw <= MAX_OUTPUT_BYTES,
+                "variant {} output exceeds {MAX_OUTPUT_BYTES} bytes; aborting",
+                self.spec.name
+            );
             let kf = is_key_frame(&frame);
             self.write_block(&frame, abs_ms, kf)?;
             self.out_frames += 1;
@@ -522,32 +598,24 @@ fn main() -> anyhow::Result<()> {
     let in_kbps = (in_bytes as f64 * 8.0 / span_s / 1000.0).ceil().max(1.0) as u32;
     let in_keyframes = input.frames.iter().filter(|f| is_key_frame(&f.data)).count();
 
-    let mut specs = vec![VariantSpec {
-        name: "all-br1".to_owned(),
-        threshold: None,
-        refine: 0,
-        bitrate_kbps: in_kbps,
-    }];
-    for threshold in [12u32, 4] {
-        for (label, br) in [("br1", in_kbps), ("br4x", in_kbps * 4), ("br16x", in_kbps * 16)] {
-            for refine in [0u32, 5] {
-                specs.push(VariantSpec {
-                    name: format!("t{threshold}-r{refine}-{label}"),
-                    threshold: Some(threshold),
-                    refine,
-                    bitrate_kbps: br,
-                });
-            }
-        }
-    }
     if only.is_none() && !explore {
         only = Some(DEFAULT_VARIANTS.to_owned());
     }
-    if let Some(only) = &only {
-        let wanted: Vec<&str> = only.split(',').collect();
-        specs.retain(|s| wanted.contains(&s.name.as_str()));
-        anyhow::ensure!(!specs.is_empty(), "unknown variant {only}");
-    }
+    let specs: Vec<VariantSpec> = if let Some(only) = &only {
+        only.split(',')
+            .map(|name| parse_variant(name, in_kbps))
+            .collect::<Result<_, _>>()?
+    } else {
+        let mut specs = vec![parse_variant("all-br1", in_kbps)?];
+        for threshold in [12u32, 4] {
+            for label in ["br1", "br4x", "br16x"] {
+                for refine in [0u32, 5] {
+                    specs.push(parse_variant(&format!("t{threshold}-r{refine}-{label}"), in_kbps)?);
+                }
+            }
+        }
+        specs
+    };
 
     let mut variants: Vec<Variant> = specs
         .into_iter()
