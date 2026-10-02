@@ -313,6 +313,22 @@ impl LabSignals {
         let key = (channel, id);
         let mut payload = &buffer[1 + size..];
         if header >> 4 == 1 && matches!(self.side, PeerSide::Server) {
+            if let Some(name) = payload
+                .strip_suffix(&[0])
+                .and_then(|value| std::str::from_utf8(value).ok())
+                && name.len() <= 96
+                && (name.starts_with("Microsoft::Windows::RDS::")
+                    || self.requested_names.iter().any(|value| value == name))
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b":_-.".contains(&byte))
+            {
+                self.emit(
+                    "negotiated-known-dynamic-protocol-name",
+                    &format!("{name} id={id}"),
+                    Some(channel),
+                )?;
+            }
             if matches!(payload, b"Microsoft::Windows::RDS::Clipboard\0" | b"cliprdr\0") {
                 let mut registered = self
                     .clipboard_dvcs
