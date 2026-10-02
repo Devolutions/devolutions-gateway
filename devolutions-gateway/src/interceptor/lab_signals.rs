@@ -13,6 +13,8 @@ pub struct LabSignals {
     pending: Vec<u8>,
     channels: HashMap<u16, Vec<u8>>,
     decompressors: HashMap<u16, ironrdp_bulk::BulkCompressor>,
+    clipboard_dvcs: Arc<Mutex<std::collections::HashSet<(u16, u32)>>>,
+    dynamic_fragments: HashMap<(u16, u32), (usize, Vec<u8>)>,
     sequence: usize,
     clock: Instant,
     opaque_logged: bool,
@@ -26,6 +28,7 @@ impl LabSignals {
     pub fn pair(path: &str) -> anyhow::Result<(Self, Self)> {
         let output = Arc::new(Mutex::new(OpenOptions::new().create(true).append(true).open(path)?));
         let clock = Instant::now();
+        let clipboard_dvcs = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let clipboard_marker = std::env::var("SESSION_ACTION_LAB_CLIPBOARD_MARKER")
             .ok()
             .filter(|value| value.starts_with("SYNTHETIC_CLIPRDR_") && value.len() <= 96)
@@ -36,6 +39,8 @@ impl LabSignals {
             pending: Vec::new(),
             channels: HashMap::new(),
             decompressors: HashMap::new(),
+            clipboard_dvcs: Arc::clone(&clipboard_dvcs),
+            dynamic_fragments: HashMap::new(),
             sequence: 0,
             clock,
             opaque_logged: false,
@@ -182,7 +187,11 @@ impl LabSignals {
         let Some(buffer) = self.channels.remove(&channel) else {
             return Ok(());
         };
-        if buffer.len() != total || buffer.len() < 8 {
+        if buffer.len() != total {
+            return Ok(());
+        }
+        self.dynamic_channel(channel, &buffer)?;
+        if buffer.len() < 8 {
             return Ok(());
         }
         let kind = u16::from_le_bytes([buffer[0], buffer[1]]);
@@ -190,6 +199,14 @@ impl LabSignals {
         if self.categories.insert(category.clone()) {
             self.emit("protocol-category", &category, Some(channel))?;
         }
+        self.clipboard_message(channel, &buffer, "synthetic-cliprdr-response")
+    }
+
+    fn clipboard_message(&self, channel: u16, buffer: &[u8], kind_label: &str) -> anyhow::Result<()> {
+        if buffer.len() < 8 {
+            return Ok(());
+        }
+        let kind = u16::from_le_bytes([buffer[0], buffer[1]]);
         let status = u16::from_le_bytes([buffer[2], buffer[3]]);
         let payload_length = u32::from_le_bytes(buffer[4..8].try_into()?) as usize;
         if kind != 5 || status & 1 == 0 || payload_length != buffer.len() - 8 {
@@ -200,7 +217,106 @@ impl LabSignals {
             .flat_map(u16::to_le_bytes)
             .collect();
         if buffer[8..] == marker {
-            self.emit("synthetic-cliprdr-response", &self.clipboard_marker, Some(channel))?;
+            self.emit(kind_label, &self.clipboard_marker, Some(channel))?;
+        }
+        Ok(())
+    }
+
+    fn dynamic_channel(&mut self, channel: u16, buffer: &[u8]) -> anyhow::Result<()> {
+        fn field(bytes: &[u8], code: u8) -> Option<(u32, usize)> {
+            let size = match code {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return None,
+            };
+            let input = bytes.get(..size)?;
+            let mut value = [0_u8; 4];
+            value[..size].copy_from_slice(input);
+            Some((u32::from_le_bytes(value), size))
+        }
+        let Some(header) = buffer.first().copied() else {
+            return Ok(());
+        };
+        let Some((id, size)) = field(&buffer[1..], header & 3) else {
+            return Ok(());
+        };
+        let key = (channel, id);
+        let mut payload = &buffer[1 + size..];
+        if header >> 4 == 1 && matches!(self.side, PeerSide::Server) {
+            if payload == b"Microsoft::Windows::RDS::Clipboard\0" {
+                let mut registered = self
+                    .clipboard_dvcs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("lab channel registry poisoned"))?;
+                if registered.len() < 32 {
+                    registered.insert(key);
+                }
+                drop(registered);
+                self.emit(
+                    "negotiated-dynamic-clipboard-channel",
+                    &format!("Microsoft::Windows::RDS::Clipboard id={id}"),
+                    Some(channel),
+                )?;
+            }
+            return Ok(());
+        }
+        if !self
+            .clipboard_dvcs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lab channel registry poisoned"))?
+            .contains(&key)
+        {
+            return Ok(());
+        }
+        match header >> 4 {
+            2 => {
+                let Some((total, width)) = field(payload, (header >> 2) & 3) else {
+                    return Ok(());
+                };
+                let total = usize::try_from(total)?;
+                payload = &payload[width..];
+                if !(8..=65536).contains(&total) || payload.len() > total {
+                    self.dynamic_fragments.remove(&key);
+                    return Ok(());
+                }
+                self.dynamic_fragments.insert(key, (total, payload.to_vec()));
+                if total == payload.len() {
+                    self.dynamic_fragments.remove(&key);
+                    self.clipboard_message(channel, payload, "synthetic-dynamic-cliprdr-response")?;
+                }
+            }
+            3 => {
+                if let Some((total, collected)) = self.dynamic_fragments.get_mut(&key) {
+                    if collected.len() + payload.len() > *total {
+                        self.dynamic_fragments.remove(&key);
+                        return Ok(());
+                    }
+                    collected.extend_from_slice(payload);
+                    if collected.len() == *total {
+                        if let Some((_, message)) = self.dynamic_fragments.remove(&key) {
+                            self.clipboard_message(channel, &message, "synthetic-dynamic-cliprdr-response")?;
+                        }
+                    }
+                } else if payload.len() <= 65536 {
+                    self.clipboard_message(channel, payload, "synthetic-dynamic-cliprdr-response")?;
+                }
+            }
+            4 => {
+                self.clipboard_dvcs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("lab channel registry poisoned"))?
+                    .remove(&key);
+                self.dynamic_fragments.remove(&key);
+            }
+            6 | 7 => {
+                self.emit(
+                    "unsupported-dynamic-compression",
+                    "no clipboard decode claim",
+                    Some(channel),
+                )?;
+            }
+            _ => {}
         }
         Ok(())
     }

@@ -7,6 +7,8 @@ mod cli;
 #[cfg(feature = "lab-signals")]
 mod lab_signal_compression;
 #[cfg(feature = "lab-signals")]
+mod lab_signal_dynamic;
+#[cfg(feature = "lab-signals")]
 mod lab_signal_qoe;
 #[cfg(feature = "lab-signals")]
 mod lab_signals;
