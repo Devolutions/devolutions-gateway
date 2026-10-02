@@ -48,7 +48,7 @@ impl LabSignals {
     }
 
     fn fastpath(&mut self, packet: &[u8], offset: usize) -> anyhow::Result<()> {
-        if !matches!(self.side, PeerSide::Client) || packet[0] & 0xc3 != 0 {
+        if !matches!(self.side, PeerSide::Client) || packet[0] & 0x83 != 0 {
             return Ok(());
         }
         let mut position = offset;
@@ -68,8 +68,9 @@ impl LabSignals {
             let kind = header >> 5;
             let size = match kind {
                 0 | 3 => 1,
-                1 | 2 => 6,
+                1 | 2 | 5 => 6,
                 4 => 2,
+                6 => 4,
                 _ => return Ok(()),
             };
             let Some(data) = packet.get(position..position + size) else {
@@ -118,6 +119,10 @@ impl LabSignals {
         }
         let total = u32::from_le_bytes(data[0..4].try_into()?) as usize;
         let flags = u32::from_le_bytes(data[4..8].try_into()?);
+        let category = format!("vc-flags-{flags:08x}-length-{total}");
+        if self.categories.insert(category.clone()) {
+            self.emit("protocol-category", &category, Some(channel))?;
+        }
         if total > 65536 || flags & 0x0020_0000 != 0 {
             self.channels.remove(&channel);
             return Ok(());
