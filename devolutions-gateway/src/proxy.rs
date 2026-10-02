@@ -28,6 +28,9 @@ pub struct Proxy<A, B> {
     disconnect_interest: Option<DisconnectInterest>,
     #[builder(default = None)]
     buffer_size: Option<usize>,
+    #[cfg(feature = "lab-signals")]
+    #[builder(default)]
+    lab_channel_names: Vec<String>,
 }
 
 impl<A, B> Proxy<A, B>
@@ -56,7 +59,8 @@ where
     {
         #[cfg(feature = "lab-signals")]
         if let Ok(path) = std::env::var("SESSION_ACTION_SIGNAL_AUDIT") {
-            let (client, server) = crate::interceptor::lab_signals::LabSignals::pair(&path)?;
+            let (client, server) =
+                crate::interceptor::lab_signals::LabSignals::pair_with_channels(&path, &self.lab_channel_names)?;
             let mut a = Interceptor::new(self.transport_a);
             a.inspectors.push(Box::new(client));
             let mut b = Interceptor::new(self.transport_b);
@@ -72,6 +76,7 @@ where
                 subscriber_tx: self.subscriber_tx,
                 buffer_size: self.buffer_size,
                 disconnect_interest: self.disconnect_interest,
+                lab_channel_names: self.lab_channel_names,
             }
             .forward()
             .await;
@@ -103,6 +108,8 @@ where
                 subscriber_tx: self.subscriber_tx,
                 buffer_size: self.buffer_size,
                 disconnect_interest: self.disconnect_interest,
+                #[cfg(feature = "lab-signals")]
+                lab_channel_names: self.lab_channel_names,
             }
             .forward()
             .await

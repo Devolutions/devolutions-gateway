@@ -7650,6 +7650,8 @@ dependencies = [
  "futures-util",
  "ipnetwork",
  "ironrdp-bulk",
+ "ironrdp-core 0.2.1",
+ "ironrdp-pdu",
  "jmux-proto",
  "libsql",
  "mcp-proxy",

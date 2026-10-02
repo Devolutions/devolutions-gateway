@@ -22,13 +22,20 @@ pub struct LabSignals {
     whitelist_tail: Vec<u8>,
     raw_marker_seen: bool,
     categories: std::collections::HashSet<String>,
+    requested_names: Vec<String>,
+    static_channels: Arc<Mutex<HashMap<u16, String>>>,
 }
 
 impl LabSignals {
     pub fn pair(path: &str) -> anyhow::Result<(Self, Self)> {
+        Self::pair_with_channels(path, &[])
+    }
+
+    pub fn pair_with_channels(path: &str, names: &[String]) -> anyhow::Result<(Self, Self)> {
         let output = Arc::new(Mutex::new(OpenOptions::new().create(true).append(true).open(path)?));
         let clock = Instant::now();
         let clipboard_dvcs = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let static_channels = Arc::new(Mutex::new(HashMap::new()));
         let clipboard_marker = std::env::var("SESSION_ACTION_LAB_CLIPBOARD_MARKER")
             .ok()
             .filter(|value| value.starts_with("SYNTHETIC_CLIPRDR_") && value.len() <= 96)
@@ -48,6 +55,8 @@ impl LabSignals {
             whitelist_tail: Vec::new(),
             raw_marker_seen: false,
             categories: std::collections::HashSet::new(),
+            requested_names: names.to_vec(),
+            static_channels: Arc::clone(&static_channels),
         };
         Ok((make(PeerSide::Client), make(PeerSide::Server)))
     }
@@ -117,6 +126,17 @@ impl LabSignals {
             && let Ok(response) = ironrdp_core::decode::<ironrdp_pdu::mcs::ConnectResponse>(&x224.0.data)
         {
             let ids = response.channel_ids();
+            if ids.len() == self.requested_names.len() && ids.len() <= 32 {
+                let mut channels = self
+                    .static_channels
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("lab static channel registry poisoned"))?;
+                for (id, name) in ids.iter().zip(&self.requested_names) {
+                    if matches!(name.as_str(), "rail" | "rail_ri" | "rail_wi" | "cliprdr" | "drdynvc") {
+                        channels.insert(*id, name.clone());
+                    }
+                }
+            }
             let category = format!("server-static-channel-ids-{ids:?}");
             if self.categories.insert(category.clone()) {
                 self.emit("protocol-category", &category, None)?;
@@ -190,6 +210,15 @@ impl LabSignals {
         if buffer.len() != total {
             return Ok(());
         }
+        let name = self
+            .static_channels
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lab static channel registry poisoned"))?
+            .get(&channel)
+            .cloned();
+        if name.as_deref() == Some("rail") {
+            return self.rail_message(channel, &buffer);
+        }
         self.dynamic_channel(channel, &buffer)?;
         if buffer.len() < 8 {
             return Ok(());
@@ -218,6 +247,46 @@ impl LabSignals {
             .collect();
         if buffer[8..] == marker {
             self.emit(kind_label, &self.clipboard_marker, Some(channel))?;
+        }
+        Ok(())
+    }
+
+    fn rail_message(&self, channel: u16, mut buffer: &[u8]) -> anyhow::Result<()> {
+        let approved: Vec<u8> = "||powershell".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        while buffer.len() >= 4 {
+            let kind = u16::from_le_bytes([buffer[0], buffer[1]]);
+            let size = usize::from(u16::from_le_bytes([buffer[2], buffer[3]]));
+            if size < 4 || size > buffer.len() {
+                break;
+            }
+            let order = &buffer[..size];
+            buffer = &buffer[size..];
+            match kind {
+                5 if size == 8 => self.emit("rail-handshake", "RAIL handshake observed", Some(channel))?,
+                1 if matches!(self.side, PeerSide::Client) && size >= 12 => {
+                    let name_length = usize::from(u16::from_le_bytes([order[6], order[7]]));
+                    let work_length = usize::from(u16::from_le_bytes([order[8], order[9]]));
+                    let args_length = usize::from(u16::from_le_bytes([order[10], order[11]]));
+                    if size == 12 + name_length + work_length + args_length
+                        && order.get(12..12 + name_length) == Some(approved.as_slice())
+                    {
+                        self.emit("synthetic-rail-execute-request", "||powershell", Some(channel))?;
+                    }
+                }
+                0x80 if matches!(self.side, PeerSide::Server) && size >= 16 => {
+                    let name_length = usize::from(u16::from_le_bytes([order[14], order[15]]));
+                    if size == 16 + name_length && order.get(16..) == Some(approved.as_slice()) {
+                        let result = u16::from_le_bytes([order[6], order[7]]);
+                        let raw = u32::from_le_bytes(order[8..12].try_into()?);
+                        self.emit(
+                            "synthetic-rail-execute-result",
+                            &format!("||powershell result={result} raw={raw}"),
+                            Some(channel),
+                        )?;
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(())
     }

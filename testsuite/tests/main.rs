@@ -11,6 +11,8 @@ mod lab_signal_dynamic;
 #[cfg(feature = "lab-signals")]
 mod lab_signal_qoe;
 #[cfg(feature = "lab-signals")]
+mod lab_signal_rail;
+#[cfg(feature = "lab-signals")]
 mod lab_signals;
 mod mcp_proxy;
 mod network_scanner;

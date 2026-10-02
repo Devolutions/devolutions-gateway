@@ -118,7 +118,8 @@ impl CredsspSession {
         server_credssp_res.context("CredSSP with server")?;
         drop(credential_injection);
 
-        intercept_connect_confirm(&mut client_framed, &mut server_framed, server_security_protocol).await?;
+        let _lab_channel_names =
+            intercept_connect_confirm(&mut client_framed, &mut server_framed, server_security_protocol).await?;
 
         let (mut client_stream, client_leftover) = client_framed.into_inner();
         let (mut server_stream, server_leftover) = server_framed.into_inner();
@@ -135,7 +136,7 @@ impl CredsspSession {
             .await
             .context("write client leftover to server")?;
 
-        Proxy::builder()
+        let proxy = Proxy::builder()
             .conf(conf)
             .session_info(session_info)
             .address_a(client_addr)
@@ -144,7 +145,10 @@ impl CredsspSession {
             .transport_b(server_stream)
             .sessions(sessions)
             .subscriber_tx(subscriber_tx)
-            .disconnect_interest(disconnect_interest)
+            .disconnect_interest(disconnect_interest);
+        #[cfg(feature = "lab-signals")]
+        let proxy = proxy.lab_channel_names(_lab_channel_names);
+        proxy
             .build()
             .select_dissector_and_forward()
             .await
@@ -158,7 +162,7 @@ async fn intercept_connect_confirm<C, S>(
     client_framed: &mut ironrdp_tokio::MovableTokioFramed<C>,
     server_framed: &mut ironrdp_tokio::MovableTokioFramed<S>,
     server_security_protocol: nego::SecurityProtocol,
-) -> anyhow::Result<()>
+) -> anyhow::Result<Vec<String>>
 where
     C: AsyncWrite + AsyncRead + Unpin + Send,
     S: AsyncWrite + AsyncRead + Unpin + Send,
@@ -175,19 +179,22 @@ where
 
     let mut gcc_blocks = received_connect_initial.conference_create_request.into_gcc_blocks();
     #[cfg(feature = "lab-signals")]
+    let names: Vec<String> = gcc_blocks
+        .network
+        .as_ref()
+        .map(|network| {
+            network
+                .channels
+                .iter()
+                .map(|channel| channel.name.as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    #[cfg(not(feature = "lab-signals"))]
+    let names = Vec::new();
+    #[cfg(feature = "lab-signals")]
     if let Ok(path) = std::env::var("SESSION_ACTION_SIGNAL_AUDIT") {
         use std::io::Write as _;
-        let names: Vec<&str> = gcc_blocks
-            .network
-            .as_ref()
-            .map(|network| {
-                network
-                    .channels
-                    .iter()
-                    .filter_map(|channel| channel.name.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(
             file,
@@ -207,7 +214,7 @@ where
         .await
         .context("send connection request to server")?;
 
-    Ok(())
+    Ok(names)
 }
 
 fn server_kerberos_setup(
