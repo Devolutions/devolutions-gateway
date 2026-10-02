@@ -17,6 +17,8 @@ pub struct LabSignals {
     clock: Instant,
     opaque_logged: bool,
     clipboard_marker: String,
+    whitelist_tail: Vec<u8>,
+    raw_marker_seen: bool,
     categories: std::collections::HashSet<String>,
 }
 
@@ -38,6 +40,8 @@ impl LabSignals {
             clock,
             opaque_logged: false,
             clipboard_marker: clipboard_marker.clone(),
+            whitelist_tail: Vec::new(),
+            raw_marker_seen: false,
             categories: std::collections::HashSet::new(),
         };
         Ok((make(PeerSide::Client), make(PeerSide::Server)))
@@ -204,6 +208,30 @@ impl LabSignals {
 
 impl Inspector for LabSignals {
     fn inspect_bytes(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        if !self.raw_marker_seen {
+            self.whitelist_tail.extend_from_slice(data);
+            let approved: Vec<u8> = self
+                .clipboard_marker
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            if self
+                .whitelist_tail
+                .windows(approved.len())
+                .any(|window| window == approved)
+            {
+                self.emit(
+                    "approved-marker-present-in-plaintext-stream",
+                    &self.clipboard_marker,
+                    None,
+                )?;
+                self.raw_marker_seen = true;
+            }
+            let keep = approved.len().saturating_sub(1);
+            if self.whitelist_tail.len() > keep {
+                self.whitelist_tail.drain(..self.whitelist_tail.len() - keep);
+            }
+        }
         self.pending.extend_from_slice(data);
         if self.pending.len() > 1_048_576 {
             self.pending.clear();
