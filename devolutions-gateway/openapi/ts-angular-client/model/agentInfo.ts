@@ -21,9 +21,17 @@ export interface AgentInfo {
      */
     domains?: Array<AgentDomainAdvertisement> | null;
     /**
+     * Enrollment token identity that created this Agent.
+     */
+    enrollment_jti: string;
+    /**
      * Time of the Agent\'s last heartbeat.
      */
     last_seen?: string | null;
+    /**
+     * Negotiated Agent management protocol version, or null for a legacy/offline connection.
+     */
+    management_protocol_version?: number | null;
     /**
      * Unique management name assigned during enrollment.
      */

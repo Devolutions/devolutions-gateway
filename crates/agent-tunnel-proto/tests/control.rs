@@ -1,9 +1,10 @@
 #![allow(unused_crate_dependencies)]
 
 use agent_tunnel_proto::{
-    CertRenewalResult, ControlMessage, ControlStream, DomainAdvertisement, DomainName, MAX_CONTROL_MESSAGE_SIZE,
-    ProtoError,
+    CertRenewalResult, ControlMessage, ControlStream, DomainAdvertisement, DomainName, MANAGEMENT_PROTOCOL_VERSION,
+    MAX_CONTROL_MESSAGE_SIZE, ManagementCommandKind, ManagementEventKind, ProtoError,
 };
+use uuid::Uuid;
 
 // ── DomainName::matches_hostname ──────────────────────────────────────
 
@@ -178,6 +179,38 @@ async fn roundtrip_cert_renewal_response_error() {
 }
 
 #[tokio::test]
+async fn roundtrip_management_messages() {
+    let event_id = Uuid::from_u128(0x1122);
+    let attempt_id = Uuid::from_u128(0x3344);
+    let messages = [
+        ControlMessage::management_event(event_id, ManagementEventKind::InventorySnapshot, vec![1, 2, 3]),
+        ControlMessage::management_ack(event_id),
+        ControlMessage::management_command(
+            attempt_id,
+            ManagementCommandKind::RunScript,
+            1_700_000_000_000,
+            1_700_000_060_000,
+            30_000,
+            65_536,
+            [0xAA; 32],
+            b"Write-Output ready".to_vec(),
+        ),
+        ControlMessage::management_cancel(attempt_id),
+    ];
+
+    for message in messages {
+        assert!(message.is_management());
+        assert_eq!(message, roundtrip(&message).await);
+        assert_eq!(message.protocol_version(), MANAGEMENT_PROTOCOL_VERSION);
+    }
+}
+
+#[test]
+fn legacy_messages_are_not_management_messages() {
+    assert!(!ControlMessage::heartbeat(1, 0).is_management());
+}
+
+#[tokio::test]
 async fn reject_oversized_message() {
     let bad_len = (MAX_CONTROL_MESSAGE_SIZE + 1).to_be_bytes();
     let mut buf = bad_len.to_vec();
@@ -226,6 +259,82 @@ async fn heartbeat_ack_wire_format_is_stable() {
         0x03,                                           // TAG_HEARTBEAT_ACK
         0x00, 0x01,                                     // protocol_version = 1
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // timestamp_ms
+    ];
+    assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn management_event_wire_format_is_stable() {
+    let msg = ControlMessage::management_event(
+        Uuid::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+        ManagementEventKind::ProtocolReadiness,
+        vec![0xAA, 0xBB, 0xCC],
+    );
+    let bytes = send_control(&msg).await;
+    #[rustfmt::skip]
+    let expected: &[u8] = &[
+        0x00, 0x00, 0x00, 0x1B,
+        0x10,
+        0x00, 0x02,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x04,
+        0x00, 0x00, 0x00, 0x03,
+        0xAA, 0xBB, 0xCC,
+    ];
+    assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn management_ack_and_cancel_wire_formats_are_stable() {
+    let id = Uuid::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let expected_id = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    ];
+
+    let mut expected_ack = vec![0x00, 0x00, 0x00, 0x13, 0x11, 0x00, 0x02];
+    expected_ack.extend_from_slice(&expected_id);
+    assert_eq!(send_control(&ControlMessage::management_ack(id)).await, expected_ack);
+
+    let mut expected_cancel = vec![0x00, 0x00, 0x00, 0x13, 0x13, 0x00, 0x02];
+    expected_cancel.extend_from_slice(&expected_id);
+    assert_eq!(
+        send_control(&ControlMessage::management_cancel(id)).await,
+        expected_cancel
+    );
+}
+
+#[tokio::test]
+async fn management_command_wire_format_is_stable() {
+    let msg = ControlMessage::management_command(
+        Uuid::from_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+        ManagementCommandKind::RunScript,
+        0x0102_0304_0506_0708,
+        0x1112_1314_1516_1718,
+        0x2122_2324_2526_2728,
+        0x3132_3334,
+        [0xAA; 32],
+        vec![0xBB, 0xCC],
+    );
+    let bytes = send_control(&msg).await;
+    #[rustfmt::skip]
+    let expected: &[u8] = &[
+        0x00, 0x00, 0x00, 0x56,
+        0x12,
+        0x00, 0x02,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x03,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+        0x31, 0x32, 0x33, 0x34,
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        0x00, 0x00, 0x00, 0x02,
+        0xBB, 0xCC,
     ];
     assert_eq!(bytes, expected);
 }
@@ -294,6 +403,25 @@ async fn decode_rejects_unknown_cert_renewal_result_subtag() {
     assert!(matches!(err, ProtoError::UnknownTag { tag: 0xFF }), "got {err:?}");
 }
 
+#[tokio::test]
+async fn decode_rejects_unknown_management_event_kind() {
+    let mut payload = vec![0x10, 0x00, 0x02];
+    payload.extend_from_slice(Uuid::nil().as_bytes());
+    payload.push(0xFF);
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    let err = recv_payload(&payload).await;
+    assert!(
+        matches!(
+            err,
+            ProtoError::InvalidField {
+                field: "management event kind",
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
 // ── Send-side size enforcement ────────────────────────────────────────
 
 #[tokio::test]
@@ -302,6 +430,17 @@ async fn send_rejects_oversized_message() {
     // encoded message blows past MAX_CONTROL_MESSAGE_SIZE.
     let huge = "A".repeat((MAX_CONTROL_MESSAGE_SIZE as usize) + 100);
     let msg = ControlMessage::cert_renewal_request(huge);
+
+    let mut buf = Vec::new();
+    let mut stream = ControlStream::new(&mut buf, &[][..]);
+    let err = stream.send(&msg).await.expect_err("oversized send should fail");
+    assert!(matches!(err, ProtoError::MessageTooLarge { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn send_rejects_oversized_management_payload() {
+    let payload = vec![0; (MAX_CONTROL_MESSAGE_SIZE as usize) + 1];
+    let msg = ControlMessage::management_event(Uuid::nil(), ManagementEventKind::MetricBatch, payload);
 
     let mut buf = Vec::new();
     let mut stream = ControlStream::new(&mut buf, &[][..]);

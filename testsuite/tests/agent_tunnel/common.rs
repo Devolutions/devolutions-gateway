@@ -46,6 +46,7 @@ async fn connect_quinn_client(
     client_cert_pem: &str,
     client_key_pem: &str,
     server_addr: SocketAddr,
+    alpn_protocol: &[u8],
 ) -> quinn::Connection {
     use rustls_pemfile::{certs, private_key};
 
@@ -76,7 +77,7 @@ async fn connect_quinn_client(
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(client_certs, client_key)
         .expect("configure client authentication");
-    client_crypto.alpn_protocols = vec![agent_tunnel_proto::ALPN_PROTOCOL.to_vec()];
+    client_crypto.alpn_protocols = vec![alpn_protocol.to_vec()];
 
     let client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto).expect("configure quic client"),
@@ -107,6 +108,22 @@ impl TestListener {
     }
 
     pub(super) async fn connect_agent_with_key(&self, agent_name: &str) -> (Uuid, quinn::Connection, rcgen::KeyPair) {
+        self.connect_agent_with_key_and_alpn(agent_name, agent_tunnel_proto::ALPN_PROTOCOL_V1)
+            .await
+    }
+
+    pub(super) async fn connect_management_agent(&self, agent_name: &str) -> (Uuid, quinn::Connection) {
+        let (agent_id, connection, _) = self
+            .connect_agent_with_key_and_alpn(agent_name, agent_tunnel_proto::ALPN_PROTOCOL_V2)
+            .await;
+        (agent_id, connection)
+    }
+
+    async fn connect_agent_with_key_and_alpn(
+        &self,
+        agent_name: &str,
+        alpn_protocol: &[u8],
+    ) -> (Uuid, quinn::Connection, rcgen::KeyPair) {
         let agent_id = Uuid::new_v4();
         let (key_pair, csr_pem) = generate_csr_with_cn(agent_name);
         let signed = self
@@ -138,6 +155,7 @@ impl TestListener {
             &signed.client_cert_pem,
             &key_pair.serialize_pem(),
             self.server_addr,
+            alpn_protocol,
         )
         .await;
 
@@ -156,6 +174,7 @@ impl TestListener {
             &signed.client_cert_pem,
             &key_pair.serialize_pem(),
             self.server_addr,
+            agent_tunnel_proto::ALPN_PROTOCOL_V1,
         )
         .await
     }

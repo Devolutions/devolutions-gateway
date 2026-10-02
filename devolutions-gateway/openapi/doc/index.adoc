@@ -1,6 +1,6 @@
 = devolutions-gateway
 infos@devolutions.net
-2026.2.4
+2026.3.0
 :toc: left
 :numbered:
 :toclevels: 4
@@ -64,6 +64,327 @@ Protocol-aware fine-grained relay server
 
 [.Agent]
 === Agent
+
+
+[.acknowledgeAgentManagementEvent]
+==== acknowledgeAgentManagementEvent
+
+`POST /jet/tunnel/agents/{agent_id}/management/events/{message_id}/ack`
+
+
+
+===== Description
+
+
+
+
+// markup not found, no include::{specDir}jet/tunnel/agents/\{agent_id\}/management/events/\{message_id\}/ack/POST/spec.adoc[opts=optional]
+
+
+
+===== Security
+
+[cols="2,1,1"]
+|===
+| Name | Type | Scheme
+
+| `scope_token`
+| http
+| bearer
+|===
+
+===== Parameters
+
+====== Path Parameters
+
+[cols="2,3,1,1,1"]
+|===
+|Name| Description| Required| Default| Pattern
+
+| agent_id
+| Agent ID
+| X
+| null
+|
+
+| message_id
+| Management event ID
+| X
+| null
+|
+
+|===
+
+
+
+
+
+
+===== Return Type
+
+
+
+-
+
+
+===== Responses
+
+.HTTP Response Codes
+[cols="2,3,1"]
+|===
+| Code | Message | Datatype
+
+
+| 204
+| Event acknowledged or already absent
+|  <<>>
+
+
+| 401
+| Invalid or missing authorization token
+|  <<>>
+
+
+| 403
+| Insufficient permissions
+|  <<>>
+
+
+| 404
+| Agent tunnel not configured
+|  <<>>
+
+
+| 429
+| Agent command queue is full
+|  <<>>
+
+
+| 503
+| Agent is offline or did not negotiate management protocol v2
+|  <<>>
+
+|===
+
+
+ifdef::internal-generation[]
+===== Implementation
+
+// markup not found, no include::{specDir}jet/tunnel/agents/\{agent_id\}/management/events/\{message_id\}/ack/POST/implementation.adoc[opts=optional]
+
+
+endif::internal-generation[]
+
+
+[.cancelAgentManagementCommand]
+==== cancelAgentManagementCommand
+
+`POST /jet/tunnel/agents/{agent_id}/management/commands/{attempt_id}/cancel`
+
+
+
+===== Description
+
+
+
+
+// markup not found, no include::{specDir}jet/tunnel/agents/\{agent_id\}/management/commands/\{attempt_id\}/cancel/POST/spec.adoc[opts=optional]
+
+
+
+===== Security
+
+[cols="2,1,1"]
+|===
+| Name | Type | Scheme
+
+| `scope_token`
+| http
+| bearer
+|===
+
+===== Parameters
+
+====== Path Parameters
+
+[cols="2,3,1,1,1"]
+|===
+|Name| Description| Required| Default| Pattern
+
+| agent_id
+| Agent ID
+| X
+| null
+|
+
+| attempt_id
+| Execution Attempt ID
+| X
+| null
+|
+
+|===
+
+
+
+
+
+
+===== Return Type
+
+
+
+-
+
+
+===== Responses
+
+.HTTP Response Codes
+[cols="2,3,1"]
+|===
+| Code | Message | Datatype
+
+
+| 202
+| Cancellation queued for the Agent
+|  <<>>
+
+
+| 401
+| Invalid or missing authorization token
+|  <<>>
+
+
+| 403
+| Insufficient permissions
+|  <<>>
+
+
+| 404
+| Agent tunnel not configured
+|  <<>>
+
+
+| 429
+| Agent command queue is full
+|  <<>>
+
+
+| 503
+| Agent is offline or did not negotiate management protocol v2
+|  <<>>
+
+|===
+
+
+ifdef::internal-generation[]
+===== Implementation
+
+// markup not found, no include::{specDir}jet/tunnel/agents/\{agent_id\}/management/commands/\{attempt_id\}/cancel/POST/implementation.adoc[opts=optional]
+
+
+endif::internal-generation[]
+
+
+[.claimAgentManagementEvents]
+==== claimAgentManagementEvents
+
+`POST /jet/tunnel/management/events/claim`
+
+
+
+===== Description
+
+
+
+
+// markup not found, no include::{specDir}jet/tunnel/management/events/claim/POST/spec.adoc[opts=optional]
+
+
+
+===== Security
+
+[cols="2,1,1"]
+|===
+| Name | Type | Scheme
+
+| `scope_token`
+| http
+| bearer
+|===
+
+===== Parameters
+
+
+====== Body Parameter
+
+[cols="2,3,1,1,1"]
+|===
+|Name| Description| Required| Default| Pattern
+
+| ClaimManagementEventsRequest
+|  <<ClaimManagementEventsRequest>>
+| X
+|
+|
+
+|===
+
+
+
+
+
+===== Return Type
+
+array[<<ManagementEvent>>]
+
+
+===== Content Type
+
+* application/json
+
+===== Responses
+
+.HTTP Response Codes
+[cols="2,3,1"]
+|===
+| Code | Message | Datatype
+
+
+| 200
+| Claimed Agent management events
+| List[<<ManagementEvent>>]
+
+
+| 400
+| Invalid claim limit
+|  <<>>
+
+
+| 401
+| Invalid or missing authorization token
+|  <<>>
+
+
+| 403
+| Insufficient permissions
+|  <<>>
+
+
+| 404
+| Agent tunnel not configured
+|  <<>>
+
+|===
+
+
+ifdef::internal-generation[]
+===== Implementation
+
+// markup not found, no include::{specDir}jet/tunnel/management/events/claim/POST/implementation.adoc[opts=optional]
+
+
+endif::internal-generation[]
 
 
 [.deleteAgent]
@@ -302,10 +623,10 @@ Get a single agent by ID.
 |Name| Description| Required| Default| Pattern
 
 | agent_id
-| Agent ID 
+| Agent ID
 | X
 | null
-| 
+|
 
 |===
 
@@ -414,7 +735,7 @@ array[<<AgentInfo>>]
 
 | 200
 | Accepted agents and their current status
-| List[<<AgentInfo>>] 
+| List[<<AgentInfo>>]
 
 
 | 401
@@ -438,6 +759,128 @@ ifdef::internal-generation[]
 ===== Implementation
 
 // markup not found, no include::{specDir}jet/tunnel/agents/GET/implementation.adoc[opts=optional]
+
+
+endif::internal-generation[]
+
+
+[.sendAgentManagementCommand]
+==== sendAgentManagementCommand
+
+`POST /jet/tunnel/agents/{agent_id}/management/commands`
+
+
+
+===== Description
+
+
+
+
+// markup not found, no include::{specDir}jet/tunnel/agents/\{agent_id\}/management/commands/POST/spec.adoc[opts=optional]
+
+
+
+===== Security
+
+[cols="2,1,1"]
+|===
+| Name | Type | Scheme
+
+| `scope_token`
+| http
+| bearer
+|===
+
+===== Parameters
+
+====== Path Parameters
+
+[cols="2,3,1,1,1"]
+|===
+|Name| Description| Required| Default| Pattern
+
+| agent_id
+| Agent ID
+| X
+| null
+|
+
+|===
+
+====== Body Parameter
+
+[cols="2,3,1,1,1"]
+|===
+|Name| Description| Required| Default| Pattern
+
+| ManagementCommandRequest
+|  <<ManagementCommandRequest>>
+| X
+|
+|
+
+|===
+
+
+
+
+
+===== Return Type
+
+
+
+-
+
+
+===== Responses
+
+.HTTP Response Codes
+[cols="2,3,1"]
+|===
+| Code | Message | Datatype
+
+
+| 202
+| Command queued for the Agent
+|  <<>>
+
+
+| 400
+| Invalid command
+|  <<>>
+
+
+| 401
+| Invalid or missing authorization token
+|  <<>>
+
+
+| 403
+| Insufficient permissions
+|  <<>>
+
+
+| 404
+| Agent tunnel not configured
+|  <<>>
+
+
+| 429
+| Agent command queue is full
+|  <<>>
+
+
+| 503
+| Agent is offline or did not negotiate management protocol v2
+|  <<>>
+
+|===
+
+
+ifdef::internal-generation[]
+===== Implementation
+
+// markup not found, no include::{specDir}jet/tunnel/agents/\{agent_id\}/management/commands/POST/implementation.adoc[opts=optional]
 
 
 endif::internal-generation[]
@@ -1278,6 +1721,10 @@ Retrieves a recording file for a given session
 
 ===== Content Type
 
+* video/webm
+* application/x-asciicast
+* application/x-ndjson
+* application/json
 * application/octet-stream
 
 ===== Responses
@@ -3371,6 +3818,7 @@ endif::internal-generation[]
 | gateway.net.monitor.drain
 | gateway.agent.delete
 | gateway.agent.read
+| gateway.agent.manage
 
 |===
 
@@ -3492,12 +3940,26 @@ endif::internal-generation[]
 | Domain routes currently advertised by the Agent.
 |     
 
+| enrollment_jti
+| X
+|
+|   UUID
+| Enrollment token identity that created this Agent.
+| uuid
+
 | last_seen
 | 
 | X
 |   Date  
 | Time of the Agent's last heartbeat.
 | date-time    
+
+| management_protocol_version
+|
+| X
+|   Integer
+| Negotiated Agent management protocol version, or null for a legacy/offline connection.
+| int32
 
 | name
 | X
@@ -3647,6 +4109,28 @@ endif::internal-generation[]
 |   String  
 | The username used to request the app token.
 |     
+
+|===
+
+
+
+[#ClaimManagementEventsRequest]
+=== _ClaimManagementEventsRequest_
+
+
+
+
+[.fields-ClaimManagementEventsRequest]
+[cols="2,1,1,2,4,1"]
+|===
+| Field Name| Required| Nullable | Type| Description | Format
+
+| limit
+| X
+|
+|   Integer
+|
+| int32
 
 |===
 
@@ -4355,6 +4839,164 @@ Current auto-update schedule for Devolutions Agent.
 
 |===
 
+
+
+[#ManagementCommandKind]
+=== _ManagementCommandKind_
+
+
+
+
+
+
+[.fields-ManagementCommandKind]
+[cols="1"]
+|===
+| Enum Values
+
+| collect_inventory
+| collect_health
+| run_script
+
+|===
+
+
+[#ManagementCommandRequest]
+=== _ManagementCommandRequest_
+
+
+
+
+[.fields-ManagementCommandRequest]
+[cols="2,1,1,2,4,1"]
+|===
+| Field Name| Required| Nullable | Type| Description | Format
+
+| attempt_id
+| X
+|
+|   UUID
+|
+| uuid
+
+| expires_at_ms
+| X
+|
+|   Long
+|
+| int64
+
+| issued_at_ms
+| X
+|
+|   Long
+|
+| int64
+
+| kind
+| X
+|
+|  <<ManagementCommandKind>>
+|
+|    collect_inventory, collect_health, run_script,
+
+| max_output_bytes
+| X
+|
+|   Integer
+|
+| int32
+
+| payload_base64
+| X
+|
+|   String
+|
+|
+
+| timeout_ms
+| X
+|
+|   Long
+|
+| int64
+
+|===
+
+
+
+[#ManagementEvent]
+=== _ManagementEvent_
+
+
+
+
+[.fields-ManagementEvent]
+[cols="2,1,1,2,4,1"]
+|===
+| Field Name| Required| Nullable | Type| Description | Format
+
+| agent_id
+| X
+|
+|   UUID
+|
+| uuid
+
+| kind
+| X
+|
+|  <<ManagementEventKind>>
+|
+|    agent_hello, inventory_snapshot, metric_batch, protocol_readiness, task_ack, task_progress, task_result,
+
+| message_id
+| X
+|
+|   UUID
+|
+| uuid
+
+| payload_base64
+| X
+|
+|   String
+|
+|
+
+| received_at_ms
+| X
+|
+|   Long
+|
+| int64
+
+|===
+
+
+
+[#ManagementEventKind]
+=== _ManagementEventKind_
+
+
+
+
+
+
+[.fields-ManagementEventKind]
+[cols="1"]
+|===
+| Enum Values
+
+| agent_hello
+| inventory_snapshot
+| metric_batch
+| protocol_readiness
+| task_ack
+| task_progress
+| task_result
+
+|===
 
 
 [#MonitorDefinition]

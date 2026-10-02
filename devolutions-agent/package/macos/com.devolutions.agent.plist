@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.devolutions.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/PrivilegedHelperTools/com.devolutions.agent</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DAGENT_CONFIG_PATH</key>
+        <string>/Library/Application Support/Devolutions Agent</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>/Library/Application Support/Devolutions Agent</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>Umask</key>
+    <integer>27</integer>
+    <key>StandardOutPath</key>
+    <string>/Library/Logs/Devolutions Agent/agent.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/Devolutions Agent/agent.stderr.log</string>
+</dict>
+</plist>

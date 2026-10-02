@@ -22,6 +22,9 @@ use now_package_broker::task::{BrokerTask, BrokerTaskConfig};
 use tokio::runtime::{self, Runtime};
 use tokio::sync::mpsc;
 
+#[cfg(target_os = "macos")]
+pub(crate) const SERVICE_NAME: &str = "com.devolutions.agent";
+#[cfg(not(target_os = "macos"))]
 pub(crate) const SERVICE_NAME: &str = "devolutions-agent";
 pub(crate) const DISPLAY_NAME: &str = "Devolutions Agent";
 pub(crate) const DESCRIPTION: &str = "Devolutions Agent service";

@@ -19,6 +19,7 @@ use sha2::Digest as _;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
 use crate::config::{ConfHandle, EnabledTunnelConf};
+use crate::rmm::{IncomingCommand, RmmRuntime};
 use crate::tunnel_helpers::{Target, connect_to_target, resolve_target};
 
 // ---------------------------------------------------------------------------
@@ -124,6 +125,11 @@ impl Task for TunnelTask {
 
         info!("Starting QUIC agent tunnel (with auto-reconnect)");
 
+        let agent_conf = self.conf_handle.get_conf();
+        let tunnel_conf = agent_conf.tunnel.as_enabled().context("agent tunnel is not enabled")?;
+        let (rmm_path, rmm_binding, rmm_encryption_key) = rmm_spool_parameters(tunnel_conf)?;
+        let rmm_runtime = RmmRuntime::open(&rmm_path, rmm_binding, rmm_encryption_key).await?;
+
         let mut backoff = backoff::ExponentialBackoffBuilder::default()
             .with_initial_interval(RETRY_INITIAL_INTERVAL)
             .with_max_interval(RETRY_MAX_INTERVAL)
@@ -134,7 +140,7 @@ impl Task for TunnelTask {
         loop {
             let start = std::time::Instant::now();
 
-            match run_single_connection(&self.conf_handle, &mut shutdown_signal).await {
+            match run_single_connection(&self.conf_handle, &rmm_runtime, &mut shutdown_signal).await {
                 Ok(ConnectionOutcome::Shutdown) => {
                     info!("Tunnel task stopped");
                     return Ok(());
@@ -177,6 +183,36 @@ impl Task for TunnelTask {
             }
         }
     }
+}
+
+fn rmm_spool_parameters(tunnel_conf: &EnabledTunnelConf) -> anyhow::Result<(camino::Utf8PathBuf, [u8; 32], [u8; 32])> {
+    let cert_bytes = std::fs::read(&tunnel_conf.client_cert_path).context("read client certificate for RMM spool")?;
+    let cert_der = rustls_pemfile::certs(&mut std::io::BufReader::new(cert_bytes.as_slice()))
+        .next()
+        .context("client certificate file is empty")?
+        .context("parse client certificate for RMM spool")?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(cert_der.as_ref())
+        .map_err(|error| anyhow!("parse client certificate for RMM spool: {error}"))?;
+
+    let mut binding_hasher = sha2::Sha256::new();
+    binding_hasher.update(b"devolutions-agent-rmm-spool-binding-v1");
+    binding_hasher.update(certificate.public_key().raw);
+    binding_hasher.update(tunnel_conf.gateway_endpoint.host().as_bytes());
+    binding_hasher.update(tunnel_conf.gateway_endpoint.port().to_be_bytes());
+    if let Some(server_spki_sha256) = &tunnel_conf.server_spki_sha256 {
+        binding_hasher.update(server_spki_sha256.as_bytes());
+    }
+    let binding: [u8; 32] = binding_hasher.finalize().into();
+
+    let private_key = std::fs::read(&tunnel_conf.client_key_path).context("read client key for RMM spool")?;
+    let mut encryption_hasher = sha2::Sha256::new();
+    encryption_hasher.update(b"devolutions-agent-rmm-spool-encryption-v1");
+    encryption_hasher.update(private_key);
+    let encryption_key: [u8; 32] = encryption_hasher.finalize().into();
+
+    let database_name = format!("rmm-{}.db", hex::encode(&binding[..8]));
+    let path = devolutions_agent_shared::get_data_dir().join(database_name);
+    Ok((path, binding, encryption_key))
 }
 
 /// Decide which domains to advertise, given what the operator configured and what
@@ -249,6 +285,7 @@ enum ConnectionOutcome {
 /// - `Err(_)`: connection lost or handshake failed — caller should retry with backoff.
 async fn run_single_connection(
     conf_handle: &ConfHandle,
+    rmm_runtime: &RmmRuntime,
     shutdown_signal: &mut ShutdownSignal,
 ) -> anyhow::Result<ConnectionOutcome> {
     let agent_conf = conf_handle.get_conf();
@@ -287,6 +324,7 @@ async fn run_single_connection(
     );
 
     let (_endpoint, connection) = connect_to_gateway(tunnel_conf).await?;
+    let management_enabled = negotiated_management_protocol_version(&connection)?;
 
     // -- Open control stream --
 
@@ -312,10 +350,18 @@ async fn run_single_connection(
         return Ok(outcome);
     }
 
+    let active_rmm = management_enabled.then(|| rmm_runtime.clone());
+    if let Some(runtime) = active_rmm.as_ref() {
+        runtime
+            .queue_connection_snapshot()
+            .await
+            .context("queue RMM connection snapshot")?;
+    }
+
     // Split: recv half goes to a reader task, send half stays for periodic messages.
     let (mut ctrl_send, ctrl_recv) = ctrl.into_split();
     let mut task_handles = tokio::task::JoinSet::new();
-    task_handles.spawn(run_control_reader(ctrl_recv));
+    task_handles.spawn(run_control_reader(ctrl_recv, active_rmm.clone()));
 
     // -- Main loop: accept incoming session streams + periodic tasks --
 
@@ -323,9 +369,12 @@ async fn run_single_connection(
     let heartbeat_interval_secs = tunnel_conf.heartbeat_interval_secs;
     let mut route_tick = tokio::time::interval(Duration::from_secs(route_interval));
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(heartbeat_interval_secs));
+    let mut management_send_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut management_health_tick = tokio::time::interval(Duration::from_secs(60));
     // Skip the first immediate tick (we already sent the initial RouteAdvertise).
     route_tick.tick().await;
     heartbeat_tick.tick().await;
+    management_health_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -350,6 +399,22 @@ async fn run_single_connection(
                 let _ = ctrl_send.send(&msg).await
                     .inspect(|_| trace!("Sent Heartbeat"))
                     .inspect_err(|e| error!(%e, "Failed to send Heartbeat"));
+            }
+
+            _ = management_send_tick.tick(), if active_rmm.is_some() => {
+                if let Some(runtime) = active_rmm.as_ref()
+                    && let Some(message) = runtime.next_message().await.context("read RMM outbox")?
+                {
+                    ctrl_send.send(&message).await.context("send RMM event")?;
+                }
+            }
+
+            _ = management_health_tick.tick(), if active_rmm.is_some() => {
+                if let Some(runtime) = active_rmm.as_ref()
+                    && let Err(error) = runtime.queue_health().await
+                {
+                    warn!(error = %format!("{error:#}"), "Failed to collect RMM health snapshot");
+                }
             }
 
             result = connection.accept_bi() => {
@@ -421,7 +486,10 @@ async fn connect_to_gateway(tunnel_conf: &EnabledTunnelConf) -> anyhow::Result<(
         .with_client_auth_cert(certs, key)
         .context("build rustls client config with client auth")?;
 
-    client_crypto.alpn_protocols = vec![agent_tunnel_proto::ALPN_PROTOCOL.to_vec()];
+    client_crypto.alpn_protocols = vec![
+        agent_tunnel_proto::ALPN_PROTOCOL_V2.to_vec(),
+        agent_tunnel_proto::ALPN_PROTOCOL_V1.to_vec(),
+    ];
 
     let mut transport = quinn::TransportConfig::default();
     transport
@@ -658,16 +726,25 @@ where
 // Control stream reader
 // ---------------------------------------------------------------------------
 
-async fn run_control_reader<R: AsyncRead + Unpin>(mut ctrl: FramedRecv<R>) {
+async fn run_control_reader<R: AsyncRead + Unpin>(mut ctrl: FramedRecv<R>, rmm_runtime: Option<RmmRuntime>) {
     let _ = async move {
         loop {
             let message: ControlMessage = ctrl.recv().await.context("recv control message")?;
 
             let protocol_version = message.protocol_version();
-            if agent_tunnel_proto::validate_protocol_version(protocol_version)
+            let validation = if message.is_management() {
+                agent_tunnel_proto::validate_management_protocol_version(protocol_version)
+            } else {
+                agent_tunnel_proto::validate_protocol_version(protocol_version)
+            };
+            if validation
                 .inspect_err(|e| warn!(%protocol_version, %e, "Ignoring control message: unsupported version"))
                 .is_err()
             {
+                continue;
+            }
+            if message.is_management() && rmm_runtime.is_none() {
+                warn!("Ignoring management message received without v2 ALPN");
                 continue;
             }
 
@@ -675,6 +752,46 @@ async fn run_control_reader<R: AsyncRead + Unpin>(mut ctrl: FramedRecv<R>) {
                 ControlMessage::HeartbeatAck { timestamp_ms, .. } => {
                     let rtt = current_time_millis().saturating_sub(timestamp_ms);
                     debug!(rtt_ms = rtt, "Received HeartbeatAck");
+                }
+                ControlMessage::ManagementAck { message_id, .. } => {
+                    if let Some(runtime) = rmm_runtime.as_ref()
+                        && let Err(error) = runtime.acknowledge(message_id).await
+                    {
+                        error!(%message_id, error = %format!("{error:#}"), "Failed to acknowledge RMM event");
+                    }
+                }
+                ControlMessage::ManagementCommand {
+                    attempt_id,
+                    kind,
+                    issued_at_ms,
+                    expires_at_ms,
+                    timeout_ms,
+                    max_output_bytes,
+                    payload_sha256,
+                    payload,
+                    ..
+                } => {
+                    if let Some(runtime) = rmm_runtime.as_ref()
+                        && let Err(error) = runtime
+                            .handle_command(IncomingCommand {
+                                attempt_id,
+                                kind,
+                                issued_at_ms,
+                                expires_at_ms,
+                                timeout_ms,
+                                max_output_bytes,
+                                payload_sha256,
+                                payload,
+                            })
+                            .await
+                    {
+                        error!(%attempt_id, error = %format!("{error:#}"), "Failed to accept RMM command");
+                    }
+                }
+                ControlMessage::ManagementCancel { attempt_id, .. } => {
+                    if let Some(runtime) = rmm_runtime.as_ref() {
+                        runtime.cancel(attempt_id).await;
+                    }
                 }
                 unexpected => {
                     warn!(message = ?unexpected, "Unexpected control message from gateway");
@@ -687,6 +804,19 @@ async fn run_control_reader<R: AsyncRead + Unpin>(mut ctrl: FramedRecv<R>) {
     }
     .await
     .inspect_err(|e| error!(%e, "Control reader failed"));
+}
+
+fn negotiated_management_protocol_version(connection: &quinn::Connection) -> anyhow::Result<bool> {
+    let handshake = connection.handshake_data().context("missing QUIC handshake data")?;
+    let handshake = handshake
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .map_err(|_| anyhow::anyhow!("unexpected QUIC handshake data type"))?;
+    let protocol = handshake.protocol.context("missing negotiated Agent tunnel ALPN")?;
+    match protocol.as_slice() {
+        agent_tunnel_proto::ALPN_PROTOCOL_V1 => Ok(false),
+        agent_tunnel_proto::ALPN_PROTOCOL_V2 => Ok(true),
+        _ => bail!("unsupported Agent tunnel ALPN {}", String::from_utf8_lossy(&protocol)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,9 +939,146 @@ async fn run_session_proxy(
 mod tests {
     use camino::Utf8PathBuf;
     use tokio::io::AsyncReadExt as _;
+    use tokio::io::{ReadHalf, WriteHalf};
+    use uuid::Uuid;
 
     use super::*;
     use crate::config::{TunnelConf, dto};
+
+    type TestControlStream = ControlStream<WriteHalf<tokio::io::DuplexStream>, ReadHalf<tokio::io::DuplexStream>>;
+
+    async fn test_rmm_runtime() -> (tempfile::TempDir, RmmRuntime) {
+        let directory = tempfile::tempdir().expect("create RMM temp directory");
+        let path = Utf8PathBuf::from_path_buf(directory.path().join("rmm.db")).expect("UTF-8 RMM temp path");
+        let runtime = RmmRuntime::open(&path, [1; 32], [2; 32])
+            .await
+            .expect("open RMM runtime");
+        (directory, runtime)
+    }
+
+    fn spawn_rmm_control_reader(runtime: RmmRuntime) -> (TestControlStream, tokio::task::JoinHandle<()>) {
+        let (gateway, agent) = tokio::io::duplex(64 * 1024);
+        let (gateway_read, gateway_write) = tokio::io::split(gateway);
+        let (agent_read, agent_write) = tokio::io::split(agent);
+        let gateway_control = ControlStream::new(gateway_write, gateway_read);
+        let agent_control = ControlStream::new(agent_write, agent_read);
+        let (_, agent_recv) = agent_control.into_split();
+        let reader = tokio::spawn(run_control_reader(agent_recv, Some(runtime)));
+        (gateway_control, reader)
+    }
+
+    fn rmm_command(
+        attempt_id: Uuid,
+        kind: agent_tunnel_proto::ManagementCommandKind,
+        payload: Vec<u8>,
+    ) -> ControlMessage {
+        let now_ms = current_time_millis();
+        let payload_sha256 = sha2::Sha256::digest(&payload).into();
+        ControlMessage::management_command(
+            attempt_id,
+            kind,
+            now_ms,
+            now_ms + 60_000,
+            30_000,
+            4096,
+            payload_sha256,
+            payload,
+        )
+    }
+
+    async fn next_rmm_event(
+        runtime: &RmmRuntime,
+        expected_kind: agent_tunnel_proto::ManagementEventKind,
+    ) -> (Uuid, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(ControlMessage::ManagementEvent {
+                    message_id,
+                    kind,
+                    payload,
+                    ..
+                }) = runtime.next_message().await.expect("read RMM test outbox")
+                {
+                    if kind == expected_kind {
+                        return (message_id, payload);
+                    }
+                    runtime
+                        .acknowledge(message_id)
+                        .await
+                        .expect("acknowledge skipped RMM test event");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("RMM event timed out")
+    }
+
+    #[tokio::test]
+    async fn rmm_control_reader_runs_health_command_and_persists_result() {
+        let (_directory, runtime) = test_rmm_runtime().await;
+        let (mut gateway_control, reader) = spawn_rmm_control_reader(runtime.clone());
+        let attempt_id = Uuid::new_v4();
+        gateway_control
+            .send(&rmm_command(
+                attempt_id,
+                agent_tunnel_proto::ManagementCommandKind::CollectHealth,
+                br#"{"schema_version":1}"#.to_vec(),
+            ))
+            .await
+            .expect("send RMM health command");
+
+        let (ack_id, ack_payload) = next_rmm_event(&runtime, agent_tunnel_proto::ManagementEventKind::TaskAck).await;
+        let ack: serde_json::Value = serde_json::from_slice(&ack_payload).expect("decode RMM task ack");
+        assert_eq!(ack["attempt_id"], attempt_id.to_string());
+        assert_eq!(ack["accepted"], true);
+        runtime.acknowledge(ack_id).await.expect("acknowledge RMM task ack");
+
+        let (result_id, result_payload) =
+            next_rmm_event(&runtime, agent_tunnel_proto::ManagementEventKind::TaskResult).await;
+        let result: serde_json::Value = serde_json::from_slice(&result_payload).expect("decode RMM task result");
+        assert_eq!(result_id, attempt_id);
+        assert_eq!(result["attempt_id"], attempt_id.to_string());
+        assert_eq!(result["outcome"], "succeeded");
+        reader.abort();
+    }
+
+    #[tokio::test]
+    async fn rmm_control_reader_cancels_platform_script() {
+        let (_directory, runtime) = test_rmm_runtime().await;
+        let (mut gateway_control, reader) = spawn_rmm_control_reader(runtime.clone());
+        let attempt_id = Uuid::new_v4();
+        let script = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "language": "platform_native",
+            "script": script,
+        });
+        gateway_control
+            .send(&rmm_command(
+                attempt_id,
+                agent_tunnel_proto::ManagementCommandKind::RunScript,
+                serde_json::to_vec(&payload).expect("encode RMM script command"),
+            ))
+            .await
+            .expect("send RMM script command");
+
+        let (ack_id, _) = next_rmm_event(&runtime, agent_tunnel_proto::ManagementEventKind::TaskAck).await;
+        runtime.acknowledge(ack_id).await.expect("acknowledge RMM task ack");
+        gateway_control
+            .send(&ControlMessage::management_cancel(attempt_id))
+            .await
+            .expect("send RMM task cancellation");
+
+        let (_, result_payload) = next_rmm_event(&runtime, agent_tunnel_proto::ManagementEventKind::TaskResult).await;
+        let result: serde_json::Value = serde_json::from_slice(&result_payload).expect("decode cancelled RMM result");
+        assert_eq!(result["outcome"], "cancelled");
+        reader.abort();
+    }
 
     async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

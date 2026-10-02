@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+
+binary='/Library/PrivilegedHelperTools/com.devolutions.agent'
+plist='/Library/LaunchDaemons/com.devolutions.agent.plist'
+data_dir='/Library/Application Support/Devolutions Agent'
+log_dir='/Library/Logs/Devolutions Agent'
+
+/usr/bin/install -d -o root -g wheel -m 0750 "$data_dir" "$log_dir"
+/usr/sbin/chown root:wheel "$binary" "$plist"
+/bin/chmod 0755 "$binary"
+/bin/chmod 0644 "$plist"
+/usr/bin/plutil -lint "$plist"
+/bin/launchctl bootstrap system "$plist"
+/bin/launchctl enable system/com.devolutions.agent
+/bin/launchctl kickstart -k system/com.devolutions.agent
+exit 0

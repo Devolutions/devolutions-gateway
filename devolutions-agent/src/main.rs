@@ -298,9 +298,7 @@ fn main() {
                 }
             }
             "probe" => {
-                // Enrollment only proves the HTTPS/TCP path; this probes the QUIC/UDP tunnel path
-                // separately so it can be run as a standalone diagnostic (and so the installer can
-                // fail the install while the operator is still here to fix the firewall).
+                // Enrollment only proves HTTPS/TCP, so keep this QUIC/UDP check separate for installer diagnostics.
                 let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
                 let result = rt.block_on(async {
                     let conf = ConfHandle::init().context("load agent configuration for connectivity probe")?;
@@ -310,6 +308,23 @@ fn main() {
 
                 if let Err(error) = result {
                     eprintln!("[ERROR] Connectivity probe failed: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            "install-update" => {
+                let package_path = env::args().nth(2).expect("missing update package path");
+                let team_flag = env::args().nth(3).expect("missing --team-id");
+                let team_id = env::args().nth(4).expect("missing Apple Team ID");
+                if team_flag != "--team-id" {
+                    eprintln!("[ERROR] Expected --team-id after the update package path");
+                    std::process::exit(1);
+                }
+                if let Err(error) = devolutions_agent::macos_update::install_signed_package(
+                    std::path::Path::new(&package_path),
+                    &team_id,
+                ) {
+                    eprintln!("[ERROR] macOS Agent update failed: {error:#}");
                     std::process::exit(1);
                 }
             }

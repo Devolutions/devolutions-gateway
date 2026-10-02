@@ -397,7 +397,7 @@ catch (ApiException e)
 ### HTTP request headers
 
  - **Content-Type**: Not defined
- - **Accept**: application/octet-stream
+ - **Accept**: video/webm, application/x-asciicast, application/x-ndjson, application/json, application/octet-stream
 
 
 ### HTTP response details
