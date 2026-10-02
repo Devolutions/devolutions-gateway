@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "5a99f8cd8577459b9dafe93bfa713fa3",
+  "bundle_id": "4c7b0173d8afe1ab690b707b8404d9955ce2d53fb3047b53333aa49bf096011c",
+  "status": "failed",
+  "started_at": "2026-08-25T08:26:41.846259+00:00",
+  "completed_at": "2026-08-25T08:27:34.190743+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-011",
+      "status": "failed",
+      "started_at": "2026-08-25T08:26:41.861902+00:00",
+      "completed_at": "2026-08-25T08:27:34.190743+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\5a99f8cd8577459b9dafe93bfa713fa3\\evidence\\20260825T082641.861902Z-live-011",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "rdm player entered the Error state during live playback"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

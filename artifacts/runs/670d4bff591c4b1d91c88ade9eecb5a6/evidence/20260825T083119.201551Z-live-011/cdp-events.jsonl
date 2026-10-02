@@ -1,0 +1,8 @@
+{"method":"Runtime.executionContextCreated","params":{"context":{"id":1,"origin":"://","name":"","uniqueId":"-4854512243947265498.5899467441378576340","auxData":{"isDefault":true,"type":"default","frameId":"C12858027A644AD2AA11C18FF182DB7B"}}}}
+{"method":"Page.frameStartedNavigating","params":{"frameId":"C12858027A644AD2AA11C18FF182DB7B","url":"http://127.0.0.1:59885/?e2e=multi-clip","loaderId":"2CB2B59B8F602A8D1DDD5EA80C39C6A8","navigationType":"differentDocument"}}
+{"method":"Runtime.executionContextsCleared","params":{}}
+{"method":"Page.frameNavigated","params":{"frame":{"id":"C12858027A644AD2AA11C18FF182DB7B","loaderId":"2CB2B59B8F602A8D1DDD5EA80C39C6A8","url":"http://127.0.0.1:59885/?e2e=multi-clip","domainAndRegistry":"","securityOrigin":"http://127.0.0.1:59885","securityOriginDetails":{"isLocalhost":true},"mimeType":"text/html","adFrameStatus":{"adFrameType":"none"},"secureContextType":"SecureLocalhost","crossOriginIsolatedContextType":"NotIsolated","gatedAPIFeatures":[]},"type":"Navigation"}}
+{"method":"Runtime.executionContextCreated","params":{"context":{"id":2,"origin":"http://127.0.0.1:59885","name":"","uniqueId":"-7698801542320584758.-4423885817035713085","auxData":{"isDefault":true,"type":"default","frameId":"C12858027A644AD2AA11C18FF182DB7B"}}}}
+{"method":"Page.domContentEventFired","params":{"timestamp":26437.911197}}
+{"method":"Page.loadEventFired","params":{"timestamp":26437.913474}}
+{"method":"Page.frameStoppedLoading","params":{"frameId":"C12858027A644AD2AA11C18FF182DB7B"}}

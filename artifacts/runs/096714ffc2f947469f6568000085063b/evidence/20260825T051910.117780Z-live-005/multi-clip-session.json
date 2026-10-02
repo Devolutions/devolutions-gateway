@@ -1,0 +1,19 @@
+{
+  "sessionId": "e481b636-b7be-4c4f-a3e0-cba5a7cf0605",
+  "source": "rdp-live",
+  "viewer": "web",
+  "clipPlan": [
+    {
+      "clipId": 1,
+      "width": 960,
+      "height": 540,
+      "durationSeconds": 6
+    },
+    {
+      "clipId": 2,
+      "width": 800,
+      "height": 600,
+      "durationSeconds": 6
+    }
+  ]
+}

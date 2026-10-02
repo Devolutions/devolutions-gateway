@@ -1,0 +1,619 @@
+[2m2026-08-25T05:23:17.537545Z[0m [32m INFO[0m [2mdevolutions_gateway::service[0m[2m:[0m [3mversion[0m[2m=[0m"2026.2.4"
+[2m2026-08-25T05:23:17.537613Z[0m [33m WARN[0m [2mdevolutions_gateway::service[0m[2m:[0m **DEBUG OPTIONS ARE ENABLED, PLEASE DO NOT USE IN PRODUCTION** [3mconf.debug[0m[2m=[0mDebugConf { dump_tokens: false, disable_token_validation: false, override_kdc: None, log_directives: Some("video_streamer=trace"), capture_path: None, lib_xmf_path: None, ws_keep_alive_interval: 45, kerberos_credential_injection: false, enable_unstable: true }
+[2m2026-08-25T05:23:17.538740Z[0m [32m INFO[0m [2mdevolutions_gateway::service[0m[2m:[0m XMF native library loaded and installed [3mpath[0m[2m=[0mC:\e2e\bundles\61ba22ae733ad73ec07912d0450365c2aa3a6254fbfc8d91ad12cea387431345\native\current\xmf.dll
+[2m2026-08-25T05:23:17.539061Z[0m [32m INFO[0m [2mdevolutions_gateway::service[0m[2m:[0m JRL file doesn't exist (path: C:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\jrl.json). Starting with an empty JRL (JWT Revocation List).
+[2m2026-08-25T05:23:17.539815Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m PRAGMAs query [3msql_query[0m[2m=[0m
+            -- https://www.sqlite.org/pragma.html#pragma_journal_mode
+            -- Use a write-ahead log instead of a rollback journal to implement transactions.
+            PRAGMA journal_mode = WAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_synchronous
+            -- TLDR: journal_mode WAL + synchronous NORMAL is a good combination.
+            -- WAL mode is safe from corruption with synchronous=NORMAL
+            -- The synchronous=NORMAL setting is a good choice for most applications running in WAL mode.
+            PRAGMA synchronous = NORMAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_busy_timeout
+            -- Prevents SQLITE_BUSY errors by giving a timeout to wait for a locked resource before
+            -- returning an error, useful for handling multiple concurrent accesses.
+            -- 15 seconds is a good value for a backend application like a job queue.
+            PRAGMA busy_timeout = 15000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_cache_size
+            -- Reduce the number of disks reads by allowing more data to be cached in memory (3MB).
+            PRAGMA cache_size = -3000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+            -- Reclaims disk space gradually as rows are deleted, instead of performing a full vacuum,
+            -- reducing performance impact during database operations.
+            PRAGMA auto_vacuum = INCREMENTAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_temp_store
+            -- Store temporary tables and data in memory for better performance
+            PRAGMA temp_store = MEMORY;
+        
+[2m2026-08-25T05:23:17.546215Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m PRAGMA row [3mrow[0m[2m=[0mBatchedRow { cols: [("journal_mode", Text)], row: [Text("wal")] }
+[2m2026-08-25T05:23:17.546225Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m PRAGMA row [3mrow[0m[2m=[0mBatchedRow { cols: [("timeout", Integer)], row: [Integer(15000)] }
+[2m2026-08-25T05:23:17.546228Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Query user_version [3msql_query[0m[2m=[0mPRAGMA user_version
+[2m2026-08-25T05:23:17.546747Z[0m [32m INFO[0m [2mjob_queue_libsql[0m[2m:[0m Start migration [3muser_version[0m[2m=[0m0 [3mmigration_count[0m[2m=[0m1
+[2m2026-08-25T05:23:17.546751Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Apply migration [3mmigration_id[0m[2m=[0m0 [3msql_query[0m[2m=[0mCREATE TABLE job_queue (
+        id TEXT NOT NULL PRIMARY KEY,
+        created_at INT NOT NULL DEFAULT (unixepoch()),
+        updated_at INT NOT NULL DEFAULT (unixepoch()),
+        scheduled_for INT NOT NULL,
+        failed_attempts INT NOT NULL,
+        status INT NOT NULL,
+        name TEXT NOT NULL,
+        def BLOB NOT NULL
+    ) STRICT;
+
+    CREATE TRIGGER update_job_updated_at_on_update AFTER UPDATE ON job_queue
+    BEGIN
+        UPDATE job_queue SET updated_at = unixepoch() WHERE id == NEW.id;
+    END;
+
+    CREATE INDEX idx_scheduled_for ON job_queue(scheduled_for);
+[2m2026-08-25T05:23:17.549958Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Applied migration [3mmigration_id[0m[2m=[0m0
+[2m2026-08-25T05:23:17.549970Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Update user_version [3msql_query[0m[2m=[0mPRAGMA user_version = 1
+[2m2026-08-25T05:23:17.549991Z[0m [32m INFO[0m [2mjob_queue_libsql[0m[2m:[0m Migration complete
+[2m2026-08-25T05:23:17.550019Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Reset claimed jobs [3msql_query[0m[2m=[0mUPDATE job_queue SET status = :queued_status WHERE status = :running_status [3mparams[0m[2m=[0m((":running_status", 1), (":queued_status", 0))
+[2m2026-08-25T05:23:17.550087Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Jobs reset with success [3mchanged_count[0m[2m=[0m0
+[2m2026-08-25T05:23:17.550110Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Clearing failed jobs [3msql_query[0m[2m=[0mDELETE FROM job_queue WHERE failed_attempts >= $1 [3mparams[0m[2m=[0m[5]
+[2m2026-08-25T05:23:17.550131Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Cleared failed jobs with success [3mdeleted_count[0m[2m=[0m0
+[2m2026-08-25T05:23:17.550497Z[0m [35mTRACE[0m [2mtraffic_audit_libsql[0m[2m:[0m PRAGMAs query [3msql_query[0m[2m=[0m
+            -- https://www.sqlite.org/pragma.html#pragma_journal_mode
+            -- Use a write-ahead log instead of a rollback journal to implement transactions.
+            PRAGMA journal_mode = WAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_synchronous
+            -- TLDR: journal_mode WAL + synchronous NORMAL is a good combination.
+            -- WAL mode is safe from corruption with synchronous=NORMAL
+            -- The synchronous=NORMAL setting is a good choice for most applications running in WAL mode.
+            PRAGMA synchronous = NORMAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_busy_timeout
+            -- Prevents SQLITE_BUSY errors by giving a timeout to wait for a locked resource before
+            -- returning an error, useful for handling multiple concurrent accesses.
+            -- 15 seconds is a good value for a backend application like a job queue.
+            PRAGMA busy_timeout = 15000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_cache_size
+            -- Reduce the number of disks reads by allowing more data to be cached in memory (3MB).
+            PRAGMA cache_size = -3000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+            -- Reclaims disk space gradually as rows are deleted, instead of performing a full vacuum,
+            -- reducing performance impact during database operations.
+            PRAGMA auto_vacuum = INCREMENTAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_temp_store
+            -- Store temporary tables and data in memory for better performance
+            PRAGMA temp_store = MEMORY;
+        
+[2m2026-08-25T05:23:17.555580Z[0m [35mTRACE[0m [2mtraffic_audit_libsql[0m[2m:[0m PRAGMA row [3mrow[0m[2m=[0mBatchedRow { cols: [("journal_mode", Text)], row: [Text("wal")] }
+[2m2026-08-25T05:23:17.555586Z[0m [35mTRACE[0m [2mtraffic_audit_libsql[0m[2m:[0m PRAGMA row [3mrow[0m[2m=[0mBatchedRow { cols: [("timeout", Integer)], row: [Integer(15000)] }
+[2m2026-08-25T05:23:17.555592Z[0m [35mTRACE[0m [2mtraffic_audit_libsql[0m[2m:[0m Query user_version [3msql_query[0m[2m=[0mPRAGMA user_version
+[2m2026-08-25T05:23:17.556104Z[0m [32m INFO[0m [2mtraffic_audit_libsql[0m[2m:[0m Start migration [3muser_version[0m[2m=[0m0 [3mmigration_count[0m[2m=[0m1
+[2m2026-08-25T05:23:17.556111Z[0m [35mTRACE[0m [2mtraffic_audit_libsql[0m[2m:[0m Apply migration [3mmigration_id[0m[2m=[0m0 [3msql_query[0m[2m=[0m-- Migration 0: Initial traffic_events table and indexes
+-- This creates the complete audit event schema with efficient indexing for claim/ack operations
+
+CREATE TABLE traffic_events (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    session_id BLOB NOT NULL CHECK (length(session_id) = 16),
+    outcome INTEGER NOT NULL CHECK (outcome IN (0, 1, 2)),
+    protocol INTEGER NOT NULL CHECK (protocol IN (0, 1)),
+    target_host TEXT NOT NULL,
+    target_ip_family INTEGER NOT NULL CHECK (target_ip_family IN (4, 6)),
+    target_ip BLOB NOT NULL,
+    target_port INTEGER NOT NULL CHECK (target_port >= 0 AND target_port <= 65535),
+    connect_at_ms INTEGER NOT NULL,
+    disconnect_at_ms INTEGER NOT NULL,
+    active_duration_ms INTEGER NOT NULL CHECK (active_duration_ms >= 0),
+    bytes_tx INTEGER NOT NULL CHECK (bytes_tx >= 0),
+    bytes_rx INTEGER NOT NULL CHECK (bytes_rx >= 0),
+    enqueued_at_ms INTEGER NOT NULL DEFAULT (unixepoch('subsec') * 1000),
+    locked_by TEXT NULL,
+    lock_until_ms INTEGER NULL
+) STRICT;
+
+-- Index for session-based queries and temporal ordering
+-- Useful for debugging and session-based analysis
+CREATE INDEX te_session_time ON traffic_events(session_id, connect_at_ms);
+
+-- Critical index for lease scanning and claim operations
+-- This is the primary index used by consumers to find available events
+CREATE INDEX te_lease_scan ON traffic_events(lock_until_ms, id);
+
+-- Index for network-based analysis and filtering
+-- Enables efficient queries by IP address, target_port, and time
+CREATE INDEX te_network_endpoint ON traffic_events(target_ip_family, target_ip, target_port, connect_at_ms);
+
+-- Index for outcome-based analysis and reporting
+-- Useful for monitoring connection success rates over time
+CREATE INDEX te_outcome_time ON traffic_events(outcome, connect_at_ms);
+
+[2m2026-08-25T05:23:17.559532Z[0m [35mTRACE[0m [2mtraffic_audit_libsql[0m[2m:[0m Applied migration [3mmigration_id[0m[2m=[0m0
+[2m2026-08-25T05:23:17.559539Z[0m [35mTRACE[0m [2mtraffic_audit_libsql[0m[2m:[0m Update user_version [3msql_query[0m[2m=[0mPRAGMA user_version = 1
+[2m2026-08-25T05:23:17.559554Z[0m [32m INFO[0m [2mtraffic_audit_libsql[0m[2m:[0m Migration complete
+[2m2026-08-25T05:23:17.560187Z[0m [32m INFO[0m [2mdevolutions_gateway::listener[0m[2m:[0m Listening on http://127.0.0.1:56120
+[2m2026-08-25T05:23:17.560540Z[0m [34mDEBUG[0m [1msubscriber_task[0m[2m:[0m [2mdevolutions_gateway::subscriber[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560625Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560658Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560700Z[0m [34mDEBUG[0m [1mjob_runner_task[0m[2m:[0m [2mdevolutions_gateway::job_queue[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560721Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue_libsql[0m[2m:[0m Claiming jobs [3msql_query[0m[2m=[0mUPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def [3mparams[0m[2m=[0m((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+[2m2026-08-25T05:23:17.560751Z[0m [34mDEBUG[0m [1msubscriber_polling_task[0m[2m:[0m [2mdevolutions_gateway::subscriber[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560826Z[0m [34mDEBUG[0m [1mjob_queue_task[0m[2m:[0m [2mdevolutions_gateway::job_queue[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560851Z[0m [34mDEBUG[0m [1mtraffic_audit[0m[2m:[0m [2mdevolutions_gateway::traffic_audit[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560871Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue[0m[2m:[0m Fetched jobs [3mnumber_of_jobs[0m[2m=[0m0
+[2m2026-08-25T05:23:17.560887Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue_libsql[0m[2m:[0m Fetching the earliest scheduled_for date [3msql_query[0m[2m=[0mSELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 [3mparams[0m[2m=[0m((":queued_status", 0), (":max_attempts", 5))
+[2m2026-08-25T05:23:17.560996Z[0m [34mDEBUG[0m [1mcleanup_task[0m[2m:[0m [2mdevolutions_gateway::token[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.560996Z[0m [34mDEBUG[0m [1mcleanup_task[0m[2m:[0m [2mdevolutions_gateway::provisioning[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.561024Z[0m [34mDEBUG[0m [1mcleanup_task[0m[2m:[0m [2mdevolutions_gateway::credential_injection_kdc[0m[2m:[0m Task started
+[2m2026-08-25T05:23:17.561117Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Received message [3mmsg[0m[2m=[0mGetRunning { .. }
+[2m2026-08-25T05:23:17.567728Z[0m [35mTRACE[0m [1mtraffic_audit[0m[2m:[0m [2mtraffic_audit_libsql[0m[2m:[0m Purging old unclaimed events [3mcutoff_time_ms[0m[2m=[0m1787548997567
+[2m2026-08-25T05:23:18.038162Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56121[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/health[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m Received request
+[2m2026-08-25T05:23:18.038368Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56121[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/health[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m [3mduration[0m[2m=[0m219.1µs [3mstatus[0m[2m=[0m200 OK
+[2m2026-08-25T05:23:21.100670Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56139[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/push/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m Received request
+[2m2026-08-25T05:23:21.100862Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Received message [3mmsg[0m[2m=[0mGetDisconnectedInfo { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:21.101994Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56139[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/push/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::api::heartbeat[0m[2m:[0m Retrieved disk space via GetDiskFreeSpaceExW [3mrecording_path[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings [3mtotal_bytes[0m[2m=[0m137174708224 [3mfree_bytes_available[0m[2m=[0m37917335552
+[2m2026-08-25T05:23:21.102104Z[0m [32m INFO[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56139[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/push/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m [3mduration[0m[2m=[0m1.4421ms [3mstatus[0m[2m=[0m101 Switching Protocols
+[2m2026-08-25T05:23:21.102290Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mConnect { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, file_type: WebM, disconnected_ttl: 11s, .. }
+[2m2026-08-25T05:23:21.102334Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Create recording directory [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f
+[2m2026-08-25T05:23:21.102804Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Received message [3mmsg[0m[2m=[0mGetInfo { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:21.102845Z[0m [34mDEBUG[0m [1mjrec[0m[1m{[0mclient=127.0.0.1:56139 session_id=5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Opening file [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording-0.webm
+[2m2026-08-25T05:23:21.102848Z[0m [34mDEBUG[0m [1mjrec[0m[1m{[0mclient=127.0.0.1:56139 session_id=5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m File opened [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording-0.webm
+[2m2026-08-25T05:23:21.103101Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mClipStarted { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:32.834990Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:32.835313Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:34.287769Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:34.287824Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:34.349021Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:34.349118Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:34.442352Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:34.442365Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.101231Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56179[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/shadow/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m Received request
+[2m2026-08-25T05:23:35.101307Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Received message [3mmsg[0m[2m=[0mGetDisconnectedInfo { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:35.101481Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mListFiles { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.101507Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mSubscribeToStream { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:35.101539Z[0m [32m INFO[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56179[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/shadow/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::streaming[0m[2m:[0m Streaming file [3mpath[0m[2m=[0m"C:\\e2e\\runs\\036189505be041329c043f8911fe113a\\evidence\\20260825T052316.661321Z-live-005\\gateway\\recordings\\5c558778-dd0a-415c-9996-4e03e1ef364f\\recording-0.webm" [3mextension[0m[2m=[0m"webm"
+[2m2026-08-25T05:23:35.101577Z[0m [32m INFO[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56179[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/shadow/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m [3mduration[0m[2m=[0m359.8µs [3mstatus[0m[2m=[0m101 Switching Protocols
+[2m2026-08-25T05:23:35.102073Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mStart [3msegment_state[0m[2m=[0mAwaitingBegin { next_sequence: 0 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.109909Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56180[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/shadow/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m Received request
+[2m2026-08-25T05:23:35.109976Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Received message [3mmsg[0m[2m=[0mGetDisconnectedInfo { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:35.110103Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mListFiles { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.110118Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mSubscribeToStream { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:35.110126Z[0m [32m INFO[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56180[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/shadow/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::streaming[0m[2m:[0m Streaming file [3mpath[0m[2m=[0m"C:\\e2e\\runs\\036189505be041329c043f8911fe113a\\evidence\\20260825T052316.661321Z-live-005\\gateway\\recordings\\5c558778-dd0a-415c-9996-4e03e1ef364f\\recording-0.webm" [3mextension[0m[2m=[0m"webm"
+[2m2026-08-25T05:23:35.110151Z[0m [32m INFO[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56180[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/shadow/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m [3mduration[0m[2m=[0m253.1µs [3mstatus[0m[2m=[0m101 Switching Protocols
+[2m2026-08-25T05:23:35.110533Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment begin [3msequence[0m[2m=[0m0 [3mwidth[0m[2m=[0m960 [3mheight[0m[2m=[0m540
+[2m2026-08-25T05:23:35.110539Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"segment-started" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.111020Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mStart [3msegment_state[0m[2m=[0mAwaitingBegin { next_sequence: 0 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.111140Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.112496Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment begin [3msequence[0m[2m=[0m0 [3mwidth[0m[2m=[0m960 [3mheight[0m[2m=[0m540
+[2m2026-08-25T05:23:35.112501Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"segment-started" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.116248Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m36
+[2m2026-08-25T05:23:35.116253Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.116750Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.116936Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m69
+[2m2026-08-25T05:23:35.116940Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.117199Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.117226Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m43
+[2m2026-08-25T05:23:35.117229Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.117566Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.117663Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.118794Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m36
+[2m2026-08-25T05:23:35.118798Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.120811Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.120827Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m69
+[2m2026-08-25T05:23:35.120829Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.121142Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.121153Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m43
+[2m2026-08-25T05:23:35.121155Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.121784Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.125673Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m15
+[2m2026-08-25T05:23:35.125678Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.126131Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.126138Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m926
+[2m2026-08-25T05:23:35.126140Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.126348Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.128907Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m15
+[2m2026-08-25T05:23:35.128913Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.129453Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.129468Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m926
+[2m2026-08-25T05:23:35.129470Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.129746Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.129929Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m57
+[2m2026-08-25T05:23:35.129933Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.130299Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.132595Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m57
+[2m2026-08-25T05:23:35.132600Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.133131Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.133239Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2929
+[2m2026-08-25T05:23:35.133243Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.133614Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.135848Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m62
+[2m2026-08-25T05:23:35.135854Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.135882Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2929
+[2m2026-08-25T05:23:35.135885Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.136264Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.136419Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.140211Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m62
+[2m2026-08-25T05:23:35.140233Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.140963Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.397764Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.397803Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.400249Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m57
+[2m2026-08-25T05:23:35.400255Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.400258Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m57
+[2m2026-08-25T05:23:35.400261Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.400875Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.400894Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.456403Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.456449Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.458975Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1112
+[2m2026-08-25T05:23:35.458982Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.459040Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1112
+[2m2026-08-25T05:23:35.459042Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.459767Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.460002Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.506509Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.506588Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.515029Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m27864
+[2m2026-08-25T05:23:35.515038Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.516846Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.518237Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m27864
+[2m2026-08-25T05:23:35.518244Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.520244Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.655651Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.655768Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.656191Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.656299Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.663593Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m46654
+[2m2026-08-25T05:23:35.663599Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.664727Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m44047
+[2m2026-08-25T05:23:35.664732Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.665750Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.666217Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.709593Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.709650Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.714445Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m14635
+[2m2026-08-25T05:23:35.714457Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.714998Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.715400Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m24041
+[2m2026-08-25T05:23:35.715410Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.716493Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.756185Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.756246Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:35.758437Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1540
+[2m2026-08-25T05:23:35.758469Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.758744Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1357
+[2m2026-08-25T05:23:35.758749Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.759141Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:35.759274Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.525343Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.525616Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.525770Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.525800Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.530708Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m18039
+[2m2026-08-25T05:23:36.530715Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.531630Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.532055Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m18061
+[2m2026-08-25T05:23:36.532063Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.575107Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.647257Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.647325Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.650480Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2137
+[2m2026-08-25T05:23:36.650486Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2144
+[2m2026-08-25T05:23:36.650490Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.650491Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.651088Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.688255Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.692996Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.693147Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.698259Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m14526
+[2m2026-08-25T05:23:36.698267Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.698277Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m14529
+[2m2026-08-25T05:23:36.698284Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.699136Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.741256Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.742259Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.742294Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.746662Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m14491
+[2m2026-08-25T05:23:36.746671Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.746674Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m14506
+[2m2026-08-25T05:23:36.746681Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.748057Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.773497Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.926246Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.926289Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.929166Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1305
+[2m2026-08-25T05:23:36.929172Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1302
+[2m2026-08-25T05:23:36.929173Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.929177Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.929612Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.929843Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.995633Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.995721Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:36.999136Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3866
+[2m2026-08-25T05:23:36.999143Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.999450Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3893
+[2m2026-08-25T05:23:36.999458Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:36.999958Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.000038Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.083672Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.083714Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.087021Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2629
+[2m2026-08-25T05:23:37.087028Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.087142Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2623
+[2m2026-08-25T05:23:37.087147Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.087613Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.087665Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.145696Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.145748Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.148927Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1537
+[2m2026-08-25T05:23:37.148928Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1533
+[2m2026-08-25T05:23:37.148935Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.148937Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.149485Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.149528Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.500612Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.500654Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.504537Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4418
+[2m2026-08-25T05:23:37.504544Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.504557Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4415
+[2m2026-08-25T05:23:37.504561Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.505093Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.505342Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.552209Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.552239Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.555442Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2263
+[2m2026-08-25T05:23:37.555449Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.555489Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2263
+[2m2026-08-25T05:23:37.555493Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.556015Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.556051Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.617797Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.617842Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:37.621301Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1813
+[2m2026-08-25T05:23:37.621302Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1813
+[2m2026-08-25T05:23:37.621310Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.621311Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.622131Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:37.623298Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.022956Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.023002Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.026535Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4202
+[2m2026-08-25T05:23:38.026542Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.026572Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4202
+[2m2026-08-25T05:23:38.026576Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.027026Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.027543Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.082559Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.082607Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.086095Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3169
+[2m2026-08-25T05:23:38.086111Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.086341Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3169
+[2m2026-08-25T05:23:38.086345Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.086967Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.086988Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.490105Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.490148Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.493261Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4133
+[2m2026-08-25T05:23:38.493261Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4133
+[2m2026-08-25T05:23:38.493288Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.493303Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.493861Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.493869Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.584721Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.584792Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.587729Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2912
+[2m2026-08-25T05:23:38.587735Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.588392Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.589560Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2917
+[2m2026-08-25T05:23:38.589572Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.590179Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.645242Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.645284Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:38.648229Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m879
+[2m2026-08-25T05:23:38.648234Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.648610Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m875
+[2m2026-08-25T05:23:38.648613Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.648644Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:38.649117Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.029554Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.029596Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.032987Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4077
+[2m2026-08-25T05:23:39.032987Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m4078
+[2m2026-08-25T05:23:39.032994Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.032994Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.033501Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.033651Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.083265Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.083314Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.086868Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2801
+[2m2026-08-25T05:23:39.086878Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.087010Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2802
+[2m2026-08-25T05:23:39.087016Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.087404Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.087849Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.159361Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.159384Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.162358Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1495
+[2m2026-08-25T05:23:39.162370Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.162387Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1492
+[2m2026-08-25T05:23:39.162391Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.162801Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.163396Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.213773Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.213799Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.216194Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m623
+[2m2026-08-25T05:23:39.216200Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.216674Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.216696Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m624
+[2m2026-08-25T05:23:39.216699Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.217104Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.522400Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.522439Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.526720Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3926
+[2m2026-08-25T05:23:39.526727Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.527192Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.527752Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3927
+[2m2026-08-25T05:23:39.527757Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.528789Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.583068Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.583138Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.587430Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3378
+[2m2026-08-25T05:23:39.587435Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.588362Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.589001Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3382
+[2m2026-08-25T05:23:39.589007Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.589671Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.645329Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.645371Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.649074Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m698
+[2m2026-08-25T05:23:39.649082Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.649549Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.649698Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m693
+[2m2026-08-25T05:23:39.649703Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.650534Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.990024Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.990272Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:39.993744Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3969
+[2m2026-08-25T05:23:39.993745Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3967
+[2m2026-08-25T05:23:39.993752Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.993753Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:39.994917Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.011171Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.051850Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.051883Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.055891Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2967
+[2m2026-08-25T05:23:40.055899Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.055964Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m2968
+[2m2026-08-25T05:23:40.055973Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.056692Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.094986Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.117027Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.117076Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.119924Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m849
+[2m2026-08-25T05:23:40.119931Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.120468Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m846
+[2m2026-08-25T05:23:40.120476Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.120967Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.146759Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.177810Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.177852Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.180740Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1038
+[2m2026-08-25T05:23:40.180746Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.182423Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1034
+[2m2026-08-25T05:23:40.182428Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.183000Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.186406Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.495976Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.496164Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.498583Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3542
+[2m2026-08-25T05:23:40.498590Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.498954Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3541
+[2m2026-08-25T05:23:40.498960Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.499349Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.536105Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.584135Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.584176Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.587362Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3037
+[2m2026-08-25T05:23:40.587362Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m3041
+[2m2026-08-25T05:23:40.587368Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.587368Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.587872Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.604084Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.645597Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.645682Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.648738Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1033
+[2m2026-08-25T05:23:40.648746Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.648780Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment data [3mbytes[0m[2m=[0m1032
+[2m2026-08-25T05:23:40.648784Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"chunk" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.649337Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.693095Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Serving client request [3mrequest[0m[2m=[0mPull [3msegment_state[0m[2m=[0mStreaming { next_sequence: 1 } [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:23:40.841449Z[0m [32m INFO[0m [1mjrec[0m[1m{[0mclient=127.0.0.1:56139 session_id=5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Recording finished [3mres[0m[2m=[0mOk(Done)
+[2m2026-08-25T05:23:40.841591Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.841596Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mDisconnect { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:23:40.841632Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Write updated manifest to disk [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording.json
+[2m2026-08-25T05:23:40.841800Z[0m [32m INFO[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Start video remuxing operation [3mid[0m[2m=[0m5c558778-dd0a-415c-9996-4e03e1ef364f
+[2m2026-08-25T05:23:40.841803Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Enqueue video remuxing operation [3mrecording_file_path[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording-0.webm
+[2m2026-08-25T05:23:40.841882Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Pushing a new job [3msql_query[0m[2m=[0mINSERT INTO job_queue
+            (id, scheduled_for, failed_attempts, status, name, def)
+            VALUES (:id, :scheduled_for, :failed_attempts, :status, :name, jsonb(:def)) [3mparams[0m[2m=[0m((":id", "01a0375f-cea9-1120-eb86-c3bcb72f4a3f"), (":scheduled_for", 1787635480), (":failed_attempts", 0), (":status", 0), (":name", "remux"), (":def", "{\"input_path\":\"C:\\\\e2e\\\\runs\\\\036189505be041329c043f8911fe113a\\\\evidence\\\\20260825T052316.661321Z-live-005\\\\gateway\\\\recordings\\\\5c558778-dd0a-415c-9996-4e03e1ef364f\\\\recording-0.webm\"}"))
+[2m2026-08-25T05:23:40.842240Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue_libsql[0m[2m:[0m Claiming jobs [3msql_query[0m[2m=[0mUPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def [3mparams[0m[2m=[0m((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+[2m2026-08-25T05:23:40.842350Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue[0m[2m:[0m Fetched jobs [3mnumber_of_jobs[0m[2m=[0m0
+[2m2026-08-25T05:23:40.842386Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue_libsql[0m[2m:[0m Fetching the earliest scheduled_for date [3msql_query[0m[2m=[0mSELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 [3mparams[0m[2m=[0m((":queued_status", 0), (":max_attempts", 5))
+[2m2026-08-25T05:23:40.842434Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue[0m[2m:[0m Next task in 60 seconds
+[2m2026-08-25T05:23:40.844808Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment end
+[2m2026-08-25T05:23:40.849610Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Segment end
+[2m2026-08-25T05:23:40.874933Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56182[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/push/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m Received request
+[2m2026-08-25T05:23:40.874977Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Received message [3mmsg[0m[2m=[0mGetDisconnectedInfo { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:40.876113Z[0m [34mDEBUG[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56182[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/push/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::api::heartbeat[0m[2m:[0m Retrieved disk space via GetDiskFreeSpaceExW [3mrecording_path[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings [3mtotal_bytes[0m[2m=[0m137174708224 [3mfree_bytes_available[0m[2m=[0m37872443392
+[2m2026-08-25T05:23:40.876142Z[0m [32m INFO[0m [1mlistener[0m[1m{[0mport=56120[1m}[0m[2m:[0m[1mhttp[0m[1m{[0mclient=127.0.0.1:56182[1m}[0m[2m:[0m[1mrequest[0m[1m{[0mmethod=GET path=/jet/jrec/push/5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::middleware::log[0m[2m:[0m [3mduration[0m[2m=[0m1.22ms [3mstatus[0m[2m=[0m101 Switching Protocols
+[2m2026-08-25T05:23:40.876220Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mConnect { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, file_type: WebM, disconnected_ttl: 0ns, .. }
+[2m2026-08-25T05:23:40.876242Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Recording directory already exists [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f
+[2m2026-08-25T05:23:40.876418Z[0m [34mDEBUG[0m [1msession_manager_task[0m[2m:[0m [2mdevolutions_gateway::session[0m[2m:[0m Received message [3mmsg[0m[2m=[0mGetInfo { id: 5c558778-dd0a-415c-9996-4e03e1ef364f, .. }
+[2m2026-08-25T05:23:40.876462Z[0m [34mDEBUG[0m [1mjrec[0m[1m{[0mclient=127.0.0.1:56182 session_id=5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Opening file [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording-1.webm
+[2m2026-08-25T05:23:40.876465Z[0m [34mDEBUG[0m [1mjrec[0m[1m{[0mclient=127.0.0.1:56182 session_id=5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m File opened [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording-1.webm
+[2m2026-08-25T05:23:40.878380Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mClipStarted { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:24:06.007709Z[0m [32m INFO[0m [1mjrec[0m[1m{[0mclient=127.0.0.1:56182 session_id=5c558778-dd0a-415c-9996-4e03e1ef364f[1m}[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Recording finished [3mres[0m[2m=[0mErr(JREC streaming to file
+
+Caused by:
+    0: IO error: An existing connection was forcibly closed by the remote host. (os error 10054)
+    1: IO error: An existing connection was forcibly closed by the remote host. (os error 10054)
+    2: An existing connection was forcibly closed by the remote host. (os error 10054))
+[2m2026-08-25T05:24:06.007794Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mChunkAppended { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:24:06.007802Z[0m [31mERROR[0m [2mdevolutions_gateway::api::jrec[0m[2m:[0m WebSocket-JREC failure [3mclient[0m[2m=[0m127.0.0.1:56182 [3merror[0m[2m=[0m"JREC streaming to file: IO error: An existing connection was forcibly closed by the remote host. (os error 10054): IO error: An existing connection was forcibly closed by the remote host. (os error 10054): An existing connection was forcibly closed by the remote host. (os error 10054)"
+[2m2026-08-25T05:24:06.007805Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Received message [3mmsg[0m[2m=[0mDisconnect { id: 5c558778-dd0a-415c-9996-4e03e1ef364f }
+[2m2026-08-25T05:24:06.007837Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Write updated manifest to disk [3mpath[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording.json
+[2m2026-08-25T05:24:06.008122Z[0m [32m INFO[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Start video remuxing operation [3mid[0m[2m=[0m5c558778-dd0a-415c-9996-4e03e1ef364f
+[2m2026-08-25T05:24:06.008127Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Enqueue video remuxing operation [3mrecording_file_path[0m[2m=[0mC:\e2e\runs\036189505be041329c043f8911fe113a\evidence\20260825T052316.661321Z-live-005\gateway\recordings\5c558778-dd0a-415c-9996-4e03e1ef364f\recording-1.webm
+[2m2026-08-25T05:24:06.008159Z[0m [35mTRACE[0m [2mjob_queue_libsql[0m[2m:[0m Pushing a new job [3msql_query[0m[2m=[0mINSERT INTO job_queue
+            (id, scheduled_for, failed_attempts, status, name, def)
+            VALUES (:id, :scheduled_for, :failed_attempts, :status, :name, jsonb(:def)) [3mparams[0m[2m=[0m((":id", "01a03760-30f8-c004-dc0c-cf35acd3d8b6"), (":scheduled_for", 1787635506), (":failed_attempts", 0), (":status", 0), (":name", "remux"), (":def", "{\"input_path\":\"C:\\\\e2e\\\\runs\\\\036189505be041329c043f8911fe113a\\\\evidence\\\\20260825T052316.661321Z-live-005\\\\gateway\\\\recordings\\\\5c558778-dd0a-415c-9996-4e03e1ef364f\\\\recording-1.webm\"}"))
+[2m2026-08-25T05:24:06.008287Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue_libsql[0m[2m:[0m Claiming jobs [3msql_query[0m[2m=[0mUPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def [3mparams[0m[2m=[0m((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+[2m2026-08-25T05:24:06.008380Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue[0m[2m:[0m Fetched jobs [3mnumber_of_jobs[0m[2m=[0m0
+[2m2026-08-25T05:24:06.008384Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue_libsql[0m[2m:[0m Fetching the earliest scheduled_for date [3msql_query[0m[2m=[0mSELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 [3mparams[0m[2m=[0m((":queued_status", 0), (":max_attempts", 5))
+[2m2026-08-25T05:24:06.008409Z[0m [35mTRACE[0m [1mjob_runner_task[0m[2m:[0m [2mjob_queue[0m[2m:[0m Next task in 34 seconds
+[2m2026-08-25T05:24:06.009611Z[0m [34mDEBUG[0m [1mrecording_manager_task[0m[2m:[0m [2mdevolutions_gateway::recording[0m[2m:[0m Mark recording as terminated [3mid[0m[2m=[0m5c558778-dd0a-415c-9996-4e03e1ef364f
+[2m2026-08-25T05:24:06.009745Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"stream-ended" [3mqueued_pulls[0m[2m=[0m0
+[2m2026-08-25T05:24:06.010108Z[0m [34mDEBUG[0m [2mvideo_streamer::protocol[0m[2m:[0m Sending server response [3mresponse[0m[2m=[0m"stream-ended" [3mqueued_pulls[0m[2m=[0m0

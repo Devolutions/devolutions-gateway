@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "df99b967e19a4362a76079e2f7632555",
+  "bundle_id": "109117b7e1afbd6c6a652559afb386e907f0105ebf0c2ebef55eae9e20c86a73",
+  "status": "failed",
+  "started_at": "2026-08-25T05:46:55.698872+00:00",
+  "completed_at": "2026-08-25T05:48:14.532777+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T05:46:55.714515+00:00",
+      "completed_at": "2026-08-25T05:48:14.532777+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\df99b967e19a4362a76079e2f7632555\\evidence\\20260825T054655.714515Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "shadow segment 0 first recognized frame begins with clip 1 frame 2, expected clip 1 frame 0"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

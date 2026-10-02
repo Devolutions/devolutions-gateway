@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "runId": "13f5505a0341400aa3b972fe0e459137",
+  "bundleId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "bundleRoot": "D:\\e2e-streamer-recorder-fixture.worktrees\\multi-clip-streaming",
+  "artifactRoot": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\13f5505a0341400aa3b972fe0e459137\\evidence",
+  "selection": {
+    "lane": null,
+    "scenarioIds": [
+      "SEG-001"
+    ]
+  }
+}

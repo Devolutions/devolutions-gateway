@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "aae4e365eb754768aa9c2b625d33a05d",
+  "bundle_id": "976d4e47b20b95387093bd778f59d6a4ced0ff13bd1957aed5e3acb9055ed359",
+  "status": "failed",
+  "started_at": "2026-08-25T09:16:09.172791+00:00",
+  "completed_at": "2026-08-25T09:17:16.243286+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-011",
+      "status": "failed",
+      "started_at": "2026-08-25T09:16:09.188399+00:00",
+      "completed_at": "2026-08-25T09:17:16.243286+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\aae4e365eb754768aa9c2b625d33a05d\\evidence\\20260825T091609.188399Z-live-011",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "the C# player live interactions are incomplete or out of order: ['pause', 'resume', 'seek-history']"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

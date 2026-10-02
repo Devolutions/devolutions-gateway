@@ -1,0 +1,8 @@
+
+DevTools listening on ws://127.0.0.1:59683/devtools/browser/9687d1d5-faba-4255-9144-61a217ddd0f6
+[8016:6160:0825/040238.922:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+[8016:6160:0825/040238.923:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+[8016:6160:0825/040238.923:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+[8016:6160:0825/040238.925:ERROR:google_apis\gcm\engine\mcs_client.cc:702]   Error code: 401  Error message: Authentication Failed: wrong_secret
+[8016:6160:0825/040238.925:ERROR:google_apis\gcm\engine\mcs_client.cc:704] Failed to log in to GCM, resetting connection.
+Created TensorFlow Lite XNNPACK delegate for CPU.

@@ -1,0 +1,210 @@
+2026-08-25T03:01:40.407258Z  INFO devolutions_gateway::service: version="2026.2.4"
+2026-08-25T03:01:40.407372Z  WARN devolutions_gateway::service: **DEBUG OPTIONS ARE ENABLED, PLEASE DO NOT USE IN PRODUCTION** conf.debug=DebugConf { dump_tokens: false, disable_token_validation: false, override_kdc: None, log_directives: Some("video_streamer=trace"), capture_path: None, lib_xmf_path: None, ws_keep_alive_interval: 45, kerberos_credential_injection: false, enable_unstable: true }
+2026-08-25T03:01:40.408524Z  INFO devolutions_gateway::service: XMF native library loaded and installed path=C:\e2e\bundles\1607eaa5d48307da34222a6ac800470da0c0eca0bbbfcc17ced367d6a6da405d\native\current\xmf.dll
+2026-08-25T03:01:40.408895Z  INFO devolutions_gateway::service: JRL file doesn't exist (path: C:\e2e\runs\dd8bbcbed07742d1803f863495021969\evidence\20260825T030139.496711Z-live-005\gateway\jrl.json). Starting with an empty JRL (JWT Revocation List).
+2026-08-25T03:01:40.409629Z TRACE job_queue_libsql: PRAGMAs query sql_query=
+            -- https://www.sqlite.org/pragma.html#pragma_journal_mode
+            -- Use a write-ahead log instead of a rollback journal to implement transactions.
+            PRAGMA journal_mode = WAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_synchronous
+            -- TLDR: journal_mode WAL + synchronous NORMAL is a good combination.
+            -- WAL mode is safe from corruption with synchronous=NORMAL
+            -- The synchronous=NORMAL setting is a good choice for most applications running in WAL mode.
+            PRAGMA synchronous = NORMAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_busy_timeout
+            -- Prevents SQLITE_BUSY errors by giving a timeout to wait for a locked resource before
+            -- returning an error, useful for handling multiple concurrent accesses.
+            -- 15 seconds is a good value for a backend application like a job queue.
+            PRAGMA busy_timeout = 15000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_cache_size
+            -- Reduce the number of disks reads by allowing more data to be cached in memory (3MB).
+            PRAGMA cache_size = -3000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+            -- Reclaims disk space gradually as rows are deleted, instead of performing a full vacuum,
+            -- reducing performance impact during database operations.
+            PRAGMA auto_vacuum = INCREMENTAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_temp_store
+            -- Store temporary tables and data in memory for better performance
+            PRAGMA temp_store = MEMORY;
+        
+2026-08-25T03:01:40.415221Z TRACE job_queue_libsql: PRAGMA row row=BatchedRow { cols: [("journal_mode", Text)], row: [Text("wal")] }
+2026-08-25T03:01:40.415276Z TRACE job_queue_libsql: PRAGMA row row=BatchedRow { cols: [("timeout", Integer)], row: [Integer(15000)] }
+2026-08-25T03:01:40.415280Z TRACE job_queue_libsql: Query user_version sql_query=PRAGMA user_version
+2026-08-25T03:01:40.415751Z  INFO job_queue_libsql: Start migration user_version=0 migration_count=1
+2026-08-25T03:01:40.415762Z TRACE job_queue_libsql: Apply migration migration_id=0 sql_query=CREATE TABLE job_queue (
+        id TEXT NOT NULL PRIMARY KEY,
+        created_at INT NOT NULL DEFAULT (unixepoch()),
+        updated_at INT NOT NULL DEFAULT (unixepoch()),
+        scheduled_for INT NOT NULL,
+        failed_attempts INT NOT NULL,
+        status INT NOT NULL,
+        name TEXT NOT NULL,
+        def BLOB NOT NULL
+    ) STRICT;
+
+    CREATE TRIGGER update_job_updated_at_on_update AFTER UPDATE ON job_queue
+    BEGIN
+        UPDATE job_queue SET updated_at = unixepoch() WHERE id == NEW.id;
+    END;
+
+    CREATE INDEX idx_scheduled_for ON job_queue(scheduled_for);
+2026-08-25T03:01:40.418151Z TRACE job_queue_libsql: Applied migration migration_id=0
+2026-08-25T03:01:40.418164Z TRACE job_queue_libsql: Update user_version sql_query=PRAGMA user_version = 1
+2026-08-25T03:01:40.418190Z  INFO job_queue_libsql: Migration complete
+2026-08-25T03:01:40.418203Z TRACE job_queue_libsql: Reset claimed jobs sql_query=UPDATE job_queue SET status = :queued_status WHERE status = :running_status params=((":running_status", 1), (":queued_status", 0))
+2026-08-25T03:01:40.418256Z TRACE job_queue_libsql: Jobs reset with success changed_count=0
+2026-08-25T03:01:40.418277Z TRACE job_queue_libsql: Clearing failed jobs sql_query=DELETE FROM job_queue WHERE failed_attempts >= $1 params=[5]
+2026-08-25T03:01:40.418313Z TRACE job_queue_libsql: Cleared failed jobs with success deleted_count=0
+2026-08-25T03:01:40.418638Z TRACE traffic_audit_libsql: PRAGMAs query sql_query=
+            -- https://www.sqlite.org/pragma.html#pragma_journal_mode
+            -- Use a write-ahead log instead of a rollback journal to implement transactions.
+            PRAGMA journal_mode = WAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_synchronous
+            -- TLDR: journal_mode WAL + synchronous NORMAL is a good combination.
+            -- WAL mode is safe from corruption with synchronous=NORMAL
+            -- The synchronous=NORMAL setting is a good choice for most applications running in WAL mode.
+            PRAGMA synchronous = NORMAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_busy_timeout
+            -- Prevents SQLITE_BUSY errors by giving a timeout to wait for a locked resource before
+            -- returning an error, useful for handling multiple concurrent accesses.
+            -- 15 seconds is a good value for a backend application like a job queue.
+            PRAGMA busy_timeout = 15000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_cache_size
+            -- Reduce the number of disks reads by allowing more data to be cached in memory (3MB).
+            PRAGMA cache_size = -3000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+            -- Reclaims disk space gradually as rows are deleted, instead of performing a full vacuum,
+            -- reducing performance impact during database operations.
+            PRAGMA auto_vacuum = INCREMENTAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_temp_store
+            -- Store temporary tables and data in memory for better performance
+            PRAGMA temp_store = MEMORY;
+        
+2026-08-25T03:01:40.423325Z TRACE traffic_audit_libsql: PRAGMA row row=BatchedRow { cols: [("journal_mode", Text)], row: [Text("wal")] }
+2026-08-25T03:01:40.423343Z TRACE traffic_audit_libsql: PRAGMA row row=BatchedRow { cols: [("timeout", Integer)], row: [Integer(15000)] }
+2026-08-25T03:01:40.423365Z TRACE traffic_audit_libsql: Query user_version sql_query=PRAGMA user_version
+2026-08-25T03:01:40.423886Z  INFO traffic_audit_libsql: Start migration user_version=0 migration_count=1
+2026-08-25T03:01:40.423897Z TRACE traffic_audit_libsql: Apply migration migration_id=0 sql_query=-- Migration 0: Initial traffic_events table and indexes
+-- This creates the complete audit event schema with efficient indexing for claim/ack operations
+
+CREATE TABLE traffic_events (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    session_id BLOB NOT NULL CHECK (length(session_id) = 16),
+    outcome INTEGER NOT NULL CHECK (outcome IN (0, 1, 2)),
+    protocol INTEGER NOT NULL CHECK (protocol IN (0, 1)),
+    target_host TEXT NOT NULL,
+    target_ip_family INTEGER NOT NULL CHECK (target_ip_family IN (4, 6)),
+    target_ip BLOB NOT NULL,
+    target_port INTEGER NOT NULL CHECK (target_port >= 0 AND target_port <= 65535),
+    connect_at_ms INTEGER NOT NULL,
+    disconnect_at_ms INTEGER NOT NULL,
+    active_duration_ms INTEGER NOT NULL CHECK (active_duration_ms >= 0),
+    bytes_tx INTEGER NOT NULL CHECK (bytes_tx >= 0),
+    bytes_rx INTEGER NOT NULL CHECK (bytes_rx >= 0),
+    enqueued_at_ms INTEGER NOT NULL DEFAULT (unixepoch('subsec') * 1000),
+    locked_by TEXT NULL,
+    lock_until_ms INTEGER NULL
+) STRICT;
+
+-- Index for session-based queries and temporal ordering
+-- Useful for debugging and session-based analysis
+CREATE INDEX te_session_time ON traffic_events(session_id, connect_at_ms);
+
+-- Critical index for lease scanning and claim operations
+-- This is the primary index used by consumers to find available events
+CREATE INDEX te_lease_scan ON traffic_events(lock_until_ms, id);
+
+-- Index for network-based analysis and filtering
+-- Enables efficient queries by IP address, target_port, and time
+CREATE INDEX te_network_endpoint ON traffic_events(target_ip_family, target_ip, target_port, connect_at_ms);
+
+-- Index for outcome-based analysis and reporting
+-- Useful for monitoring connection success rates over time
+CREATE INDEX te_outcome_time ON traffic_events(outcome, connect_at_ms);
+
+2026-08-25T03:01:40.426196Z TRACE traffic_audit_libsql: Applied migration migration_id=0
+2026-08-25T03:01:40.426211Z TRACE traffic_audit_libsql: Update user_version sql_query=PRAGMA user_version = 1
+2026-08-25T03:01:40.426223Z  INFO traffic_audit_libsql: Migration complete
+2026-08-25T03:01:40.426746Z  INFO devolutions_gateway::listener: Listening on http://127.0.0.1:52644
+2026-08-25T03:01:40.427202Z DEBUG cleanup_task: devolutions_gateway::token: Task started
+2026-08-25T03:01:40.427253Z DEBUG cleanup_task: devolutions_gateway::credential_injection_kdc: Task started
+2026-08-25T03:01:40.427301Z DEBUG session_manager_task: devolutions_gateway::session: Task started
+2026-08-25T03:01:40.427324Z DEBUG job_runner_task: devolutions_gateway::job_queue: Task started
+2026-08-25T03:01:40.427335Z DEBUG recording_manager_task: devolutions_gateway::recording: Task started
+2026-08-25T03:01:40.427350Z DEBUG traffic_audit: devolutions_gateway::traffic_audit: Task started
+2026-08-25T03:01:40.427347Z TRACE job_runner_task: job_queue_libsql: Claiming jobs sql_query=UPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def params=((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+2026-08-25T03:01:40.427380Z DEBUG subscriber_polling_task: devolutions_gateway::subscriber: Task started
+2026-08-25T03:01:40.427415Z DEBUG subscriber_task: devolutions_gateway::subscriber: Task started
+2026-08-25T03:01:40.427451Z DEBUG job_queue_task: devolutions_gateway::job_queue: Task started
+2026-08-25T03:01:40.427500Z DEBUG cleanup_task: devolutions_gateway::provisioning: Task started
+2026-08-25T03:01:40.427506Z TRACE job_runner_task: job_queue: Fetched jobs number_of_jobs=0
+2026-08-25T03:01:40.427520Z TRACE job_runner_task: job_queue_libsql: Fetching the earliest scheduled_for date sql_query=SELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 params=((":queued_status", 0), (":max_attempts", 5))
+2026-08-25T03:01:40.434396Z TRACE traffic_audit: traffic_audit_libsql: Purging old unclaimed events cutoff_time_ms=1787540500434
+2026-08-25T03:01:40.434425Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetRunning { .. }
+2026-08-25T03:01:40.904764Z DEBUG listener{port=52644}:http{client=127.0.0.1:52645}:request{method=GET path=/jet/health}: devolutions_gateway::middleware::log: Received request
+2026-08-25T03:01:40.904995Z DEBUG listener{port=52644}:http{client=127.0.0.1:52645}:request{method=GET path=/jet/health}: devolutions_gateway::middleware::log: duration=236.4µs status=200 OK
+2026-08-25T03:01:43.732309Z DEBUG listener{port=52644}:http{client=127.0.0.1:52663}:request{method=GET path=/jet/jrec/push/cdc170f5-dfe1-4d77-bff2-8f682db82169}: devolutions_gateway::middleware::log: Received request
+2026-08-25T03:01:43.732488Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: cdc170f5-dfe1-4d77-bff2-8f682db82169, .. }
+2026-08-25T03:01:43.733784Z DEBUG listener{port=52644}:http{client=127.0.0.1:52663}:request{method=GET path=/jet/jrec/push/cdc170f5-dfe1-4d77-bff2-8f682db82169}: devolutions_gateway::api::heartbeat: Retrieved disk space via GetDiskFreeSpaceExW recording_path=C:\e2e\runs\dd8bbcbed07742d1803f863495021969\evidence\20260825T030139.496711Z-live-005\gateway\recordings total_bytes=137174708224 free_bytes_available=60136275968
+2026-08-25T03:01:43.733900Z  INFO listener{port=52644}:http{client=127.0.0.1:52663}:request{method=GET path=/jet/jrec/push/cdc170f5-dfe1-4d77-bff2-8f682db82169}: devolutions_gateway::middleware::log: duration=1.5918ms status=101 Switching Protocols
+2026-08-25T03:01:43.734096Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=Connect { id: cdc170f5-dfe1-4d77-bff2-8f682db82169, file_type: WebM, disconnected_ttl: 15s, .. }
+2026-08-25T03:01:43.734151Z DEBUG recording_manager_task: devolutions_gateway::recording: Create recording directory path=C:\e2e\runs\dd8bbcbed07742d1803f863495021969\evidence\20260825T030139.496711Z-live-005\gateway\recordings\cdc170f5-dfe1-4d77-bff2-8f682db82169
+2026-08-25T03:01:43.734560Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetInfo { id: cdc170f5-dfe1-4d77-bff2-8f682db82169, .. }
+2026-08-25T03:01:43.734601Z DEBUG jrec{client=127.0.0.1:52663 session_id=cdc170f5-dfe1-4d77-bff2-8f682db82169}: devolutions_gateway::recording: Opening file path=C:\e2e\runs\dd8bbcbed07742d1803f863495021969\evidence\20260825T030139.496711Z-live-005\gateway\recordings\cdc170f5-dfe1-4d77-bff2-8f682db82169\recording-0.webm
+2026-08-25T03:01:43.734604Z DEBUG jrec{client=127.0.0.1:52663 session_id=cdc170f5-dfe1-4d77-bff2-8f682db82169}: devolutions_gateway::recording: File opened path=C:\e2e\runs\dd8bbcbed07742d1803f863495021969\evidence\20260825T030139.496711Z-live-005\gateway\recordings\cdc170f5-dfe1-4d77-bff2-8f682db82169\recording-0.webm
+2026-08-25T03:01:43.734913Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ClipStarted { id: cdc170f5-dfe1-4d77-bff2-8f682db82169 }
+2026-08-25T03:02:00.073595Z  INFO jrec{client=127.0.0.1:52663 session_id=cdc170f5-dfe1-4d77-bff2-8f682db82169}: devolutions_gateway::recording: Recording finished res=Err(JREC streaming to file
+
+Caused by:
+    0: IO error: An existing connection was forcibly closed by the remote host. (os error 10054)
+    1: IO error: An existing connection was forcibly closed by the remote host. (os error 10054)
+    2: An existing connection was forcibly closed by the remote host. (os error 10054))
+2026-08-25T03:02:00.073845Z ERROR devolutions_gateway::api::jrec: WebSocket-JREC failure client=127.0.0.1:52663 error="JREC streaming to file: IO error: An existing connection was forcibly closed by the remote host. (os error 10054): IO error: An existing connection was forcibly closed by the remote host. (os error 10054): An existing connection was forcibly closed by the remote host. (os error 10054)"
+2026-08-25T03:02:00.073843Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: cdc170f5-dfe1-4d77-bff2-8f682db82169 }
+2026-08-25T03:02:00.073857Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=Disconnect { id: cdc170f5-dfe1-4d77-bff2-8f682db82169 }
+2026-08-25T03:02:00.074604Z DEBUG recording_manager_task: devolutions_gateway::recording: Write updated manifest to disk path=C:\e2e\runs\dd8bbcbed07742d1803f863495021969\evidence\20260825T030139.496711Z-live-005\gateway\recordings\cdc170f5-dfe1-4d77-bff2-8f682db82169\recording.json
+2026-08-25T03:02:00.074831Z  INFO recording_manager_task: devolutions_gateway::recording: Start video remuxing operation id=cdc170f5-dfe1-4d77-bff2-8f682db82169
+2026-08-25T03:02:00.074850Z DEBUG recording_manager_task: devolutions_gateway::recording: Enqueue video remuxing operation recording_file_path=C:\e2e\runs\dd8bbcbed07742d1803f863495021969\evidence\20260825T030139.496711Z-live-005\gateway\recordings\cdc170f5-dfe1-4d77-bff2-8f682db82169\recording-0.webm
+2026-08-25T03:02:00.075138Z TRACE job_queue_libsql: Pushing a new job sql_query=INSERT INTO job_queue
+            (id, scheduled_for, failed_attempts, status, name, def)
+            VALUES (:id, :scheduled_for, :failed_attempts, :status, :name, jsonb(:def)) params=((":id", "01a036de-188b-975b-56f8-d16f331e8311"), (":scheduled_for", 1787626980), (":failed_attempts", 0), (":status", 0), (":name", "remux"), (":def", "{\"input_path\":\"C:\\\\e2e\\\\runs\\\\dd8bbcbed07742d1803f863495021969\\\\evidence\\\\20260825T030139.496711Z-live-005\\\\gateway\\\\recordings\\\\cdc170f5-dfe1-4d77-bff2-8f682db82169\\\\recording-0.webm\"}"))
+2026-08-25T03:02:00.075368Z TRACE job_runner_task: job_queue_libsql: Claiming jobs sql_query=UPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def params=((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+2026-08-25T03:02:00.075471Z TRACE job_runner_task: job_queue: Fetched jobs number_of_jobs=0
+2026-08-25T03:02:00.075478Z TRACE job_runner_task: job_queue_libsql: Fetching the earliest scheduled_for date sql_query=SELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 params=((":queued_status", 0), (":max_attempts", 5))
+2026-08-25T03:02:00.075526Z TRACE job_runner_task: job_queue: Next task in 60 seconds

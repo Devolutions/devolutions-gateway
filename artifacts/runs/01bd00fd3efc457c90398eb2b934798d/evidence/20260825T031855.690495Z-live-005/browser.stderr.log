@@ -1,0 +1,7 @@
+
+DevTools listening on ws://127.0.0.1:53004/devtools/browser/5bd49f5a-882c-4a1f-91ac-63c5cfe447ad
+[7888:4872:0824/231902.000:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: DEPRECATED_ENDPOINT
+[7888:4872:0824/231902.058:ERROR:google_apis\gcm\engine\mcs_client.cc:702]   Error code: 401  Error message: Authentication Failed: wrong_secret
+[7888:4872:0824/231902.058:ERROR:google_apis\gcm\engine\mcs_client.cc:704] Failed to log in to GCM, resetting connection.
+Created TensorFlow Lite XNNPACK delegate for CPU.
+[7888:4872:0824/231923.795:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: DEPRECATED_ENDPOINT

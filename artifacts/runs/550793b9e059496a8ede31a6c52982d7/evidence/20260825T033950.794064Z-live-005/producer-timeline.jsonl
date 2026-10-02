@@ -1,0 +1,15 @@
+{"event":"source-ready","clipId":1,"sourceTimeMs":1787629199483,"width":960,"height":540}
+{"event":"frame","clipId":1,"frame":0,"sourceTimeMs":1787629201333,"clipStartedAtMs":1787629201333,"color":[48,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":1,"sourceTimeMs":1787629206345,"clipStartedAtMs":1787629201333,"color":[112,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":2,"sourceTimeMs":1787629206838,"clipStartedAtMs":1787629201333,"color":[176,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":3,"sourceTimeMs":1787629207344,"clipStartedAtMs":1787629201333,"color":[240,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":4,"sourceTimeMs":1787629207838,"clipStartedAtMs":1787629201333,"color":[48,112,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":5,"sourceTimeMs":1787629208342,"clipStartedAtMs":1787629201333,"color":[112,112,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":6,"sourceTimeMs":1787629208847,"clipStartedAtMs":1787629201333,"color":[176,112,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":7,"sourceTimeMs":1787629209357,"clipStartedAtMs":1787629201333,"color":[240,112,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":8,"sourceTimeMs":1787629209861,"clipStartedAtMs":1787629201333,"color":[48,176,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":9,"sourceTimeMs":1787629210355,"clipStartedAtMs":1787629201333,"color":[112,176,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":10,"sourceTimeMs":1787629211046,"clipStartedAtMs":1787629201333,"color":[176,176,48],"motion":"frequent","width":640,"height":480}
+{"event":"frame","clipId":1,"frame":11,"sourceTimeMs":1787629211422,"clipStartedAtMs":1787629201333,"color":[240,176,48],"motion":"frequent","width":640,"height":480}
+{"event":"source-ready","clipId":2,"sourceTimeMs":1787629211926,"width":800,"height":600}
+{"event":"frame","clipId":2,"frame":0,"sourceTimeMs":1787629214425,"clipStartedAtMs":1787629214425,"color":[48,48,48],"motion":"frequent","width":800,"height":600}

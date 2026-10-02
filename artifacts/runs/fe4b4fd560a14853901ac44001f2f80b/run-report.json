@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "fe4b4fd560a14853901ac44001f2f80b",
+  "bundle_id": "c68b8d032d29ecdf475fa8ffbd93e24087fe920b1c923378ded9e8a8f16ff027",
+  "status": "failed",
+  "started_at": "2026-08-25T07:08:18.375195+00:00",
+  "completed_at": "2026-08-25T07:09:41.111533+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T07:08:18.390826+00:00",
+      "completed_at": "2026-08-25T07:09:41.111533+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\fe4b4fd560a14853901ac44001f2f80b\\evidence\\20260825T070818.390826Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "shadow segment 0 contains clip 2 content, expected only clip 1"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "8fd3aa0d358143e5803bb38e34ee441f",
+  "bundle_id": "f97b948d72cf502bcd336fdfc6321f0877a648bb5d1efd28ac08d58190f55a17",
+  "status": "failed",
+  "started_at": "2026-08-25T02:52:13.474288+00:00",
+  "completed_at": "2026-08-25T02:53:02.347013+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T02:52:13.489930+00:00",
+      "completed_at": "2026-08-25T02:53:02.347013+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\8fd3aa0d358143e5803bb38e34ee441f\\evidence\\20260825T025213.489930Z-live-005",
+      "failures": [
+        {
+          "kind": "infrastructure",
+          "error_type": "SourceReadyTimeout",
+          "message": "RDP source did not acknowledge clip 2 readiness"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

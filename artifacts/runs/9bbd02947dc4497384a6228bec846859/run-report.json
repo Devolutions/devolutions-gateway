@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "9bbd02947dc4497384a6228bec846859",
+  "bundle_id": "f8ec17a8d5d35d70e9c800299c55e745350423ee35ea5ce3d2a03637b2a25f73",
+  "status": "failed",
+  "started_at": "2026-08-25T07:13:17.299844+00:00",
+  "completed_at": "2026-08-25T07:14:19.288298+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T07:13:17.299844+00:00",
+      "completed_at": "2026-08-25T07:14:19.288298+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\9bbd02947dc4497384a6228bec846859\\evidence\\20260825T071317.299844Z-live-005",
+      "failures": [
+        {
+          "kind": "harness",
+          "error_type": "NameError",
+          "message": "name 'clip_plan' is not defined"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

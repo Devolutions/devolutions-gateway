@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "cba65e6d8c9e4ee5ae397f02b61c3176",
+  "bundle_id": "48510d9c7c94b7f166528f9c67d70da07d8e35d3284410b72c275a32191a582d",
+  "status": "failed",
+  "started_at": "2026-08-25T07:29:36.299065+00:00",
+  "completed_at": "2026-08-25T07:31:02.851446+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T07:29:36.314854+00:00",
+      "completed_at": "2026-08-25T07:31:02.851446+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\cba65e6d8c9e4ee5ae397f02b61c3176\\evidence\\20260825T072936.314854Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "shadow segment 0 has no recognized first marker"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

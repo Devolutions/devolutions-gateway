@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "2ba8f28222c44662b008c71d6b25ab18",
+  "bundle_id": "17baedbd6133f0d125d5ed9e27b4622f673f4de55d0dee9a9617b0a4d0a621bb",
+  "status": "failed",
+  "started_at": "2026-08-25T01:25:32.519996+00:00",
+  "completed_at": "2026-08-25T01:25:53.393055+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T01:25:32.535611+00:00",
+      "completed_at": "2026-08-25T01:25:53.393055+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\2ba8f28222c44662b008c71d6b25ab18\\evidence\\20260825T012532.535611Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "browser evaluation failed: {'exceptionId': 7, 'text': 'Uncaught (in promise) Error: Live player did not complete the jump to live within two seconds', 'lineNumber': 234, 'columnNumber': 3425, 'scriptId': '6', 'stackTrace': {'callFrames': [{'functionName': '', 'scriptId': '6', 'url': 'http://127.0.0.1:49940/assets/index-BOxOjYJE.js', 'lineNumber': 233, 'columnNumber': 3424}]}, 'exception': {'type': 'object', 'subtype': 'error', 'className': 'Error', 'description': 'Error: Live player did not complete the jump to live within two seconds\\n    at http://127.0.0.1:49940/assets/index-BOxOjYJE.js:234:3425', 'objectId': '-2720518638220382198.2.13'}}"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

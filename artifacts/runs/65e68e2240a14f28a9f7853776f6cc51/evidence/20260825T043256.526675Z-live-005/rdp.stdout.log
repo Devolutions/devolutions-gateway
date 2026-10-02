@@ -1,0 +1,3 @@
+connected at 2026-08-25T04:33:01.2656504Z (prepare1)
+RESULT {"leg":"prepare1","reason":1,"connectedSeconds":8.4991603,"recordingDir":"C:\\e2e\\runs\\65e68e2240a14f28a9f7853776f6cc51\\evidence\\20260825T043256.526675Z-live-005\\rdp-recording\\52795889-fb1f-4e42-a19c-5cfe625675ec","sessionId":"52795889-fb1f-4e42-a19c-5cfe625675ec"}
+connected at 2026-08-25T04:33:11.1309556Z (clip1)

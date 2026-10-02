@@ -1,0 +1,1 @@
+  check: manifest clip recording-0.webm media duration is 4618 ms, expected 6000 ms strictly within packet-timestamp tolerance ▒500 ms

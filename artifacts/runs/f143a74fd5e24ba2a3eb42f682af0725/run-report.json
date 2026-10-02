@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "f143a74fd5e24ba2a3eb42f682af0725",
+  "bundle_id": "d00eb86659d9b6ba932db8e6761de1976a39ca187f02a78ab58af7e7835e8cfe",
+  "status": "failed",
+  "started_at": "2026-08-25T02:37:44.030249+00:00",
+  "completed_at": "2026-08-25T02:38:30.391737+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T02:37:44.030249+00:00",
+      "completed_at": "2026-08-25T02:38:30.391737+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\f143a74fd5e24ba2a3eb42f682af0725\\evidence\\20260825T023744.030249Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "shadow segment 0 contains an unrecognized decoded frame at ordinal 0: C:\\e2e\\runs\\f143a74fd5e24ba2a3eb42f682af0725\\evidence\\20260825T023744.030249Z-live-005\\protocol-segment-0-markers\\first-frame.png"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

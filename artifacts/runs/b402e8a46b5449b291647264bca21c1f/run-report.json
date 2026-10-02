@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "b402e8a46b5449b291647264bca21c1f",
+  "bundle_id": "1cfed4cc4efe88423c8c0a498bcc97519f38a9d4bef435b7a5a0beffdf60d0c1",
+  "status": "failed",
+  "started_at": "2026-08-25T02:27:31.652290+00:00",
+  "completed_at": "2026-08-25T02:28:22.778947+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T02:27:31.652290+00:00",
+      "completed_at": "2026-08-25T02:28:22.778947+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\b402e8a46b5449b291647264bca21c1f\\evidence\\20260825T022731.652290Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "clip 2 live interval was 8007 ms, expected no more than 8000 ms"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

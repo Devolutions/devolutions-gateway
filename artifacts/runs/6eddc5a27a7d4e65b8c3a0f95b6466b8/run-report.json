@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "6eddc5a27a7d4e65b8c3a0f95b6466b8",
+  "bundle_id": "2c163dfe5699a8076962606c663bf0ede562433b87e8f13e7b0c01cb343316f3",
+  "status": "failed",
+  "started_at": "2026-08-25T01:19:20.732772+00:00",
+  "completed_at": "2026-08-25T01:19:26.125720+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T01:19:20.732772+00:00",
+      "completed_at": "2026-08-25T01:19:26.125720+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\6eddc5a27a7d4e65b8c3a0f95b6466b8\\evidence\\20260825T011920.732772Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "real RDP producer exited with 4 before connecting"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

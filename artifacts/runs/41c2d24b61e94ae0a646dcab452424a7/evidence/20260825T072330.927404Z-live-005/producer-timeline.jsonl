@@ -1,0 +1,7 @@
+{"event":"source-ready","clipId":1,"sourceTimeMs":1787642623688,"width":960,"height":540}
+{"event":"frame","clipId":1,"frame":0,"sourceTimeMs":1787642627454,"clipStartedAtMs":1787642627454,"color":[48,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":1,"sourceTimeMs":1787642637454,"clipStartedAtMs":1787642627454,"color":[112,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":2,"sourceTimeMs":1787642639458,"clipStartedAtMs":1787642627454,"color":[176,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":3,"sourceTimeMs":1787642641706,"clipStartedAtMs":1787642627454,"color":[240,48,48],"motion":"frequent","width":640,"height":480}
+{"event":"source-ready","clipId":2,"sourceTimeMs":1787642644550,"width":800,"height":600}
+{"event":"frame","clipId":2,"frame":0,"sourceTimeMs":1787642647579,"clipStartedAtMs":1787642647579,"color":[48,48,48],"motion":"frequent","width":800,"height":600}

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "5564c64d3d57489b981748f6a4f44f94",
+  "bundle_id": "b0da7b4886cede512777e3e45de445eeee58689c3323ddaadd2fae47afb8e14d",
+  "status": "failed",
+  "started_at": "2026-08-25T06:01:22.213209+00:00",
+  "completed_at": "2026-08-25T06:02:19.033348+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T06:01:22.213209+00:00",
+      "completed_at": "2026-08-25T06:02:19.033348+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\5564c64d3d57489b981748f6a4f44f94\\evidence\\20260825T060122.213209Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "browser evaluation failed: {'exceptionId': 2, 'text': 'Uncaught (in promise) Error: Live player did not prepare the final live drain within 2 seconds', 'lineNumber': 234, 'columnNumber': 3223, 'scriptId': '6', 'stackTrace': {'callFrames': [{'functionName': 'Hi', 'scriptId': '6', 'url': 'http://127.0.0.1:57063/assets/index-eg9jZdlk.js', 'lineNumber': 233, 'columnNumber': 3222}]}, 'exception': {'type': 'object', 'subtype': 'error', 'className': 'Error', 'description': 'Error: Live player did not prepare the final live drain within 2 seconds\\n    at Hi (http://127.0.0.1:57063/assets/index-eg9jZdlk.js:234:3223)\\n    at async Object.prepareLiveFinalDrain (http://127.0.0.1:57063/assets/index-eg9jZdlk.js:234:6382)', 'objectId': '3813857712763506646.2.3'}}"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

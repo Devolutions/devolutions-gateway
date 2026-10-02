@@ -1,0 +1,10 @@
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"run-started","timestamp":"2026-08-25T03:22:12.6760000+00:00","source":"vm-runner","phase":"vm-runner"}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-started","timestamp":"2026-08-25T03:22:12.6955848+00:00","source":"vm-runner","phase":"desktop-keep-awake"}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-completed","timestamp":"2026-08-25T03:22:13.1293299+00:00","source":"vm-runner","phase":"desktop-keep-awake","duration_ms":434}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-started","timestamp":"2026-08-25T03:22:13.1318140+00:00","source":"vm-runner","phase":"credential-read"}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-completed","timestamp":"2026-08-25T03:22:13.1724989+00:00","source":"vm-runner","phase":"credential-read","duration_ms":40}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-started","timestamp":"2026-08-25T03:22:13.1729115+00:00","source":"vm-runner","phase":"environment"}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-completed","timestamp":"2026-08-25T03:22:13.1804854+00:00","source":"vm-runner","phase":"environment","duration_ms":7}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-started","timestamp":"2026-08-25T03:22:13.1809334+00:00","source":"vm-runner","phase":"correctness-engine"}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"step-failed","timestamp":"2026-08-25T03:22:55.2479414+00:00","source":"vm-runner","phase":"correctness-engine","duration_ms":42065,"status":"failed"}
+{"schemaVersion":1,"run_id":"89bd48f7676d4907af84a2287c30e496","kind":"run-completed","timestamp":"2026-08-25T03:22:55.2620425+00:00","source":"vm-runner","phase":"vm-runner","duration_ms":42591,"status":"failed"}

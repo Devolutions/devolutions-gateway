@@ -1,0 +1,1344 @@
+{
+  "capture_intervals": [
+    {
+      "clip_id": 1,
+      "width": 960,
+      "height": 540,
+      "capture_started_at_ms": 1787650675996,
+      "source_ready_at_ms": 1787650675996,
+      "source_acknowledged_at_ms": 1787650675996,
+      "interval_started_at_ms": 1787650675996,
+      "stopped_at_ms": 1787650682052,
+      "start_kind": "capture",
+      "source_start_acknowledged_at_ms": null,
+      "frame_zero_at_ms": null,
+      "gated_start": false,
+      "final_source_frame_id": 24,
+      "final_source_time_ms": 1787650682047,
+      "source_frame_cadence_ms": 252
+    },
+    {
+      "clip_id": 2,
+      "width": 800,
+      "height": 600,
+      "capture_started_at_ms": 1787650682081,
+      "source_ready_at_ms": 1787650682081,
+      "source_acknowledged_at_ms": 1787650682081,
+      "interval_started_at_ms": 1787650682081,
+      "stopped_at_ms": 1787650688106,
+      "start_kind": "reconnect",
+      "source_start_acknowledged_at_ms": null,
+      "frame_zero_at_ms": null,
+      "gated_start": false,
+      "final_source_frame_id": 23,
+      "final_source_time_ms": 1787650687859,
+      "source_frame_cadence_ms": 251
+    }
+  ],
+  "manifest_clips": [
+    {
+      "file_name": "recording-0.webm",
+      "start_time_ms": 1787650676,
+      "width": 960,
+      "height": 540,
+      "codec": "vp8",
+      "ffmpeg_decode_completed": true,
+      "keyframe_first": true,
+      "file_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\manifest\\pull\\recording-0.webm",
+      "duration_ms": 6138,
+      "duration_tolerance_ms": 500,
+      "requires_packet_duration": true
+    },
+    {
+      "file_name": "recording-1.webm",
+      "start_time_ms": 1787650682,
+      "width": 800,
+      "height": 600,
+      "codec": "vp8",
+      "ffmpeg_decode_completed": true,
+      "keyframe_first": true,
+      "file_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\manifest\\pull\\recording-1.webm",
+      "duration_ms": 6126,
+      "duration_tolerance_ms": 500,
+      "requires_packet_duration": true
+    }
+  ],
+  "protocol_clips": [
+    {
+      "sequence": 0,
+      "metadata_width": 960,
+      "metadata_height": 540,
+      "header_width": 960,
+      "header_height": 540,
+      "codec": "vp8",
+      "ffmpeg_decode_completed": true,
+      "keyframe_first": true,
+      "file_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol\\segments\\segment-0.webm",
+      "markers": [
+        {
+          "ordinal": 0,
+          "clip_id": 1,
+          "frame_id": 0,
+          "source_time_ms": 1787650675996,
+          "source_elapsed_ms": 0,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\first-frame.png",
+          "first_decoded_marker": true
+        },
+        {
+          "ordinal": 1,
+          "clip_id": 1,
+          "frame_id": 0,
+          "source_time_ms": 1787650675996,
+          "source_elapsed_ms": 0,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00001.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 2,
+          "clip_id": 1,
+          "frame_id": 0,
+          "source_time_ms": 1787650675996,
+          "source_elapsed_ms": 0,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00002.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 3,
+          "clip_id": 1,
+          "frame_id": 1,
+          "source_time_ms": 1787650676297,
+          "source_elapsed_ms": 301,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00003.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 4,
+          "clip_id": 1,
+          "frame_id": 2,
+          "source_time_ms": 1787650676547,
+          "source_elapsed_ms": 551,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00004.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 5,
+          "clip_id": 1,
+          "frame_id": 3,
+          "source_time_ms": 1787650676797,
+          "source_elapsed_ms": 801,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00005.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 6,
+          "clip_id": 1,
+          "frame_id": 4,
+          "source_time_ms": 1787650677047,
+          "source_elapsed_ms": 1051,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00006.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 7,
+          "clip_id": 1,
+          "frame_id": 5,
+          "source_time_ms": 1787650677297,
+          "source_elapsed_ms": 1301,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00007.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 8,
+          "clip_id": 1,
+          "frame_id": 6,
+          "source_time_ms": 1787650677547,
+          "source_elapsed_ms": 1551,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00008.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 9,
+          "clip_id": 1,
+          "frame_id": 7,
+          "source_time_ms": 1787650677797,
+          "source_elapsed_ms": 1801,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00009.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 10,
+          "clip_id": 1,
+          "frame_id": 8,
+          "source_time_ms": 1787650678047,
+          "source_elapsed_ms": 2051,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00010.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 11,
+          "clip_id": 1,
+          "frame_id": 9,
+          "source_time_ms": 1787650678298,
+          "source_elapsed_ms": 2302,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00011.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 12,
+          "clip_id": 1,
+          "frame_id": 10,
+          "source_time_ms": 1787650678547,
+          "source_elapsed_ms": 2551,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00012.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 13,
+          "clip_id": 1,
+          "frame_id": 11,
+          "source_time_ms": 1787650678797,
+          "source_elapsed_ms": 2801,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00013.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 14,
+          "clip_id": 1,
+          "frame_id": 12,
+          "source_time_ms": 1787650679048,
+          "source_elapsed_ms": 3052,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00014.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 15,
+          "clip_id": 1,
+          "frame_id": 13,
+          "source_time_ms": 1787650679298,
+          "source_elapsed_ms": 3302,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00015.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 16,
+          "clip_id": 1,
+          "frame_id": 14,
+          "source_time_ms": 1787650679547,
+          "source_elapsed_ms": 3551,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00016.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 17,
+          "clip_id": 1,
+          "frame_id": 15,
+          "source_time_ms": 1787650679798,
+          "source_elapsed_ms": 3802,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00017.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 18,
+          "clip_id": 1,
+          "frame_id": 16,
+          "source_time_ms": 1787650680047,
+          "source_elapsed_ms": 4051,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00018.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 19,
+          "clip_id": 1,
+          "frame_id": 17,
+          "source_time_ms": 1787650680297,
+          "source_elapsed_ms": 4301,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00019.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 20,
+          "clip_id": 1,
+          "frame_id": 18,
+          "source_time_ms": 1787650680547,
+          "source_elapsed_ms": 4551,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00020.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 21,
+          "clip_id": 1,
+          "frame_id": 19,
+          "source_time_ms": 1787650680797,
+          "source_elapsed_ms": 4801,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00021.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 22,
+          "clip_id": 1,
+          "frame_id": 20,
+          "source_time_ms": 1787650681047,
+          "source_elapsed_ms": 5051,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00022.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 23,
+          "clip_id": 1,
+          "frame_id": 21,
+          "source_time_ms": 1787650681297,
+          "source_elapsed_ms": 5301,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00023.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 24,
+          "clip_id": 1,
+          "frame_id": 22,
+          "source_time_ms": 1787650681547,
+          "source_elapsed_ms": 5551,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00024.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 25,
+          "clip_id": 1,
+          "frame_id": 23,
+          "source_time_ms": 1787650681797,
+          "source_elapsed_ms": 5801,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-0-markers\\sample-00025.png",
+          "first_decoded_marker": false
+        }
+      ],
+      "duration_ms": 6138,
+      "duration_tolerance_ms": 500,
+      "native_dirty_frames": 0,
+      "requires_packet_duration": true
+    },
+    {
+      "sequence": 1,
+      "metadata_width": 800,
+      "metadata_height": 600,
+      "header_width": 800,
+      "header_height": 600,
+      "codec": "vp8",
+      "ffmpeg_decode_completed": true,
+      "keyframe_first": true,
+      "file_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol\\segments\\segment-1.webm",
+      "markers": [
+        {
+          "ordinal": 0,
+          "clip_id": 2,
+          "frame_id": 0,
+          "source_time_ms": 1787650682081,
+          "source_elapsed_ms": 0,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\first-frame.png",
+          "first_decoded_marker": true
+        },
+        {
+          "ordinal": 1,
+          "clip_id": 2,
+          "frame_id": 0,
+          "source_time_ms": 1787650682081,
+          "source_elapsed_ms": 0,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00001.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 2,
+          "clip_id": 2,
+          "frame_id": 0,
+          "source_time_ms": 1787650682081,
+          "source_elapsed_ms": 0,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00002.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 3,
+          "clip_id": 2,
+          "frame_id": 1,
+          "source_time_ms": 1787650682359,
+          "source_elapsed_ms": 278,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00003.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 4,
+          "clip_id": 2,
+          "frame_id": 2,
+          "source_time_ms": 1787650682610,
+          "source_elapsed_ms": 529,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00004.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 5,
+          "clip_id": 2,
+          "frame_id": 3,
+          "source_time_ms": 1787650682859,
+          "source_elapsed_ms": 778,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00005.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 6,
+          "clip_id": 2,
+          "frame_id": 4,
+          "source_time_ms": 1787650683108,
+          "source_elapsed_ms": 1027,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00006.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 7,
+          "clip_id": 2,
+          "frame_id": 5,
+          "source_time_ms": 1787650683359,
+          "source_elapsed_ms": 1278,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00007.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 8,
+          "clip_id": 2,
+          "frame_id": 6,
+          "source_time_ms": 1787650683608,
+          "source_elapsed_ms": 1527,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00008.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 9,
+          "clip_id": 2,
+          "frame_id": 7,
+          "source_time_ms": 1787650683859,
+          "source_elapsed_ms": 1778,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00009.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 10,
+          "clip_id": 2,
+          "frame_id": 8,
+          "source_time_ms": 1787650684109,
+          "source_elapsed_ms": 2028,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00010.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 11,
+          "clip_id": 2,
+          "frame_id": 9,
+          "source_time_ms": 1787650684359,
+          "source_elapsed_ms": 2278,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00011.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 12,
+          "clip_id": 2,
+          "frame_id": 10,
+          "source_time_ms": 1787650684609,
+          "source_elapsed_ms": 2528,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00012.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 13,
+          "clip_id": 2,
+          "frame_id": 11,
+          "source_time_ms": 1787650684859,
+          "source_elapsed_ms": 2778,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00013.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 14,
+          "clip_id": 2,
+          "frame_id": 12,
+          "source_time_ms": 1787650685110,
+          "source_elapsed_ms": 3029,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00014.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 15,
+          "clip_id": 2,
+          "frame_id": 13,
+          "source_time_ms": 1787650685360,
+          "source_elapsed_ms": 3279,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00015.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 16,
+          "clip_id": 2,
+          "frame_id": 14,
+          "source_time_ms": 1787650685611,
+          "source_elapsed_ms": 3530,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00016.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 17,
+          "clip_id": 2,
+          "frame_id": 15,
+          "source_time_ms": 1787650685859,
+          "source_elapsed_ms": 3778,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00017.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 18,
+          "clip_id": 2,
+          "frame_id": 16,
+          "source_time_ms": 1787650686109,
+          "source_elapsed_ms": 4028,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00018.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 19,
+          "clip_id": 2,
+          "frame_id": 17,
+          "source_time_ms": 1787650686359,
+          "source_elapsed_ms": 4278,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00019.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 20,
+          "clip_id": 2,
+          "frame_id": 18,
+          "source_time_ms": 1787650686608,
+          "source_elapsed_ms": 4527,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00020.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 21,
+          "clip_id": 2,
+          "frame_id": 19,
+          "source_time_ms": 1787650686859,
+          "source_elapsed_ms": 4778,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00021.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 22,
+          "clip_id": 2,
+          "frame_id": 20,
+          "source_time_ms": 1787650687108,
+          "source_elapsed_ms": 5027,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00022.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 23,
+          "clip_id": 2,
+          "frame_id": 21,
+          "source_time_ms": 1787650687359,
+          "source_elapsed_ms": 5278,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00023.png",
+          "first_decoded_marker": false
+        },
+        {
+          "ordinal": 24,
+          "clip_id": 2,
+          "frame_id": 22,
+          "source_time_ms": 1787650687609,
+          "source_elapsed_ms": 5528,
+          "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\protocol-segment-1-markers\\sample-00024.png",
+          "first_decoded_marker": false
+        }
+      ],
+      "duration_ms": 6126,
+      "duration_tolerance_ms": 500,
+      "native_dirty_frames": 0,
+      "requires_packet_duration": true
+    }
+  ],
+  "stream_ended": true,
+  "player": {
+    "viewer": "web",
+    "markers": [
+      {
+        "clip_id": 1,
+        "frame_id": 0,
+        "captured_at_ms": 1787650676813,
+        "source_time_ms": 1787650675996,
+        "source_elapsed_ms": 0,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00000.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 1,
+        "captured_at_ms": 1787650677058,
+        "source_time_ms": 1787650676297,
+        "source_elapsed_ms": 301,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00001.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 2,
+        "captured_at_ms": 1787650677326,
+        "source_time_ms": 1787650676547,
+        "source_elapsed_ms": 551,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00002.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 3,
+        "captured_at_ms": 1787650677558,
+        "source_time_ms": 1787650676797,
+        "source_elapsed_ms": 801,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00003.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 4,
+        "captured_at_ms": 1787650677824,
+        "source_time_ms": 1787650677047,
+        "source_elapsed_ms": 1051,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00004.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 5,
+        "captured_at_ms": 1787650678065,
+        "source_time_ms": 1787650677297,
+        "source_elapsed_ms": 1301,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00005.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 5,
+        "captured_at_ms": 1787650678328,
+        "source_time_ms": 1787650677297,
+        "source_elapsed_ms": 1301,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00006.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 5,
+        "captured_at_ms": 1787650678566,
+        "source_time_ms": 1787650677297,
+        "source_elapsed_ms": 1301,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00007.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 5,
+        "captured_at_ms": 1787650678830,
+        "source_time_ms": 1787650677297,
+        "source_elapsed_ms": 1301,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00008.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 6,
+        "captured_at_ms": 1787650679058,
+        "source_time_ms": 1787650677547,
+        "source_elapsed_ms": 1551,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00009.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 7,
+        "captured_at_ms": 1787650679332,
+        "source_time_ms": 1787650677797,
+        "source_elapsed_ms": 1801,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00010.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 8,
+        "captured_at_ms": 1787650679579,
+        "source_time_ms": 1787650678047,
+        "source_elapsed_ms": 2051,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00011.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 9,
+        "captured_at_ms": 1787650679828,
+        "source_time_ms": 1787650678298,
+        "source_elapsed_ms": 2302,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00012.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 10,
+        "captured_at_ms": 1787650680080,
+        "source_time_ms": 1787650678547,
+        "source_elapsed_ms": 2551,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00013.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 11,
+        "captured_at_ms": 1787650680329,
+        "source_time_ms": 1787650678797,
+        "source_elapsed_ms": 2801,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00014.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 12,
+        "captured_at_ms": 1787650680579,
+        "source_time_ms": 1787650679048,
+        "source_elapsed_ms": 3052,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00015.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 13,
+        "captured_at_ms": 1787650680829,
+        "source_time_ms": 1787650679298,
+        "source_elapsed_ms": 3302,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00016.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 14,
+        "captured_at_ms": 1787650681080,
+        "source_time_ms": 1787650679547,
+        "source_elapsed_ms": 3551,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00017.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 15,
+        "captured_at_ms": 1787650681307,
+        "source_time_ms": 1787650679798,
+        "source_elapsed_ms": 3802,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00018.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 16,
+        "captured_at_ms": 1787650681558,
+        "source_time_ms": 1787650680047,
+        "source_elapsed_ms": 4051,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00019.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 17,
+        "captured_at_ms": 1787650681808,
+        "source_time_ms": 1787650680297,
+        "source_elapsed_ms": 4301,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00020.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 18,
+        "captured_at_ms": 1787650682117,
+        "source_time_ms": 1787650680547,
+        "source_elapsed_ms": 4551,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00021.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 19,
+        "captured_at_ms": 1787650682371,
+        "source_time_ms": 1787650680797,
+        "source_elapsed_ms": 4801,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00022.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 20,
+        "captured_at_ms": 1787650682624,
+        "source_time_ms": 1787650681047,
+        "source_elapsed_ms": 5051,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00023.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 21,
+        "captured_at_ms": 1787650682876,
+        "source_time_ms": 1787650681297,
+        "source_elapsed_ms": 5301,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00024.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 22,
+        "captured_at_ms": 1787650683127,
+        "source_time_ms": 1787650681547,
+        "source_elapsed_ms": 5551,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00025.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 1,
+        "frame_id": 23,
+        "captured_at_ms": 1787650683377,
+        "source_time_ms": 1787650681797,
+        "source_elapsed_ms": 5801,
+        "video_width": 960,
+        "video_height": 540,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00026.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 0,
+        "captured_at_ms": 1787650683625,
+        "source_time_ms": 1787650682081,
+        "source_elapsed_ms": 0,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00027.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 1,
+        "captured_at_ms": 1787650683875,
+        "source_time_ms": 1787650682359,
+        "source_elapsed_ms": 278,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00028.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 2,
+        "captured_at_ms": 1787650684127,
+        "source_time_ms": 1787650682610,
+        "source_elapsed_ms": 529,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00029.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 3,
+        "captured_at_ms": 1787650684379,
+        "source_time_ms": 1787650682859,
+        "source_elapsed_ms": 778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00030.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 4,
+        "captured_at_ms": 1787650684606,
+        "source_time_ms": 1787650683108,
+        "source_elapsed_ms": 1027,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00031.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 5,
+        "captured_at_ms": 1787650684857,
+        "source_time_ms": 1787650683359,
+        "source_elapsed_ms": 1278,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00032.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 6,
+        "captured_at_ms": 1787650685109,
+        "source_time_ms": 1787650683608,
+        "source_elapsed_ms": 1527,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00033.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 7,
+        "captured_at_ms": 1787650685359,
+        "source_time_ms": 1787650683859,
+        "source_elapsed_ms": 1778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00034.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 8,
+        "captured_at_ms": 1787650685610,
+        "source_time_ms": 1787650684109,
+        "source_elapsed_ms": 2028,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00035.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 13,
+        "captured_at_ms": 1787650686043,
+        "source_time_ms": 1787650685360,
+        "source_elapsed_ms": 3279,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00036.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 13,
+        "captured_at_ms": 1787650686281,
+        "source_time_ms": 1787650685360,
+        "source_elapsed_ms": 3279,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00037.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 14,
+        "captured_at_ms": 1787650686546,
+        "source_time_ms": 1787650685611,
+        "source_elapsed_ms": 3530,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00038.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 15,
+        "captured_at_ms": 1787650686785,
+        "source_time_ms": 1787650685859,
+        "source_elapsed_ms": 3778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00039.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 16,
+        "captured_at_ms": 1787650687028,
+        "source_time_ms": 1787650686109,
+        "source_elapsed_ms": 4028,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00040.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 17,
+        "captured_at_ms": 1787650687293,
+        "source_time_ms": 1787650686359,
+        "source_elapsed_ms": 4278,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00041.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 18,
+        "captured_at_ms": 1787650687533,
+        "source_time_ms": 1787650686608,
+        "source_elapsed_ms": 4527,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00042.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 19,
+        "captured_at_ms": 1787650687777,
+        "source_time_ms": 1787650686859,
+        "source_elapsed_ms": 4778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00043.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 20,
+        "captured_at_ms": 1787650688051,
+        "source_time_ms": 1787650687108,
+        "source_elapsed_ms": 5027,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00044.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 20,
+        "captured_at_ms": 1787650688141,
+        "source_time_ms": 1787650687108,
+        "source_elapsed_ms": 5027,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00045.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 21,
+        "captured_at_ms": 1787650688411,
+        "source_time_ms": 1787650687359,
+        "source_elapsed_ms": 5278,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00046.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 22,
+        "captured_at_ms": 1787650688687,
+        "source_time_ms": 1787650687609,
+        "source_elapsed_ms": 5528,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00047.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650688964,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00048.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650689233,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00049.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650689503,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00050.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650689772,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00051.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650690041,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00052.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650690308,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00053.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650690575,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00054.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650690844,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00055.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650691116,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00056.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650691387,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00057.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650691655,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00058.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650691923,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00059.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650692192,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00060.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650692460,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00061.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650692728,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00062.png",
+        "interaction": null
+      },
+      {
+        "clip_id": 2,
+        "frame_id": 23,
+        "captured_at_ms": 1787650692999,
+        "source_time_ms": 1787650687859,
+        "source_elapsed_ms": 5778,
+        "video_width": 800,
+        "video_height": 600,
+        "image_path": "C:\\e2e\\runs\\f0c5c68937d4443dbe52c2a6715ab1c6\\evidence\\20260825T093753.448003Z-live-010\\web-player\\frame-00063.png",
+        "interaction": null
+      }
+    ],
+    "vod_started": false,
+    "vod_attempted": false,
+    "vod_poisoned": true,
+    "vod_request_count": 0,
+    "error_state": false,
+    "live_opened_times_ms": [
+      1787650676058
+    ],
+    "live_closed_times_ms": [
+      1787650699120
+    ],
+    "live_fallback_times_ms": [],
+    "error_times_ms": [],
+    "play_resolved_times_ms": [
+      1787650676059
+    ],
+    "interactions": [
+      {
+        "action": "pause",
+        "requested_at_ms": 1787650678059,
+        "completed_at_ms": 1787650678059,
+        "before_position_ms": 1408,
+        "after_position_ms": 1408,
+        "live_edge_ms": 1876,
+        "paused": true,
+        "success": true,
+        "ended": false
+      },
+      {
+        "action": "resume",
+        "requested_at_ms": 1787650678823,
+        "completed_at_ms": 1787650678824,
+        "before_position_ms": 1408,
+        "after_position_ms": 1408,
+        "live_edge_ms": 2626,
+        "paused": false,
+        "success": true,
+        "ended": false
+      },
+      {
+        "action": "seek-history",
+        "requested_at_ms": 1787650685748,
+        "completed_at_ms": 1787650685775,
+        "before_position_ms": 2322,
+        "after_position_ms": 517,
+        "live_edge_ms": 3501,
+        "paused": false,
+        "success": true,
+        "ended": false
+      },
+      {
+        "action": "jump-live",
+        "requested_at_ms": 1787650685802,
+        "completed_at_ms": 1787650685958,
+        "before_position_ms": 544,
+        "after_position_ms": 2672,
+        "live_edge_ms": 3634,
+        "paused": false,
+        "success": true,
+        "ended": false
+      },
+      {
+        "action": "final-drain",
+        "requested_at_ms": 1787650685984,
+        "completed_at_ms": 1787650686010,
+        "before_position_ms": 2698,
+        "after_position_ms": 3122,
+        "live_edge_ms": 3751,
+        "paused": false,
+        "success": true,
+        "ended": false
+      }
+    ]
+  }
+}

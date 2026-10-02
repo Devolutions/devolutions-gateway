@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-005",
+  "status": "failed",
+  "started_at": "2026-08-25T03:36:41.047069+00:00",
+  "completed_at": "2026-08-25T03:37:22.519295+00:00",
+  "evidence_path": "C:\\e2e\\runs\\b4da9f40c4fa463a8c08d967c9c69123\\evidence\\20260825T033641.047069Z-live-005",
+  "failures": [
+    {
+      "kind": "component",
+      "error_type": "RuntimeError",
+      "message": "RDP runner exited before reconnect-start for clip 2"
+    }
+  ]
+}

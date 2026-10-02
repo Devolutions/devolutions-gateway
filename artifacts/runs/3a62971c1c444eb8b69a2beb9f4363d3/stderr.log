@@ -1,0 +1,1 @@
+  check: shadow segment 0 does not reach the strict final source tail

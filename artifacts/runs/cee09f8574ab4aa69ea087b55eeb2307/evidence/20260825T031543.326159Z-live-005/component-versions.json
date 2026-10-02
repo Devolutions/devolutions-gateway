@@ -1,0 +1,32 @@
+[
+  {
+    "path": "C:\\e2e\\bundles\\d5d6175491c48764eceef4076eb560d73d548eb41896e099136bbaf9da23df1e\\apps\\gateway\\devolutions-gateway.exe",
+    "exists": true,
+    "size": 36716032,
+    "sha256": "d00c7f9264c656921fe09f37d2935f6bf0590128ced0dd39c03065fbd59a4634"
+  },
+  {
+    "path": "C:\\e2e\\bundles\\d5d6175491c48764eceef4076eb560d73d548eb41896e099136bbaf9da23df1e\\native\\current\\xmf.dll",
+    "exists": true,
+    "size": 3034624,
+    "sha256": "15056227fb813b1f2b2a44b776845f73a254f3d420210c12bb7de928aacc84ce"
+  },
+  {
+    "path": "C:\\e2e\\bundles\\d5d6175491c48764eceef4076eb560d73d548eb41896e099136bbaf9da23df1e\\apps\\rdp-runner\\RdpSessionRunner.exe",
+    "exists": true,
+    "size": 162304,
+    "sha256": "780a1d473a5b93b3a8c61555dcb497e016f12d6b20ea0d6ad4a4cb566ec9bf1c"
+  },
+  {
+    "path": "C:\\e2e\\bundles\\d5d6175491c48764eceef4076eb560d73d548eb41896e099136bbaf9da23df1e\\apps\\pipe-bridge\\PipeGatewayBridge.exe",
+    "exists": true,
+    "size": 162304,
+    "sha256": "4ae1918e573898e4e36ae7d40e03d725afd121ef016c5c926fe92229d5c28f34"
+  },
+  {
+    "path": "C:\\e2e\\bundles\\d5d6175491c48764eceef4076eb560d73d548eb41896e099136bbaf9da23df1e\\apps\\rdm-player\\RdmPlayerDemo.exe",
+    "exists": true,
+    "size": 162304,
+    "sha256": "9e9499aa102d6cbaa93b8223658c5990a5dab149f9a96eb3f1aee6dac7d11fa1"
+  }
+]

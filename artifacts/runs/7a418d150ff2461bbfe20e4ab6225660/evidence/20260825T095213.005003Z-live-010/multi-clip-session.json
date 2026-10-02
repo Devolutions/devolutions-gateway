@@ -1,0 +1,19 @@
+{
+  "sessionId": "d11b2e93-ec65-421c-87db-4e3f56c12472",
+  "source": "web-live",
+  "viewer": "web",
+  "clipPlan": [
+    {
+      "clipId": 1,
+      "width": 960,
+      "height": 540,
+      "durationSeconds": 6
+    },
+    {
+      "clipId": 2,
+      "width": 800,
+      "height": 600,
+      "durationSeconds": 6
+    }
+  ]
+}

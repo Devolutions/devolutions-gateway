@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-010",
+  "status": "failed",
+  "started_at": "2026-08-25T07:39:36.204916+00:00",
+  "completed_at": "2026-08-25T07:40:01.209405+00:00",
+  "evidence_path": "C:\\e2e\\runs\\17db16a877054967a9f08b86ca2cb9ae\\evidence\\20260825T073936.204916Z-live-010",
+  "failures": [
+    {
+      "kind": "check",
+      "error_type": "AssertionError",
+      "message": "JavaScript player clip 2 does not reach the strict final source tail"
+    }
+  ]
+}

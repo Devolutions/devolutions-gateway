@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "e90c12e908154432b79609593bf9993b",
+  "bundle_id": "d7ed78d2807d6989f7de304d2ab907ed21d7459811312062b64cd63670ba107d",
+  "status": "failed",
+  "started_at": "2026-08-25T06:29:35.227610+00:00",
+  "completed_at": "2026-08-25T06:31:06.657865+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T06:29:35.243319+00:00",
+      "completed_at": "2026-08-25T06:31:06.657865+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\e90c12e908154432b79609593bf9993b\\evidence\\20260825T062935.243319Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "web player decoded unassociated marker clip 2 frame 22 from C:\\e2e\\runs\\e90c12e908154432b79609593bf9993b\\evidence\\20260825T062935.243319Z-live-005\\web-player\\frame-00001.png"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

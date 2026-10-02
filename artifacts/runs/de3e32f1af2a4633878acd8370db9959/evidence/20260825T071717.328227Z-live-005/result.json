@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-005",
+  "status": "failed",
+  "started_at": "2026-08-25T07:17:17.328227+00:00",
+  "completed_at": "2026-08-25T07:18:55.355155+00:00",
+  "evidence_path": "C:\\e2e\\runs\\de3e32f1af2a4633878acd8370db9959\\evidence\\20260825T071717.328227Z-live-005",
+  "failures": [
+    {
+      "kind": "check",
+      "error_type": "AssertionError",
+      "message": "shadow segment 0 has no recognized first marker"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "runId": "7b17ba1053ff42679c7fb198df77541b",
+  "selection": {
+    "scenarioIds": [
+      "LIVE-005"
+    ],
+    "lane": null
+  },
+  "schemaVersion": 1,
+  "bundleRoot": "C:\\e2e\\bundles\\8a12cb30d4f6131e152444c4e6689d9a5fe3c7cc2c5257c6820517a583f42162",
+  "artifactRoot": "C:\\e2e\\runs\\7b17ba1053ff42679c7fb198df77541b\\evidence",
+  "bundleId": "8a12cb30d4f6131e152444c4e6689d9a5fe3c7cc2c5257c6820517a583f42162"
+}

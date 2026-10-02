@@ -1,0 +1,87 @@
+{
+  "recording": false,
+  "generatedFrames": [],
+  "clipStarts": [],
+  "clipStops": [],
+  "recordingStarts": 0,
+  "shadowVideoCount": 2,
+  "vodVideoCount": 1,
+  "playerErrors": [],
+  "playerEnded": true,
+  "playerStartedTimesMs": [
+    1787636539504
+  ],
+  "playerPlayResolvedTimesMs": [
+    1787636539507
+  ],
+  "playerEndedTimesMs": [
+    1787636562751
+  ],
+  "playerInteractions": [
+    {
+      "action": "pause",
+      "requestedAtMs": 1787636541560,
+      "completedAtMs": 1787636541561,
+      "beforePositionMs": 2013.71,
+      "afterPositionMs": 2013.738,
+      "liveEdgeMs": 3977,
+      "paused": true,
+      "success": true
+    },
+    {
+      "action": "resume",
+      "requestedAtMs": 1787636543066,
+      "completedAtMs": 1787636543068,
+      "beforePositionMs": 2013.738,
+      "afterPositionMs": 2015.7699999999998,
+      "liveEdgeMs": 5462,
+      "paused": false,
+      "success": true
+    },
+    {
+      "action": "seek-history",
+      "requestedAtMs": 1787636560792,
+      "completedAtMs": 1787636560820,
+      "beforePositionMs": 1112.335,
+      "afterPositionMs": 958.977,
+      "liveEdgeMs": 3946,
+      "paused": false,
+      "success": true
+    },
+    {
+      "action": "jump-live",
+      "requestedAtMs": 1787636561071,
+      "completedAtMs": 1787636561229,
+      "beforePositionMs": 1210.66,
+      "afterPositionMs": 3732.982,
+      "liveEdgeMs": 4446,
+      "paused": false,
+      "success": true
+    },
+    {
+      "action": "final-drain",
+      "requestedAtMs": 1787636561599,
+      "completedAtMs": 1787636561599,
+      "beforePositionMs": 4102.5650000000005,
+      "afterPositionMs": 4102.615,
+      "liveEdgeMs": 4509,
+      "paused": false,
+      "success": true
+    }
+  ],
+  "shadowVideoWidth": 800,
+  "shadowVideoHeight": 600,
+  "shadowVideoCurrentTime": 5.446,
+  "shadowVideoSeeking": false,
+  "shadowVideoSeekableStart": 0,
+  "shadowVideoSeekableEnd": 5.446,
+  "vodPoisoned": true,
+  "vodAttempts": 0,
+  "vodStarts": 0,
+  "vodReady": 0,
+  "vodCurrentTime": 0,
+  "vodDuration": null,
+  "vodCurrentSrc": "",
+  "vodErrors": [],
+  "vodEnded": false
+}

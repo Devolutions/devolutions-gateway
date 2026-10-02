@@ -1,0 +1,8 @@
+{
+  "scenario_id": "LIVE-011",
+  "status": "passed",
+  "started_at": "2026-08-25T09:35:58.164673+00:00",
+  "completed_at": "2026-08-25T09:37:06.550563+00:00",
+  "evidence_path": "C:\\e2e\\runs\\5f98e353babb4d2bbefa87154d413c6e\\evidence\\20260825T093558.164673Z-live-011",
+  "failures": []
+}

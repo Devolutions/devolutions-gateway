@@ -1,0 +1,807 @@
+{
+  "recording": false,
+  "generatedFrames": [
+    {
+      "clipId": 1,
+      "frame": 0,
+      "sourceTimeMs": 1787650675996,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        129,
+        189,
+        169
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 1,
+      "sourceTimeMs": 1787650676297,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        125,
+        87,
+        78
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 2,
+      "sourceTimeMs": 1787650676547,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        130,
+        184,
+        124
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 3,
+      "sourceTimeMs": 1787650676797,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        182,
+        190,
+        184
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 4,
+      "sourceTimeMs": 1787650677047,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        166,
+        158,
+        71
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 5,
+      "sourceTimeMs": 1787650677297,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        82,
+        150,
+        145
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 6,
+      "sourceTimeMs": 1787650677547,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        91,
+        145,
+        88
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 7,
+      "sourceTimeMs": 1787650677797,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        159,
+        169,
+        75
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 8,
+      "sourceTimeMs": 1787650678047,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        135,
+        115,
+        165
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 9,
+      "sourceTimeMs": 1787650678298,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        99,
+        125,
+        81
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 10,
+      "sourceTimeMs": 1787650678547,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        144,
+        123,
+        102
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 11,
+      "sourceTimeMs": 1787650678797,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        180,
+        140,
+        130
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 12,
+      "sourceTimeMs": 1787650679048,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        164,
+        95,
+        127
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 13,
+      "sourceTimeMs": 1787650679298,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        96,
+        65,
+        73
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 14,
+      "sourceTimeMs": 1787650679547,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        153,
+        137,
+        108
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 15,
+      "sourceTimeMs": 1787650679798,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        78,
+        187,
+        185
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 16,
+      "sourceTimeMs": 1787650680047,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        164,
+        188,
+        118
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 17,
+      "sourceTimeMs": 1787650680297,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        126,
+        166,
+        179
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 18,
+      "sourceTimeMs": 1787650680547,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        191,
+        106,
+        168
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 19,
+      "sourceTimeMs": 1787650680797,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        145,
+        149,
+        156
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 20,
+      "sourceTimeMs": 1787650681047,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        171,
+        156,
+        113
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 21,
+      "sourceTimeMs": 1787650681297,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        177,
+        138,
+        180
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 22,
+      "sourceTimeMs": 1787650681547,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        134,
+        126,
+        76
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 23,
+      "sourceTimeMs": 1787650681797,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        88,
+        128,
+        149
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 1,
+      "frame": 24,
+      "sourceTimeMs": 1787650682047,
+      "clipStartedAtMs": 1787650675996,
+      "color": [
+        170,
+        115,
+        73
+      ],
+      "motion": "frequent",
+      "width": 960,
+      "height": 540
+    },
+    {
+      "clipId": 2,
+      "frame": 0,
+      "sourceTimeMs": 1787650682081,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        113,
+        176,
+        86
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 1,
+      "sourceTimeMs": 1787650682359,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        99,
+        187,
+        130
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 2,
+      "sourceTimeMs": 1787650682610,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        180,
+        98,
+        186
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 3,
+      "sourceTimeMs": 1787650682859,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        186,
+        110,
+        76
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 4,
+      "sourceTimeMs": 1787650683108,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        144,
+        68,
+        131
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 5,
+      "sourceTimeMs": 1787650683359,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        101,
+        176,
+        169
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 6,
+      "sourceTimeMs": 1787650683608,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        107,
+        169,
+        133
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 7,
+      "sourceTimeMs": 1787650683859,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        141,
+        188,
+        177
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 8,
+      "sourceTimeMs": 1787650684109,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        183,
+        145,
+        123
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 9,
+      "sourceTimeMs": 1787650684359,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        140,
+        124,
+        94
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 10,
+      "sourceTimeMs": 1787650684609,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        98,
+        90,
+        184
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 11,
+      "sourceTimeMs": 1787650684859,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        100,
+        109,
+        114
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 12,
+      "sourceTimeMs": 1787650685110,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        86,
+        166,
+        170
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 13,
+      "sourceTimeMs": 1787650685360,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        87,
+        99,
+        113
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 14,
+      "sourceTimeMs": 1787650685611,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        105,
+        185,
+        177
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 15,
+      "sourceTimeMs": 1787650685859,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        126,
+        147,
+        71
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 16,
+      "sourceTimeMs": 1787650686109,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        182,
+        122,
+        171
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 17,
+      "sourceTimeMs": 1787650686359,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        111,
+        166,
+        138
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 18,
+      "sourceTimeMs": 1787650686608,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        183,
+        186,
+        68
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 19,
+      "sourceTimeMs": 1787650686859,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        167,
+        186,
+        99
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 20,
+      "sourceTimeMs": 1787650687108,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        183,
+        104,
+        185
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 21,
+      "sourceTimeMs": 1787650687359,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        96,
+        183,
+        141
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 22,
+      "sourceTimeMs": 1787650687609,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        136,
+        185,
+        161
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    },
+    {
+      "clipId": 2,
+      "frame": 23,
+      "sourceTimeMs": 1787650687859,
+      "clipStartedAtMs": 1787650682081,
+      "color": [
+        168,
+        88,
+        85
+      ],
+      "motion": "frequent",
+      "width": 800,
+      "height": 600
+    }
+  ],
+  "clipStarts": [
+    {
+      "clipId": 1,
+      "width": 960,
+      "height": 540,
+      "startedAtMs": 1787650675996,
+      "readyAtMs": 1787650675996,
+      "startKind": "capture"
+    },
+    {
+      "clipId": 2,
+      "width": 800,
+      "height": 600,
+      "startedAtMs": 1787650682081,
+      "readyAtMs": 1787650682081,
+      "startKind": "reconnect"
+    }
+  ],
+  "clipStops": [
+    {
+      "clipId": 1,
+      "stoppedAtMs": 1787650682052,
+      "completedAtMs": 1787650682079
+    },
+    {
+      "clipId": 2,
+      "stoppedAtMs": 1787650688106,
+      "completedAtMs": 1787650688132
+    }
+  ],
+  "recordingStarts": 2,
+  "shadowVideoCount": 2,
+  "vodVideoCount": 1,
+  "playerErrors": [],
+  "playerEnded": true,
+  "playerStartedTimesMs": [
+    1787650676058
+  ],
+  "playerPlayResolvedTimesMs": [
+    1787650676059
+  ],
+  "playerEndedTimesMs": [
+    1787650699120
+  ],
+  "playerInteractions": [
+    {
+      "action": "pause",
+      "requestedAtMs": 1787650678059,
+      "completedAtMs": 1787650678059,
+      "beforePositionMs": 1407.834,
+      "afterPositionMs": 1407.8509999999999,
+      "liveEdgeMs": 1876,
+      "paused": true,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "resume",
+      "requestedAtMs": 1787650678823,
+      "completedAtMs": 1787650678824,
+      "beforePositionMs": 1407.8509999999999,
+      "afterPositionMs": 1408.354,
+      "liveEdgeMs": 2626,
+      "paused": false,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "seek-history",
+      "requestedAtMs": 1787650685748,
+      "completedAtMs": 1787650685775,
+      "beforePositionMs": 2322.1259999999997,
+      "afterPositionMs": 517.11,
+      "liveEdgeMs": 3501,
+      "paused": false,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "jump-live",
+      "requestedAtMs": 1787650685802,
+      "completedAtMs": 1787650685958,
+      "beforePositionMs": 543.946,
+      "afterPositionMs": 2671.612,
+      "liveEdgeMs": 3634,
+      "paused": false,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "final-drain",
+      "requestedAtMs": 1787650685984,
+      "completedAtMs": 1787650686010,
+      "beforePositionMs": 2697.613,
+      "afterPositionMs": 3122.106,
+      "liveEdgeMs": 3751,
+      "paused": false,
+      "ended": false,
+      "success": true
+    }
+  ],
+  "shadowVideoWidth": 800,
+  "shadowVideoHeight": 600,
+  "shadowVideoCurrentTime": 6.001,
+  "shadowVideoSeeking": false,
+  "shadowVideoSeekableStart": 0,
+  "shadowVideoSeekableEnd": 6.001,
+  "vodPoisoned": true,
+  "vodAttempts": 0,
+  "vodStarts": 0,
+  "vodReady": 0,
+  "vodCurrentTime": 0,
+  "vodDuration": null,
+  "vodCurrentSrc": "",
+  "vodErrors": [],
+  "vodEnded": false
+}

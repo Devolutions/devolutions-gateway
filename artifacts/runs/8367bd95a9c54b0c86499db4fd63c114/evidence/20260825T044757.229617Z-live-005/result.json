@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-005",
+  "status": "failed",
+  "started_at": "2026-08-25T04:47:57.229617+00:00",
+  "completed_at": "2026-08-25T04:49:10.209330+00:00",
+  "evidence_path": "C:\\e2e\\runs\\8367bd95a9c54b0c86499db4fd63c114\\evidence\\20260825T044757.229617Z-live-005",
+  "failures": [
+    {
+      "kind": "check",
+      "error_type": "AssertionError",
+      "message": "manifest clip recording-0.webm media duration is 5494 ms, expected 6000 ms strictly within packet-timestamp tolerance \u00b1500 ms"
+    }
+  ]
+}

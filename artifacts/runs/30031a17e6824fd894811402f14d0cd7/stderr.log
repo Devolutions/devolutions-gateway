@@ -1,0 +1,1 @@
+  check: shadow segment 0 contains clip 2 content, expected only clip 1

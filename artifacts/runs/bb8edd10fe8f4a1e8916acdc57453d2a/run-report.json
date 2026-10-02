@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "bb8edd10fe8f4a1e8916acdc57453d2a",
+  "bundle_id": "9f8d9bad899bb3d9e081b9afb36136e2f8bdcbee6061662f74388c3f2d7e92e5",
+  "status": "failed",
+  "started_at": "2026-08-25T03:09:43.287782+00:00",
+  "completed_at": "2026-08-25T03:10:10.653094+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T03:09:43.287782+00:00",
+      "completed_at": "2026-08-25T03:10:10.653094+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\bb8edd10fe8f4a1e8916acdc57453d2a\\evidence\\20260825T030943.287782Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "RDP runner exited before capture-start for clip 1"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

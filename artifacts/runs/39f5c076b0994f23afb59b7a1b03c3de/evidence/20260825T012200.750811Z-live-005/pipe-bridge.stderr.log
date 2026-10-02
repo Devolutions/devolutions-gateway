@@ -1,0 +1,16 @@
+Unhandled exception. System.OperationCanceledException: Aborted
+ ---> System.Net.WebSockets.WebSocketException (0x80004005): The remote party closed the WebSocket connection without completing the close handshake.
+   at System.Net.WebSockets.ManagedWebSocket.ThrowEOFUnexpected()
+   at System.Net.WebSockets.ManagedWebSocket.EnsureBufferContainsAsync(Int32 minimumRequiredBytes, CancellationToken cancellationToken)
+   at System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder`1.StateMachineBox`1.System.Threading.Tasks.Sources.IValueTaskSource.GetResult(Int16 token)
+   at System.Net.WebSockets.ManagedWebSocket.ReceiveAsyncPrivate[TResult](Memory`1 payloadBuffer, CancellationToken cancellationToken)
+   --- End of inner exception stack trace ---
+   at System.Net.WebSockets.ManagedWebSocket.ReceiveAsyncPrivate[TResult](Memory`1 payloadBuffer, CancellationToken cancellationToken)
+   at System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder`1.StateMachineBox`1.System.Threading.Tasks.Sources.IValueTaskSource<TResult>.GetResult(Int16 token)
+   at System.Net.WebSockets.ManagedWebSocket.CloseAsyncPrivate(WebSocketCloseStatus closeStatus, String statusDescription, CancellationToken cancellationToken)
+   at Devolutions.Cadeau.DucPushClient.CloseAsync(CancellationToken cancellationToken) in D:\cadeau.worktrees\vpx-image-dimensions\dotnet\Devolutions.Cadeau\Push\DucPushClient.cs:line 144
+   at Devolutions.Cadeau.DucPushClient.CloseAsync(CancellationToken cancellationToken) in D:\cadeau.worktrees\vpx-image-dimensions\dotnet\Devolutions.Cadeau\Push\DucPushClient.cs:line 162
+   at PipeGatewayBridge.Program.Main(String[] args) in D:\e2e-streamer-recorder-fixture.worktrees\multi-clip-streaming\src\PipeGatewayBridge\Program.cs:line 48
+   at PipeGatewayBridge.Program.Main(String[] args) in D:\e2e-streamer-recorder-fixture.worktrees\multi-clip-streaming\src\PipeGatewayBridge\Program.cs:line 49
+   at PipeGatewayBridge.Program.Main(String[] args) in D:\e2e-streamer-recorder-fixture.worktrees\multi-clip-streaming\src\PipeGatewayBridge\Program.cs:line 49
+   at PipeGatewayBridge.Program.<Main>(String[] args)

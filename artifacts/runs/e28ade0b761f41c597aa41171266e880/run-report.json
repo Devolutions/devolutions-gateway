@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "run_id": "e28ade0b761f41c597aa41171266e880",
+  "bundle_id": "5deaf621f8afd86076ec6eb9dadb250b5742976ee3286841e2ec3ab79b24efac",
+  "status": "passed",
+  "started_at": "2026-08-25T07:57:14.388007+00:00",
+  "completed_at": "2026-08-25T07:57:51.229660+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-010",
+      "status": "passed",
+      "started_at": "2026-08-25T07:57:14.388007+00:00",
+      "completed_at": "2026-08-25T07:57:51.229660+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\e28ade0b761f41c597aa41171266e880\\evidence\\20260825T075714.388007Z-live-010",
+      "failures": []
+    }
+  ],
+  "failures": []
+}

@@ -1,0 +1,5 @@
+Unhandled exception. System.TimeoutException: Recording pipe gate 1 was not opened within 30 seconds.
+   at PipeGatewayBridge.Program.WaitForGateAsync(String path, Int32 connection) in D:\e2e-streamer-recorder-fixture.worktrees\multi-clip-streaming\src\PipeGatewayBridge\Program.cs:line 221
+   at PipeGatewayBridge.Program.Main(String[] args) in D:\e2e-streamer-recorder-fixture.worktrees\multi-clip-streaming\src\PipeGatewayBridge\Program.cs:line 54
+   at PipeGatewayBridge.Program.Main(String[] args) in D:\e2e-streamer-recorder-fixture.worktrees\multi-clip-streaming\src\PipeGatewayBridge\Program.cs:line 141
+   at PipeGatewayBridge.Program.<Main>(String[] args)

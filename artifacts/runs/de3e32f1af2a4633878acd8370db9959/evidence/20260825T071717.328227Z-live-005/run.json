@@ -1,0 +1,50 @@
+{
+  "scenario": {
+    "id": "LIVE-005",
+    "lane": "source",
+    "action": "rdp-live",
+    "fixture": null,
+    "motion": "frequent",
+    "viewers": [
+      "protocol",
+      "web"
+    ],
+    "assertions": [
+      "multi-clip-live"
+    ],
+    "clip_plan": [
+      {
+        "clip_id": 1,
+        "width": 960,
+        "height": 540,
+        "duration_seconds": 6
+      },
+      {
+        "clip_id": 2,
+        "width": 800,
+        "height": 600,
+        "duration_seconds": 6
+      }
+    ],
+    "options": {
+      "chunking": "fixed",
+      "chunk_delay_ms": null,
+      "chunk_size": 512,
+      "early_pull": false,
+      "fault": null,
+      "iterations": null,
+      "duration_seconds": null,
+      "join_delay_seconds": null,
+      "motion_transition": null,
+      "reconnect_producer": false,
+      "viewer_before_producer": false,
+      "parallel": null,
+      "drop_viewer": false,
+      "slow_viewer": false,
+      "wait_for_remux": false,
+      "seek": null,
+      "legacy": false
+    }
+  },
+  "startedAtMs": 1787642237328
+}

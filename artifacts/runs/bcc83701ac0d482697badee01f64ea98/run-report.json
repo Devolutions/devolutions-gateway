@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "bcc83701ac0d482697badee01f64ea98",
+  "bundle_id": "24f3be0e341682550adef8464a0f500a12224f6f18eb22fa58ce911756b6c492",
+  "status": "failed",
+  "started_at": "2026-08-25T01:29:34.082535+00:00",
+  "completed_at": "2026-08-25T01:30:23.481295+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T01:29:34.098066+00:00",
+      "completed_at": "2026-08-25T01:30:23.481295+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\bcc83701ac0d482697badee01f64ea98\\evidence\\20260825T012934.098066Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "JavaScript shadow player did not report a clean terminal event within 15 seconds; last state={'recording': False, 'generatedFrames': [], 'clipStarts': [], 'clipStops': [], 'recordingStarts': 0, 'shadowVideoCount': 1, 'vodVideoCount': 1, 'playerErrors': [], 'playerEnded': False, 'playerStartedTimesMs': [1787621387303], 'playerPlayResolvedTimesMs': [1787621387310], 'playerEndedTimesMs': [], 'playerInteractions': [{'action': 'pause', 'requestedAtMs': 1787621389374, 'completedAtMs': 1787621389374, 'beforePositionMs': 651.1980000000001, 'afterPositionMs': 651.215, 'liveEdgeMs': 1306, 'paused': True, 'success': True}, {'action': 'resume', 'requestedAtMs': 1787621390158, 'completedAtMs': 1787621390158, 'beforePositionMs': 651.215, 'afterPositionMs': 651.756, 'liveEdgeMs': 2275, 'paused': False, 'success': True}], 'shadowVideoWidth': 960, 'shadowVideoHeight': 540, 'shadowVideoCurrentTime': 4.892007, 'shadowVideoSeekableStart': 0, 'shadowVideoSeekableEnd': 5.244, 'vodPoisoned': True, 'vodAttempts': 0, 'vodStarts': 0, 'vodReady': 0, 'vodCurrentTime': 0, 'vodDuration': None, 'vodCurrentSrc': '', 'vodErrors': [], 'vodEnded': False}"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

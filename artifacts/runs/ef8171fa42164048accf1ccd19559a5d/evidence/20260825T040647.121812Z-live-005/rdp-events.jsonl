@@ -1,0 +1,2 @@
+{"type":"source-ready-requested","leg":"prepare1","clipId":1,"width":960,"height":540,"atUnixMs":1787630812179,"sourceReadyAtMs":null,"sourceAcknowledgedAtMs":null,"sourceStartedAtMs":null,"sourceStartAcknowledgedAtMs":null,"frameZeroAtMs":null}
+{"type":"source-start-gate-requested","leg":"prepare1","clipId":1,"width":960,"height":540,"atUnixMs":1787630816377,"sourceReadyAtMs":1787630815290,"sourceAcknowledgedAtMs":1787630816288,"sourceStartedAtMs":null,"sourceStartAcknowledgedAtMs":null,"frameZeroAtMs":null}

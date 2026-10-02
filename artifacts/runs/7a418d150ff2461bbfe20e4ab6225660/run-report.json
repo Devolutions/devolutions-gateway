@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "run_id": "7a418d150ff2461bbfe20e4ab6225660",
+  "bundle_id": "08a93b3d9a432fe0f34f57fe00c8a19087708a1ef126a5e481a06666e5d35239",
+  "status": "passed",
+  "started_at": "2026-08-25T09:52:13.005003+00:00",
+  "completed_at": "2026-08-25T09:53:54.954610+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-010",
+      "status": "passed",
+      "started_at": "2026-08-25T09:52:13.005003+00:00",
+      "completed_at": "2026-08-25T09:52:48.748593+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\7a418d150ff2461bbfe20e4ab6225660\\evidence\\20260825T095213.005003Z-live-010",
+      "failures": []
+    },
+    {
+      "scenario_id": "LIVE-011",
+      "status": "passed",
+      "started_at": "2026-08-25T09:52:48.748593+00:00",
+      "completed_at": "2026-08-25T09:53:54.954610+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\7a418d150ff2461bbfe20e4ab6225660\\evidence\\20260825T095248.748593Z-live-011",
+      "failures": []
+    }
+  ],
+  "failures": []
+}

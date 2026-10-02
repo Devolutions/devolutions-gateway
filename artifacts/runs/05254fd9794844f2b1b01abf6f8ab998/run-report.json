@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "05254fd9794844f2b1b01abf6f8ab998",
+  "bundle_id": "9c365a4f3ce9c5a54d6cd606f7223fee88fc67483e93bc8c2e41b635404e83c6",
+  "status": "failed",
+  "started_at": "2026-08-25T01:57:55.920911+00:00",
+  "completed_at": "2026-08-25T01:58:25.085734+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T01:57:55.920911+00:00",
+      "completed_at": "2026-08-25T01:58:25.085734+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\05254fd9794844f2b1b01abf6f8ab998\\evidence\\20260825T015755.920911Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "browser evaluation failed: {'exceptionId': 7, 'text': 'Uncaught (in promise) Error: Live player did not complete the final-drain jump within two seconds', 'lineNumber': 234, 'columnNumber': 3425, 'scriptId': '6', 'stackTrace': {'callFrames': [{'functionName': '', 'scriptId': '6', 'url': 'http://127.0.0.1:50718/assets/index-KI-ckDTJ.js', 'lineNumber': 233, 'columnNumber': 3424}]}, 'exception': {'type': 'object', 'subtype': 'error', 'className': 'Error', 'description': 'Error: Live player did not complete the final-drain jump within two seconds\\n    at http://127.0.0.1:50718/assets/index-KI-ckDTJ.js:234:3425', 'objectId': '-3673423873494815577.2.13'}}"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

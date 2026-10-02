@@ -1,0 +1,9 @@
+{"event":"source-ready","clipId":1,"sourceTimeMs":1787650759646,"width":960,"height":540}
+{"event":"frame","clipId":1,"frame":0,"sourceTimeMs":1787650762943,"clipStartedAtMs":1787650762943,"color":[48,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":1,"sourceTimeMs":1787650772968,"clipStartedAtMs":1787650762943,"color":[112,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":2,"sourceTimeMs":1787650774968,"clipStartedAtMs":1787650762943,"color":[176,48,48],"motion":"frequent","width":960,"height":540}
+{"event":"frame","clipId":1,"frame":3,"sourceTimeMs":1787650777325,"clipStartedAtMs":1787650762943,"color":[240,48,48],"motion":"frequent","width":640,"height":480}
+{"event":"source-ready","clipId":2,"sourceTimeMs":1787650780974,"width":800,"height":600}
+{"event":"frame","clipId":2,"frame":0,"sourceTimeMs":1787650784997,"clipStartedAtMs":1787650784997,"color":[48,48,48],"motion":"frequent","width":800,"height":600}
+{"event":"frame","clipId":2,"frame":1,"sourceTimeMs":1787650795038,"clipStartedAtMs":1787650784997,"color":[112,48,48],"motion":"frequent","width":800,"height":600}
+{"event":"frame","clipId":2,"frame":2,"sourceTimeMs":1787650797099,"clipStartedAtMs":1787650784997,"color":[176,48,48],"motion":"frequent","width":800,"height":600}

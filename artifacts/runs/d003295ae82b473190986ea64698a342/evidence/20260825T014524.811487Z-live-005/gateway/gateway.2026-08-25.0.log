@@ -1,0 +1,1010 @@
+2026-08-25T01:45:25.612222Z  INFO devolutions_gateway::service: version="2026.2.4"
+2026-08-25T01:45:25.612347Z  WARN devolutions_gateway::service: **DEBUG OPTIONS ARE ENABLED, PLEASE DO NOT USE IN PRODUCTION** conf.debug=DebugConf { dump_tokens: false, disable_token_validation: false, override_kdc: None, log_directives: Some("video_streamer=trace"), capture_path: None, lib_xmf_path: None, ws_keep_alive_interval: 45, kerberos_credential_injection: false, enable_unstable: true }
+2026-08-25T01:45:25.613552Z  INFO devolutions_gateway::service: XMF native library loaded and installed path=C:\e2e\bundles\12b31a811915a0ec26885fa99343d2de6ca0d15aa12408d77e77bfc1116991aa\native\current\xmf.dll
+2026-08-25T01:45:25.613934Z  INFO devolutions_gateway::service: JRL file doesn't exist (path: C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\jrl.json). Starting with an empty JRL (JWT Revocation List).
+2026-08-25T01:45:25.614614Z TRACE job_queue_libsql: PRAGMAs query sql_query=
+            -- https://www.sqlite.org/pragma.html#pragma_journal_mode
+            -- Use a write-ahead log instead of a rollback journal to implement transactions.
+            PRAGMA journal_mode = WAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_synchronous
+            -- TLDR: journal_mode WAL + synchronous NORMAL is a good combination.
+            -- WAL mode is safe from corruption with synchronous=NORMAL
+            -- The synchronous=NORMAL setting is a good choice for most applications running in WAL mode.
+            PRAGMA synchronous = NORMAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_busy_timeout
+            -- Prevents SQLITE_BUSY errors by giving a timeout to wait for a locked resource before
+            -- returning an error, useful for handling multiple concurrent accesses.
+            -- 15 seconds is a good value for a backend application like a job queue.
+            PRAGMA busy_timeout = 15000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_cache_size
+            -- Reduce the number of disks reads by allowing more data to be cached in memory (3MB).
+            PRAGMA cache_size = -3000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+            -- Reclaims disk space gradually as rows are deleted, instead of performing a full vacuum,
+            -- reducing performance impact during database operations.
+            PRAGMA auto_vacuum = INCREMENTAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_temp_store
+            -- Store temporary tables and data in memory for better performance
+            PRAGMA temp_store = MEMORY;
+        
+2026-08-25T01:45:25.623439Z TRACE job_queue_libsql: PRAGMA row row=BatchedRow { cols: [("journal_mode", Text)], row: [Text("wal")] }
+2026-08-25T01:45:25.623492Z TRACE job_queue_libsql: PRAGMA row row=BatchedRow { cols: [("timeout", Integer)], row: [Integer(15000)] }
+2026-08-25T01:45:25.623494Z TRACE job_queue_libsql: Query user_version sql_query=PRAGMA user_version
+2026-08-25T01:45:25.624107Z  INFO job_queue_libsql: Start migration user_version=0 migration_count=1
+2026-08-25T01:45:25.624115Z TRACE job_queue_libsql: Apply migration migration_id=0 sql_query=CREATE TABLE job_queue (
+        id TEXT NOT NULL PRIMARY KEY,
+        created_at INT NOT NULL DEFAULT (unixepoch()),
+        updated_at INT NOT NULL DEFAULT (unixepoch()),
+        scheduled_for INT NOT NULL,
+        failed_attempts INT NOT NULL,
+        status INT NOT NULL,
+        name TEXT NOT NULL,
+        def BLOB NOT NULL
+    ) STRICT;
+
+    CREATE TRIGGER update_job_updated_at_on_update AFTER UPDATE ON job_queue
+    BEGIN
+        UPDATE job_queue SET updated_at = unixepoch() WHERE id == NEW.id;
+    END;
+
+    CREATE INDEX idx_scheduled_for ON job_queue(scheduled_for);
+2026-08-25T01:45:25.626763Z TRACE job_queue_libsql: Applied migration migration_id=0
+2026-08-25T01:45:25.626782Z TRACE job_queue_libsql: Update user_version sql_query=PRAGMA user_version = 1
+2026-08-25T01:45:25.626807Z  INFO job_queue_libsql: Migration complete
+2026-08-25T01:45:25.626823Z TRACE job_queue_libsql: Reset claimed jobs sql_query=UPDATE job_queue SET status = :queued_status WHERE status = :running_status params=((":running_status", 1), (":queued_status", 0))
+2026-08-25T01:45:25.626882Z TRACE job_queue_libsql: Jobs reset with success changed_count=0
+2026-08-25T01:45:25.626903Z TRACE job_queue_libsql: Clearing failed jobs sql_query=DELETE FROM job_queue WHERE failed_attempts >= $1 params=[5]
+2026-08-25T01:45:25.626940Z TRACE job_queue_libsql: Cleared failed jobs with success deleted_count=0
+2026-08-25T01:45:25.627407Z TRACE traffic_audit_libsql: PRAGMAs query sql_query=
+            -- https://www.sqlite.org/pragma.html#pragma_journal_mode
+            -- Use a write-ahead log instead of a rollback journal to implement transactions.
+            PRAGMA journal_mode = WAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_synchronous
+            -- TLDR: journal_mode WAL + synchronous NORMAL is a good combination.
+            -- WAL mode is safe from corruption with synchronous=NORMAL
+            -- The synchronous=NORMAL setting is a good choice for most applications running in WAL mode.
+            PRAGMA synchronous = NORMAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_busy_timeout
+            -- Prevents SQLITE_BUSY errors by giving a timeout to wait for a locked resource before
+            -- returning an error, useful for handling multiple concurrent accesses.
+            -- 15 seconds is a good value for a backend application like a job queue.
+            PRAGMA busy_timeout = 15000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_cache_size
+            -- Reduce the number of disks reads by allowing more data to be cached in memory (3MB).
+            PRAGMA cache_size = -3000;
+
+            -- https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+            -- Reclaims disk space gradually as rows are deleted, instead of performing a full vacuum,
+            -- reducing performance impact during database operations.
+            PRAGMA auto_vacuum = INCREMENTAL;
+
+            -- https://www.sqlite.org/pragma.html#pragma_temp_store
+            -- Store temporary tables and data in memory for better performance
+            PRAGMA temp_store = MEMORY;
+        
+2026-08-25T01:45:25.633791Z TRACE traffic_audit_libsql: PRAGMA row row=BatchedRow { cols: [("journal_mode", Text)], row: [Text("wal")] }
+2026-08-25T01:45:25.633811Z TRACE traffic_audit_libsql: PRAGMA row row=BatchedRow { cols: [("timeout", Integer)], row: [Integer(15000)] }
+2026-08-25T01:45:25.633818Z TRACE traffic_audit_libsql: Query user_version sql_query=PRAGMA user_version
+2026-08-25T01:45:25.634705Z  INFO traffic_audit_libsql: Start migration user_version=0 migration_count=1
+2026-08-25T01:45:25.634728Z TRACE traffic_audit_libsql: Apply migration migration_id=0 sql_query=-- Migration 0: Initial traffic_events table and indexes
+-- This creates the complete audit event schema with efficient indexing for claim/ack operations
+
+CREATE TABLE traffic_events (
+    id BLOB PRIMARY KEY CHECK (length(id) = 16),
+    session_id BLOB NOT NULL CHECK (length(session_id) = 16),
+    outcome INTEGER NOT NULL CHECK (outcome IN (0, 1, 2)),
+    protocol INTEGER NOT NULL CHECK (protocol IN (0, 1)),
+    target_host TEXT NOT NULL,
+    target_ip_family INTEGER NOT NULL CHECK (target_ip_family IN (4, 6)),
+    target_ip BLOB NOT NULL,
+    target_port INTEGER NOT NULL CHECK (target_port >= 0 AND target_port <= 65535),
+    connect_at_ms INTEGER NOT NULL,
+    disconnect_at_ms INTEGER NOT NULL,
+    active_duration_ms INTEGER NOT NULL CHECK (active_duration_ms >= 0),
+    bytes_tx INTEGER NOT NULL CHECK (bytes_tx >= 0),
+    bytes_rx INTEGER NOT NULL CHECK (bytes_rx >= 0),
+    enqueued_at_ms INTEGER NOT NULL DEFAULT (unixepoch('subsec') * 1000),
+    locked_by TEXT NULL,
+    lock_until_ms INTEGER NULL
+) STRICT;
+
+-- Index for session-based queries and temporal ordering
+-- Useful for debugging and session-based analysis
+CREATE INDEX te_session_time ON traffic_events(session_id, connect_at_ms);
+
+-- Critical index for lease scanning and claim operations
+-- This is the primary index used by consumers to find available events
+CREATE INDEX te_lease_scan ON traffic_events(lock_until_ms, id);
+
+-- Index for network-based analysis and filtering
+-- Enables efficient queries by IP address, target_port, and time
+CREATE INDEX te_network_endpoint ON traffic_events(target_ip_family, target_ip, target_port, connect_at_ms);
+
+-- Index for outcome-based analysis and reporting
+-- Useful for monitoring connection success rates over time
+CREATE INDEX te_outcome_time ON traffic_events(outcome, connect_at_ms);
+
+2026-08-25T01:45:25.637591Z TRACE traffic_audit_libsql: Applied migration migration_id=0
+2026-08-25T01:45:25.637610Z TRACE traffic_audit_libsql: Update user_version sql_query=PRAGMA user_version = 1
+2026-08-25T01:45:25.637624Z  INFO traffic_audit_libsql: Migration complete
+2026-08-25T01:45:25.638266Z  INFO devolutions_gateway::listener: Listening on http://127.0.0.1:50420
+2026-08-25T01:45:25.638658Z DEBUG cleanup_task: devolutions_gateway::token: Task started
+2026-08-25T01:45:25.638662Z DEBUG cleanup_task: devolutions_gateway::provisioning: Task started
+2026-08-25T01:45:25.638694Z DEBUG subscriber_polling_task: devolutions_gateway::subscriber: Task started
+2026-08-25T01:45:25.638747Z DEBUG subscriber_task: devolutions_gateway::subscriber: Task started
+2026-08-25T01:45:25.638776Z DEBUG session_manager_task: devolutions_gateway::session: Task started
+2026-08-25T01:45:25.638794Z DEBUG recording_manager_task: devolutions_gateway::recording: Task started
+2026-08-25T01:45:25.638793Z DEBUG cleanup_task: devolutions_gateway::credential_injection_kdc: Task started
+2026-08-25T01:45:25.638813Z DEBUG job_runner_task: devolutions_gateway::job_queue: Task started
+2026-08-25T01:45:25.638830Z TRACE job_runner_task: job_queue_libsql: Claiming jobs sql_query=UPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def params=((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+2026-08-25T01:45:25.638976Z DEBUG job_queue_task: devolutions_gateway::job_queue: Task started
+2026-08-25T01:45:25.638992Z DEBUG traffic_audit: devolutions_gateway::traffic_audit: Task started
+2026-08-25T01:45:25.638993Z TRACE job_runner_task: job_queue: Fetched jobs number_of_jobs=0
+2026-08-25T01:45:25.639008Z TRACE job_runner_task: job_queue_libsql: Fetching the earliest scheduled_for date sql_query=SELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 params=((":queued_status", 0), (":max_attempts", 5))
+2026-08-25T01:45:25.639699Z TRACE traffic_audit: traffic_audit_libsql: Purging old unclaimed events cutoff_time_ms=1787535925639
+2026-08-25T01:45:25.639710Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetRunning { .. }
+2026-08-25T01:45:26.110090Z DEBUG listener{port=50420}:http{client=127.0.0.1:50421}:request{method=GET path=/jet/health}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:45:26.110343Z DEBUG listener{port=50420}:http{client=127.0.0.1:50421}:request{method=GET path=/jet/health}: devolutions_gateway::middleware::log: duration=258.3µs status=200 OK
+2026-08-25T01:45:29.092767Z DEBUG listener{port=50420}:http{client=127.0.0.1:50439}:request{method=GET path=/jet/jrec/push/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:45:29.092954Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:29.093988Z DEBUG listener{port=50420}:http{client=127.0.0.1:50439}:request{method=GET path=/jet/jrec/push/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::api::heartbeat: Retrieved disk space via GetDiskFreeSpaceExW recording_path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings total_bytes=137174708224 free_bytes_available=73257230336
+2026-08-25T01:45:29.094178Z  INFO listener{port=50420}:http{client=127.0.0.1:50439}:request{method=GET path=/jet/jrec/push/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: duration=1.4128ms status=101 Switching Protocols
+2026-08-25T01:45:29.094386Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=Connect { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, file_type: WebM, disconnected_ttl: 15s, .. }
+2026-08-25T01:45:29.094440Z DEBUG recording_manager_task: devolutions_gateway::recording: Create recording directory path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1
+2026-08-25T01:45:29.094789Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:29.094825Z DEBUG jrec{client=127.0.0.1:50439 session_id=9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::recording: Opening file path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording-0.webm
+2026-08-25T01:45:29.094829Z DEBUG jrec{client=127.0.0.1:50439 session_id=9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::recording: File opened path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording-0.webm
+2026-08-25T01:45:29.095201Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ClipStarted { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:33.682865Z DEBUG listener{port=50420}:http{client=127.0.0.1:50465}:request{method=GET path=/jet/jrec/shadow/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:45:33.682923Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:33.683097Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ListFiles { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:33.683122Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=SubscribeToStream { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:33.683139Z  INFO listener{port=50420}:http{client=127.0.0.1:50465}:request{method=GET path=/jet/jrec/shadow/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::streaming: Streaming file path="C:\\e2e\\runs\\d003295ae82b473190986ea64698a342\\evidence\\20260825T014524.811487Z-live-005\\gateway\\recordings\\9c3327cf-d639-42b7-afe3-511ca43480a1\\recording-0.webm" extension="webm"
+2026-08-25T01:45:33.683183Z  INFO listener{port=50420}:http{client=127.0.0.1:50465}:request{method=GET path=/jet/jrec/shadow/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: duration=321µs status=101 Switching Protocols
+2026-08-25T01:45:33.684352Z DEBUG video_streamer::protocol: Serving client request request=Start segment_state=AwaitingBegin { next_sequence: 0 } queued_pulls=0
+2026-08-25T01:45:33.690364Z DEBUG listener{port=50420}:http{client=127.0.0.1:50464}:request{method=GET path=/jet/jrec/shadow/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:45:33.690418Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:33.690522Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ListFiles { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:33.690542Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=SubscribeToStream { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:33.690546Z  INFO listener{port=50420}:http{client=127.0.0.1:50464}:request{method=GET path=/jet/jrec/shadow/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::streaming: Streaming file path="C:\\e2e\\runs\\d003295ae82b473190986ea64698a342\\evidence\\20260825T014524.811487Z-live-005\\gateway\\recordings\\9c3327cf-d639-42b7-afe3-511ca43480a1\\recording-0.webm" extension="webm"
+2026-08-25T01:45:33.690565Z  INFO listener{port=50420}:http{client=127.0.0.1:50464}:request{method=GET path=/jet/jrec/shadow/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: duration=202.4µs status=101 Switching Protocols
+2026-08-25T01:45:33.691165Z DEBUG video_streamer::protocol: Serving client request request=Start segment_state=AwaitingBegin { next_sequence: 0 } queued_pulls=0
+2026-08-25T01:45:33.766497Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:33.766616Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:33.766847Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:33.766962Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:33.769173Z DEBUG video_streamer::protocol: Segment begin sequence=0 width=960 height=540
+2026-08-25T01:45:33.769187Z DEBUG video_streamer::protocol: Sending server response response="segment-started" queued_pulls=0
+2026-08-25T01:45:33.769276Z DEBUG video_streamer::protocol: Segment begin sequence=0 width=960 height=540
+2026-08-25T01:45:33.769836Z DEBUG video_streamer::protocol: Sending server response response="segment-started" queued_pulls=0
+2026-08-25T01:45:33.771079Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.776571Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.777343Z DEBUG video_streamer::protocol: Segment data bytes=36
+2026-08-25T01:45:33.777352Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.777605Z DEBUG video_streamer::protocol: Segment data bytes=36
+2026-08-25T01:45:33.777612Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.777802Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.777828Z DEBUG video_streamer::protocol: Segment data bytes=69
+2026-08-25T01:45:33.777830Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.778125Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.778138Z DEBUG video_streamer::protocol: Segment data bytes=43
+2026-08-25T01:45:33.778140Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.778397Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.778431Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.778438Z DEBUG video_streamer::protocol: Segment data bytes=69
+2026-08-25T01:45:33.778440Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.778718Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.778728Z DEBUG video_streamer::protocol: Segment data bytes=43
+2026-08-25T01:45:33.778731Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.779097Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.788116Z DEBUG video_streamer::protocol: Segment data bytes=15
+2026-08-25T01:45:33.788140Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.788538Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.788558Z DEBUG video_streamer::protocol: Segment data bytes=18277
+2026-08-25T01:45:33.788558Z DEBUG video_streamer::protocol: Segment data bytes=15
+2026-08-25T01:45:33.788561Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.788564Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.789394Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.789540Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:33.789553Z DEBUG video_streamer::protocol: Segment data bytes=18277
+2026-08-25T01:45:33.789556Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:33.790389Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.001377Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.001930Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.005797Z DEBUG video_streamer::protocol: Segment data bytes=5192
+2026-08-25T01:45:34.005814Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.005908Z DEBUG video_streamer::protocol: Segment data bytes=5192
+2026-08-25T01:45:34.005917Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.006413Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.007623Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.253154Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.253231Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.258209Z DEBUG video_streamer::protocol: Segment data bytes=20609
+2026-08-25T01:45:34.258264Z DEBUG video_streamer::protocol: Segment data bytes=20609
+2026-08-25T01:45:34.258284Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.258285Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.259301Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.260127Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.315157Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.315273Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.320290Z DEBUG video_streamer::protocol: Segment data bytes=25466
+2026-08-25T01:45:34.320318Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.320320Z DEBUG video_streamer::protocol: Segment data bytes=25466
+2026-08-25T01:45:34.320334Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.321047Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.321788Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.503030Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.503083Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.507275Z DEBUG video_streamer::protocol: Segment data bytes=17678
+2026-08-25T01:45:34.507292Z DEBUG video_streamer::protocol: Segment data bytes=17678
+2026-08-25T01:45:34.507294Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.507298Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.507787Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.508166Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.533347Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.533439Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.538633Z DEBUG video_streamer::protocol: Segment data bytes=26537
+2026-08-25T01:45:34.538656Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.539236Z DEBUG video_streamer::protocol: Segment data bytes=26537
+2026-08-25T01:45:34.539249Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.539248Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.540131Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.591855Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.591913Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.594924Z DEBUG video_streamer::protocol: Segment data bytes=11449
+2026-08-25T01:45:34.594940Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.594957Z DEBUG video_streamer::protocol: Segment data bytes=11449
+2026-08-25T01:45:34.594964Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.595804Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.595826Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.783385Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.783502Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:34.787780Z DEBUG video_streamer::protocol: Segment data bytes=19228
+2026-08-25T01:45:34.787799Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.788661Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:34.788692Z DEBUG video_streamer::protocol: Segment data bytes=19228
+2026-08-25T01:45:34.788695Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:34.789776Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.036549Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.036684Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.036836Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.036858Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.042480Z DEBUG video_streamer::protocol: Segment data bytes=28615
+2026-08-25T01:45:35.042499Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.042509Z DEBUG video_streamer::protocol: Segment data bytes=28615
+2026-08-25T01:45:35.042516Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.043002Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.044463Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.093596Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.093638Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.098416Z DEBUG video_streamer::protocol: Segment data bytes=25752
+2026-08-25T01:45:35.098434Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.099471Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.100041Z DEBUG video_streamer::protocol: Segment data bytes=25752
+2026-08-25T01:45:35.100050Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.100501Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.284229Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.284285Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.288844Z DEBUG video_streamer::protocol: Segment data bytes=21368
+2026-08-25T01:45:35.288863Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.289076Z DEBUG video_streamer::protocol: Segment data bytes=21368
+2026-08-25T01:45:35.289097Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.289350Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.290155Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.535060Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.535107Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.535403Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.535480Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.541995Z DEBUG video_streamer::protocol: Segment data bytes=30855
+2026-08-25T01:45:35.542012Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.542243Z DEBUG video_streamer::protocol: Segment data bytes=30855
+2026-08-25T01:45:35.542249Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.542763Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.543059Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.593973Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.594026Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.598794Z DEBUG video_streamer::protocol: Segment data bytes=25121
+2026-08-25T01:45:35.598803Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.599045Z DEBUG video_streamer::protocol: Segment data bytes=25121
+2026-08-25T01:45:35.599051Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.599502Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.599539Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.815876Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.815942Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:35.821071Z DEBUG video_streamer::protocol: Segment data bytes=22240
+2026-08-25T01:45:35.821088Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.821107Z DEBUG video_streamer::protocol: Segment data bytes=22240
+2026-08-25T01:45:35.821114Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:35.821607Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:35.821907Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.066642Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.066707Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.066749Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.066805Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.073916Z DEBUG video_streamer::protocol: Segment data bytes=30713
+2026-08-25T01:45:36.073937Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.073935Z DEBUG video_streamer::protocol: Segment data bytes=30713
+2026-08-25T01:45:36.073943Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.074490Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.074911Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.285153Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.285247Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.285451Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.285474Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.292041Z DEBUG video_streamer::protocol: Segment data bytes=27376
+2026-08-25T01:45:36.292063Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.292589Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.293349Z DEBUG video_streamer::protocol: Segment data bytes=27376
+2026-08-25T01:45:36.293366Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.295895Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.313039Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.313106Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.319345Z DEBUG video_streamer::protocol: Segment data bytes=24113
+2026-08-25T01:45:36.319363Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.319450Z DEBUG video_streamer::protocol: Segment data bytes=24113
+2026-08-25T01:45:36.319461Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.319855Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.320879Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.542489Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.542656Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.546977Z DEBUG video_streamer::protocol: Segment data bytes=16340
+2026-08-25T01:45:36.546993Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.547378Z DEBUG video_streamer::protocol: Segment data bytes=16340
+2026-08-25T01:45:36.547390Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.547940Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.547986Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.600138Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.600229Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.607031Z DEBUG video_streamer::protocol: Segment data bytes=26052
+2026-08-25T01:45:36.607052Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.607647Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.612069Z DEBUG video_streamer::protocol: Segment data bytes=26052
+2026-08-25T01:45:36.612095Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.613088Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.817255Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.817301Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:36.821922Z DEBUG video_streamer::protocol: Segment data bytes=24136
+2026-08-25T01:45:36.821940Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.822765Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:36.823471Z DEBUG video_streamer::protocol: Segment data bytes=24147
+2026-08-25T01:45:36.823482Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:36.823999Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.066277Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.066343Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.066807Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.066916Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.073135Z DEBUG video_streamer::protocol: Segment data bytes=22795
+2026-08-25T01:45:37.073157Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.073218Z DEBUG video_streamer::protocol: Segment data bytes=22861
+2026-08-25T01:45:37.073229Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.073729Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.074916Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.125697Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.125753Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.125791Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.125850Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.132124Z DEBUG video_streamer::protocol: Segment data bytes=26738
+2026-08-25T01:45:37.132139Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.132187Z DEBUG video_streamer::protocol: Segment data bytes=26740
+2026-08-25T01:45:37.132194Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.132636Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.132946Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.314275Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.314333Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.319140Z DEBUG video_streamer::protocol: Segment data bytes=20386
+2026-08-25T01:45:37.319155Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.319401Z DEBUG video_streamer::protocol: Segment data bytes=20395
+2026-08-25T01:45:37.319404Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.319710Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.323982Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.566164Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.566225Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.566257Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.566347Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.572428Z DEBUG video_streamer::protocol: Segment data bytes=25778
+2026-08-25T01:45:37.572445Z DEBUG video_streamer::protocol: Segment data bytes=25786
+2026-08-25T01:45:37.572448Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.572453Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.573114Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.573308Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.819755Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.819832Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.820153Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.820199Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.826535Z DEBUG video_streamer::protocol: Segment data bytes=25771
+2026-08-25T01:45:37.826579Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.828080Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.828209Z DEBUG video_streamer::protocol: Segment data bytes=25774
+2026-08-25T01:45:37.828218Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.828678Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.875847Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.875899Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:37.881467Z DEBUG video_streamer::protocol: Segment data bytes=24294
+2026-08-25T01:45:37.881482Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.881968Z DEBUG video_streamer::protocol: Segment data bytes=24285
+2026-08-25T01:45:37.881980Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:37.882464Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:37.883412Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.096306Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.096387Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.100864Z DEBUG video_streamer::protocol: Segment data bytes=21839
+2026-08-25T01:45:38.100883Z DEBUG video_streamer::protocol: Segment data bytes=21816
+2026-08-25T01:45:38.100906Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.100935Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.101421Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.101851Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.347812Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.347894Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.348194Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.348246Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.356021Z DEBUG video_streamer::protocol: Segment data bytes=27770
+2026-08-25T01:45:38.356149Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.356808Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.358950Z DEBUG video_streamer::protocol: Segment data bytes=27750
+2026-08-25T01:45:38.358983Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.360200Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.409407Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.409472Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.416543Z DEBUG video_streamer::protocol: Segment data bytes=26400
+2026-08-25T01:45:38.416555Z DEBUG video_streamer::protocol: Segment data bytes=26404
+2026-08-25T01:45:38.416562Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.416563Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.417375Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.417602Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.596845Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.596931Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.602782Z DEBUG video_streamer::protocol: Segment data bytes=21461
+2026-08-25T01:45:38.602789Z DEBUG video_streamer::protocol: Segment data bytes=21443
+2026-08-25T01:45:38.602823Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.602831Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.603375Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.603616Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.657194Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.657312Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.663229Z DEBUG video_streamer::protocol: Segment data bytes=29313
+2026-08-25T01:45:38.663246Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.663961Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.664025Z DEBUG video_streamer::protocol: Segment data bytes=29319
+2026-08-25T01:45:38.664044Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.664890Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.846179Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.846257Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:38.852215Z DEBUG video_streamer::protocol: Segment data bytes=22830
+2026-08-25T01:45:38.852239Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.852243Z DEBUG video_streamer::protocol: Segment data bytes=22847
+2026-08-25T01:45:38.852267Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:38.853109Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:38.853440Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.128822Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.128868Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.128892Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.128985Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.135708Z DEBUG video_streamer::protocol: Segment data bytes=29460
+2026-08-25T01:45:39.135739Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.135767Z DEBUG video_streamer::protocol: Segment data bytes=29483
+2026-08-25T01:45:39.135775Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.136316Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.138269Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.187026Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.187083Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.193452Z DEBUG video_streamer::protocol: Segment data bytes=26260
+2026-08-25T01:45:39.193471Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.193501Z DEBUG video_streamer::protocol: Segment data bytes=26242
+2026-08-25T01:45:39.193511Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.194078Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.194549Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.377122Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.377188Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.382454Z DEBUG video_streamer::protocol: Segment data bytes=21868
+2026-08-25T01:45:39.382465Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.382476Z DEBUG video_streamer::protocol: Segment data bytes=21913
+2026-08-25T01:45:39.382483Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.382947Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.383387Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.617944Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.617970Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.621086Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.621149Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.627335Z  INFO jrec{client=127.0.0.1:50439 session_id=9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::recording: Recording finished res=Ok(Done)
+2026-08-25T01:45:39.627556Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.627571Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=Disconnect { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.627592Z DEBUG recording_manager_task: devolutions_gateway::recording: Write updated manifest to disk path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording.json
+2026-08-25T01:45:39.628386Z  INFO recording_manager_task: devolutions_gateway::recording: Start video remuxing operation id=9c3327cf-d639-42b7-afe3-511ca43480a1
+2026-08-25T01:45:39.628403Z DEBUG recording_manager_task: devolutions_gateway::recording: Enqueue video remuxing operation recording_file_path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording-0.webm
+2026-08-25T01:45:39.628485Z TRACE job_queue_libsql: Pushing a new job sql_query=INSERT INTO job_queue
+            (id, scheduled_for, failed_attempts, status, name, def)
+            VALUES (:id, :scheduled_for, :failed_attempts, :status, :name, jsonb(:def)) params=((":id", "01a03698-342c-4bd5-6bc4-a2b96e956331"), (":scheduled_for", 1787622399), (":failed_attempts", 0), (":status", 0), (":name", "remux"), (":def", "{\"input_path\":\"C:\\\\e2e\\\\runs\\\\d003295ae82b473190986ea64698a342\\\\evidence\\\\20260825T014524.811487Z-live-005\\\\gateway\\\\recordings\\\\9c3327cf-d639-42b7-afe3-511ca43480a1\\\\recording-0.webm\"}"))
+2026-08-25T01:45:39.628936Z TRACE job_runner_task: job_queue_libsql: Claiming jobs sql_query=UPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def params=((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+2026-08-25T01:45:39.629064Z TRACE job_runner_task: job_queue: Fetched jobs number_of_jobs=0
+2026-08-25T01:45:39.629070Z TRACE job_runner_task: job_queue_libsql: Fetching the earliest scheduled_for date sql_query=SELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 params=((":queued_status", 0), (":max_attempts", 5))
+2026-08-25T01:45:39.629113Z TRACE job_runner_task: job_queue: Next task in 60 seconds
+2026-08-25T01:45:39.631684Z DEBUG video_streamer::protocol: Segment data bytes=30286
+2026-08-25T01:45:39.631706Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.632936Z DEBUG video_streamer::protocol: Segment data bytes=30203
+2026-08-25T01:45:39.632944Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.633057Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.633432Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 1 } queued_pulls=0
+2026-08-25T01:45:39.633445Z DEBUG video_streamer::protocol: Segment end
+2026-08-25T01:45:39.633480Z DEBUG video_streamer::protocol: Segment end
+2026-08-25T01:45:39.701830Z DEBUG listener{port=50420}:http{client=127.0.0.1:50469}:request{method=GET path=/jet/jrec/push/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:45:39.701888Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:39.702542Z DEBUG listener{port=50420}:http{client=127.0.0.1:50469}:request{method=GET path=/jet/jrec/push/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::api::heartbeat: Retrieved disk space via GetDiskFreeSpaceExW recording_path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings total_bytes=137174708224 free_bytes_available=73248636928
+2026-08-25T01:45:39.702576Z  INFO listener{port=50420}:http{client=127.0.0.1:50469}:request{method=GET path=/jet/jrec/push/9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::middleware::log: duration=746.7µs status=101 Switching Protocols
+2026-08-25T01:45:39.702635Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=Connect { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, file_type: WebM, disconnected_ttl: 15s, .. }
+2026-08-25T01:45:39.702660Z DEBUG recording_manager_task: devolutions_gateway::recording: Recording directory already exists path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1
+2026-08-25T01:45:39.702833Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:45:39.702854Z DEBUG jrec{client=127.0.0.1:50469 session_id=9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::recording: Opening file path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording-1.webm
+2026-08-25T01:45:39.702857Z DEBUG jrec{client=127.0.0.1:50469 session_id=9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::recording: File opened path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording-1.webm
+2026-08-25T01:45:39.705739Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ClipStarted { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.734299Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.734487Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:39.735930Z DEBUG video_streamer::protocol: Segment begin sequence=1 width=800 height=600
+2026-08-25T01:45:39.735942Z DEBUG video_streamer::protocol: Sending server response response="segment-started" queued_pulls=0
+2026-08-25T01:45:39.736410Z DEBUG video_streamer::protocol: Segment begin sequence=1 width=800 height=600
+2026-08-25T01:45:39.736420Z DEBUG video_streamer::protocol: Sending server response response="segment-started" queued_pulls=0
+2026-08-25T01:45:39.737021Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.741515Z DEBUG video_streamer::protocol: Segment data bytes=36
+2026-08-25T01:45:39.741539Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.741982Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.742043Z DEBUG video_streamer::protocol: Segment data bytes=69
+2026-08-25T01:45:39.742047Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.742422Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.742435Z DEBUG video_streamer::protocol: Segment data bytes=43
+2026-08-25T01:45:39.742438Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.742710Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.747591Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.747633Z DEBUG video_streamer::protocol: Segment data bytes=36
+2026-08-25T01:45:39.747637Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.747919Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.747933Z DEBUG video_streamer::protocol: Segment data bytes=69
+2026-08-25T01:45:39.747936Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.748205Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.748254Z DEBUG video_streamer::protocol: Segment data bytes=43
+2026-08-25T01:45:39.748258Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.749003Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.750805Z DEBUG video_streamer::protocol: Segment data bytes=15
+2026-08-25T01:45:39.750817Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.751260Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.751275Z DEBUG video_streamer::protocol: Segment data bytes=866
+2026-08-25T01:45:39.751278Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.751476Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.756224Z DEBUG video_streamer::protocol: Segment data bytes=15
+2026-08-25T01:45:39.756241Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.756696Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:39.756712Z DEBUG video_streamer::protocol: Segment data bytes=866
+2026-08-25T01:45:39.756714Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:39.756946Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.319936Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.320290Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.324527Z DEBUG video_streamer::protocol: Segment data bytes=56
+2026-08-25T01:45:40.324543Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.325048Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.326182Z DEBUG video_streamer::protocol: Segment data bytes=56
+2026-08-25T01:45:40.326192Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.328943Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.392861Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.393209Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.396891Z DEBUG video_streamer::protocol: Segment data bytes=56
+2026-08-25T01:45:40.396904Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.396974Z DEBUG video_streamer::protocol: Segment data bytes=56
+2026-08-25T01:45:40.396977Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.398710Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.399237Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.512618Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.512720Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.515380Z DEBUG video_streamer::protocol: Segment data bytes=56
+2026-08-25T01:45:40.515392Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.515734Z DEBUG video_streamer::protocol: Segment data bytes=56
+2026-08-25T01:45:40.515737Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.516888Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.516935Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.688856Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.689051Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.693238Z DEBUG video_streamer::protocol: Segment data bytes=61
+2026-08-25T01:45:40.693254Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.693925Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.694419Z DEBUG video_streamer::protocol: Segment data bytes=61
+2026-08-25T01:45:40.694434Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.695004Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.833770Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.833820Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.836941Z DEBUG video_streamer::protocol: Segment data bytes=1164
+2026-08-25T01:45:40.836958Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.837085Z DEBUG video_streamer::protocol: Segment data bytes=1164
+2026-08-25T01:45:40.837089Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.837481Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.837678Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.880496Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.880569Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.890630Z DEBUG video_streamer::protocol: Segment data bytes=31508
+2026-08-25T01:45:40.890630Z DEBUG video_streamer::protocol: Segment data bytes=31508
+2026-08-25T01:45:40.890651Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.890651Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.892194Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.892225Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.927669Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.927735Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.935591Z DEBUG video_streamer::protocol: Segment data bytes=20189
+2026-08-25T01:45:40.935622Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.935674Z DEBUG video_streamer::protocol: Segment data bytes=20189
+2026-08-25T01:45:40.935687Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.937199Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.938034Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.975738Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.975799Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:40.986828Z DEBUG video_streamer::protocol: Segment data bytes=32815
+2026-08-25T01:45:40.986844Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.987473Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:40.987738Z DEBUG video_streamer::protocol: Segment data bytes=32815
+2026-08-25T01:45:40.987744Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:40.988552Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.015618Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.015706Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.025242Z DEBUG video_streamer::protocol: Segment data bytes=28223
+2026-08-25T01:45:41.025262Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.026680Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.026728Z DEBUG video_streamer::protocol: Segment data bytes=28223
+2026-08-25T01:45:41.026732Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.027262Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.069730Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.069815Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.078537Z DEBUG video_streamer::protocol: Segment data bytes=26208
+2026-08-25T01:45:41.078561Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.079023Z DEBUG video_streamer::protocol: Segment data bytes=26208
+2026-08-25T01:45:41.079028Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.080888Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.084090Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.136359Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.136547Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.146709Z DEBUG video_streamer::protocol: Segment data bytes=17920
+2026-08-25T01:45:41.146722Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.147213Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.148066Z DEBUG video_streamer::protocol: Segment data bytes=17920
+2026-08-25T01:45:41.148090Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.149146Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.376035Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.376153Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:41.383102Z DEBUG video_streamer::protocol: Segment data bytes=17182
+2026-08-25T01:45:41.383120Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.383596Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:41.384360Z DEBUG video_streamer::protocol: Segment data bytes=17182
+2026-08-25T01:45:41.384371Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:41.386339Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.134870Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.134914Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.137990Z DEBUG video_streamer::protocol: Segment data bytes=4211
+2026-08-25T01:45:43.138000Z DEBUG video_streamer::protocol: Segment data bytes=4211
+2026-08-25T01:45:43.138004Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.138007Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.138418Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.138676Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.187809Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.187859Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.193133Z DEBUG video_streamer::protocol: Segment data bytes=12990
+2026-08-25T01:45:43.193142Z DEBUG video_streamer::protocol: Segment data bytes=12990
+2026-08-25T01:45:43.193154Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.193154Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.194513Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.194556Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.419729Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.419892Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.424928Z DEBUG video_streamer::protocol: Segment data bytes=10702
+2026-08-25T01:45:43.424949Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.425137Z DEBUG video_streamer::protocol: Segment data bytes=10702
+2026-08-25T01:45:43.425151Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.425464Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.425743Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.673723Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.673777Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.673941Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.673981Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.678902Z DEBUG video_streamer::protocol: Segment data bytes=13582
+2026-08-25T01:45:43.678923Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.679206Z DEBUG video_streamer::protocol: Segment data bytes=13582
+2026-08-25T01:45:43.679218Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.679705Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.679739Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.876054Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.876105Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:43.880371Z DEBUG video_streamer::protocol: Segment data bytes=15366
+2026-08-25T01:45:43.880385Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.880491Z DEBUG video_streamer::protocol: Segment data bytes=15366
+2026-08-25T01:45:43.880499Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:43.880891Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:43.881102Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.126524Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.126645Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.126739Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.126757Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.131299Z DEBUG video_streamer::protocol: Segment data bytes=15589
+2026-08-25T01:45:44.131323Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.131577Z DEBUG video_streamer::protocol: Segment data bytes=15589
+2026-08-25T01:45:44.131586Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.132066Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.132278Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.420702Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.420760Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.420953Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.421007Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.425820Z DEBUG video_streamer::protocol: Segment data bytes=15222
+2026-08-25T01:45:44.425833Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.425831Z DEBUG video_streamer::protocol: Segment data bytes=15222
+2026-08-25T01:45:44.425838Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.426288Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.426965Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.658716Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.658836Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.658973Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.659059Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.663622Z DEBUG video_streamer::protocol: Segment data bytes=14080
+2026-08-25T01:45:44.663637Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.663646Z DEBUG video_streamer::protocol: Segment data bytes=14080
+2026-08-25T01:45:44.663653Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.664119Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.664385Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.876802Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.876863Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.876883Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.876958Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:44.881269Z DEBUG video_streamer::protocol: Segment data bytes=14939
+2026-08-25T01:45:44.881292Z DEBUG video_streamer::protocol: Segment data bytes=14939
+2026-08-25T01:45:44.881309Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.881315Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:44.881828Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:44.882137Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.157505Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.157572Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.162844Z DEBUG video_streamer::protocol: Segment data bytes=14262
+2026-08-25T01:45:45.162866Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.163728Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.164861Z DEBUG video_streamer::protocol: Segment data bytes=14262
+2026-08-25T01:45:45.164871Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.165190Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.413051Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.413148Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.416899Z DEBUG video_streamer::protocol: Segment data bytes=14109
+2026-08-25T01:45:45.416911Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.417491Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.418322Z DEBUG video_streamer::protocol: Segment data bytes=14109
+2026-08-25T01:45:45.418332Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.418614Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.657508Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.657592Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.661704Z DEBUG video_streamer::protocol: Segment data bytes=14565
+2026-08-25T01:45:45.661725Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.661730Z DEBUG video_streamer::protocol: Segment data bytes=14565
+2026-08-25T01:45:45.661738Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.662261Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.662488Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.908243Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.908389Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.908529Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.908546Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:45.913743Z DEBUG video_streamer::protocol: Segment data bytes=14654
+2026-08-25T01:45:45.913771Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.914976Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:45.916305Z DEBUG video_streamer::protocol: Segment data bytes=14654
+2026-08-25T01:45:45.916313Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:45.916683Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.190644Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.190694Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.190980Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.191014Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.195783Z DEBUG video_streamer::protocol: Segment data bytes=15375
+2026-08-25T01:45:46.195800Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.195813Z DEBUG video_streamer::protocol: Segment data bytes=15375
+2026-08-25T01:45:46.195820Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.196287Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.197579Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.441421Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.441485Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.446842Z DEBUG video_streamer::protocol: Segment data bytes=17433
+2026-08-25T01:45:46.446881Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.447068Z DEBUG video_streamer::protocol: Segment data bytes=17433
+2026-08-25T01:45:46.447079Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.447706Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.447734Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.695543Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.695595Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.695625Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.695688Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.700640Z DEBUG video_streamer::protocol: Segment data bytes=16946
+2026-08-25T01:45:46.700658Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.700677Z DEBUG video_streamer::protocol: Segment data bytes=16946
+2026-08-25T01:45:46.700684Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.701257Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.701346Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.953115Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.953209Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:46.958257Z DEBUG video_streamer::protocol: Segment data bytes=16878
+2026-08-25T01:45:46.958279Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.959001Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:46.959193Z DEBUG video_streamer::protocol: Segment data bytes=16878
+2026-08-25T01:45:46.959218Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:46.960207Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.221688Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.221869Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.221987Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.222003Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.226682Z DEBUG video_streamer::protocol: Segment data bytes=15603
+2026-08-25T01:45:47.226696Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.227177Z DEBUG video_streamer::protocol: Segment data bytes=15603
+2026-08-25T01:45:47.227183Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.227203Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.228422Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.473912Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.473978Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.474004Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.474070Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.478948Z DEBUG video_streamer::protocol: Segment data bytes=15433
+2026-08-25T01:45:47.478966Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.479368Z DEBUG video_streamer::protocol: Segment data bytes=15433
+2026-08-25T01:45:47.479377Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.479733Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.480148Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.529860Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.529928Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.534440Z DEBUG video_streamer::protocol: Segment data bytes=11742
+2026-08-25T01:45:47.534459Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.534514Z DEBUG video_streamer::protocol: Segment data bytes=11742
+2026-08-25T01:45:47.534518Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.535089Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.535145Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.719591Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.719617Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.723193Z DEBUG video_streamer::protocol: Segment data bytes=8484
+2026-08-25T01:45:47.723205Z DEBUG video_streamer::protocol: Segment data bytes=8484
+2026-08-25T01:45:47.723215Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.723215Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.723651Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.724564Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.970655Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.970828Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:47.975688Z DEBUG video_streamer::protocol: Segment data bytes=16974
+2026-08-25T01:45:47.975704Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.975727Z DEBUG video_streamer::protocol: Segment data bytes=16974
+2026-08-25T01:45:47.975733Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:47.976298Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:47.976314Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:48.220392Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.220458Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.220540Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.220559Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.225326Z DEBUG video_streamer::protocol: Segment data bytes=16089
+2026-08-25T01:45:48.225355Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:48.226466Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:48.226581Z DEBUG video_streamer::protocol: Segment data bytes=16089
+2026-08-25T01:45:48.226588Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:48.227278Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:48.502088Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.502149Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.502297Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.502344Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.507405Z DEBUG video_streamer::protocol: Segment data bytes=15713
+2026-08-25T01:45:48.507423Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:48.507436Z DEBUG video_streamer::protocol: Segment data bytes=15713
+2026-08-25T01:45:48.507444Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:48.507885Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:48.508291Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:48.751699Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.751785Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:48.756548Z DEBUG video_streamer::protocol: Segment data bytes=13390
+2026-08-25T01:45:48.756566Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:48.756569Z DEBUG video_streamer::protocol: Segment data bytes=13390
+2026-08-25T01:45:48.756577Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:48.756957Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:48.760114Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.002145Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.002201Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.002363Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.002405Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.007214Z DEBUG video_streamer::protocol: Segment data bytes=16114
+2026-08-25T01:45:49.007231Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.007232Z DEBUG video_streamer::protocol: Segment data bytes=16114
+2026-08-25T01:45:49.007240Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.007733Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.007953Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.251372Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.251419Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.251606Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.251645Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.255977Z DEBUG video_streamer::protocol: Segment data bytes=15456
+2026-08-25T01:45:49.255995Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.256004Z DEBUG video_streamer::protocol: Segment data bytes=15456
+2026-08-25T01:45:49.256012Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.256528Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.257455Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.501002Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.501068Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.501214Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.501266Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.505548Z DEBUG video_streamer::protocol: Segment data bytes=14462
+2026-08-25T01:45:49.505588Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.505671Z DEBUG video_streamer::protocol: Segment data bytes=14462
+2026-08-25T01:45:49.505681Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.506147Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.506319Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.766552Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.766690Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.766937Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.766987Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:49.778135Z DEBUG video_streamer::protocol: Segment data bytes=13435
+2026-08-25T01:45:49.778158Z DEBUG video_streamer::protocol: Segment data bytes=13435
+2026-08-25T01:45:49.778165Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.778166Z DEBUG video_streamer::protocol: Sending server response response="chunk" queued_pulls=0
+2026-08-25T01:45:49.778612Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:49.779338Z DEBUG video_streamer::protocol: Serving client request request=Pull segment_state=Streaming { next_sequence: 2 } queued_pulls=0
+2026-08-25T01:45:51.798577Z  INFO jrec{client=127.0.0.1:50469 session_id=9c3327cf-d639-42b7-afe3-511ca43480a1}: devolutions_gateway::recording: Recording finished res=Ok(Done)
+2026-08-25T01:45:51.798656Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=ChunkAppended { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:51.798665Z DEBUG recording_manager_task: devolutions_gateway::recording: Received message msg=Disconnect { id: 9c3327cf-d639-42b7-afe3-511ca43480a1 }
+2026-08-25T01:45:51.798673Z DEBUG recording_manager_task: devolutions_gateway::recording: Write updated manifest to disk path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording.json
+2026-08-25T01:45:51.798878Z  INFO recording_manager_task: devolutions_gateway::recording: Start video remuxing operation id=9c3327cf-d639-42b7-afe3-511ca43480a1
+2026-08-25T01:45:51.798884Z DEBUG recording_manager_task: devolutions_gateway::recording: Enqueue video remuxing operation recording_file_path=C:\e2e\runs\d003295ae82b473190986ea64698a342\evidence\20260825T014524.811487Z-live-005\gateway\recordings\9c3327cf-d639-42b7-afe3-511ca43480a1\recording-1.webm
+2026-08-25T01:45:51.798903Z TRACE job_queue_libsql: Pushing a new job sql_query=INSERT INTO job_queue
+            (id, scheduled_for, failed_attempts, status, name, def)
+            VALUES (:id, :scheduled_for, :failed_attempts, :status, :name, jsonb(:def)) params=((":id", "01a03698-63b6-8424-58ef-1efc6cfe974e"), (":scheduled_for", 1787622411), (":failed_attempts", 0), (":status", 0), (":name", "remux"), (":def", "{\"input_path\":\"C:\\\\e2e\\\\runs\\\\d003295ae82b473190986ea64698a342\\\\evidence\\\\20260825T014524.811487Z-live-005\\\\gateway\\\\recordings\\\\9c3327cf-d639-42b7-afe3-511ca43480a1\\\\recording-1.webm\"}"))
+2026-08-25T01:45:51.799057Z DEBUG video_streamer::protocol: Segment end
+2026-08-25T01:45:51.799534Z TRACE job_runner_task: job_queue_libsql: Claiming jobs sql_query=UPDATE job_queue
+            SET status = :running_status
+            WHERE id IN (
+                SELECT id
+                FROM job_queue
+                WHERE status = :queued_status AND failed_attempts < :max_attempts AND scheduled_for <= unixepoch()
+                ORDER BY id
+                LIMIT :number_of_jobs
+            )
+            RETURNING id, failed_attempts, name, json(def) as def params=((":running_status", 1), (":queued_status", 0), (":max_attempts", 5), (":number_of_jobs", 16))
+2026-08-25T01:45:51.799665Z TRACE job_runner_task: job_queue: Fetched jobs number_of_jobs=0
+2026-08-25T01:45:51.799673Z TRACE job_runner_task: job_queue_libsql: Fetching the earliest scheduled_for date sql_query=SELECT scheduled_for
+            FROM job_queue
+            WHERE status = :queued_status AND failed_attempts < :max_attempts
+            ORDER BY scheduled_for ASC
+            LIMIT 1 params=((":queued_status", 0), (":max_attempts", 5))
+2026-08-25T01:45:51.799710Z TRACE job_runner_task: job_queue: Next task in 48 seconds
+2026-08-25T01:45:51.800431Z DEBUG video_streamer::protocol: Segment end
+2026-08-25T01:46:06.800744Z DEBUG recording_manager_task: devolutions_gateway::recording: Mark recording as terminated id=9c3327cf-d639-42b7-afe3-511ca43480a1
+2026-08-25T01:46:06.800934Z DEBUG video_streamer::protocol: Sending server response response="stream-ended" queued_pulls=0
+2026-08-25T01:46:06.800934Z DEBUG video_streamer::protocol: Sending server response response="stream-ended" queued_pulls=0
+2026-08-25T01:46:10.196566Z DEBUG listener{port=50420}:http{client=127.0.0.1:50507}:request{method=GET path=/jet/jrec/pull/9c3327cf-d639-42b7-afe3-511ca43480a1/recording.json}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:46:10.196629Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:46:10.197192Z  INFO listener{port=50420}:http{client=127.0.0.1:50507}:request{method=GET path=/jet/jrec/pull/9c3327cf-d639-42b7-afe3-511ca43480a1/recording.json}: devolutions_gateway::middleware::log: duration=627.1µs status=200 OK
+2026-08-25T01:46:10.212295Z DEBUG listener{port=50420}:http{client=127.0.0.1:50508}:request{method=GET path=/jet/jrec/pull/9c3327cf-d639-42b7-afe3-511ca43480a1/recording-0.webm}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:46:10.212391Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:46:10.212905Z  INFO listener{port=50420}:http{client=127.0.0.1:50508}:request{method=GET path=/jet/jrec/pull/9c3327cf-d639-42b7-afe3-511ca43480a1/recording-0.webm}: devolutions_gateway::middleware::log: duration=610.8µs status=200 OK
+2026-08-25T01:46:10.216334Z DEBUG listener{port=50420}:http{client=127.0.0.1:50509}:request{method=GET path=/jet/jrec/pull/9c3327cf-d639-42b7-afe3-511ca43480a1/recording-1.webm}: devolutions_gateway::middleware::log: Received request
+2026-08-25T01:46:10.216384Z DEBUG session_manager_task: devolutions_gateway::session: Received message msg=GetDisconnectedInfo { id: 9c3327cf-d639-42b7-afe3-511ca43480a1, .. }
+2026-08-25T01:46:10.216748Z  INFO listener{port=50420}:http{client=127.0.0.1:50509}:request{method=GET path=/jet/jrec/pull/9c3327cf-d639-42b7-afe3-511ca43480a1/recording-1.webm}: devolutions_gateway::middleware::log: duration=414.1µs status=200 OK

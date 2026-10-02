@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "7232cf308a7d4734b396e6f51456c31e",
+  "bundle_id": "899413851be6dfaac20709d9e786690ad16b0af0417a4bd6cc608164d8db5696",
+  "status": "failed",
+  "started_at": "2026-08-25T05:32:48.511595+00:00",
+  "completed_at": "2026-08-25T05:33:53.510893+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T05:32:48.511595+00:00",
+      "completed_at": "2026-08-25T05:33:53.510893+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\7232cf308a7d4734b396e6f51456c31e\\evidence\\20260825T053248.511595Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "RDP runner exited before reconnect-start for clip 2"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

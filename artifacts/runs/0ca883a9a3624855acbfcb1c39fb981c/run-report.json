@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "0ca883a9a3624855acbfcb1c39fb981c",
+  "bundle_id": "83c89907cc8c4cc7b140b4fc3fd0022ac6f78a3db773a31f21e0a5b4a81c396e",
+  "status": "failed",
+  "started_at": "2026-08-25T05:02:06.910126+00:00",
+  "completed_at": "2026-08-25T05:02:10.988957+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T05:02:06.910126+00:00",
+      "completed_at": "2026-08-25T05:02:10.988957+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\0ca883a9a3624855acbfcb1c39fb981c\\evidence\\20260825T050206.910126Z-live-005",
+      "failures": [
+        {
+          "kind": "harness",
+          "error_type": "AttributeError",
+          "message": "'RdpMultiClipProducer' object has no attribute 'push_urls'"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

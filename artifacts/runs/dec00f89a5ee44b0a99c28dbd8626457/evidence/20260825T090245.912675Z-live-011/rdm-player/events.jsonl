@@ -1,0 +1,22 @@
+{"type":"log","atUtc":"2026-08-25T09:02:52.4780432+00:00","atUnixMs":1787648572478,"data":{"message":"VM created: context null=False, isActive=True, viewState=LiveStreaming"}}
+{"type":"log","atUtc":"2026-08-25T09:02:52.5215926+00:00","atUnixMs":1787648572521,"data":{"message":"  GatewayBaseUri=http://127.0.0.1:60093/jet/jrec"}}
+{"type":"log","atUtc":"2026-08-25T09:02:52.5219364+00:00","atUnixMs":1787648572521,"data":{"message":"  SessionId=5e100b26-fc9b-458d-b5f9-34d89bdd8012"}}
+{"type":"log","atUtc":"2026-08-25T09:02:52.522218+00:00","atUnixMs":1787648572522,"data":{"message":"  TokenQuery.Length=599"}}
+{"type":"log","atUtc":"2026-08-25T09:02:52.5228085+00:00","atUnixMs":1787648572522,"data":{"message":"  ShadowWebSocketUri=ws://127.0.0.1:60077/jet/jrec/shadow/5e100b26-fc9b-458d-b5f9-34d89bdd8012"}}
+{"type":"log","atUtc":"2026-08-25T09:02:52.5361349+00:00","atUnixMs":1787648572536,"data":{"message":"ApplyViewState: Loading -\u003E LiveStreaming"}}
+{"type":"log","atUtc":"2026-08-25T09:02:53.745096+00:00","atUnixMs":1787648573745,"data":{"message":"[WS] Connecting to ws://127.0.0.1:60077/jet/jrec/shadow/5e100b26-fc9b-458d-b5f9-34d89bdd8012"}}
+{"type":"window-opened","atUtc":"2026-08-25T09:02:53.9981628+00:00","atUnixMs":1787648573998,"data":null}
+{"type":"log","atUtc":"2026-08-25T09:02:54.0180487+00:00","atUnixMs":1787648574018,"data":{"message":"[WS] Start sent"}}
+{"type":"log","atUtc":"2026-08-25T09:02:54.0398156+00:00","atUnixMs":1787648574039,"data":{"message":"[WS] Segment 0 960x540 codec=vp8"}}
+{"type":"live-opened","atUtc":"2026-08-25T09:02:54.080691+00:00","atUnixMs":1787648574080,"data":null}
+{"type":"log","atUtc":"2026-08-25T09:02:54.1696537+00:00","atUnixMs":1787648574169,"data":{"message":"Segment 0: waiting for initial bytes"}}
+{"type":"log","atUtc":"2026-08-25T09:02:54.170978+00:00","atUnixMs":1787648574170,"data":{"message":"Segment 0: waiting for view readiness"}}
+{"type":"log","atUtc":"2026-08-25T09:02:54.5072219+00:00","atUnixMs":1787648574507,"data":{"message":"Segment 0: waiting for UI readiness"}}
+{"type":"log","atUtc":"2026-08-25T09:02:54.5429119+00:00","atUnixMs":1787648574542,"data":{"message":"Segment 0: preparing media"}}
+{"type":"log","atUtc":"2026-08-25T09:02:54.5441627+00:00","atUnixMs":1787648574544,"data":{"message":"Attach: Player null=False, IsInitialized=True"}}
+{"type":"screenshot","atUtc":"2026-08-25T09:02:54.7801709+00:00","atUnixMs":1787648574780,"data":{"name":"frame-00000.png","capturedAtMs":1787648574780,"ratio":0,"time":"LIVE","interaction":null}}
+{"type":"log","atUtc":"2026-08-25T09:02:54.9068469+00:00","atUnixMs":1787648574906,"data":{"message":"Segment 0: media prepared"}}
+{"type":"log","atUtc":"2026-08-25T09:02:54.914453+00:00","atUnixMs":1787648574914,"data":{"message":"PlayAsync: Player null=False, isPaused=True"}}
+{"type":"log","atUtc":"2026-08-25T09:02:55.2628484+00:00","atUnixMs":1787648575262,"data":{"message":"[WS] Segment 1 800x600 codec=vp8"}}
+{"type":"live-closed","atUtc":"2026-08-25T09:02:55.2879874+00:00","atUnixMs":1787648575287,"data":null}
+{"type":"log","atUtc":"2026-08-25T09:02:55.2913571+00:00","atUnixMs":1787648575291,"data":{"message":"MediaPlaybackController.DisposeAsync called"}}

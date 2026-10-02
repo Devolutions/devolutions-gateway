@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-005",
+  "status": "failed",
+  "started_at": "2026-08-25T02:46:12.844511+00:00",
+  "completed_at": "2026-08-25T02:46:47.282356+00:00",
+  "evidence_path": "C:\\e2e\\runs\\9d09475deb4b455995cca0380fb4dadc\\evidence\\20260825T024612.844511Z-live-005",
+  "failures": [
+    {
+      "kind": "component",
+      "error_type": "RuntimeError",
+      "message": "browser evaluation failed: {'exceptionId': 13, 'text': 'Uncaught (in promise) Error: Live player did not complete the jump to live within 5 seconds', 'lineNumber': 234, 'columnNumber': 3332, 'scriptId': '6', 'stackTrace': {'callFrames': [{'functionName': 'ls', 'scriptId': '6', 'url': 'http://127.0.0.1:52124/assets/index-CwPAEzW9.js', 'lineNumber': 233, 'columnNumber': 3331}]}, 'exception': {'type': 'object', 'subtype': 'error', 'className': 'Error', 'description': 'Error: Live player did not complete the jump to live within 5 seconds\\n    at ls (http://127.0.0.1:52124/assets/index-CwPAEzW9.js:234:3332)\\n    at async po (http://127.0.0.1:52124/assets/index-CwPAEzW9.js:234:3467)\\n    at async Object.jumpLivePlayer (http://127.0.0.1:52124/assets/index-CwPAEzW9.js:234:5835)', 'objectId': '5748485816671393182.2.25'}}"
+    }
+  ]
+}

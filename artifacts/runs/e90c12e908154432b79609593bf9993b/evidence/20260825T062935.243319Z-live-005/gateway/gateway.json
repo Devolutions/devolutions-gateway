@@ -1,0 +1,23 @@
+{
+  "Id": "16010ba9-ae72-4d22-a549-846ba229f8cd",
+  "ProvisionerPublicKeyFile": "C:\\e2e\\runs\\e90c12e908154432b79609593bf9993b\\evidence\\20260825T062935.243319Z-live-005\\gateway\\provisioner.pem",
+  "ProvisionerPrivateKeyFile": "C:\\e2e\\runs\\e90c12e908154432b79609593bf9993b\\evidence\\20260825T062935.243319Z-live-005\\gateway\\provisioner.key",
+  "TlsVerifyStrict": true,
+  "Listeners": [
+    {
+      "InternalUrl": "http://127.0.0.1:57784",
+      "ExternalUrl": "http://127.0.0.1:57784"
+    }
+  ],
+  "Hostname": "127.0.0.1",
+  "RecordingPath": "C:\\e2e\\runs\\e90c12e908154432b79609593bf9993b\\evidence\\20260825T062935.243319Z-live-005\\gateway\\recordings",
+  "VerbosityProfile": "Debug",
+  "WebApp": {
+    "Enabled": false,
+    "Authentication": "None"
+  },
+  "__debug__": {
+    "enable_unstable": true,
+    "log_directives": "video_streamer=trace"
+  }
+}

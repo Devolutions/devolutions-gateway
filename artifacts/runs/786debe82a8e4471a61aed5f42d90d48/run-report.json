@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "786debe82a8e4471a61aed5f42d90d48",
+  "bundle_id": "6673355eff2e7533c74c6bdbd42a72f729556a8a21743f040c3e3a93e7a748d2",
+  "status": "failed",
+  "started_at": "2026-08-25T06:10:52.153963+00:00",
+  "completed_at": "2026-08-25T06:11:24.225689+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T06:10:52.169586+00:00",
+      "completed_at": "2026-08-25T06:11:24.225689+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\786debe82a8e4471a61aed5f42d90d48\\evidence\\20260825T061052.169586Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "web player rendered clip 2 after clip 1 started"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

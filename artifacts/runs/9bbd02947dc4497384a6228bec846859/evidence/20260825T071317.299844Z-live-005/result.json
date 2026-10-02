@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-005",
+  "status": "failed",
+  "started_at": "2026-08-25T07:13:17.299844+00:00",
+  "completed_at": "2026-08-25T07:14:19.288298+00:00",
+  "evidence_path": "C:\\e2e\\runs\\9bbd02947dc4497384a6228bec846859\\evidence\\20260825T071317.299844Z-live-005",
+  "failures": [
+    {
+      "kind": "harness",
+      "error_type": "NameError",
+      "message": "name 'clip_plan' is not defined"
+    }
+  ]
+}

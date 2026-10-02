@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "3626c38f85ea421c94dd8e35cdd68337",
+  "bundle_id": "4826be089a2972c583277328cddb86d61eca761080f3578e7d15d2cf1c37cafc",
+  "status": "failed",
+  "started_at": "2026-08-25T06:34:55.616326+00:00",
+  "completed_at": "2026-08-25T06:36:22.702092+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T06:34:55.631936+00:00",
+      "completed_at": "2026-08-25T06:36:22.702092+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\3626c38f85ea421c94dd8e35cdd68337\\evidence\\20260825T063455.631936Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "manifest clip recording-0.webm media duration is 7167 ms, expected 6000 ms strictly within packet-timestamp tolerance \u00b1500 ms"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

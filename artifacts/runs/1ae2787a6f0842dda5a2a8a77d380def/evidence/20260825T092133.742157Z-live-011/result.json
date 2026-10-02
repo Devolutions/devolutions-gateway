@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-011",
+  "status": "failed",
+  "started_at": "2026-08-25T09:21:33.742157+00:00",
+  "completed_at": "2026-08-25T09:22:39.728926+00:00",
+  "evidence_path": "C:\\e2e\\runs\\1ae2787a6f0842dda5a2a8a77d380def\\evidence\\20260825T092133.742157Z-live-011",
+  "failures": [
+    {
+      "kind": "check",
+      "error_type": "AssertionError",
+      "message": "viewer produced fewer than two increasing non-initial markers during its acknowledged live interval for clip 1: []"
+    }
+  ]
+}

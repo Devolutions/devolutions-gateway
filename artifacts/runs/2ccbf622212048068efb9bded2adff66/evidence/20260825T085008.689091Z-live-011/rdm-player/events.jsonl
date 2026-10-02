@@ -1,0 +1,77 @@
+{"type":"log","atUtc":"2026-08-25T08:50:15.3065591+00:00","atUnixMs":1787647815306,"data":{"message":"VM created: context null=False, isActive=True, viewState=LiveStreaming"}}
+{"type":"log","atUtc":"2026-08-25T08:50:15.3486423+00:00","atUnixMs":1787647815348,"data":{"message":"  GatewayBaseUri=http://127.0.0.1:60017/jet/jrec"}}
+{"type":"log","atUtc":"2026-08-25T08:50:15.3489264+00:00","atUnixMs":1787647815348,"data":{"message":"  SessionId=c49dd3ba-cdcf-4452-beb0-ab46beaaa6e5"}}
+{"type":"log","atUtc":"2026-08-25T08:50:15.3490815+00:00","atUnixMs":1787647815349,"data":{"message":"  TokenQuery.Length=599"}}
+{"type":"log","atUtc":"2026-08-25T08:50:15.3495544+00:00","atUnixMs":1787647815349,"data":{"message":"  ShadowWebSocketUri=ws://127.0.0.1:59999/jet/jrec/shadow/c49dd3ba-cdcf-4452-beb0-ab46beaaa6e5"}}
+{"type":"log","atUtc":"2026-08-25T08:50:15.3598862+00:00","atUnixMs":1787647815359,"data":{"message":"ApplyViewState: Loading -\u003E LiveStreaming"}}
+{"type":"log","atUtc":"2026-08-25T08:50:16.3117159+00:00","atUnixMs":1787647816311,"data":{"message":"[WS] Connecting to ws://127.0.0.1:59999/jet/jrec/shadow/c49dd3ba-cdcf-4452-beb0-ab46beaaa6e5"}}
+{"type":"window-opened","atUtc":"2026-08-25T08:50:16.53021+00:00","atUnixMs":1787647816530,"data":null}
+{"type":"log","atUtc":"2026-08-25T08:50:16.5375132+00:00","atUnixMs":1787647816537,"data":{"message":"[WS] Start sent"}}
+{"type":"log","atUtc":"2026-08-25T08:50:16.5592847+00:00","atUnixMs":1787647816559,"data":{"message":"[WS] Segment 0 960x540 codec=vp8"}}
+{"type":"live-opened","atUtc":"2026-08-25T08:50:16.5879495+00:00","atUnixMs":1787647816587,"data":null}
+{"type":"log","atUtc":"2026-08-25T08:50:17.0785399+00:00","atUnixMs":1787647817078,"data":{"message":"Attach: Player null=False, IsInitialized=True"}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:17.2765516+00:00","atUnixMs":1787647817276,"data":{"name":"frame-00000.png","capturedAtMs":1787647817276,"ratio":0,"time":"LIVE","interaction":null}}
+{"type":"log","atUtc":"2026-08-25T08:50:17.4126916+00:00","atUnixMs":1787647817412,"data":{"message":"PlayAsync: Player null=False, isPaused=True"}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:17.8383807+00:00","atUnixMs":1787647817838,"data":{"name":"frame-00001.png","capturedAtMs":1787647817838,"ratio":0.2980277,"time":"00:00 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:18.3969592+00:00","atUnixMs":1787647818396,"data":{"name":"frame-00002.png","capturedAtMs":1787647818396,"ratio":0.7223481,"time":"00:00 LIVE","interaction":null}}
+{"type":"log","atUtc":"2026-08-25T08:50:18.4506852+00:00","atUnixMs":1787647818450,"data":{"message":"[WS] Segment 1 800x600 codec=vp8"}}
+{"type":"log","atUtc":"2026-08-25T08:50:18.6780674+00:00","atUnixMs":1787647818678,"data":{"message":"PauseAsync: Player null=False, isPaused=False"}}
+{"type":"interaction","atUtc":"2026-08-25T08:50:18.7846873+00:00","atUnixMs":1787647818784,"data":{"action":"pause","requestedAtMs":1787647818618,"completedAtMs":1787647818784,"beforePositionMs":985.3358,"afterPositionMs":985.3358,"liveEdgeMs":985.3358,"paused":true,"success":true}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:18.9453811+00:00","atUnixMs":1787647818945,"data":{"name":"frame-00003.png","capturedAtMs":1787647818945,"ratio":0.9853358,"time":"00:01 LIVE","interaction":null}}
+{"type":"log","atUtc":"2026-08-25T08:50:19.4268447+00:00","atUnixMs":1787647819426,"data":{"message":"PlayAsync: Player null=False, isPaused=True"}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:19.4970512+00:00","atUnixMs":1787647819497,"data":{"name":"frame-00004.png","capturedAtMs":1787647819497,"ratio":0.9853358,"time":"00:01 LIVE","interaction":null}}
+{"type":"interaction","atUtc":"2026-08-25T08:50:19.5403241+00:00","atUnixMs":1787647819540,"data":{"action":"resume","requestedAtMs":1787647819426,"completedAtMs":1787647819540,"beforePositionMs":985.3358,"afterPositionMs":985.3358,"liveEdgeMs":985.3358,"paused":false,"success":true}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:20.0592951+00:00","atUnixMs":1787647820059,"data":{"name":"frame-00005.png","capturedAtMs":1787647820059,"ratio":0.9853358,"time":"00:01 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:20.6179469+00:00","atUnixMs":1787647820617,"data":{"name":"frame-00006.png","capturedAtMs":1787647820617,"ratio":0.9853358,"time":"00:02 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:21.1798618+00:00","atUnixMs":1787647821179,"data":{"name":"frame-00007.png","capturedAtMs":1787647821179,"ratio":0.9853358,"time":"00:02 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:21.7255817+00:00","atUnixMs":1787647821725,"data":{"name":"frame-00008.png","capturedAtMs":1787647821725,"ratio":0.9853358,"time":"00:03 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:22.2829085+00:00","atUnixMs":1787647822282,"data":{"name":"frame-00009.png","capturedAtMs":1787647822282,"ratio":0.9853358,"time":"00:03 LIVE","interaction":null}}
+{"type":"log","atUtc":"2026-08-25T08:50:22.6297925+00:00","atUnixMs":1787647822629,"data":{"message":"MediaPlayer ERROR: MediaFoundation error: Decode (HRESULT 0xC00D36BB)"}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:22.8234555+00:00","atUnixMs":1787647822823,"data":{"name":"frame-00010.png","capturedAtMs":1787647822823,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:23.3893858+00:00","atUnixMs":1787647823389,"data":{"name":"frame-00011.png","capturedAtMs":1787647823389,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:23.9495408+00:00","atUnixMs":1787647823949,"data":{"name":"frame-00012.png","capturedAtMs":1787647823949,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:24.5159496+00:00","atUnixMs":1787647824515,"data":{"name":"frame-00013.png","capturedAtMs":1787647824515,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:25.0809839+00:00","atUnixMs":1787647825080,"data":{"name":"frame-00014.png","capturedAtMs":1787647825080,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:25.6757389+00:00","atUnixMs":1787647825675,"data":{"name":"frame-00015.png","capturedAtMs":1787647825675,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:26.2254277+00:00","atUnixMs":1787647826225,"data":{"name":"frame-00016.png","capturedAtMs":1787647826225,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:26.8016403+00:00","atUnixMs":1787647826801,"data":{"name":"frame-00017.png","capturedAtMs":1787647826801,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:27.3683754+00:00","atUnixMs":1787647827368,"data":{"name":"frame-00018.png","capturedAtMs":1787647827368,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:27.9310414+00:00","atUnixMs":1787647827931,"data":{"name":"frame-00019.png","capturedAtMs":1787647827931,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:28.4954353+00:00","atUnixMs":1787647828495,"data":{"name":"frame-00020.png","capturedAtMs":1787647828495,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:29.0607606+00:00","atUnixMs":1787647829060,"data":{"name":"frame-00021.png","capturedAtMs":1787647829060,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:29.6101223+00:00","atUnixMs":1787647829610,"data":{"name":"frame-00022.png","capturedAtMs":1787647829610,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:30.1926825+00:00","atUnixMs":1787647830192,"data":{"name":"frame-00023.png","capturedAtMs":1787647830192,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:30.7747717+00:00","atUnixMs":1787647830774,"data":{"name":"frame-00024.png","capturedAtMs":1787647830774,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:31.3541066+00:00","atUnixMs":1787647831354,"data":{"name":"frame-00025.png","capturedAtMs":1787647831354,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:31.9099283+00:00","atUnixMs":1787647831909,"data":{"name":"frame-00026.png","capturedAtMs":1787647831909,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:32.4836419+00:00","atUnixMs":1787647832483,"data":{"name":"frame-00027.png","capturedAtMs":1787647832483,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:33.0643589+00:00","atUnixMs":1787647833064,"data":{"name":"frame-00028.png","capturedAtMs":1787647833064,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:33.6246508+00:00","atUnixMs":1787647833624,"data":{"name":"frame-00029.png","capturedAtMs":1787647833624,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:34.2090228+00:00","atUnixMs":1787647834209,"data":{"name":"frame-00030.png","capturedAtMs":1787647834209,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:34.7979084+00:00","atUnixMs":1787647834797,"data":{"name":"frame-00031.png","capturedAtMs":1787647834797,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"log","atUtc":"2026-08-25T08:50:35.3600396+00:00","atUnixMs":1787647835360,"data":{"message":"[WS] StreamEnded"}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:35.3905838+00:00","atUnixMs":1787647835390,"data":{"name":"frame-00032.png","capturedAtMs":1787647835390,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:35.9521951+00:00","atUnixMs":1787647835952,"data":{"name":"frame-00033.png","capturedAtMs":1787647835952,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:36.5316543+00:00","atUnixMs":1787647836531,"data":{"name":"frame-00034.png","capturedAtMs":1787647836531,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:37.1139871+00:00","atUnixMs":1787647837113,"data":{"name":"frame-00035.png","capturedAtMs":1787647837113,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:37.7049123+00:00","atUnixMs":1787647837704,"data":{"name":"frame-00036.png","capturedAtMs":1787647837704,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:38.2961793+00:00","atUnixMs":1787647838296,"data":{"name":"frame-00037.png","capturedAtMs":1787647838296,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:38.8756451+00:00","atUnixMs":1787647838875,"data":{"name":"frame-00038.png","capturedAtMs":1787647838875,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:39.4435706+00:00","atUnixMs":1787647839443,"data":{"name":"frame-00039.png","capturedAtMs":1787647839443,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:40.0154157+00:00","atUnixMs":1787647840015,"data":{"name":"frame-00040.png","capturedAtMs":1787647840015,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:40.5940543+00:00","atUnixMs":1787647840594,"data":{"name":"frame-00041.png","capturedAtMs":1787647840594,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:41.1636466+00:00","atUnixMs":1787647841163,"data":{"name":"frame-00042.png","capturedAtMs":1787647841163,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:41.7203908+00:00","atUnixMs":1787647841720,"data":{"name":"frame-00043.png","capturedAtMs":1787647841720,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:42.3141371+00:00","atUnixMs":1787647842314,"data":{"name":"frame-00044.png","capturedAtMs":1787647842314,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:42.8779276+00:00","atUnixMs":1787647842877,"data":{"name":"frame-00045.png","capturedAtMs":1787647842877,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:43.4413276+00:00","atUnixMs":1787647843441,"data":{"name":"frame-00046.png","capturedAtMs":1787647843441,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:43.9995115+00:00","atUnixMs":1787647843999,"data":{"name":"frame-00047.png","capturedAtMs":1787647843999,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:44.5786639+00:00","atUnixMs":1787647844578,"data":{"name":"frame-00048.png","capturedAtMs":1787647844578,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:45.1419104+00:00","atUnixMs":1787647845141,"data":{"name":"frame-00049.png","capturedAtMs":1787647845141,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:45.7040746+00:00","atUnixMs":1787647845704,"data":{"name":"frame-00050.png","capturedAtMs":1787647845704,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:46.2880896+00:00","atUnixMs":1787647846288,"data":{"name":"frame-00051.png","capturedAtMs":1787647846288,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:46.8502662+00:00","atUnixMs":1787647846850,"data":{"name":"frame-00052.png","capturedAtMs":1787647846850,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:47.4469004+00:00","atUnixMs":1787647847446,"data":{"name":"frame-00053.png","capturedAtMs":1787647847446,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"screenshot","atUtc":"2026-08-25T08:50:48.0336337+00:00","atUnixMs":1787647848033,"data":{"name":"frame-00054.png","capturedAtMs":1787647848033,"ratio":0.9853358,"time":"00:04 LIVE","interaction":null}}
+{"type":"live-closed","atUtc":"2026-08-25T08:50:48.4780851+00:00","atUnixMs":1787647848478,"data":null}
+{"type":"log","atUtc":"2026-08-25T08:50:48.4854886+00:00","atUnixMs":1787647848485,"data":{"message":"MediaPlaybackController.DisposeAsync called"}}

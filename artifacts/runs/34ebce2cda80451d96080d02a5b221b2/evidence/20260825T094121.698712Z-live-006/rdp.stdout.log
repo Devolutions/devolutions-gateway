@@ -1,0 +1,4 @@
+connected at 2026-08-25T09:41:23.6471584Z (clip1)
+RESULT {"leg":"clip1","reason":1,"connectedSeconds":22.4443289,"recordingDir":"C:\\e2e\\runs\\34ebce2cda80451d96080d02a5b221b2\\evidence\\20260825T094121.698712Z-live-006\\rdp-recording\\9f1e9bd8-cfbb-4e52-a8c1-31702b95df3e","sessionId":"9f1e9bd8-cfbb-4e52-a8c1-31702b95df3e"}
+connected at 2026-08-25T09:41:47.7884596Z (clip2)
+RESULT {"leg":"clip2","reason":1,"connectedSeconds":18.5393212,"recordingDir":"C:\\e2e\\runs\\34ebce2cda80451d96080d02a5b221b2\\evidence\\20260825T094121.698712Z-live-006\\rdp-recording\\9f1e9bd8-cfbb-4e52-a8c1-31702b95df3e","sessionId":"9f1e9bd8-cfbb-4e52-a8c1-31702b95df3e"}

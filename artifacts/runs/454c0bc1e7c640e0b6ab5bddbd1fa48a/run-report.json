@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "454c0bc1e7c640e0b6ab5bddbd1fa48a",
+  "bundle_id": "9500c6cebf4f9cf9b0d18d56caef0b89d6f3a505b11b07640ca4f0691d7a296b",
+  "status": "failed",
+  "started_at": "2026-08-25T02:49:01.003778+00:00",
+  "completed_at": "2026-08-25T02:49:35.333016+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T02:49:01.019387+00:00",
+      "completed_at": "2026-08-25T02:49:35.333016+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\454c0bc1e7c640e0b6ab5bddbd1fa48a\\evidence\\20260825T024901.019387Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "browser evaluation failed: {'exceptionId': 7, 'text': 'Uncaught (in promise) Error: Live player did not complete the jump to live within 5 seconds', 'lineNumber': 234, 'columnNumber': 3331, 'scriptId': '6', 'stackTrace': {'callFrames': [{'functionName': 'ls', 'scriptId': '6', 'url': 'http://127.0.0.1:52232/assets/index-C1HeWfax.js', 'lineNumber': 233, 'columnNumber': 3330}]}, 'exception': {'type': 'object', 'subtype': 'error', 'className': 'Error', 'description': 'Error: Live player did not complete the jump to live within 5 seconds\\n    at ls (http://127.0.0.1:52232/assets/index-C1HeWfax.js:234:3331)\\n    at async po (http://127.0.0.1:52232/assets/index-C1HeWfax.js:234:3466)\\n    at async Object.jumpLivePlayer (http://127.0.0.1:52232/assets/index-C1HeWfax.js:234:5834)', 'objectId': '-2980394757705754156.2.13'}}"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

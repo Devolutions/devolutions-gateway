@@ -1,0 +1,14 @@
+{
+  "scenario_id": "LIVE-011",
+  "status": "failed",
+  "started_at": "2026-08-25T08:10:28.071391+00:00",
+  "completed_at": "2026-08-25T08:11:01.762981+00:00",
+  "evidence_path": "C:\\e2e\\runs\\1ba86ea1150d43fe816fa28cac7f7d67\\evidence\\20260825T081028.071391Z-live-011",
+  "failures": [
+    {
+      "kind": "check",
+      "error_type": "AssertionError",
+      "message": "the C# player closed live playback before the final clip stopped"
+    }
+  ]
+}

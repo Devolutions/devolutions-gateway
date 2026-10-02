@@ -1,0 +1,4 @@
+connected at 2026-08-25T01:45:29.7239153Z (leg1)
+leg1 reconnecting
+connected at 2026-08-25T01:45:39.9980110Z (leg1)
+RESULT {"leg":"leg1","reason":1,"connectedSeconds":19.6527872,"recordingDir":"C:\\e2e\\runs\\d003295ae82b473190986ea64698a342\\evidence\\20260825T014524.811487Z-live-005\\rdp-recording\\9c3327cf-d639-42b7-afe3-511ca43480a1","sessionId":"9c3327cf-d639-42b7-afe3-511ca43480a1"}

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "096714ffc2f947469f6568000085063b",
+  "bundle_id": "5d0a400c0e7114c984f92e8800279d83293ea6578a0be521078bb0e1a91e80c1",
+  "status": "failed",
+  "started_at": "2026-08-25T05:19:10.117780+00:00",
+  "completed_at": "2026-08-25T05:19:53.185630+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T05:19:10.117780+00:00",
+      "completed_at": "2026-08-25T05:19:53.185630+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\096714ffc2f947469f6568000085063b\\evidence\\20260825T051910.117780Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "web player rendered more than 12 native dirty frames for clip 1"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

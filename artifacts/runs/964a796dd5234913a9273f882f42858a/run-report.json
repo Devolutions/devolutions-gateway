@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "964a796dd5234913a9273f882f42858a",
+  "bundle_id": "97ad7fe30f24c388e127c63dec211dc506358dac46e4b653de6bb140ee810497",
+  "status": "failed",
+  "started_at": "2026-08-25T05:05:40.798738+00:00",
+  "completed_at": "2026-08-25T05:06:45.327783+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T05:05:40.814362+00:00",
+      "completed_at": "2026-08-25T05:06:45.312159+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\964a796dd5234913a9273f882f42858a\\evidence\\20260825T050540.814362Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "JavaScript player clip 1 does not reach the strict final source tail"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

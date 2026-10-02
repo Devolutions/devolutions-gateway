@@ -1,0 +1,24 @@
+{
+  "pipeName": "gateway_e2e_ffe1fafd4bcb493d95a2d9b2b9aab94b",
+  "connections": 2,
+  "bytes": 183347,
+  "connectionEvidence": [
+    {
+      "sequence": 0,
+      "pipeName": "gateway_e2e_ffe1fafd4bcb493d95a2d9b2b9aab94b",
+      "openedAtUtc": "2026-08-25T07:08:22.9617958+00:00",
+      "completedAtUtc": "2026-08-25T07:08:47.3056984+00:00",
+      "bytes": 138157,
+      "closeError": "The remote party closed the WebSocket connection without completing the close handshake."
+    },
+    {
+      "sequence": 1,
+      "pipeName": "gateway_e2e_ffe1fafd4bcb493d95a2d9b2b9aab94b_1",
+      "openedAtUtc": "2026-08-25T07:09:00.4115104+00:00",
+      "completedAtUtc": "2026-08-25T07:09:10.573081+00:00",
+      "bytes": 45190,
+      "closeError": "The remote party closed the WebSocket connection without completing the close handshake."
+    }
+  ],
+  "completedAtUtc": "2026-08-25T07:09:10.5736941+00:00"
+}

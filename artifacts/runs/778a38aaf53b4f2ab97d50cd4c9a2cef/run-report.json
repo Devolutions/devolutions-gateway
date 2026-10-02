@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "778a38aaf53b4f2ab97d50cd4c9a2cef",
+  "bundle_id": "ee67652d850033d0a0a986bc976d749c1fdac1d0f3c287926111ead275c1b95a",
+  "status": "failed",
+  "started_at": "2026-08-25T09:39:07.137397+00:00",
+  "completed_at": "2026-08-25T09:40:07.844020+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T09:39:07.137397+00:00",
+      "completed_at": "2026-08-25T09:40:07.844020+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\778a38aaf53b4f2ab97d50cd4c9a2cef\\evidence\\20260825T093907.137397Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "shadow segment 0 markers never strictly advance"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "2fd411fb84584c1a9f24967f59992673",
+  "bundle_id": "d4d7c39e715f244671d2f293dd7db91bf81da1f1c8c7e91e1d9074b6848cdbb5",
+  "status": "failed",
+  "started_at": "2026-08-25T02:14:32.319792+00:00",
+  "completed_at": "2026-08-25T02:15:24.483828+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T02:14:32.335421+00:00",
+      "completed_at": "2026-08-25T02:15:24.483828+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\2fd411fb84584c1a9f24967f59992673\\evidence\\20260825T021432.335421Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "web player captured an unrecognized frame at 1787624093315 from C:\\e2e\\runs\\2fd411fb84584c1a9f24967f59992673\\evidence\\20260825T021432.335421Z-live-005\\web-player\\frame-00020.png"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

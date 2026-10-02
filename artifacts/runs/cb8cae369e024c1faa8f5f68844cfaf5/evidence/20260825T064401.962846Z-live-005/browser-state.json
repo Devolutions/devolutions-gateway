@@ -1,0 +1,92 @@
+{
+  "recording": false,
+  "generatedFrames": [],
+  "clipStarts": [],
+  "clipStops": [],
+  "recordingStarts": 0,
+  "shadowVideoCount": 2,
+  "vodVideoCount": 1,
+  "playerErrors": [],
+  "playerEnded": true,
+  "playerStartedTimesMs": [
+    1787640267162
+  ],
+  "playerPlayResolvedTimesMs": [
+    1787640267164
+  ],
+  "playerEndedTimesMs": [
+    1787640293409
+  ],
+  "playerInteractions": [
+    {
+      "action": "pause",
+      "requestedAtMs": 1787640269193,
+      "completedAtMs": 1787640269193,
+      "beforePositionMs": 1971.148,
+      "afterPositionMs": 1971.1680000000001,
+      "liveEdgeMs": 3056,
+      "paused": true,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "resume",
+      "requestedAtMs": 1787640270472,
+      "completedAtMs": 1787640270473,
+      "beforePositionMs": 1971.1680000000001,
+      "afterPositionMs": 1972.101,
+      "liveEdgeMs": 3056,
+      "paused": false,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "seek-history",
+      "requestedAtMs": 1787640289515,
+      "completedAtMs": 1787640289543,
+      "beforePositionMs": 3027.411,
+      "afterPositionMs": 821.031,
+      "liveEdgeMs": 3806,
+      "paused": false,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "jump-live",
+      "requestedAtMs": 1787640289794,
+      "completedAtMs": 1787640289923,
+      "beforePositionMs": 1072.901,
+      "afterPositionMs": 3135.306,
+      "liveEdgeMs": 3806,
+      "paused": false,
+      "ended": false,
+      "success": true
+    },
+    {
+      "action": "final-drain",
+      "requestedAtMs": 1787640290244,
+      "completedAtMs": 1787640290244,
+      "beforePositionMs": 3456.1130000000003,
+      "afterPositionMs": 3456.214,
+      "liveEdgeMs": 3806,
+      "paused": false,
+      "ended": false,
+      "success": true
+    }
+  ],
+  "shadowVideoWidth": 800,
+  "shadowVideoHeight": 600,
+  "shadowVideoCurrentTime": 6.492201,
+  "shadowVideoSeeking": false,
+  "shadowVideoSeekableStart": 0,
+  "shadowVideoSeekableEnd": 6.493,
+  "vodPoisoned": true,
+  "vodAttempts": 0,
+  "vodStarts": 0,
+  "vodReady": 0,
+  "vodCurrentTime": 0,
+  "vodDuration": null,
+  "vodCurrentSrc": "",
+  "vodErrors": [],
+  "vodEnded": false
+}

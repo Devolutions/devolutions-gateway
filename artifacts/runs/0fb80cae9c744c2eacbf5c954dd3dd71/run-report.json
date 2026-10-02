@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "0fb80cae9c744c2eacbf5c954dd3dd71",
+  "bundle_id": "c497e921e05846d663f0efb0eddfbf14ceaae8cd680dc977e3dc00bd64be8cee",
+  "status": "failed",
+  "started_at": "2026-08-25T04:36:42.160081+00:00",
+  "completed_at": "2026-08-25T04:37:05.174859+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T04:36:42.175781+00:00",
+      "completed_at": "2026-08-25T04:37:05.174859+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\0fb80cae9c744c2eacbf5c954dd3dd71\\evidence\\20260825T043642.175781Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "web player rendered unrecognized after clip 1 started"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "1bfe250d846f4d2f9b33e999990976a1",
+  "bundle_id": "d5c53ba1739f01a40b9b899ec1752ebee62d46c411b480782fc42d06a831deef",
+  "status": "failed",
+  "started_at": "2026-08-25T09:09:19.768599+00:00",
+  "completed_at": "2026-08-25T09:10:24.828086+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-011",
+      "status": "failed",
+      "started_at": "2026-08-25T09:09:19.784230+00:00",
+      "completed_at": "2026-08-25T09:10:24.828086+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\1bfe250d846f4d2f9b33e999990976a1\\evidence\\20260825T090919.784230Z-live-011",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "the C# retained-history seek did not render retained history"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

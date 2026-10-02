@@ -1,0 +1,17 @@
+{
+  "sessionId": "3e05228e-6f52-4161-bf23-a38c0d5e3edd",
+  "startTime": 1787644638,
+  "duration": 12,
+  "files": [
+    {
+      "fileName": "recording-0.webm",
+      "startTime": 1787644638,
+      "duration": 6
+    },
+    {
+      "fileName": "recording-1.webm",
+      "startTime": 1787644644,
+      "duration": 6
+    }
+  ]
+}

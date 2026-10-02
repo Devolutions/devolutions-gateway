@@ -1,0 +1,6 @@
+connection 0: preparing
+connection 0: pipe ready
+connection 0: pipe connected
+connection 0: read ended with 131643 bytes
+connection 0: close completed (The remote party closed the WebSocket connection without completing the close handshake.)
+connection 1: preparing

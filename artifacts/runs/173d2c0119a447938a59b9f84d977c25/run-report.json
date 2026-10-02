@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "173d2c0119a447938a59b9f84d977c25",
+  "bundle_id": "7a77884b52a662564ecfc2593a1797bcfbd3db16c68734300d0ee64c7d7f9690",
+  "status": "failed",
+  "started_at": "2026-08-25T05:51:15.710305+00:00",
+  "completed_at": "2026-08-25T05:52:25.622879+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T05:51:15.710305+00:00",
+      "completed_at": "2026-08-25T05:52:25.622879+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\173d2c0119a447938a59b9f84d977c25\\evidence\\20260825T055115.710305Z-live-005",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "shadow segment 1 does not reach the strict final source tail"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

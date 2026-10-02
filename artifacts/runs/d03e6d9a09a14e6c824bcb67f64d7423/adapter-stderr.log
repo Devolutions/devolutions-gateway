@@ -1,0 +1,7 @@
+[31;1mException: [0mD:\e2e-streamer-recorder-fixture.worktrees\multi-clip-streaming\scripts\vm\invoke-correctness-shell.ps1:557[0m
+[31;1m[0m[36;1mLine |[0m
+[31;1m[0m[36;1m[36;1m 557 | [0m â€¦             [36;1mCopy-Item -Path "$remoteRun\*" -Destination $hostRun -Fro[0m â€¦[0m
+[31;1m[0m[36;1m[36;1m[0m[36;1m[0m[36;1m     | [31;1m               ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~[0m
+[31;1m[0m[36;1m[36;1m[0m[36;1m[0m[36;1m[31;1m[31;1m[36;1m     | [31;1mThe process cannot access the file[0m
+[31;1m[0m[36;1m[36;1m[0m[36;1m[0m[36;1m[31;1m[31;1m[36;1m[31;1m[36;1m     | [31;1m'C:\e2e\runs\d03e6d9a09a14e6c824bcb67f64d7423\evidence\20260825T011143.371773Z-live-005\browser.stderr.log'[0m
+[31;1m[0m[36;1m[36;1m[0m[36;1m[0m[36;1m[31;1m[31;1m[36;1m[31;1m[36;1m[31;1m[36;1m     | [31;1mbecause it is being used by another process.[0m

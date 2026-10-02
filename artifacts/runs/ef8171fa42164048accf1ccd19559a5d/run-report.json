@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "ef8171fa42164048accf1ccd19559a5d",
+  "bundle_id": "c9588d7ed73bc78edf1fca1467c99a32a01e7cd0abd42f21b6811aa4feedf732",
+  "status": "failed",
+  "started_at": "2026-08-25T04:06:47.106182+00:00",
+  "completed_at": "2026-08-25T04:07:13.618175+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T04:06:47.121812+00:00",
+      "completed_at": "2026-08-25T04:07:13.618175+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\ef8171fa42164048accf1ccd19559a5d\\evidence\\20260825T040647.121812Z-live-005",
+      "failures": [
+        {
+          "kind": "infrastructure",
+          "error_type": "SourceReadyTimeout",
+          "message": "RDP source did not acknowledge gated start for clip 1"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

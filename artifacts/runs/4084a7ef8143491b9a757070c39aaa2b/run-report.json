@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "4084a7ef8143491b9a757070c39aaa2b",
+  "bundle_id": "ec9f5a1576fb93fbfbd88785aef13a25efe8660290c3cfa40a30763c218e9e6e",
+  "status": "failed",
+  "started_at": "2026-08-25T04:52:04.306665+00:00",
+  "completed_at": "2026-08-25T04:52:53.060555+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-005",
+      "status": "failed",
+      "started_at": "2026-08-25T04:52:04.306665+00:00",
+      "completed_at": "2026-08-25T04:52:53.060555+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\4084a7ef8143491b9a757070c39aaa2b\\evidence\\20260825T045204.306665Z-live-005",
+      "failures": [
+        {
+          "kind": "component",
+          "error_type": "RuntimeError",
+          "message": "browser evaluation failed: {'exceptionId': 2, 'text': 'Uncaught (in promise) Error: Live player did not complete the jump to live within 10 seconds', 'lineNumber': 234, 'columnNumber': 3223, 'scriptId': '6', 'stackTrace': {'callFrames': [{'functionName': 'Hi', 'scriptId': '6', 'url': 'http://127.0.0.1:55383/assets/index-CAU_YQPh.js', 'lineNumber': 233, 'columnNumber': 3222}]}, 'exception': {'type': 'object', 'subtype': 'error', 'className': 'Error', 'description': 'Error: Live player did not complete the jump to live within 10 seconds\\n    at Hi (http://127.0.0.1:55383/assets/index-CAU_YQPh.js:234:3223)\\n    at async rd (http://127.0.0.1:55383/assets/index-CAU_YQPh.js:234:3551)\\n    at async Object.jumpLivePlayer (http://127.0.0.1:55383/assets/index-CAU_YQPh.js:234:5942)', 'objectId': '3438059557220339799.2.3'}}"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}

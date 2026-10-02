@@ -1,0 +1,7 @@
+connected at 2026-08-25T03:47:26.8000738Z (prepare1)
+RESULT {"leg":"prepare1","reason":1,"connectedSeconds":7.6521639,"recordingDir":"C:\\e2e\\runs\\d2a680ab405e4a048ba647121486cfeb\\evidence\\20260825T034722.089368Z-live-005\\rdp-recording\\4d13f76d-f397-4130-a16e-62554fd3e68f","sessionId":"4d13f76d-f397-4130-a16e-62554fd3e68f"}
+connected at 2026-08-25T03:47:35.5403210Z (clip1)
+RESULT {"leg":"clip1","reason":1,"connectedSeconds":10.5533093,"recordingDir":"C:\\e2e\\runs\\d2a680ab405e4a048ba647121486cfeb\\evidence\\20260825T034722.089368Z-live-005\\rdp-recording\\4d13f76d-f397-4130-a16e-62554fd3e68f","sessionId":"4d13f76d-f397-4130-a16e-62554fd3e68f"}
+connected at 2026-08-25T03:47:46.9490705Z (prepare2)
+RESULT {"leg":"prepare2","reason":1,"connectedSeconds":5.6339341,"recordingDir":"C:\\e2e\\runs\\d2a680ab405e4a048ba647121486cfeb\\evidence\\20260825T034722.089368Z-live-005\\rdp-recording\\4d13f76d-f397-4130-a16e-62554fd3e68f","sessionId":"4d13f76d-f397-4130-a16e-62554fd3e68f"}
+connected at 2026-08-25T03:47:53.4042964Z (clip2)

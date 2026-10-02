@@ -1,0 +1,77 @@
+{
+  "recording": false,
+  "generatedFrames": [],
+  "clipStarts": [],
+  "clipStops": [],
+  "recordingStarts": 0,
+  "shadowVideoCount": 2,
+  "vodVideoCount": 1,
+  "playerErrors": [],
+  "playerEnded": true,
+  "playerStartedTimesMs": [
+    1787637706661
+  ],
+  "playerPlayResolvedTimesMs": [
+    1787637706664
+  ],
+  "playerEndedTimesMs": [
+    1787637726050
+  ],
+  "playerInteractions": [
+    {
+      "action": "pause",
+      "requestedAtMs": 1787637709867,
+      "completedAtMs": 1787637709868,
+      "beforePositionMs": 3155.5550000000003,
+      "afterPositionMs": 3155.573,
+      "liveEdgeMs": 4508,
+      "paused": true,
+      "success": true
+    },
+    {
+      "action": "resume",
+      "requestedAtMs": 1787637710120,
+      "completedAtMs": 1787637710121,
+      "beforePositionMs": 3155.573,
+      "afterPositionMs": 3156.3430000000003,
+      "liveEdgeMs": 4508,
+      "paused": false,
+      "success": true
+    },
+    {
+      "action": "seek-history",
+      "requestedAtMs": 1787637724378,
+      "completedAtMs": 1787637724405,
+      "beforePositionMs": 2982.0190000000002,
+      "afterPositionMs": 840.639,
+      "liveEdgeMs": 3821,
+      "paused": false,
+      "success": true
+    },
+    {
+      "action": "jump-live",
+      "requestedAtMs": 1787637724656,
+      "completedAtMs": 1787637724814,
+      "beforePositionMs": 1092.13,
+      "afterPositionMs": 3612.0480000000002,
+      "liveEdgeMs": 4259,
+      "paused": false,
+      "success": true
+    }
+  ],
+  "shadowVideoWidth": 800,
+  "shadowVideoHeight": 600,
+  "shadowVideoCurrentTime": 5.227,
+  "shadowVideoSeeking": false,
+  "shadowVideoSeekableStart": 0,
+  "shadowVideoSeekableEnd": 5.727,
+  "vodPoisoned": true,
+  "vodAttempts": 0,
+  "vodStarts": 0,
+  "vodReady": 0,
+  "vodCurrentTime": 0,
+  "vodDuration": null,
+  "vodCurrentSrc": "",
+  "vodErrors": [],
+  "vodEnded": false
+}

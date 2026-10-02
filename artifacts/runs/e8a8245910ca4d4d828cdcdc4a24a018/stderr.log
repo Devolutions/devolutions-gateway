@@ -1,0 +1,1 @@
+  check: the C# player live interactions are incomplete or out of order: ['pause', 'resume', 'seek-history']

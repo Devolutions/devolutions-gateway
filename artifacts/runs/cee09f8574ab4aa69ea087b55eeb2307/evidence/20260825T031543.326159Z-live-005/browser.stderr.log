@@ -1,0 +1,5 @@
+
+DevTools listening on ws://127.0.0.1:52928/devtools/browser/472a1ffb-ac12-4d32-b1e4-5621df206daa
+[3388:7380:0824/231550.571:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+[3388:7380:0824/231550.578:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+Created TensorFlow Lite XNNPACK delegate for CPU.

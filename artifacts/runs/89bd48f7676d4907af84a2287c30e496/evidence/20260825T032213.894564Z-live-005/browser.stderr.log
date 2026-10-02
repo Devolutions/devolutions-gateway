@@ -1,0 +1,9 @@
+
+DevTools listening on ws://127.0.0.1:53100/devtools/browser/5fed29a1-1cee-4727-b2e7-6c8305df4df7
+[6208:5688:0824/232220.477:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+[6208:5688:0824/232220.477:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+[6208:5688:0824/232220.486:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: PHONE_REGISTRATION_ERROR
+[6208:5688:0824/232220.508:ERROR:google_apis\gcm\engine\mcs_client.cc:702]   Error code: 401  Error message: Authentication Failed: wrong_secret
+[6208:5688:0824/232220.508:ERROR:google_apis\gcm\engine\mcs_client.cc:704] Failed to log in to GCM, resetting connection.
+Created TensorFlow Lite XNNPACK delegate for CPU.
+[6208:5688:0824/232248.203:ERROR:google_apis\gcm\engine\registration_request.cc:291] Registration response error message: DEPRECATED_ENDPOINT

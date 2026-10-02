@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "run_id": "0a5396292fe740e6ad92507caeea7281",
+  "bundle_id": "73b3e419031e8c8d7d58ad520140116d7f5918f70519cda59add3fba30da6340",
+  "status": "failed",
+  "started_at": "2026-08-25T08:22:34.057384+00:00",
+  "completed_at": "2026-08-25T08:23:26.310027+00:00",
+  "scenarios": [
+    {
+      "scenario_id": "LIVE-011",
+      "status": "failed",
+      "started_at": "2026-08-25T08:22:34.057384+00:00",
+      "completed_at": "2026-08-25T08:23:26.310027+00:00",
+      "evidence_path": "D:\\devolutions-gateway.worktrees\\multi-clip-stream-gateway-worktree\\artifacts\\runs\\0a5396292fe740e6ad92507caeea7281\\evidence\\20260825T082234.057384Z-live-011",
+      "failures": [
+        {
+          "kind": "check",
+          "error_type": "AssertionError",
+          "message": "the C# player closed live playback too long after the final clip stopped"
+        }
+      ]
+    }
+  ],
+  "failures": []
+}
