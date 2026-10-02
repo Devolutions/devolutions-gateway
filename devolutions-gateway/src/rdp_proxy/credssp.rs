@@ -364,6 +364,27 @@ async fn resolve_client_generator(
     loop {
         match state {
             GeneratorState::Suspended(request) => {
+                #[cfg(feature = "lab-signals")]
+                if let Ok(path) = std::env::var("SESSION_ACTION_SIGNAL_AUDIT") {
+                    use std::io::Write as _;
+                    let tag = request
+                        .data
+                        .first()
+                        .copied()
+                        .filter(|tag| matches!(tag, 0x6a | 0x6c))
+                        .or_else(|| request.data.get(4).copied());
+                    let message_class = match tag {
+                        Some(0x6a) => "kerberos-AS-REQ",
+                        Some(0x6c) => "kerberos-TGS-REQ",
+                        _ => "other-auth-network-request",
+                    };
+                    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                    writeln!(
+                        file,
+                        "{}",
+                        serde_json::json!({"kind":"target-auth-network-request","messageClass":message_class,"bytes":request.data.len(),"scope":"outgoing target CredSSP network metadata only, no body or credentials"})
+                    )?;
+                }
                 let response = kdc_connector.send_network_request(&request).await?;
                 state = generator.resume(Ok(response));
             }
