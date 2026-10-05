@@ -1,35 +1,19 @@
 //! `ai-log` task: describes what the user did in one session and stores the result as a new log of that session.
 
-use secrecy::SecretString;
-use url::Url;
+use secrecy::{ExposeSecret as _, SecretString};
 use uuid::Uuid;
 
-use super::ai::{AiProvider, AiSettings};
-use super::{EphemeralTask, RetryPolicy, SECRETS_LOST_ERROR, TaskCtx, TaskError, TaskErrorCode, TaskKind};
+use super::ai::AiSettings;
+use super::{
+    EphemeralParts, EphemeralTask, RetryPolicy, SECRETS_LOST_ERROR, TaskCtx, TaskError, TaskErrorCode, TaskKind,
+};
 use crate::DgwState;
+use crate::token::AiLogPayload;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiLogTarget {
     pub session_id: Uuid,
-}
-
-/// AI settings used by an `ai-log` task: the body of `POST /jet/tasks` for a TASK token of kind `ai-log`.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AiLogParams {
-    pub provider: AiProvider,
-    /// Model identifier, passed to the provider as is.
-    pub model: String,
-    /// Kept in memory for this task only.
-    #[cfg_attr(feature = "openapi", schema(value_type = String))]
-    pub api_key: SecretString,
-    /// Overrides the provider default; required for `openai-compatible`.
-    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
-    pub base_url: Option<Url>,
-    /// Upper bound of tokens in each AI answer.
-    pub max_output_tokens: Option<u32>,
 }
 
 /// Progress of a running `ai-log` task.
@@ -50,6 +34,7 @@ impl TaskKind for AiLogTask {
     const KIND: &'static str = "ai-log";
     const RETRY: RetryPolicy = RetryPolicy::JOB_QUEUE;
 
+    type Payload = AiLogPayload;
     type Target = AiLogTarget;
     type Params = AiSettings;
     type Substate = AiLogSubstate;
@@ -67,25 +52,32 @@ impl TaskKind for AiLogTask {
 }
 
 impl EphemeralTask for AiLogTask {
+    /// API key of the AI provider.
     type Secrets = SecretString;
-    type Request = AiLogParams;
 
     fn prepare(
         state: &DgwState,
-        target: &AiLogTarget,
-        request: AiLogParams,
-    ) -> Result<(AiSettings, SecretString), TaskErrorCode> {
-        if state.recordings.active_recordings.contains(target.session_id) {
-            return Err(TaskErrorCode::RecordingActive);
-        }
-
-        let AiLogParams {
+        payload: AiLogPayload,
+        secret: Option<SecretString>,
+    ) -> Result<EphemeralParts<Self>, TaskErrorCode> {
+        let AiLogPayload {
+            session_id,
             provider,
             model,
-            api_key,
             base_url,
             max_output_tokens,
-        } = request;
+            secret_sha256,
+        } = payload;
+
+        let api_key = secret.ok_or(TaskErrorCode::MissingSecret)?;
+
+        if !secret_sha256.matches(api_key.expose_secret().as_bytes()) {
+            return Err(TaskErrorCode::SecretMismatch);
+        }
+
+        if state.recordings.active_recordings.contains(session_id) {
+            return Err(TaskErrorCode::RecordingActive);
+        }
 
         let settings = AiSettings {
             provider,
@@ -96,7 +88,11 @@ impl EphemeralTask for AiLogTask {
 
         settings.check(state, &api_key)?;
 
-        Ok((settings, api_key))
+        Ok(EphemeralParts {
+            target: AiLogTarget { session_id },
+            params: settings,
+            secrets: api_key,
+        })
     }
 }
 
@@ -114,28 +110,31 @@ mod tests {
         "Proxy": { "Mode": "Off" }
     }"#;
 
-    fn params() -> AiLogParams {
+    fn payload() -> AiLogPayload {
+        use sha2::Digest as _;
+
         serde_json::from_value(serde_json::json!({
+            "session_id": Uuid::new_v4(),
             "provider": "openai",
             "model": "gpt-test",
-            "apiKey": API_KEY,
+            "secret_sha256": hex::encode(sha2::Sha256::digest(API_KEY)),
         }))
-        .expect("valid params")
+        .expect("valid payload")
     }
 
-    fn target() -> AiLogTarget {
-        AiLogTarget {
-            session_id: Uuid::new_v4(),
-        }
+    fn api_key() -> Option<SecretString> {
+        Some(SecretString::from(API_KEY))
     }
 
     #[tokio::test]
     async fn refuses_a_session_that_is_still_recording() {
         let (state, _handles) = DgwState::mock(CONFIG).expect("mock state");
-        let target = target();
-        state.recordings.active_recordings.insert(target.session_id);
+        let payload = payload();
+        state.recordings.active_recordings.insert(payload.session_id);
 
-        let error = AiLogTask::prepare(&state, &target, params()).expect_err("session is busy");
+        let error = AiLogTask::prepare(&state, payload, api_key())
+            .err()
+            .expect("session is busy");
 
         assert_eq!(error, TaskErrorCode::RecordingActive);
     }
@@ -143,12 +142,16 @@ mod tests {
     #[tokio::test]
     async fn persisted_settings_never_hold_the_api_key() {
         let (state, _handles) = DgwState::mock(CONFIG).expect("mock state");
+        let payload = payload();
+        let session_id = payload.session_id;
 
-        let params = params();
-        assert!(!format!("{params:?}").contains(API_KEY));
+        let EphemeralParts {
+            target,
+            params: settings,
+            secrets: api_key,
+        } = AiLogTask::prepare(&state, payload, api_key()).expect("valid task");
 
-        let (settings, api_key) = AiLogTask::prepare(&state, &target(), params).expect("valid task");
-
+        assert_eq!(target.session_id, session_id);
         let persisted = serde_json::to_string(&settings).expect("serializable settings");
         assert_eq!(
             persisted,
@@ -159,12 +162,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_a_missing_secret() {
+        let (state, _handles) = DgwState::mock(CONFIG).expect("mock state");
+
+        let error = AiLogTask::prepare(&state, payload(), None).err().expect("no secret");
+
+        assert_eq!(error, TaskErrorCode::MissingSecret);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_secret_that_the_token_does_not_bind() {
+        let (state, _handles) = DgwState::mock(CONFIG).expect("mock state");
+
+        let error = AiLogTask::prepare(&state, payload(), Some(SecretString::from("sk-someone-else")))
+            .err()
+            .expect("other secret");
+
+        assert_eq!(error, TaskErrorCode::SecretMismatch);
+    }
+
+    #[tokio::test]
     async fn invalid_ai_settings_are_refused_with_a_code() {
         let (state, _handles) = DgwState::mock(CONFIG).expect("mock state");
-        let mut params = params();
-        params.model = " ".to_owned();
+        let mut payload = payload();
+        payload.model = " ".to_owned();
 
-        let error = AiLogTask::prepare(&state, &target(), params).expect_err("empty model");
+        let error = AiLogTask::prepare(&state, payload, api_key())
+            .err()
+            .expect("empty model");
 
         assert_eq!(error, TaskErrorCode::MissingModel);
     }

@@ -193,12 +193,26 @@ fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-fn task_token() -> String {
+fn sha256_hex(secret: &str) -> String {
+    use sha2::Digest as _;
+
+    hex::encode(sha2::Sha256::digest(secret))
+}
+
+fn ai_log_payload() -> Value {
+    json!({
+        "session_id": Uuid::new_v4(),
+        "provider": "openai",
+        "model": "gpt-test",
+        "secret_sha256": sha256_hex(API_KEY),
+    })
+}
+
+fn task_token(payload: Value) -> String {
     unsigned_jws(
         "TASK",
         &json!({
-            "jet_tk": "ai-log",
-            "jet_aid": Uuid::new_v4(),
+            "jet_task": { "kind": "ai-log", "payload": payload },
             "nbf": now(),
             "exp": now() + 600,
             "jti": Uuid::new_v4(),
@@ -213,21 +227,18 @@ fn scope_token(scope: &str) -> String {
     )
 }
 
-fn ai_params() -> Value {
-    json!({ "provider": "openai", "model": "gpt-test", "apiKey": API_KEY })
-}
-
-fn start_request(token: Option<&str>, params: &Value) -> Request<Body> {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/jet/tasks")
-        .header(http::header::CONTENT_TYPE, "application/json");
+fn start_request(token: Option<&str>, secret: Option<&str>) -> Request<Body> {
+    let mut request = Request::builder().method("POST").uri("/jet/tasks");
 
     if let Some(token) = token {
         request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
     }
 
-    request.body(Body::from(params.to_string())).unwrap()
+    if let Some(secret) = secret {
+        request = request.header("X-Devolutions-Task-Secret", secret);
+    }
+
+    request.body(Body::empty()).unwrap()
 }
 
 fn status_request(token: Option<&str>, id: Uuid) -> Request<Body> {
@@ -248,7 +259,7 @@ async fn send(app: &Router, request: Request<Body>) -> (StatusCode, String) {
 }
 
 async fn start_task(app: &Router) -> Value {
-    let (status, body) = send(app, start_request(Some(&task_token()), &ai_params())).await;
+    let (status, body) = send(app, start_request(Some(&task_token(ai_log_payload())), Some(API_KEY))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     serde_json::from_str(&body).unwrap()
 }
@@ -337,10 +348,10 @@ async fn start_requires_a_task_token() {
     let gateway = Gateway::start(dir.path(), Jobs::Run).await.unwrap();
     let app = gateway.app.clone();
 
-    let (status, _) = send(&app, start_request(None, &ai_params())).await;
+    let (status, _) = send(&app, start_request(None, Some(API_KEY))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, _) = send(&app, start_request(Some(&scope_token("*")), &ai_params())).await;
+    let (status, _) = send(&app, start_request(Some(&scope_token("*")), Some(API_KEY))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -354,7 +365,7 @@ async fn status_requires_the_tasks_read_scope() {
     let (status, _) = send(&app, status_request(None, id)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let (status, _) = send(&app, status_request(Some(&task_token()), id)).await;
+    let (status, _) = send(&app, status_request(Some(&task_token(ai_log_payload())), id)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     let (status, _) = send(&app, status_request(Some(&scope_token("gateway.sessions.read")), id)).await;
@@ -389,34 +400,76 @@ async fn invalid_ai_settings_are_typed_bad_requests() {
     let gateway = Gateway::start(dir.path(), Jobs::Run).await.unwrap();
     let app = gateway.app.clone();
 
-    for (params, expected) in [
-        (json!({ "provider": "openai", "model": "gpt-test" }), "invalid_params"),
+    let with = |field: &str, value: Value| {
+        let mut payload = ai_log_payload();
+        payload[field] = value;
+        payload
+    };
+
+    for (payload, secret, expected) in [
+        (with("secret_sha256", json!(sha256_hex(""))), "", "missing_api_key"),
+        (with("model", json!(" ")), API_KEY, "missing_model"),
         (
-            json!({ "provider": "openai", "model": "gpt-test", "apiKey": "" }),
-            "missing_api_key",
-        ),
-        (
-            json!({ "provider": "openai", "model": " ", "apiKey": API_KEY }),
-            "missing_model",
-        ),
-        (
-            json!({ "provider": "openai-compatible", "model": "gpt-test", "apiKey": API_KEY }),
+            with("provider", json!("openai-compatible")),
+            API_KEY,
             "missing_base_url",
         ),
-        (
-            json!({ "provider": "ollama", "model": "llama", "baseUrl": "http://localhost:11434/" }),
-            "invalid_params",
-        ),
-        (json!({ "model": "gpt-test", "apiKey": API_KEY }), "invalid_params"),
     ] {
-        let (status, body) = send(&app, start_request(Some(&task_token()), &params)).await;
+        let (status, body) = send(&app, start_request(Some(&task_token(payload.clone())), Some(secret))).await;
 
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{params}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
             json!({ "error": expected })
         );
     }
+}
+
+#[tokio::test]
+async fn secret_must_be_the_one_the_token_binds() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(dir.path(), Jobs::Run).await.unwrap();
+    let app = gateway.app.clone();
+
+    let (status, body) = send(&app, start_request(Some(&task_token(ai_log_payload())), None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({ "error": "missing_secret" })
+    );
+
+    let (status, body) = send(
+        &app,
+        start_request(Some(&task_token(ai_log_payload())), Some("sk-someone-else")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({ "error": "secret_mismatch" })
+    );
+
+    assert_eq!(queued_job_count(dir.path()).await, 0);
+}
+
+#[tokio::test]
+async fn invalid_task_payload_is_rejected_with_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(dir.path(), Jobs::Run).await.unwrap();
+    let app = gateway.app.clone();
+
+    let mut unknown_provider = ai_log_payload();
+    unknown_provider["provider"] = json!("ollama");
+
+    let mut unknown_field = ai_log_payload();
+    unknown_field["temperature"] = json!(1);
+
+    for payload in [unknown_provider, unknown_field] {
+        let (status, _) = send(&app, start_request(Some(&task_token(payload.clone())), Some(API_KEY))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{payload}");
+    }
+
+    assert_eq!(queued_job_count(dir.path()).await, 0);
 }
 
 #[tokio::test]
@@ -433,10 +486,14 @@ async fn api_key_never_appears_in_responses_or_logs() {
     let finished = wait_until_finished(&app, id).await;
     assert!(!finished.to_string().contains(API_KEY));
 
-    // A key sent in the wrong field must not be echoed by the parameter error either.
-    let misplaced = json!({ "provider": "openai", "model": "gpt-test", "apiKey": "sk", "maxOutputTokens": API_KEY });
-    let (status, body) = send(&app, start_request(Some(&task_token()), &misplaced)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // A rejected secret must not be echoed either.
+    let wrong_secret = format!("{API_KEY}-wrong");
+    let (status, body) = send(
+        &app,
+        start_request(Some(&task_token(ai_log_payload())), Some(&wrong_secret)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(!body.contains(API_KEY));
 
     let logs = logs.text();
@@ -452,7 +509,7 @@ async fn stable_gateway_never_touches_the_task_database() {
         .unwrap();
     let app = gateway.app.clone();
 
-    let (status, _) = send(&app, start_request(Some(&task_token()), &ai_params())).await;
+    let (status, _) = send(&app, start_request(Some(&task_token(ai_log_payload())), Some(API_KEY))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _) = send(
