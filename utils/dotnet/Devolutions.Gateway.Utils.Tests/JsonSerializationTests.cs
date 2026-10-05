@@ -211,12 +211,36 @@ public class JsonSerializationTests
     [Fact]
     public void TaskClaimsForAiLog()
     {
-        const string EXPECTED = """{"jet_tk":"ai-log","jet_aid":"3e7c1854-f1eb-42d2-b9cb-9303036e50da","jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
+        const string EXPECTED = """{"jet_task":{"kind":"ai-log","payload":{"session_id":"3e7c1854-f1eb-42d2-b9cb-9303036e50da","provider":"openai","model":"gpt-5-mini","secret_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}},"jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
 
-        var claims = TaskClaims.ForAiLog(gatewayId, sessionId);
+        var payload = new AiLogPayload(sessionId, AiProvider.OpenAi, "gpt-5-mini", "abc");
+        var claims = TaskClaims.ForAiLog(gatewayId, payload);
         string result = JsonSerializer.Serialize(claims);
         Assert.Equal(EXPECTED, result);
         Assert.Equal("TASK", claims.GetContentType());
+    }
+
+    [Fact]
+    public void TaskClaimsForAiLogAllFields()
+    {
+        const string EXPECTED = """{"jet_task":{"kind":"ai-log","payload":{"session_id":"3e7c1854-f1eb-42d2-b9cb-9303036e50da","provider":"openai-compatible","model":"llama3","base_url":"http://localhost:11434/v1","max_output_tokens":16000,"secret_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}},"jet_gw_id":"ccbaad3f-4627-4666-8bb5-cb6a1a7db815"}""";
+
+        var payload = new AiLogPayload(sessionId, AiProvider.OpenAiCompatible, "llama3", "abc")
+        {
+            BaseUrl = "http://localhost:11434/v1",
+            MaxOutputTokens = 16000,
+        };
+        var claims = TaskClaims.ForAiLog(gatewayId, payload);
+        string result = JsonSerializer.Serialize(claims);
+        Assert.Equal(EXPECTED, result);
+    }
+
+    [Fact]
+    public void TaskSecretSha256()
+    {
+        // FIPS 180-2 test vector.
+        Assert.Equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", TaskSecret.Sha256("abc"));
+        Assert.Equal("X-Devolutions-Task-Secret", TaskSecret.HeaderName);
     }
 
     [Fact]
