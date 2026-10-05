@@ -154,13 +154,38 @@ pub struct NetScanClaim {
 
 #[derive(Clone, Serialize)]
 pub struct TaskClaims {
-    pub jet_tk: TaskKind,
-    pub jet_aid: Uuid,
+    pub jet_task: TaskSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jet_gw_id: Option<Uuid>,
     pub exp: i64,
     pub nbf: i64,
     pub jti: Uuid,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", content = "payload")]
+pub enum TaskSpec {
+    #[serde(rename = "ai-log")]
+    AiLog(AiLogPayload),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AiLogPayload {
+    pub session_id: Uuid,
+    pub provider: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    pub secret_sha256: String,
+}
+
+/// Digest of a task secret as written in a TASK token: SHA-256, lowercase hex.
+pub fn secret_sha256(secret: &str) -> String {
+    use sha2::Digest as _;
+
+    hex::encode(sha2::Sha256::digest(secret.as_bytes()))
 }
 
 // --- Enums --- //
@@ -232,16 +257,9 @@ macro_rules! impl_from_str {
     };
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum TaskKind {
-    AiLog,
-}
-
 impl_from_str!(ApplicationProtocol);
 impl_from_str!(RecordingOperation);
 impl_from_str!(RecordingPolicy);
-impl_from_str!(TaskKind);
 
 // --- SubCommandArgs Enum --- //
 
@@ -307,8 +325,7 @@ pub enum SubCommandArgs {
     },
     NetScan {},
     Task {
-        jet_tk: TaskKind,
-        jet_aid: Option<Uuid>,
+        task: TaskSpec,
     },
 }
 
@@ -576,10 +593,9 @@ pub fn generate_token(
             };
             ("NETSCAN", serde_json::to_value(claims)?)
         }
-        SubCommandArgs::Task { jet_tk, jet_aid } => {
+        SubCommandArgs::Task { task } => {
             let claims = TaskClaims {
-                jet_tk,
-                jet_aid: jet_aid.unwrap_or_else(Uuid::new_v4),
+                jet_task: task,
                 jet_gw_id,
                 exp,
                 nbf,

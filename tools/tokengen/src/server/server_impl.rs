@@ -9,7 +9,9 @@ use axum::routing::post;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{ApplicationProtocol, RecordingOperation, SubCommandArgs, TaskKind, generate_token};
+use crate::{
+    AiLogPayload, ApplicationProtocol, RecordingOperation, SubCommandArgs, TaskSpec, generate_token, secret_sha256,
+};
 
 pub(crate) fn create_router(provisioner_key_path: Arc<PathBuf>, delegation_key_path: Option<PathBuf>) -> Router {
     Router::new()
@@ -274,14 +276,29 @@ pub(crate) async fn task_handler(
     Extension(delegation_key_path): Extension<Option<PathBuf>>,
     Json(request): Json<TaskRequest>,
 ) -> Result<Json<TokenResponse>, (axum::http::StatusCode, String)> {
+    let task = match request.task {
+        TaskRequestSpec::AiLog {
+            session_id,
+            provider,
+            model,
+            secret,
+            base_url,
+            max_output_tokens,
+        } => TaskSpec::AiLog(AiLogPayload {
+            session_id: session_id.unwrap_or_else(Uuid::new_v4),
+            provider,
+            model,
+            base_url,
+            max_output_tokens,
+            secret_sha256: secret_sha256(&secret),
+        }),
+    };
+
     handle_subcommand(
         provisioner_key_path,
         delegation_key_path,
         request.common,
-        SubCommandArgs::Task {
-            jet_tk: request.jet_tk,
-            jet_aid: request.jet_aid,
-        },
+        SubCommandArgs::Task { task },
     )
     .await
 }
@@ -412,6 +429,21 @@ pub(crate) struct NetScanRequest {
 pub(crate) struct TaskRequest {
     #[serde(flatten)]
     common: CommonRequest,
-    jet_tk: TaskKind,
-    jet_aid: Option<Uuid>,
+    #[serde(flatten)]
+    task: TaskRequestSpec,
+}
+
+/// Task kind and its payload; a secret is replaced by its SHA-256 in the token.
+#[derive(Deserialize)]
+#[serde(tag = "kind")]
+pub(crate) enum TaskRequestSpec {
+    #[serde(rename = "ai-log")]
+    AiLog {
+        session_id: Option<Uuid>,
+        provider: String,
+        model: String,
+        secret: String,
+        base_url: Option<String>,
+        max_output_tokens: Option<u32>,
+    },
 }

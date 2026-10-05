@@ -554,22 +554,101 @@ pub struct EnrollmentTokenClaims {
 
 // ----- task claims ----- //
 
-/// Kind of background task, with the target that this kind works on.
+/// HTTP header carrying the secret of a task, such as the API key of an `ai-log` task.
+///
+/// The secret never goes into the TASK token, which is signed but not encrypted.
+/// The token binds the secret instead, with its [`SecretSha256`].
+pub const TASK_SECRET_HEADER: &str = "X-Devolutions-Task-Secret";
+
+/// Background task that the provisioner asks Gateway to run: its kind, and the payload of that kind.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "jet_tk")]
-pub enum TaskKind {
+#[serde(tag = "kind", content = "payload", deny_unknown_fields)]
+pub enum TaskSpec {
     /// Describe what the user did in one session and store the result as a new log of that session.
     #[serde(rename = "ai-log")]
-    AiLog {
-        /// Association ID (= Session ID) of the session to describe.
-        jet_aid: Uuid,
-    },
+    AiLog(AiLogPayload),
+}
+
+impl TaskSpec {
+    /// Kind of the task, as named in the token.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            TaskSpec::AiLog(_) => "ai-log",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiLogPayload {
+    /// Session to describe.
+    pub session_id: Uuid,
+    pub provider: AiProvider,
+    /// Model identifier, passed to the provider as is.
+    pub model: String,
+    /// Overrides the provider default; required for `openai-compatible`.
+    #[serde(default)]
+    pub base_url: Option<url::Url>,
+    /// Upper bound of tokens in each AI answer.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    /// Digest of the API key, which is sent in the [`TASK_SECRET_HEADER`] header.
+    pub secret_sha256: SecretSha256,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiProvider {
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "mistral")]
+    Mistral,
+    #[serde(rename = "gemini")]
+    Gemini,
+    #[serde(rename = "openai-compatible")]
+    OpenAiCompatible,
+}
+
+/// SHA-256 digest of a task secret, written as 64 hex characters in the token.
+///
+/// It lets the token pick the one secret that a task accepts without carrying the secret.
+/// It only protects high-entropy secrets such as API keys: the token is not encrypted,
+/// so the digest of a guessable secret can be brute-forced.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretSha256([u8; 32]);
+
+impl SecretSha256 {
+    /// Returns `true` when `secret` is the secret that this digest was computed from.
+    pub fn matches(&self, secret: &[u8]) -> bool {
+        use sha2::Digest as _;
+
+        sha2::Sha256::digest(secret).as_slice() == self.0
+    }
+}
+
+impl fmt::Debug for SecretSha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SecretSha256({})", hex::encode(self.0))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretSha256 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        let mut digest = [0; 32];
+        hex::decode_to_slice(&value, &mut digest)
+            .map_err(|_| serde::de::Error::custom("expected a SHA-256 digest as 64 hex characters"))?;
+        Ok(Self(digest))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TaskTokenClaims {
-    #[serde(flatten)]
-    pub kind: TaskKind,
+    pub jet_task: TaskSpec,
 
     /// JWT expiration time claim.
     pub exp: i64,
@@ -2051,10 +2130,24 @@ mod tests {
         }
     }
 
+    /// SHA-256 of `abc`, the FIPS 180-2 test vector.
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn ai_log_task() -> serde_json::Value {
+        serde_json::json!({
+            "kind": "ai-log",
+            "payload": {
+                "session_id": "5e3e833f-84c7-4541-b676-acc3299e39b8",
+                "provider": "openai",
+                "model": "gpt-5-mini",
+                "secret_sha256": ABC_SHA256,
+            },
+        })
+    }
+
     fn task_claims(extra: serde_json::Value) -> serde_json::Value {
         let mut claims = serde_json::json!({
-            "jet_tk": "ai-log",
-            "jet_aid": "5e3e833f-84c7-4541-b676-acc3299e39b8",
+            "jet_task": ai_log_task(),
             "nbf": time::OffsetDateTime::now_utc().unix_timestamp(),
             "exp": time::OffsetDateTime::now_utc().unix_timestamp() + 600,
             "jti": Uuid::new_v4(),
@@ -2068,6 +2161,12 @@ mod tests {
         claims
     }
 
+    fn validate_task(task: serde_json::Value) -> Result<AccessTokenClaims, TokenError> {
+        let fixture = TaskTokenFixture::new();
+        let token = fixture.sign(&task_claims(serde_json::json!({ "jet_task": task })));
+        fixture.validate(&token, None)
+    }
+
     #[test]
     fn task_token_claims_parse() {
         let fixture = TaskTokenFixture::new();
@@ -2078,12 +2177,34 @@ mod tests {
         let AccessTokenClaims::Task(claims) = claims else {
             panic!("expected TASK claims");
         };
+        let TaskSpec::AiLog(payload) = claims.jet_task;
         assert_eq!(
-            claims.kind,
-            TaskKind::AiLog {
-                jet_aid: Uuid::parse_str("5e3e833f-84c7-4541-b676-acc3299e39b8").expect("UUID"),
-            }
+            payload.session_id,
+            Uuid::parse_str("5e3e833f-84c7-4541-b676-acc3299e39b8").expect("UUID")
         );
+        assert_eq!(payload.provider, AiProvider::OpenAi);
+        assert_eq!(payload.model, "gpt-5-mini");
+        assert_eq!(payload.base_url, None);
+        assert_eq!(payload.max_output_tokens, None);
+        assert!(payload.secret_sha256.matches(b"abc"));
+        assert!(!payload.secret_sha256.matches(b"abd"));
+    }
+
+    #[test]
+    fn ai_log_payload_accepts_optional_fields() {
+        let mut task = ai_log_task();
+        task["payload"]["base_url"] = serde_json::json!("http://localhost:11434/v1");
+        task["payload"]["max_output_tokens"] = serde_json::json!(16000);
+
+        let AccessTokenClaims::Task(claims) = validate_task(task).expect("valid TASK token") else {
+            panic!("expected TASK claims");
+        };
+        let TaskSpec::AiLog(payload) = claims.jet_task;
+        assert_eq!(
+            payload.base_url.as_ref().map(url::Url::as_str),
+            Some("http://localhost:11434/v1")
+        );
+        assert_eq!(payload.max_output_tokens, Some(16000));
     }
 
     #[test]
@@ -2097,14 +2218,26 @@ mod tests {
         assert!(matches!(error, TokenError::UnexpectedReplay { .. }), "{error:?}");
     }
 
-    #[test]
-    fn unknown_task_kind_is_rejected() {
-        let fixture = TaskTokenFixture::new();
-        let token = fixture.sign(&task_claims(serde_json::json!({ "jet_tk": "monitoring" })));
-
-        let error = fixture.validate(&token, None).err().expect("unknown kind is rejected");
+    #[rstest::rstest]
+    #[case::unknown_kind(serde_json::json!({ "kind": "monitoring", "payload": {} }))]
+    #[case::missing_payload(serde_json::json!({ "kind": "ai-log" }))]
+    #[case::unknown_task_field({ let mut t = ai_log_task(); t["extra"] = serde_json::json!(1); t })]
+    #[case::unknown_payload_field({ let mut t = ai_log_task(); t["payload"]["temperature"] = serde_json::json!(1); t })]
+    #[case::missing_secret_sha256({ let mut t = ai_log_task(); t["payload"].as_object_mut().expect("object").remove("secret_sha256"); t })]
+    #[case::short_secret_sha256({ let mut t = ai_log_task(); t["payload"]["secret_sha256"] = serde_json::json!("ba7816bf"); t })]
+    #[case::unknown_provider({ let mut t = ai_log_task(); t["payload"]["provider"] = serde_json::json!("ollama"); t })]
+    fn invalid_task_is_rejected(#[case] task: serde_json::Value) {
+        let error = validate_task(task).err().expect("invalid task is rejected");
 
         assert!(matches!(error, TokenError::InvalidClaimScheme { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn secret_sha256_accepts_uppercase_hex() {
+        let digest: SecretSha256 =
+            serde_json::from_value(serde_json::json!(ABC_SHA256.to_ascii_uppercase())).expect("digest");
+
+        assert!(digest.matches(b"abc"));
     }
 
     #[test]
