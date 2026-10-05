@@ -7,7 +7,7 @@ use uuid::Uuid;
 fn new_task<'a>(id: Uuid, token_jti: Uuid) -> NewTask<'a> {
     NewTask {
         id,
-        kind: "ai-log",
+        kind: "recording.ai-analysis",
         target: r#"{"sessionId":"3e2b1d6c-5d1a-4a8c-9a8c-1d6f9b2a4c11"}"#,
         params: r#"{"provider":"openai","model":"gpt-test"}"#,
         token_jti,
@@ -96,7 +96,7 @@ async fn insert_then_read_back() {
 
     let record = store.get(id).await.unwrap().unwrap();
     assert_eq!(record.id, id);
-    assert_eq!(record.kind, "ai-log");
+    assert_eq!(record.kind, "recording.ai-analysis");
     assert_eq!(record.target, r#"{"sessionId":"3e2b1d6c-5d1a-4a8c-9a8c-1d6f9b2a4c11"}"#);
     assert_eq!(record.params, r#"{"provider":"openai","model":"gpt-test"}"#);
     assert_eq!(record.state, TaskState::NotStarted);
