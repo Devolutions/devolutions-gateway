@@ -49,7 +49,7 @@ namespace Devolutions.Gateway.Client.Model
         /// </summary>
         /// <param name="error">Why the task failed..</param>
         /// <param name="id">Task ID. (required).</param>
-        /// <param name="kind">Task kind, as in the &#x60;jet_tk&#x60; claim of the TASK token. (required).</param>
+        /// <param name="kind">Task kind, as in &#x60;jet_task.kind&#x60; in the TASK token. (required).</param>
         /// <param name="result">Result of a successful task..</param>
         /// <param name="state">state (required).</param>
         /// <param name="substate">Progress of a running task..</param>
@@ -83,9 +83,9 @@ namespace Devolutions.Gateway.Client.Model
         public Guid Id { get; set; }
 
         /// <summary>
-        /// Task kind, as in the &#x60;jet_tk&#x60; claim of the TASK token.
+        /// Task kind, as in &#x60;jet_task.kind&#x60; in the TASK token.
         /// </summary>
-        /// <value>Task kind, as in the &#x60;jet_tk&#x60; claim of the TASK token.</value>
+        /// <value>Task kind, as in &#x60;jet_task.kind&#x60; in the TASK token.</value>
         [DataMember(Name = "kind", IsRequired = true, EmitDefaultValue = true)]
         public string Kind { get; set; }
 

@@ -12,10 +12,11 @@
 /**
  * Stable code telling a client why a task request failed; safe to show.
  */
-export type TaskErrorCode = 'invalid_params' | 'missing_model' | 'missing_api_key' | 'missing_base_url' | 'invalid_ai_settings' | 'recording_active' | 'task_not_found' | 'internal';
+export type TaskErrorCode = 'missing_secret' | 'secret_mismatch' | 'missing_model' | 'missing_api_key' | 'missing_base_url' | 'invalid_ai_settings' | 'recording_active' | 'task_not_found' | 'internal';
 
 export const TaskErrorCode = {
-    InvalidParams: 'invalid_params' as TaskErrorCode,
+    MissingSecret: 'missing_secret' as TaskErrorCode,
+    SecretMismatch: 'secret_mismatch' as TaskErrorCode,
     MissingModel: 'missing_model' as TaskErrorCode,
     MissingApiKey: 'missing_api_key' as TaskErrorCode,
     MissingBaseUrl: 'missing_base_url' as TaskErrorCode,

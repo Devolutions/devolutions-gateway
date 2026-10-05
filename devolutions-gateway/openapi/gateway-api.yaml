@@ -905,18 +905,20 @@ paths:
       - Tasks
       summary: Starts a background task.
       description: |-
-        The task kind and its target come from the TASK token.
-        The request body is a JSON object holding the kind-specific parameters: `AiLogParams` for `ai-log`.
+        The TASK token holds the whole task: its kind, and the payload of that kind.
+        A kind that needs a secret, such as the API key of `ai-log`, takes it from the `X-Devolutions-Task-Secret` header;
+        the token binds that secret by its SHA-256 digest.
 
         This endpoint is unstable: it is only available when `__debug__.enable_unstable` is set.
       operationId: StartTask
-      requestBody:
-        description: Kind-specific task parameters, such as `AiLogParams` for `ai-log`
-        content:
-          application/json:
-            schema:
-              type: object
-        required: true
+      parameters:
+      - name: X-Devolutions-Task-Secret
+        in: header
+        description: Secret of the task, such as the API key of `ai-log`; its SHA-256 must match `secret_sha256` in the token payload
+        required: false
+        schema:
+          type: string
+          nullable: true
       responses:
         '202':
           description: Task was accepted and runs in the background
@@ -925,7 +927,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/TaskInfo'
         '400':
-          description: Invalid task parameters
+          description: Invalid task, or missing secret
           content:
             application/json:
               schema:
@@ -933,7 +935,11 @@ paths:
         '401':
           description: Invalid or missing authorization token
         '403':
-          description: Insufficient permissions
+          description: Insufficient permissions, or a secret that the token does not bind
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskErrorResponse'
         '409':
           description: The task target is busy, such as a session that is still recording
           content:
@@ -1498,33 +1504,6 @@ components:
       - offline
       - online
       - unresponsive
-    AiLogParams:
-      type: object
-      description: 'AI settings used by an `ai-log` task: the body of `POST /jet/tasks` for a TASK token of kind `ai-log`.'
-      required:
-      - provider
-      - model
-      - apiKey
-      properties:
-        apiKey:
-          type: string
-          description: Kept in memory for this task only.
-        baseUrl:
-          type: string
-          description: Overrides the provider default; required for `openai-compatible`.
-          nullable: true
-        maxOutputTokens:
-          type: integer
-          format: int32
-          description: Upper bound of tokens in each AI answer.
-          nullable: true
-          minimum: 0
-        model:
-          type: string
-          description: Model identifier, passed to the provider as is.
-        provider:
-          $ref: '#/components/schemas/AiProvider'
-      additionalProperties: false
     AiLogSubstate:
       oneOf:
       - type: object
@@ -1536,14 +1515,6 @@ components:
             enum:
             - preparing
       description: Progress of a running `ai-log` task.
-    AiProvider:
-      type: string
-      enum:
-      - openai
-      - anthropic
-      - mistral
-      - gemini
-      - openai-compatible
     AppCredential:
       type: object
       required:
@@ -2538,7 +2509,8 @@ components:
       type: string
       description: Stable code telling a client why a task request failed; safe to show.
       enum:
-      - invalid_params
+      - missing_secret
+      - secret_mismatch
       - missing_model
       - missing_api_key
       - missing_base_url
@@ -2576,7 +2548,7 @@ components:
           description: Task ID.
         kind:
           type: string
-          description: Task kind, as in the `jet_tk` claim of the TASK token.
+          description: Task kind, as in `jet_task.kind` in the TASK token.
         result:
           type: object
           description: Result of a successful task.
@@ -2716,7 +2688,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: Token authorizing one kind of background task on a specific target
+      description: 'Token holding one background task: its kind, and the payload of that kind'
     web_app_custom_auth:
       type: http
       scheme: basic

@@ -166,20 +166,20 @@ export class TasksService {
 
     /**
      * Starts a background task.
-     * The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
-     * @param body Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;
+     * The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+     * @param xDevolutionsTaskSecret Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload
      * @param observe set whether or not to return the data Observable as the body, response or events. defaults to returning the body.
      * @param reportProgress flag to report request and response progress.
      */
-    public startTask(body: object, observe?: 'body', reportProgress?: boolean, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<TaskInfo>;
-    public startTask(body: object, observe?: 'response', reportProgress?: boolean, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<HttpResponse<TaskInfo>>;
-    public startTask(body: object, observe?: 'events', reportProgress?: boolean, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<HttpEvent<TaskInfo>>;
-    public startTask(body: object, observe: any = 'body', reportProgress: boolean = false, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<any> {
-        if (body === null || body === undefined) {
-            throw new Error('Required parameter body was null or undefined when calling startTask.');
-        }
+    public startTask(xDevolutionsTaskSecret?: string, observe?: 'body', reportProgress?: boolean, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<TaskInfo>;
+    public startTask(xDevolutionsTaskSecret?: string, observe?: 'response', reportProgress?: boolean, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<HttpResponse<TaskInfo>>;
+    public startTask(xDevolutionsTaskSecret?: string, observe?: 'events', reportProgress?: boolean, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<HttpEvent<TaskInfo>>;
+    public startTask(xDevolutionsTaskSecret?: string, observe: any = 'body', reportProgress: boolean = false, options?: {httpHeaderAccept?: 'application/json', context?: HttpContext, transferCache?: boolean}): Observable<any> {
 
         let localVarHeaders = this.defaultHeaders;
+        if (xDevolutionsTaskSecret !== undefined && xDevolutionsTaskSecret !== null) {
+            localVarHeaders = localVarHeaders.set('X-Devolutions-Task-Secret', String(xDevolutionsTaskSecret));
+        }
 
         let localVarCredential: string | undefined;
         // authentication (task_token) required
@@ -211,15 +211,6 @@ export class TasksService {
         }
 
 
-        // to determine the Content-Type header
-        const consumes: string[] = [
-            'application/json'
-        ];
-        const httpContentTypeSelected: string | undefined = this.configuration.selectHeaderContentType(consumes);
-        if (httpContentTypeSelected !== undefined) {
-            localVarHeaders = localVarHeaders.set('Content-Type', httpContentTypeSelected);
-        }
-
         let responseType_: 'text' | 'json' | 'blob' = 'json';
         if (localVarHttpHeaderAcceptSelected) {
             if (localVarHttpHeaderAcceptSelected.startsWith('text')) {
@@ -235,7 +226,6 @@ export class TasksService {
         return this.httpClient.request<TaskInfo>('post', `${this.configuration.basePath}${localVarPath}`,
             {
                 context: localVarHttpContext,
-                body: body,
                 responseType: <any>responseType_,
                 withCredentials: this.configuration.withCredentials,
                 headers: localVarHeaders,

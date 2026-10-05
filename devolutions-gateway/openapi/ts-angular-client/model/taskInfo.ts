@@ -23,7 +23,7 @@ export interface TaskInfo {
      */
     id: string;
     /**
-     * Task kind, as in the `jet_tk` claim of the TASK token.
+     * Task kind, as in `jet_task.kind` in the TASK token.
      */
     kind: string;
     /**

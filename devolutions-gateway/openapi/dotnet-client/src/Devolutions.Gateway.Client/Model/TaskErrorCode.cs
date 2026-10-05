@@ -35,52 +35,58 @@ namespace Devolutions.Gateway.Client.Model
     public enum TaskErrorCode
     {
         /// <summary>
-        /// Enum InvalidParams for value: invalid_params
+        /// Enum MissingSecret for value: missing_secret
         /// </summary>
-        [EnumMember(Value = "invalid_params")]
-        InvalidParams = 1,
+        [EnumMember(Value = "missing_secret")]
+        MissingSecret = 1,
+
+        /// <summary>
+        /// Enum SecretMismatch for value: secret_mismatch
+        /// </summary>
+        [EnumMember(Value = "secret_mismatch")]
+        SecretMismatch = 2,
 
         /// <summary>
         /// Enum MissingModel for value: missing_model
         /// </summary>
         [EnumMember(Value = "missing_model")]
-        MissingModel = 2,
+        MissingModel = 3,
 
         /// <summary>
         /// Enum MissingApiKey for value: missing_api_key
         /// </summary>
         [EnumMember(Value = "missing_api_key")]
-        MissingApiKey = 3,
+        MissingApiKey = 4,
 
         /// <summary>
         /// Enum MissingBaseUrl for value: missing_base_url
         /// </summary>
         [EnumMember(Value = "missing_base_url")]
-        MissingBaseUrl = 4,
+        MissingBaseUrl = 5,
 
         /// <summary>
         /// Enum InvalidAiSettings for value: invalid_ai_settings
         /// </summary>
         [EnumMember(Value = "invalid_ai_settings")]
-        InvalidAiSettings = 5,
+        InvalidAiSettings = 6,
 
         /// <summary>
         /// Enum RecordingActive for value: recording_active
         /// </summary>
         [EnumMember(Value = "recording_active")]
-        RecordingActive = 6,
+        RecordingActive = 7,
 
         /// <summary>
         /// Enum TaskNotFound for value: task_not_found
         /// </summary>
         [EnumMember(Value = "task_not_found")]
-        TaskNotFound = 7,
+        TaskNotFound = 8,
 
         /// <summary>
         /// Enum Internal for value: internal
         /// </summary>
         [EnumMember(Value = "internal")]
-        Internal = 8
+        Internal = 9
     }
 
     public static class TaskErrorCodeExtensions
@@ -92,8 +98,10 @@ namespace Devolutions.Gateway.Client.Model
         {
             switch (variant)
             {
-                case TaskErrorCode.InvalidParams:
-                    return "invalid_params";
+                case TaskErrorCode.MissingSecret:
+                    return "missing_secret";
+                case TaskErrorCode.SecretMismatch:
+                    return "secret_mismatch";
                 case TaskErrorCode.MissingModel:
                     return "missing_model";
                 case TaskErrorCode.MissingApiKey:

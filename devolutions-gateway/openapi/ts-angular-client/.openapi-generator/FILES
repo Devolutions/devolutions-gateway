@@ -27,10 +27,8 @@ model/addressFamily.ts
 model/agentDomainAdvertisement.ts
 model/agentInfo.ts
 model/agentStatus.ts
-model/aiLogParams.ts
 model/aiLogSubstate.ts
 model/aiLogSubstateOneOf.ts
-model/aiProvider.ts
 model/appCredential.ts
 model/appCredentialKind.ts
 model/appTokenContentType.ts

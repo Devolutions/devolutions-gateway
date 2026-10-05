@@ -53,23 +53,23 @@ namespace Devolutions.Gateway.Client.Api
         /// Starts a background task.
         /// </summary>
         /// <remarks>
-        /// The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </remarks>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <returns>TaskInfo</returns>
-        TaskInfo StartTask(Object body);
+        TaskInfo StartTask(string? xDevolutionsTaskSecret = default(string?));
 
         /// <summary>
         /// Starts a background task.
         /// </summary>
         /// <remarks>
-        /// The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </remarks>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <returns>ApiResponse of TaskInfo</returns>
-        ApiResponse<TaskInfo> StartTaskWithHttpInfo(Object body);
+        ApiResponse<TaskInfo> StartTaskWithHttpInfo(string? xDevolutionsTaskSecret = default(string?));
         #endregion Synchronous Operations
     }
 
@@ -106,25 +106,25 @@ namespace Devolutions.Gateway.Client.Api
         /// Starts a background task.
         /// </summary>
         /// <remarks>
-        /// The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </remarks>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <param name="cancellationToken">Cancellation Token to cancel the request.</param>
         /// <returns>Task of TaskInfo</returns>
-        System.Threading.Tasks.Task<TaskInfo> StartTaskAsync(Object body, System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken));
+        System.Threading.Tasks.Task<TaskInfo> StartTaskAsync(string? xDevolutionsTaskSecret = default(string?), System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken));
 
         /// <summary>
         /// Starts a background task.
         /// </summary>
         /// <remarks>
-        /// The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </remarks>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <param name="cancellationToken">Cancellation Token to cancel the request.</param>
         /// <returns>Task of ApiResponse (TaskInfo)</returns>
-        System.Threading.Tasks.Task<ApiResponse<TaskInfo>> StartTaskWithHttpInfoAsync(Object body, System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken));
+        System.Threading.Tasks.Task<ApiResponse<TaskInfo>> StartTaskWithHttpInfoAsync(string? xDevolutionsTaskSecret = default(string?), System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken));
         #endregion Asynchronous Operations
     }
 
@@ -458,33 +458,28 @@ namespace Devolutions.Gateway.Client.Api
         }
 
         /// <summary>
-        /// Starts a background task. The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// Starts a background task. The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </summary>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <returns>TaskInfo</returns>
-        public TaskInfo StartTask(Object body)
+        public TaskInfo StartTask(string? xDevolutionsTaskSecret = default(string?))
         {
-            Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo> localVarResponse = StartTaskWithHttpInfo(body);
+            Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo> localVarResponse = StartTaskWithHttpInfo(xDevolutionsTaskSecret);
             return localVarResponse.Data;
         }
 
         /// <summary>
-        /// Starts a background task. The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// Starts a background task. The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </summary>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <returns>ApiResponse of TaskInfo</returns>
-        public Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo> StartTaskWithHttpInfo(Object body)
+        public Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo> StartTaskWithHttpInfo(string? xDevolutionsTaskSecret = default(string?))
         {
-            // verify the required parameter 'body' is set
-            if (body == null)
-                throw new Devolutions.Gateway.Client.Client.ApiException(400, "Missing required parameter 'body' when calling TasksApi->StartTask");
-
             Devolutions.Gateway.Client.Client.RequestOptions localVarRequestOptions = new Devolutions.Gateway.Client.Client.RequestOptions();
 
             string[] _contentTypes = new string[] {
-                "application/json"
             };
 
             // to determine the Accept header
@@ -498,7 +493,10 @@ namespace Devolutions.Gateway.Client.Api
             var localVarAccept = Devolutions.Gateway.Client.Client.ClientUtils.SelectHeaderAccept(_accepts);
             if (localVarAccept != null) localVarRequestOptions.HeaderParameters.Add("Accept", localVarAccept);
 
-            localVarRequestOptions.Data = body;
+            if (xDevolutionsTaskSecret != null)
+            {
+                localVarRequestOptions.HeaderParameters.Add("X-Devolutions-Task-Secret", Devolutions.Gateway.Client.Client.ClientUtils.ParameterToString(xDevolutionsTaskSecret)); // header parameter
+            }
 
             // authentication (task_token) required
             // bearer authentication required
@@ -520,36 +518,31 @@ namespace Devolutions.Gateway.Client.Api
         }
 
         /// <summary>
-        /// Starts a background task. The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// Starts a background task. The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </summary>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <param name="cancellationToken">Cancellation Token to cancel the request.</param>
         /// <returns>Task of TaskInfo</returns>
-        public async System.Threading.Tasks.Task<TaskInfo> StartTaskAsync(Object body, System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
+        public async System.Threading.Tasks.Task<TaskInfo> StartTaskAsync(string? xDevolutionsTaskSecret = default(string?), System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
         {
-            Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo> localVarResponse = await StartTaskWithHttpInfoAsync(body, cancellationToken).ConfigureAwait(false);
+            Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo> localVarResponse = await StartTaskWithHttpInfoAsync(xDevolutionsTaskSecret, cancellationToken).ConfigureAwait(false);
             return localVarResponse.Data;
         }
 
         /// <summary>
-        /// Starts a background task. The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
+        /// Starts a background task. The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of &#x60;ai-log&#x60;, takes it from the &#x60;X-Devolutions-Task-Secret&#x60; header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when &#x60;__debug__.enable_unstable&#x60; is set.
         /// </summary>
         /// <exception cref="Devolutions.Gateway.Client.Client.ApiException">Thrown when fails to make API call</exception>
-        /// <param name="body">Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60;</param>
+        /// <param name="xDevolutionsTaskSecret">Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload (optional)</param>
         /// <param name="cancellationToken">Cancellation Token to cancel the request.</param>
         /// <returns>Task of ApiResponse (TaskInfo)</returns>
-        public async System.Threading.Tasks.Task<Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo>> StartTaskWithHttpInfoAsync(Object body, System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
+        public async System.Threading.Tasks.Task<Devolutions.Gateway.Client.Client.ApiResponse<TaskInfo>> StartTaskWithHttpInfoAsync(string? xDevolutionsTaskSecret = default(string?), System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
         {
-            // verify the required parameter 'body' is set
-            if (body == null)
-                throw new Devolutions.Gateway.Client.Client.ApiException(400, "Missing required parameter 'body' when calling TasksApi->StartTask");
-
 
             Devolutions.Gateway.Client.Client.RequestOptions localVarRequestOptions = new Devolutions.Gateway.Client.Client.RequestOptions();
 
             string[] _contentTypes = new string[] {
-                "application/json"
             };
 
             // to determine the Accept header
@@ -564,7 +557,10 @@ namespace Devolutions.Gateway.Client.Api
             var localVarAccept = Devolutions.Gateway.Client.Client.ClientUtils.SelectHeaderAccept(_accepts);
             if (localVarAccept != null) localVarRequestOptions.HeaderParameters.Add("Accept", localVarAccept);
 
-            localVarRequestOptions.Data = body;
+            if (xDevolutionsTaskSecret != null)
+            {
+                localVarRequestOptions.HeaderParameters.Add("X-Devolutions-Task-Secret", Devolutions.Gateway.Client.Client.ClientUtils.ParameterToString(xDevolutionsTaskSecret)); // header parameter
+            }
 
             // authentication (task_token) required
             // bearer authentication required

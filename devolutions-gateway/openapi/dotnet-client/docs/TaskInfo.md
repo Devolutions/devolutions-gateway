@@ -7,7 +7,7 @@ Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **Error** | **string** | Why the task failed. | [optional] 
 **Id** | **Guid** | Task ID. | 
-**Kind** | **string** | Task kind, as in the &#x60;jet_tk&#x60; claim of the TASK token. | 
+**Kind** | **string** | Task kind, as in &#x60;jet_task.kind&#x60; in the TASK token. | 
 **Result** | **Object** | Result of a successful task. | [optional] 
 **State** | **TaskState** |  | 
 **Substate** | **Object** | Progress of a running task. | [optional] 

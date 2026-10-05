@@ -112,11 +112,11 @@ catch (ApiException e)
 
 <a id="starttask"></a>
 # **StartTask**
-> TaskInfo StartTask (Object body)
+> TaskInfo StartTask (string? xDevolutionsTaskSecret = null)
 
 Starts a background task.
 
-The task kind and its target come from the TASK token. The request body is a JSON object holding the kind-specific parameters: `AiLogParams` for `ai-log`.  This endpoint is unstable: it is only available when `__debug__.enable_unstable` is set.
+The TASK token holds the whole task: its kind, and the payload of that kind. A kind that needs a secret, such as the API key of `ai-log`, takes it from the `X-Devolutions-Task-Secret` header; the token binds that secret by its SHA-256 digest.  This endpoint is unstable: it is only available when `__debug__.enable_unstable` is set.
 
 ### Example
 ```csharp
@@ -142,12 +142,12 @@ namespace Example
             HttpClient httpClient = new HttpClient();
             HttpClientHandler httpClientHandler = new HttpClientHandler();
             var apiInstance = new TasksApi(httpClient, config, httpClientHandler);
-            var body = null;  // Object | Kind-specific task parameters, such as `AiLogParams` for `ai-log`
+            var xDevolutionsTaskSecret = "xDevolutionsTaskSecret_example";  // string? | Secret of the task, such as the API key of `ai-log`; its SHA-256 must match `secret_sha256` in the token payload (optional) 
 
             try
             {
                 // Starts a background task.
-                TaskInfo result = apiInstance.StartTask(body);
+                TaskInfo result = apiInstance.StartTask(xDevolutionsTaskSecret);
                 Debug.WriteLine(result);
             }
             catch (ApiException  e)
@@ -168,7 +168,7 @@ This returns an ApiResponse object which contains the response data, status code
 try
 {
     // Starts a background task.
-    ApiResponse<TaskInfo> response = apiInstance.StartTaskWithHttpInfo(body);
+    ApiResponse<TaskInfo> response = apiInstance.StartTaskWithHttpInfo(xDevolutionsTaskSecret);
     Debug.Write("Status Code: " + response.StatusCode);
     Debug.Write("Response Headers: " + response.Headers);
     Debug.Write("Response Body: " + response.Data);
@@ -185,7 +185,7 @@ catch (ApiException e)
 
 | Name | Type | Description | Notes |
 |------|------|-------------|-------|
-| **body** | **Object** | Kind-specific task parameters, such as &#x60;AiLogParams&#x60; for &#x60;ai-log&#x60; |  |
+| **xDevolutionsTaskSecret** | **string?** | Secret of the task, such as the API key of &#x60;ai-log&#x60;; its SHA-256 must match &#x60;secret_sha256&#x60; in the token payload | [optional]  |
 
 ### Return type
 
@@ -197,7 +197,7 @@ catch (ApiException e)
 
 ### HTTP request headers
 
- - **Content-Type**: application/json
+ - **Content-Type**: Not defined
  - **Accept**: application/json
 
 
@@ -205,9 +205,9 @@ catch (ApiException e)
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 | **202** | Task was accepted and runs in the background |  -  |
-| **400** | Invalid task parameters |  -  |
+| **400** | Invalid task, or missing secret |  -  |
 | **401** | Invalid or missing authorization token |  -  |
-| **403** | Insufficient permissions |  -  |
+| **403** | Insufficient permissions, or a secret that the token does not bind |  -  |
 | **409** | The task target is busy, such as a session that is still recording |  -  |
 | **500** | Unexpected server error |  -  |
 
