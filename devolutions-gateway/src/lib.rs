@@ -30,6 +30,7 @@ pub mod log;
 pub mod middleware;
 pub mod ngrok;
 pub mod plugin_manager;
+mod provisioner_tasks;
 pub mod provisioning;
 pub mod proxy;
 pub mod rd_clean_path;
