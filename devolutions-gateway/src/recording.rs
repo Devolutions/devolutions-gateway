@@ -64,6 +64,11 @@ impl JrecManifest {
         self.start_time
     }
 
+    /// Seconds.
+    pub(crate) fn duration(&self) -> i64 {
+        self.duration
+    }
+
     pub(crate) fn files(&self) -> &[JrecFile] {
         &self.files
     }
@@ -240,7 +245,7 @@ impl ActiveRecordings {
         self.0.lock().clone()
     }
 
-    fn insert(&self, id: Uuid) -> usize {
+    pub(crate) fn insert(&self, id: Uuid) -> usize {
         let mut guard = self.0.lock();
         guard.insert(id);
         guard.len()
@@ -419,7 +424,6 @@ impl RecordingMessageSender {
         rx.await.context("couldn't receive AddArtifact result")?
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the AI analysis job uses it"))]
     pub(crate) async fn get_finished(&self, id: Uuid) -> Result<FinishedRecording, FinishedRecordingError> {
         let (tx, rx) = oneshot::channel();
         self.channel
