@@ -10,7 +10,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::RecordingManifest;
+use super::{RecordingKind, RecordingManifest};
 
 /// Longest text kept from one terminal line, in characters.
 const MAX_LINE_CHARS: usize = 500;
@@ -20,10 +20,6 @@ const MAX_CAST_EVENT_LEN: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum TranscriptError {
-    #[error("unsupported recording type: {0}")]
-    Unsupported(&'static str),
-    #[error("session has no terminal recording")]
-    NoTerminalRecording,
     #[error("failed to read {file_name}: {reason}")]
     Invalid { file_name: String, reason: String },
     #[error("failed to write the transcript: {0}")]
@@ -32,32 +28,13 @@ pub(super) enum TranscriptError {
     Cancelled,
 }
 
-/// Kind of a recording, from its file extension.
-enum RecordingKind {
-    Asciicast,
-    Trp,
-    Video,
-    /// Not a recording, such as a session log.
-    Other,
-}
-
-impl RecordingKind {
-    fn of(file_name: &str) -> Self {
-        match Utf8Path::new(file_name).extension() {
-            Some("cast") => Self::Asciicast,
-            Some("trp") => Self::Trp,
-            Some("webm") => Self::Video,
-            _ => Self::Other,
-        }
-    }
-}
-
 pub(super) fn chunk_path(workspace: &Utf8Path, index: usize) -> Utf8PathBuf {
-    workspace.join(format!("chunk-{index:04}.txt"))
+    workspace.join(format!("transcript-{index:04}.txt"))
 }
 
 /// Writes the transcript of the terminal recordings listed in `manifest`, read from `dir`, into chunk files of at most
-/// `max_len` bytes in `workspace`, cut on line boundaries, and returns the number of chunks.
+/// `max_len` bytes in `workspace`, cut on line boundaries, and returns the number of chunks; other recordings are
+/// skipped.
 ///
 /// Returns [`TranscriptError::Cancelled`] soon after `cancel` is cancelled, leaving the chunk files incomplete.
 pub(super) fn write_chunks(
@@ -68,10 +45,14 @@ pub(super) fn write_chunks(
     cancel: &CancellationToken,
 ) -> Result<usize, TranscriptError> {
     let mut transcript = Transcript::new(ChunkWriter::new(workspace, max_len), cancel);
-    let mut has_terminal_recording = false;
-    let mut unsupported = None;
 
     for file in &manifest.files {
+        let kind = RecordingKind::of(&file.file_name);
+
+        if !matches!(kind, RecordingKind::Asciicast | RecordingKind::Trp) {
+            continue;
+        }
+
         let to_transcript_error = |error: CastError| match error {
             CastError::Read(reason) => TranscriptError::Invalid {
                 file_name: file.file_name.clone(),
@@ -84,35 +65,19 @@ pub(super) fn write_chunks(
         let offset = u32::try_from(file.start_time.saturating_sub(manifest.start_time).max(0)).unwrap_or(u32::MAX);
         let offset = f64::from(offset);
 
-        let open = || {
-            File::open(dir.join(&file.file_name))
-                .map(BufReader::new)
-                .map_err(|error| to_transcript_error(CastError::Read(error.to_string())))
-        };
+        let recording = File::open(dir.join(&file.file_name))
+            .map(BufReader::new)
+            .map_err(|error| to_transcript_error(CastError::Read(error.to_string())))?;
 
-        match RecordingKind::of(&file.file_name) {
-            RecordingKind::Asciicast => transcript.add_cast(open()?, offset).map_err(to_transcript_error)?,
-            RecordingKind::Trp => {
-                unsupported.get_or_insert("trp");
-                continue;
-            }
-            RecordingKind::Video => {
-                unsupported.get_or_insert("webm");
-                continue;
-            }
-            RecordingKind::Other => continue,
+        match kind {
+            RecordingKind::Trp => transcript.add_trp(recording, offset),
+            _ => transcript.add_cast(recording, offset),
         }
-
-        has_terminal_recording = true;
-    }
-
-    if !has_terminal_recording {
-        return Err(unsupported.map_or(TranscriptError::NoTerminalRecording, TranscriptError::Unsupported));
+        .map_err(to_transcript_error)?;
     }
 
     transcript.chunks.finish().map_err(TranscriptError::Write)
 }
-
 enum CastError {
     Read(String),
     Write(io::Error),
@@ -200,6 +165,16 @@ impl<'a> Transcript<'a> {
             Ok(true) => Some(Ok(core::mem::take(&mut line))),
             Ok(false) => None,
             Err(error) => Some(Err(CastError::Read(error.to_string()))),
+        });
+
+        self.add_cast_events(events, offset)
+    }
+
+    /// Adds the terminal output of a TRP recording that started `offset` seconds into the session.
+    fn add_trp(&mut self, trp: impl io::Read, offset: f64) -> Result<(), CastError> {
+        let events = terminal_streamer::trp_decoder::AsciicastLines::new(trp).map(|line| {
+            line.map(String::into_bytes)
+                .map_err(|error| CastError::Read(format!("{error:#}")))
         });
 
         self.add_cast_events(events, offset)
@@ -556,7 +531,24 @@ mod tests {
         }
     }
 
-    fn assert_streamed_into_bounded_chunk_files(event: fn(usize) -> Vec<u8>) {
+    fn trp_packet(time_delta: u32, event_type: u16, payload: &[u8]) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&time_delta.to_le_bytes());
+        packet.extend_from_slice(&event_type.to_le_bytes());
+        packet.extend_from_slice(&u16::try_from(payload.len()).expect("small").to_le_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn trp_event(event: usize) -> Vec<u8> {
+        if event == 0 {
+            trp_packet(0, 4, b"")
+        } else {
+            trp_packet(1000, 0, format!("line {event} of a long session\r\n").as_bytes())
+        }
+    }
+
+    fn assert_streamed_into_bounded_chunk_files(event: fn(usize) -> Vec<u8>, trp: bool) {
         let dir = tempfile::tempdir().expect("temp dir");
         let dir = Utf8Path::from_path(dir.path()).expect("UTF-8");
         let events = 20_000;
@@ -565,7 +557,12 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut transcript = Transcript::new(ChunkWriter::new(dir, 4096), &cancel);
         let recording = BufReader::with_capacity(64, recording);
-        assert!(transcript.add_cast(recording, 0.0).is_ok());
+        let added = if trp {
+            transcript.add_trp(recording, 0.0)
+        } else {
+            transcript.add_cast(recording, 0.0)
+        };
+        assert!(added.is_ok());
         let count = transcript.chunks.finish().expect("written");
 
         assert!(count > 100, "{count}");
@@ -583,7 +580,12 @@ mod tests {
 
     #[test]
     fn large_casts_are_streamed_into_bounded_chunk_files() {
-        assert_streamed_into_bounded_chunk_files(cast_event);
+        assert_streamed_into_bounded_chunk_files(cast_event, false);
+    }
+
+    #[test]
+    fn large_trp_recordings_are_streamed_into_bounded_chunk_files() {
+        assert_streamed_into_bounded_chunk_files(trp_event, true);
     }
 
     #[test]
@@ -651,36 +653,24 @@ mod tests {
     }
 
     #[test]
-    fn video_only_sessions_are_unsupported() {
-        let dir = session_dir(&[]);
+    fn trp_recordings_are_decoded() {
+        let mut trp = trp_packet(0, 4, b"");
+        trp.extend(trp_packet(2500, 0, b"uptime\r\n"));
+        let dir = session_dir(&[("recording-0.trp", &trp)]);
 
         assert_eq!(
-            read(&manifest(1, &[("recording-0.webm", 1)]), &dir)
-                .expect_err("webm only")
-                .to_string(),
-            "unsupported recording type: webm"
+            read(&manifest(100, &[("recording-0.trp", 100)]), &dir).expect("transcript"),
+            "[2.5] uptime\n"
         );
     }
 
     #[test]
-    fn trp_only_sessions_are_unsupported() {
+    fn other_recordings_are_skipped() {
         let dir = session_dir(&[]);
 
         assert_eq!(
-            read(&manifest(1, &[("recording-0.trp", 1)]), &dir)
-                .expect_err("trp only")
-                .to_string(),
-            "unsupported recording type: trp"
-        );
-    }
-
-    #[test]
-    fn sessions_without_recording_have_no_transcript() {
-        let dir = session_dir(&[]);
-
-        assert_eq!(
-            read(&manifest(1, &[]), &dir).expect_err("no recording").to_string(),
-            "session has no terminal recording"
+            read(&manifest(1, &[("recording-0.webm", 1), ("log.slog", 1)]), &dir).expect("no transcript"),
+            ""
         );
     }
 }

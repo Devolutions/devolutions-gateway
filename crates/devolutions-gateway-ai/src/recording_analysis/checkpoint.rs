@@ -8,8 +8,8 @@ use anyhow::Context as _;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 
-use crate::Usage;
 use crate::session_actions::Action;
+use crate::{Response, Usage};
 
 /// Tokens counted by the AI provider, as kept in checkpoints.
 ///
@@ -51,6 +51,26 @@ pub(super) struct DescribedChunk {
     pub(super) model: Option<String>,
     /// Tokens of every request about the chunk, answers cut and asked again included; `None` when one was not reported.
     pub(super) usage: Option<Usage>,
+}
+
+impl Default for DescribedChunk {
+    /// No action yet, and no token counted yet.
+    fn default() -> Self {
+        Self {
+            actions: Vec::new(),
+            model: None,
+            usage: Some(Usage::default()),
+        }
+    }
+}
+
+impl DescribedChunk {
+    /// Adds the answer to one request about the chunk.
+    pub(super) fn add(&mut self, response: Response<Vec<Action>>) {
+        self.actions.extend(response.output);
+        self.model = self.model.take().or(response.model);
+        self.usage = super::add_usage(self.usage, response.usage);
+    }
 }
 
 #[derive(Serialize, Deserialize)]

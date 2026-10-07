@@ -64,7 +64,7 @@ async fn spawn_provider(status: fn(usize) -> u16) -> (AiClient, Arc<Mutex<Vec<St
                                     "index": 0,
                                     "message": {
                                         "role": "assistant",
-                                        "content": format!("{{\"offsetSeconds\":{index},\"description\":\"Step {index}\"}}"),
+                                        "content": format!("{{\"line\":\"L1\",\"description\":\"Step {index}\"}}"),
                                     },
                                     "finish_reason": "stop",
                                 }],
@@ -262,15 +262,12 @@ async fn working_files_of_another_analysis_are_not_reused() {
 #[tokio::test]
 async fn sessions_without_terminal_recording_fail_for_good() {
     let mut session = Session::new(1);
-    session.manifest.files[0].file_name = "recording-0.webm".to_owned();
+    session.manifest.files[0].file_name = "session.slog".to_owned();
     let (client, requests) = spawn_provider(|_| 0).await;
 
     let error = session.analyze(&client).await.unwrap_err();
 
-    assert!(
-        matches!(error, RecordingAnalysisError::Unsupported("webm")),
-        "{error:?}"
-    );
+    assert!(matches!(error, RecordingAnalysisError::NoRecording), "{error:?}");
     assert!(!error.is_transient());
     assert!(requests.lock().unwrap().is_empty());
 }

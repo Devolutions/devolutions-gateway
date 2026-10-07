@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::session_actions::{Action, PROMPT_VERSION};
+use crate::session_actions::Action;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,7 +23,7 @@ struct Entry<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_version: Option<&'static str>,
+    prompt_version: Option<&'a str>,
 }
 
 impl<'a> Entry<'a> {
@@ -50,8 +50,8 @@ pub(super) struct SlogWriter<W> {
 }
 
 impl<W: std::io::Write> SlogWriter<W> {
-    /// Writes `session.start` for a session that started at `start_time` (unix seconds).
-    pub(super) fn start(out: W, start_time: i64, model: &str) -> anyhow::Result<Self> {
+    /// Writes `session.start` for a session that started at `start_time` (unix seconds), naming the model and the`n    /// versions of the prompts that found the actions.
+    pub(super) fn start(out: W, start_time: i64, model: &str, prompt_version: &str) -> anyhow::Result<Self> {
         let mut writer = Self {
             out,
             start_time,
@@ -62,7 +62,7 @@ impl<W: std::io::Write> SlogWriter<W> {
         writer.write(Entry {
             source: Some("ai"),
             model: Some(model),
-            prompt_version: Some(PROMPT_VERSION),
+            prompt_version: Some(prompt_version),
             ..Entry::new(0, timestamp, "session.start", "Session started")
         })?;
 
@@ -119,7 +119,7 @@ mod tests {
     use super::*;
 
     fn write(start_time: i64, duration: i64, actions: &[Action]) -> String {
-        let mut writer = SlogWriter::start(Vec::new(), start_time, "gpt-test").expect("started");
+        let mut writer = SlogWriter::start(Vec::new(), start_time, "gpt-test", "session-actions-3").expect("started");
         for action in actions {
             writer.action(action).expect("written");
         }
@@ -147,12 +147,8 @@ mod tests {
 
         let slog = write(1_787_255_035, 90, &actions);
 
-        let session_start = format!(
-            r#"{{"timestamp":"2026-08-20T19:43:55.000Z","seq":0,"event":"session.start","description":"Session started","source":"ai","model":"gpt-test","promptVersion":"{PROMPT_VERSION}"}}"#
-        );
-
         let expected = [
-            session_start.as_str(),
+            r#"{"timestamp":"2026-08-20T19:43:55.000Z","seq":0,"event":"session.start","description":"Session started","source":"ai","model":"gpt-test","promptVersion":"session-actions-3"}"#,
             r#"{"timestamp":"2026-08-20T19:43:56.500Z","seq":1,"event":"session.action","description":"Listed files","object":"/var/log","parameters":{"Command":"ls /var/log"}}"#,
             r#"{"timestamp":"2026-08-20T19:44:57.250Z","seq":2,"event":"session.action","description":"Closed the shell"}"#,
             r#"{"timestamp":"2026-08-20T19:45:25.000Z","seq":3,"event":"session.end","description":"Session ended"}"#,
