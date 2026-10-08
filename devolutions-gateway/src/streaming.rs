@@ -490,12 +490,13 @@ fn session_config() -> SessionConfig {
     let fill_interval = std::env::var("DGATEWAY_SHADOW_FILL_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
+        .or(Some(500))
         .filter(|&value| value > 0)
         .map(Duration::from_millis);
     let fill_delay = std::env::var("DGATEWAY_SHADOW_FILL_DELAY_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or(Duration::ZERO, Duration::from_millis);
+        .map_or(Duration::from_millis(500), Duration::from_millis);
     SessionConfig {
         fill_interval,
         fill_delay,
