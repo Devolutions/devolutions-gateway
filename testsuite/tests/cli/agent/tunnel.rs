@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use agent_tunnel::routing::AgentSelection;
 use base64::Engine as _;
 use devolutions_gateway::target_addr::TargetAddr;
 use devolutions_gateway::token::{
@@ -343,7 +344,7 @@ fn association_token(key: &PrivateKey, target: TargetAddr, agent_id: Option<Uuid
         exp: unix_timestamp() + 60,
         jti: Uuid::new_v4(),
         cert_thumb256: None,
-        jet_agent_id: agent_id,
+        jet_agent_id: AgentSelection::from_claim(agent_id),
     };
     (session_id, sign(key, "ASSOCIATION", &claims))
 }

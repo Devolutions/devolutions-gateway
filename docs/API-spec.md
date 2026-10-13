@@ -132,7 +132,9 @@ For the following step, I'll assume the PowerShell module is used.
  "jet_flt": boolean,
  // Optional, but it is recommended to always scope to a specific Gateway ID
  "jet_gw_id": string (UUID),
- // Optional, explicit agent: route through this Agent Tunnel agent or fail (jet_cm = "fwd" only)
+ // Optional, explicit agent: route through this Agent Tunnel agent or fail (jet_cm = "fwd" only).
+ // The nil UUID (00000000-0000-0000-0000-000000000000) means a direct connection, with no Agent Tunnel routing.
+ // When omitted, the Gateway routes through an agent advertising the target, else connects directly.
  "jet_agent_id": string (UUID),
  "iat": integer (i64),
  "nbf": integer (i64),
@@ -178,7 +180,9 @@ Using FreeRDP, token can be provided using `/pcb` argument with `xfreerdp` (e.g:
  "jet_aid": string (UUID),
  // Optional, but it is recommended to always scope to a specific Gateway ID
  "jet_gw_id": string (UUID),
- // Optional, explicit agent: every channel is routed through this Agent Tunnel agent or fails
+ // Optional, explicit agent: every channel is routed through this Agent Tunnel agent or fails.
+ // The nil UUID (00000000-0000-0000-0000-000000000000) means every channel connects directly, with no Agent Tunnel routing.
+ // When omitted, each channel goes through an agent advertising its target, else connects directly.
  "jet_agent_id": string (UUID),
  "iat": integer (i64),
  "nbf": integer (i64),

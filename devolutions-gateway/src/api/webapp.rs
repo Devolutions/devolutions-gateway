@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use agent_tunnel::routing::AgentSelection;
 use axum::extract::{self, ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
@@ -341,7 +342,7 @@ pub(crate) async fn sign_session_token(
                 exp,
                 jti,
                 cert_thumb256: None,
-                jet_agent_id: None,
+                jet_agent_id: AgentSelection::RouteMatching,
             }
             .pipe(serde_json::to_value)
             .map(|mut claims| {
@@ -369,7 +370,7 @@ pub(crate) async fn sign_session_token(
                 jet_ttl: crate::token::SessionTtl::Unlimited,
                 exp,
                 jti,
-                jet_agent_id: None,
+                jet_agent_id: AgentSelection::RouteMatching,
             }
             .pipe(serde_json::to_value)
             .map(|mut claims| {

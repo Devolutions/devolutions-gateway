@@ -4,6 +4,7 @@
 //! routing decision + connect sequence:
 //!
 //! 1. For each target in the token's `jet_cm: Fwd { targets }` list:
+//!    - If the JWT's `jet_agent_id` is the nil UUID, connect directly over TCP.
 //!    - If the JWT named a specific `jet_agent_id`, route via that agent or fail.
 //!    - Otherwise ask the registry for agents that cover the target (subnet /
 //!      domain match); route via the best match, or fall back to direct TCP.
@@ -21,7 +22,7 @@ use std::task::{Context, Poll};
 
 use agent_tunnel::AgentTunnelHandle;
 use agent_tunnel::registry::AgentPeer;
-use agent_tunnel::routing::{RouteTarget, RoutingDecision, resolve_route};
+use agent_tunnel::routing::{AgentSelection, RouteTarget, RoutingDecision, resolve_route};
 use agent_tunnel::stream::TunnelStream;
 use anyhow::{Context as _, Result, anyhow};
 use nonempty::NonEmpty;
@@ -168,30 +169,38 @@ pub(crate) enum RoutePlan<'a> {
 
 impl<'a> RoutePlan<'a> {
     /// Pick how to reach `target`:
+    /// - Nil `jet_agent_id` → Direct, without route matching.
     /// - Explicit `jet_agent_id` → route via that agent (or error if missing).
     /// - Otherwise registry subnet/domain match → best candidates, else Direct.
     pub(crate) async fn resolve(
         handle: Option<&AgentTunnelHandle>,
-        explicit_agent_id: Option<Uuid>,
+        agent_selection: AgentSelection,
         target: &'a TargetAddr,
     ) -> Result<Self> {
-        if let Some(agent_id) = explicit_agent_id {
-            let handle = handle.ok_or_else(|| {
-                anyhow!(
-                    "agent {agent_id} specified in token requires agent tunnel routing, but no tunnel handle is configured"
-                )
-            })?;
+        match agent_selection {
+            AgentSelection::Direct => {
+                debug!(%target, "Token asks for a direct connection; skipping agent routing");
+                return Ok(Self::Direct(target));
+            }
+            AgentSelection::Explicit(agent_id) => {
+                let handle = handle.ok_or_else(|| {
+                    anyhow!(
+                        "agent {agent_id} specified in token requires agent tunnel routing, but no tunnel handle is configured"
+                    )
+                })?;
 
-            let agent = handle
-                .registry()
-                .get(&agent_id)
-                .await
-                .ok_or_else(|| anyhow!("agent {agent_id} specified in token not found in registry"))?;
+                let agent = handle
+                    .registry()
+                    .get(&agent_id.get())
+                    .await
+                    .ok_or_else(|| anyhow!("agent {agent_id} specified in token not found in registry"))?;
 
-            return Ok(Self::ViaAgent {
-                target,
-                candidates: vec![agent],
-            });
+                return Ok(Self::ViaAgent {
+                    target,
+                    candidates: vec![agent],
+                });
+            }
+            AgentSelection::RouteMatching => {}
         }
 
         let Some(handle) = handle else {
@@ -199,7 +208,7 @@ impl<'a> RoutePlan<'a> {
         };
 
         let route_target = route_target_from_target_addr(target);
-        let decision = resolve_route(handle.registry(), None, &route_target).await;
+        let decision = resolve_route(handle.registry(), AgentSelection::RouteMatching, &route_target).await;
         debug!(
             target = %route_target,
             decision = ?match &decision {
@@ -214,7 +223,7 @@ impl<'a> RoutePlan<'a> {
             RoutingDecision::Direct => Ok(Self::Direct(target)),
             RoutingDecision::ExplicitAgentNotFound(agent_id) => {
                 // resolve_route only returns this when an explicit agent_id is passed
-                // in; we pass None above. Treat as a soft failure rather than panic
+                // in; we pass RouteMatching above. Treat as a soft failure rather than panic
                 // so a future change in the routing crate cannot crash the gateway.
                 warn!(
                     %agent_id,
@@ -317,7 +326,7 @@ pub(crate) fn route_target_from_target_addr(target: &TargetAddr) -> RouteTarget 
 /// sees the full failure story.
 pub async fn connect_upstream(
     targets: &NonEmpty<TargetAddr>,
-    explicit_agent_id: Option<Uuid>,
+    agent_selection: AgentSelection,
     session_id: Uuid,
     handle: Option<&AgentTunnelHandle>,
 ) -> Result<ConnectedUpstream> {
@@ -325,7 +334,7 @@ pub async fn connect_upstream(
 
     for target in targets {
         let attempt = async {
-            RoutePlan::resolve(handle, explicit_agent_id, target)
+            RoutePlan::resolve(handle, agent_selection, target)
                 .await?
                 .execute(handle, session_id)
                 .await

@@ -1,7 +1,7 @@
 //! Outbound dispatcher for KDC messages.
 //!
 //! Bundles the three inputs the agent-tunnel routing pipeline needs (`session_id`,
-//! `explicit_agent_id`, `agent_tunnel_handle`) into a single value so callers do not
+//! `agent_selection`, `agent_tunnel_handle`) into a single value so callers do not
 //! thread those primitives through every layer of CredSSP machinery — and so the
 //! routing decision is always taken by `agent_tunnel::routing::try_route`, never
 //! pre-decided by the caller.
@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_tunnel::routing::AgentSelection;
 use axum::http::StatusCode;
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,9 +40,10 @@ const KDC_MAX_RETRIES: usize = 3;
 ///   pass `claims.jet_aid` so KDC sub-traffic correlates with its parent RDP session;
 ///   the HTTP `/jet/KdcProxy` endpoint passes the KDC token's own `jti` (no parent).
 ///
-/// - `explicit_agent_id` — the parent association token's `jet_agent_id`, if any. When
-///   set, traffic must route via that specific agent (or fail). The routing pipeline
-///   enforces this even when `agent_tunnel_handle` is `None`.
+/// - `agent_selection` — from the parent association token's `jet_agent_id`. An explicit
+///   agent means traffic must route via that specific agent (or fail); the routing
+///   pipeline enforces this even when `agent_tunnel_handle` is `None`. A nil agent ID
+///   means traffic goes directly to the KDC.
 ///
 /// - `agent_tunnel_handle` — `Some` whenever the Gateway is running an agent tunnel
 ///   listener. Whether *this* particular request goes through it still depends on the
@@ -49,19 +51,19 @@ const KDC_MAX_RETRIES: usize = 3;
 #[derive(Clone)]
 pub struct KdcConnector {
     session_id: Uuid,
-    explicit_agent_id: Option<Uuid>,
+    agent_selection: AgentSelection,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 }
 
 impl KdcConnector {
     pub fn new(
         session_id: Uuid,
-        explicit_agent_id: Option<Uuid>,
+        agent_selection: AgentSelection,
         agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
     ) -> Self {
         Self {
             session_id,
-            explicit_agent_id,
+            agent_selection,
             agent_tunnel_handle,
         }
     }
@@ -73,7 +75,7 @@ impl KdcConnector {
 
         let route_result = agent_tunnel::routing::try_route(
             self.agent_tunnel_handle.as_deref(),
-            self.explicit_agent_id,
+            self.agent_selection,
             &route_target,
             self.session_id,
             kdc_target,
@@ -116,10 +118,10 @@ impl KdcConnector {
         } else {
             info!(%kdc_addr, "Forwarding message to KDC server");
 
-            // Direct fallback. `try_route` returning `Ok(None)` means: no matching agent and
-            // no explicit pin — the caller is allowed to direct-connect with the scheme it
-            // chose. Transient connection drops (see `DirectSendError`) are retried a bounded
-            // number of times.
+            // Direct fallback. `try_route` returning `Ok(None)` means: the token asked for a
+            // direct connection, or no agent matched and there is no explicit pin — the caller
+            // is allowed to direct-connect with the scheme it chose. Transient connection drops
+            // (see `DirectSendError`) are retried a bounded number of times.
             self.send_direct_with_retry(kdc_addr, message).await
         }
     }
@@ -427,7 +429,7 @@ mod tests {
     /// requirement. `try_route` rejects this combination and we surface the error.
     #[tokio::test]
     async fn explicit_pin_without_tunnel_handle_errors() {
-        let connector = KdcConnector::new(Uuid::new_v4(), Some(Uuid::new_v4()), None);
+        let connector = KdcConnector::new(Uuid::new_v4(), AgentSelection::from_claim(Some(Uuid::new_v4())), None);
         // Routing rejects the pin before any dial, so this address is never actually connected to.
         let never_dialed = TargetAddr::parse("tcp://127.0.0.1:88", Some(88)).expect("static target addr is valid");
         let result = connector.send(&never_dialed, b"\x00\x00\x00\x00").await;
@@ -440,7 +442,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_message_shorter_than_length_prefix_errors() {
-        let connector = KdcConnector::new(Uuid::new_v4(), None, None);
+        let connector = KdcConnector::new(Uuid::new_v4(), AgentSelection::RouteMatching, None);
         let result = connector.send(&udp_kdc_addr(), b"\x00\x01\x02").await;
         let err = result.expect_err("UDP message shorter than the TCP length prefix must be rejected");
         assert!(
@@ -556,9 +558,23 @@ mod tests {
 
     async fn send_to_fake_kdc(addr: SocketAddr) -> (Result<Vec<u8>, HttpError>, KdcConnector) {
         let target = TargetAddr::parse(&format!("tcp://{addr}"), Some(88)).expect("valid target addr");
-        let connector = KdcConnector::new(Uuid::new_v4(), None, None);
+        let connector = KdcConnector::new(Uuid::new_v4(), AgentSelection::RouteMatching, None);
         let result = connector.send(&target, b"\x00\x00\x00\x04test").await;
         (result, connector)
+    }
+
+    #[tokio::test]
+    async fn nil_agent_without_tunnel_handle_sends_directly() {
+        let (addr, accepted) = spawn_fake_kdc(vec![FakeKdcBehavior::Reply]).await;
+        let target = TargetAddr::parse(&format!("tcp://{addr}"), Some(88)).expect("valid target addr");
+        let connector = KdcConnector::new(Uuid::new_v4(), AgentSelection::from_claim(Some(Uuid::nil())), None);
+
+        let reply = match connector.send(&target, b"\x00\x00\x00\x04test").await {
+            Ok(reply) => reply,
+            Err(error) => panic!("a nil agent ID must send directly to the KDC: {error}"),
+        };
+        assert_eq!(reply, FAKE_KDC_REPLY);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
     }
 
     /// A transient failure that later clears is retried and the eventual success is returned.

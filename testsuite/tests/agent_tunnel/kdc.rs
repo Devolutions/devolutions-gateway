@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_tunnel::routing::AgentSelection;
 use agent_tunnel_proto::{ConnectResponse, ControlStream};
 use devolutions_gateway::kdc_connector::KdcConnector;
 use devolutions_gateway::target_addr::TargetAddr;
@@ -40,7 +41,11 @@ async fn kdc_connector_relays_tcp_through_a_matching_agent() {
     let _ctrl = advertise_loopback(&connection, &listener, agent_id).await;
     let session_id = Uuid::new_v4();
     let kdc_target = target("tcp", 88);
-    let connector = KdcConnector::new(session_id, None, Some(Arc::new(listener.handle.clone())));
+    let connector = KdcConnector::new(
+        session_id,
+        AgentSelection::RouteMatching,
+        Some(Arc::new(listener.handle.clone())),
+    );
     let send_task = tokio::spawn(async move { connector.send(&kdc_target, KDC_REQUEST).await });
 
     let mut session = accept_session_request(&connection, session_id, "127.0.0.1:88").await;
@@ -78,7 +83,11 @@ async fn kdc_connector_falls_back_to_direct_tcp_without_a_matching_route() {
         assert_eq!(request, KDC_REQUEST);
         stream.write_all(KDC_REPLY).await.expect("write kdc reply");
     });
-    let connector = KdcConnector::new(Uuid::new_v4(), None, Some(Arc::new(listener.handle.clone())));
+    let connector = KdcConnector::new(
+        Uuid::new_v4(),
+        AgentSelection::RouteMatching,
+        Some(Arc::new(listener.handle.clone())),
+    );
 
     let reply = match connector.send(&target("tcp", port), KDC_REQUEST).await {
         Ok(reply) => reply,
@@ -102,7 +111,11 @@ async fn kdc_connector_rejects_udp_selected_for_an_agent_route() {
     let (agent_id, connection) = listener.connect_agent("udp-kdc-agent").await;
     let _ctrl = advertise_loopback(&connection, &listener, agent_id).await;
     let session_id = Uuid::new_v4();
-    let connector = KdcConnector::new(session_id, None, Some(Arc::new(listener.handle.clone())));
+    let connector = KdcConnector::new(
+        session_id,
+        AgentSelection::RouteMatching,
+        Some(Arc::new(listener.handle.clone())),
+    );
     let send_task = tokio::spawn(async move { connector.send(&target("udp", 88), KDC_REQUEST).await });
 
     let mut session = accept_session_request(&connection, session_id, "127.0.0.1:88").await;
@@ -126,7 +139,7 @@ async fn kdc_connector_rejects_an_explicit_missing_agent() {
     let missing_agent_id = Uuid::new_v4();
     let connector = KdcConnector::new(
         Uuid::new_v4(),
-        Some(missing_agent_id),
+        AgentSelection::from_claim(Some(missing_agent_id)),
         Some(Arc::new(listener.handle.clone())),
     );
 
@@ -136,5 +149,42 @@ async fn kdc_connector_rejects_an_explicit_missing_agent() {
         .expect_err("missing explicit agent should be rejected");
     assert!(format!("{error}").contains(&format!("agent {missing_agent_id} specified in token not found")));
 
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn kdc_connector_sends_directly_for_a_nil_agent_despite_a_matching_route() {
+    let listener = bind_test_listener().await;
+    let (agent_id, connection) = listener.connect_agent("ignored-kdc-agent").await;
+    let _ctrl = advertise_loopback(&connection, &listener, agent_id).await;
+    let kdc = TcpListener::bind("127.0.0.1:0").await.expect("bind fake kdc");
+    let port = kdc.local_addr().expect("read fake kdc address").port();
+    let kdc_task = tokio::spawn(async move {
+        let (mut stream, _) = kdc.accept().await.expect("accept kdc connection");
+        let mut request = vec![0; KDC_REQUEST.len()];
+        stream.read_exact(&mut request).await.expect("read kdc request");
+        assert_eq!(request, KDC_REQUEST);
+        stream.write_all(KDC_REPLY).await.expect("write kdc reply");
+    });
+    let connector = KdcConnector::new(
+        Uuid::new_v4(),
+        AgentSelection::from_claim(Some(Uuid::nil())),
+        Some(Arc::new(listener.handle.clone())),
+    );
+
+    let reply = match connector.send(&target("tcp", port), KDC_REQUEST).await {
+        Ok(reply) => reply,
+        Err(error) => panic!("send directly to kdc: {error}"),
+    };
+    assert_eq!(reply, KDC_REPLY);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), connection.accept_bi())
+            .await
+            .is_err(),
+        "a nil agent ID must not route through the matching agent"
+    );
+
+    kdc_task.await.expect("kdc task panicked");
+    connection.close(0u32.into(), b"test done");
     listener.shutdown().await;
 }

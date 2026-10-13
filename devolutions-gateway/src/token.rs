@@ -5,6 +5,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::str::FromStr;
 use std::sync::Arc;
 
+use agent_tunnel::routing::AgentSelection;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use devolutions_gateway_task::{ShutdownSignal, Task};
@@ -461,11 +462,12 @@ pub struct AssociationTokenClaims {
     /// Optional SHA-256 thumbprint of target server certificate (for anchored TLS validation)
     pub cert_thumb256: Option<Sha256Thumbprint>,
 
-    /// Optional agent ID for routing connections through an enrolled agent tunnel.
+    /// Agent selection from the optional `jet_agent_id` claim.
     ///
-    /// When set alongside `ConnectionMode::Fwd`, the Gateway will proxy the connection
-    /// through the specified agent instead of connecting directly to the target.
-    pub jet_agent_id: Option<Uuid>,
+    /// With `ConnectionMode::Fwd`, an agent ID makes the Gateway proxy the connection through
+    /// that agent instead of connecting directly to the target. The nil UUID makes the Gateway
+    /// connect directly, skipping route matching. Without the claim, route matching decides.
+    pub jet_agent_id: AgentSelection,
 }
 
 // ----- scope claims ----- //
@@ -598,11 +600,13 @@ pub struct JmuxTokenClaims {
     /// JWT "JWT ID" claim, the unique ID for this token
     pub jti: Uuid,
 
-    /// Optional agent ID for routing connections through an enrolled agent tunnel.
+    /// Agent selection from the optional `jet_agent_id` claim.
     ///
-    /// When set, the Gateway proxies every stream of this session through the specified agent
-    /// and fails the stream instead of connecting directly to the target.
-    pub jet_agent_id: Option<Uuid>,
+    /// With an agent ID, the Gateway proxies every stream of this session through that agent
+    /// and fails the stream instead of connecting directly to the target. The nil UUID makes
+    /// every stream connect directly, skipping route matching. Without the claim, route
+    /// matching decides per stream.
+    pub jet_agent_id: AgentSelection,
 }
 
 // ----- jrec claims ----- //
@@ -1624,7 +1628,7 @@ mod serde_impl {
                 exp: self.exp,
                 jti: self.jti,
                 cert_thumb256: self.cert_thumb256.as_ref().map(|thumb| SmolStr::new(thumb.as_str())),
-                jet_agent_id: self.jet_agent_id,
+                jet_agent_id: self.jet_agent_id.to_claim(),
             }
             .serialize(serializer)
         }
@@ -1674,7 +1678,7 @@ mod serde_impl {
                     .map(crate::tls::thumbprint::normalize_sha256_thumbprint)
                     .transpose()
                     .map_err(de::Error::custom)?,
-                jet_agent_id: claims.jet_agent_id,
+                jet_agent_id: AgentSelection::from_claim(claims.jet_agent_id),
             })
         }
     }
@@ -1737,7 +1741,7 @@ mod serde_impl {
                 jet_ttl: self.jet_ttl,
                 exp: self.exp,
                 jti: self.jti,
-                jet_agent_id: self.jet_agent_id,
+                jet_agent_id: self.jet_agent_id.to_claim(),
             }
             .serialize(serializer)
         }
@@ -1774,7 +1778,7 @@ mod serde_impl {
                 jet_ttl: claims.jet_ttl,
                 exp: claims.exp,
                 jti: claims.jti,
-                jet_agent_id: claims.jet_agent_id,
+                jet_agent_id: AgentSelection::from_claim(claims.jet_agent_id),
             });
 
             // -- local helper -- //
@@ -1934,10 +1938,27 @@ mod tests {
         }))
         .expect("JMUX token without jet_agent_id should still deserialize");
 
-        assert_eq!(claims.jet_agent_id, None);
+        assert_eq!(claims.jet_agent_id, AgentSelection::RouteMatching);
 
         let serialized = serde_json::to_value(&claims).expect("JMUX claims serialize");
         assert!(serialized.get("jet_agent_id").is_none());
+    }
+
+    #[test]
+    fn jmux_claims_with_nil_agent_id_select_direct() {
+        let claims: JmuxTokenClaims = serde_json::from_value(serde_json::json!({
+            "dst_hst": "tcp://10.0.0.5:3389",
+            "jet_aid": Uuid::new_v4(),
+            "exp": 0,
+            "jti": Uuid::new_v4(),
+            "jet_agent_id": Uuid::nil(),
+        }))
+        .expect("JMUX token with a nil jet_agent_id should deserialize");
+
+        assert_eq!(claims.jet_agent_id, AgentSelection::Direct);
+
+        let serialized = serde_json::to_value(&claims).expect("JMUX claims serialize");
+        assert_eq!(serialized["jet_agent_id"], "00000000-0000-0000-0000-000000000000");
     }
 
     #[test]
@@ -1953,12 +1974,64 @@ mod tests {
         .expect("JMUX token with jet_agent_id should deserialize");
 
         assert_eq!(
-            claims.jet_agent_id,
+            claims.jet_agent_id.to_claim(),
             Some(Uuid::parse_str(agent_id).expect("valid UUID"))
         );
+        assert!(matches!(claims.jet_agent_id, AgentSelection::Explicit(_)));
 
         let serialized = serde_json::to_value(&claims).expect("JMUX claims serialize");
         assert_eq!(serialized["jet_agent_id"], agent_id);
+    }
+
+    fn association_claims_json(jet_agent_id: Option<Uuid>) -> serde_json::Value {
+        let mut claims = serde_json::json!({
+            "jet_aid": Uuid::new_v4(),
+            "jet_ap": "rdp",
+            "jet_cm": "fwd",
+            "dst_hst": "tcp://10.0.0.5:3389",
+            "exp": 0,
+            "jti": Uuid::new_v4(),
+        });
+
+        if let Some(jet_agent_id) = jet_agent_id {
+            claims["jet_agent_id"] = serde_json::json!(jet_agent_id);
+        }
+
+        claims
+    }
+
+    #[test]
+    fn association_claims_without_agent_id_keep_route_matching() {
+        let claims: AssociationTokenClaims = serde_json::from_value(association_claims_json(None))
+            .expect("association token without jet_agent_id should deserialize");
+
+        assert_eq!(claims.jet_agent_id, AgentSelection::RouteMatching);
+
+        let serialized = serde_json::to_value(&claims).expect("association claims serialize");
+        assert!(serialized.get("jet_agent_id").is_none());
+    }
+
+    #[test]
+    fn association_claims_with_nil_agent_id_select_direct() {
+        let claims: AssociationTokenClaims = serde_json::from_value(association_claims_json(Some(Uuid::nil())))
+            .expect("association token with a nil jet_agent_id should deserialize");
+
+        assert_eq!(claims.jet_agent_id, AgentSelection::Direct);
+
+        let serialized = serde_json::to_value(&claims).expect("association claims serialize");
+        assert_eq!(serialized["jet_agent_id"], "00000000-0000-0000-0000-000000000000");
+    }
+
+    #[test]
+    fn association_claims_keep_explicit_agent_id() {
+        let agent_id = Uuid::new_v4();
+        let claims: AssociationTokenClaims = serde_json::from_value(association_claims_json(Some(agent_id)))
+            .expect("association token with jet_agent_id should deserialize");
+
+        assert!(matches!(claims.jet_agent_id, AgentSelection::Explicit(id) if id.get() == agent_id));
+
+        let serialized = serde_json::to_value(&claims).expect("association claims serialize");
+        assert_eq!(serialized["jet_agent_id"], agent_id.to_string());
     }
 
     #[test]

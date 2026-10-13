@@ -1,3 +1,4 @@
+use agent_tunnel::routing::AgentSelection;
 use axum::Router;
 use axum::extract::State;
 use axum::routing::post;
@@ -73,8 +74,8 @@ async fn kdc_proxy(
             // session_id: the HTTP /jet/KdcProxy endpoint has no parent association token, so we
             // use the KDC token's own `jti` for log correlation (the RDP CredSSP/NLA caller
             // passes `claims.jet_aid` so KDC sub-traffic correlates with its parent RDP session).
-            // explicit_agent_id: HTTP has no parent association, hence no `jet_agent_id` pin.
-            let kdc_connector = KdcConnector::new(token_jti, None, agent_tunnel_handle);
+            // agent_selection: no parent association, hence no `jet_agent_id`; route matching decides.
+            let kdc_connector = KdcConnector::new(token_jti, AgentSelection::RouteMatching, agent_tunnel_handle);
 
             forward_to_real_kdc(
                 kdc_proxy_message,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use agent_tunnel_proto::DomainName;
 use anyhow::{Result, anyhow};
-use uuid::Uuid;
+use uuid::{NonNilUuid, Uuid};
 
 use super::listener::AgentTunnelHandle;
 use super::registry::{AgentPeer, AgentRegistry};
@@ -43,6 +43,41 @@ impl std::fmt::Display for RouteTarget {
     }
 }
 
+/// What a token asks for through its optional `jet_agent_id` claim.
+///
+/// Leaving the claim out lets the Gateway pick an agent by route matching. The nil UUID
+/// asks for a direct connection with no agent at all. Any other value pins one agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSelection {
+    /// No `jet_agent_id`: route through an agent whose advertised routes cover the target,
+    /// or connect directly when none does.
+    RouteMatching,
+    /// Nil `jet_agent_id`: connect directly, even when an agent advertises the target.
+    Direct,
+    /// Route through this agent, or fail.
+    Explicit(NonNilUuid),
+}
+
+impl AgentSelection {
+    pub fn from_claim(jet_agent_id: Option<Uuid>) -> Self {
+        match jet_agent_id {
+            None => Self::RouteMatching,
+            Some(agent_id) => match NonNilUuid::new(agent_id) {
+                Some(agent_id) => Self::Explicit(agent_id),
+                None => Self::Direct,
+            },
+        }
+    }
+
+    pub fn to_claim(self) -> Option<Uuid> {
+        match self {
+            Self::RouteMatching => None,
+            Self::Direct => Some(Uuid::nil()),
+            Self::Explicit(agent_id) => Some(agent_id.get()),
+        }
+    }
+}
+
 /// Result of the routing pipeline.
 ///
 /// Each variant carries enough context for the caller to produce an actionable error message.
@@ -52,35 +87,37 @@ pub enum RoutingDecision {
     ViaAgent(Vec<Arc<AgentPeer>>),
     /// Explicit agent_id was specified but not found in registry.
     ExplicitAgentNotFound(Uuid),
-    /// No agent matched — caller should attempt direct connection.
+    /// The token asked for a direct connection, or no agent matched — caller should attempt direct connection.
     Direct,
 }
 
 /// Determines how to route a connection to the given target.
 ///
 /// Pipeline (in order of priority):
-/// 1. Explicit agent_id (from JWT) → route to that agent
-/// 2. Target match (IP subnet, exact DNS name, or explicit wildcard route) → best match wins
-/// 3. No match → direct connection
+/// 1. Direct selection (nil agent ID in JWT) → direct connection, no route matching
+/// 2. Explicit agent_id (from JWT) → route to that agent
+/// 3. Target match (IP subnet, exact DNS name, or explicit wildcard route) → best match wins
+/// 4. No match → direct connection
 pub async fn resolve_route(
     registry: &AgentRegistry,
-    explicit_agent_id: Option<Uuid>,
+    agent_selection: AgentSelection,
     target: &RouteTarget,
 ) -> RoutingDecision {
-    // Step 1: Explicit agent ID (from JWT)
-    if let Some(id) = explicit_agent_id {
-        return match registry.get(&id).await {
+    match agent_selection {
+        AgentSelection::Direct => RoutingDecision::Direct,
+        AgentSelection::Explicit(agent_id) => match registry.get(&agent_id.get()).await {
             Some(agent) => RoutingDecision::ViaAgent(vec![agent]),
-            None => RoutingDecision::ExplicitAgentNotFound(id),
-        };
-    }
+            None => RoutingDecision::ExplicitAgentNotFound(agent_id.get()),
+        },
+        AgentSelection::RouteMatching => {
+            let agents = registry.find_agents_for(target).await;
 
-    let agents = registry.find_agents_for(target).await;
-
-    if agents.is_empty() {
-        RoutingDecision::Direct
-    } else {
-        RoutingDecision::ViaAgent(agents)
+            if agents.is_empty() {
+                RoutingDecision::Direct
+            } else {
+                RoutingDecision::ViaAgent(agents)
+            }
+        }
     }
 }
 
@@ -91,7 +128,7 @@ pub async fn resolve_route(
 /// but not found (or all candidates failed).
 pub async fn try_route(
     handle: Option<&AgentTunnelHandle>,
-    explicit_agent_id: Option<Uuid>,
+    agent_selection: AgentSelection,
     target: &RouteTarget,
     session_id: Uuid,
     target_addr: &str,
@@ -100,15 +137,15 @@ pub async fn try_route(
         // An explicit `jet_agent_id` claim means the token requires routing via that
         // specific agent; silently falling back to a direct connect would bypass the
         // intended network boundary. Reject instead.
-        return match explicit_agent_id {
-            Some(id) => Err(anyhow!(
+        return match agent_selection {
+            AgentSelection::Explicit(id) => Err(anyhow!(
                 "agent {id} specified in token requires agent tunnel routing, but no tunnel handle is configured"
             )),
-            None => Ok(None),
+            AgentSelection::RouteMatching | AgentSelection::Direct => Ok(None),
         };
     };
 
-    route(handle, explicit_agent_id, target, session_id, target_addr).await
+    route(handle, agent_selection, target, session_id, target_addr).await
 }
 
 /// Route a connection through a configured agent tunnel.
@@ -118,12 +155,12 @@ pub async fn try_route(
 /// but not found (or all candidates failed).
 pub async fn route(
     handle: &AgentTunnelHandle,
-    explicit_agent_id: Option<Uuid>,
+    agent_selection: AgentSelection,
     target: &RouteTarget,
     session_id: Uuid,
     target_addr: &str,
 ) -> Result<Option<(TunnelStream, Arc<AgentPeer>)>> {
-    match resolve_route(handle.registry(), explicit_agent_id, target).await {
+    match resolve_route(handle.registry(), agent_selection, target).await {
         RoutingDecision::ExplicitAgentNotFound(id) => {
             Err(anyhow!("agent {id} specified in token not found in registry"))
         }
@@ -203,4 +240,34 @@ pub async fn route_and_connect(
             agent_names.join(", "),
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_claim_selects_route_matching() {
+        let selection = AgentSelection::from_claim(None);
+
+        assert_eq!(selection, AgentSelection::RouteMatching);
+        assert_eq!(selection.to_claim(), None);
+    }
+
+    #[test]
+    fn nil_claim_selects_direct() {
+        let selection = AgentSelection::from_claim(Some(Uuid::nil()));
+
+        assert_eq!(selection, AgentSelection::Direct);
+        assert_eq!(selection.to_claim(), Some(Uuid::nil()));
+    }
+
+    #[test]
+    fn agent_id_claim_selects_explicit_agent() {
+        let agent_id = Uuid::new_v4();
+        let selection = AgentSelection::from_claim(Some(agent_id));
+
+        assert!(matches!(selection, AgentSelection::Explicit(id) if id.get() == agent_id));
+        assert_eq!(selection.to_claim(), Some(agent_id));
+    }
 }

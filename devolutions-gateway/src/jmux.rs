@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use agent_tunnel::routing::AgentSelection;
 use anyhow::Context as _;
 use devolutions_gateway_task::ChildTask;
 use jmux_proxy::{DestinationUrl, FilteringRule, JmuxConfig, JmuxProxy};
@@ -28,7 +29,7 @@ pub async fn handle(
         RecordingPolicy::Proxy => anyhow::bail!("can't meet recording policy"),
     }
 
-    if let Some(agent_id) = claims.jet_agent_id {
+    if let AgentSelection::Explicit(agent_id) = claims.jet_agent_id {
         anyhow::ensure!(
             agent_tunnel_handle.is_some(),
             "agent {agent_id} specified in token requires agent tunnel routing, but agent tunnel is not enabled"
@@ -45,7 +46,7 @@ pub async fn handle(
     debug!(?config, "JMUX config");
 
     let session_id = claims.jet_aid;
-    let explicit_agent_id = claims.jet_agent_id;
+    let agent_selection = claims.jet_agent_id;
 
     let info = SessionInfo::builder()
         .id(session_id)
@@ -135,7 +136,7 @@ pub async fn handle(
 
                 let routed = agent_tunnel::routing::route(
                     &agent_tunnel_handle,
-                    explicit_agent_id,
+                    agent_selection,
                     &route_target,
                     session_id,
                     target.as_addr(),

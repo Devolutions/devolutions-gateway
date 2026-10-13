@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use agent_tunnel::AgentTunnelHandle;
 use agent_tunnel::registry::AgentRegistry;
+use agent_tunnel::routing::AgentSelection;
 use agent_tunnel_proto::{
     CertRenewalResult, ConnectResponse, ControlMessage, ControlStream, DomainAdvertisement, DomainName,
 };
@@ -95,7 +96,13 @@ async fn connect(
     explicit_agent_id: Option<Uuid>,
     session_id: Uuid,
 ) -> anyhow::Result<ConnectedUpstream> {
-    connect_upstream(&NonEmpty::new(target), explicit_agent_id, session_id, Some(&handle)).await
+    connect_upstream(
+        &NonEmpty::new(target),
+        AgentSelection::from_claim(explicit_agent_id),
+        session_id,
+        Some(&handle),
+    )
+    .await
 }
 
 async fn assert_round_trip(mut upstream: UpstreamLeg, payload: &[u8]) {
@@ -372,7 +379,7 @@ impl JmuxSession {
             jet_ttl: SessionTtl::Unlimited,
             exp: i64::MAX,
             jti: Uuid::new_v4(),
-            jet_agent_id,
+            jet_agent_id: AgentSelection::from_claim(jet_agent_id),
         };
         let (proxy_stream, peer) = tokio::io::duplex(8192);
         let proxy_task = tokio::spawn(devolutions_gateway::jmux::handle(
@@ -584,6 +591,98 @@ async fn gateway_jmux_rejects_explicit_agent_when_agent_tunnel_is_disabled() {
     direct
         .assert_not_connected("explicit agent must not connect directly when Agent Tunnel is disabled")
         .await;
+
+    jmux.stop().await;
+}
+
+#[tokio::test]
+async fn gateway_connect_upstream_connects_directly_for_a_nil_agent_despite_a_matching_route() {
+    let listener = bind_test_listener().await;
+    let (agent_id, connection) = listener.connect_agent("ignored-agent").await;
+    let _ctrl = advertise_routes(
+        &connection,
+        listener.handle.registry(),
+        agent_id,
+        1,
+        vec!["127.0.0.0/8".parse().expect("parse test subnet")],
+        vec![],
+    )
+    .await;
+    let (echo_addr, echo_task) = start_echo_server().await;
+
+    let connected = connect(
+        listener.handle.clone(),
+        target("127.0.0.1", echo_addr.port()),
+        Some(Uuid::nil()),
+        Uuid::new_v4(),
+    )
+    .await
+    .expect("connect directly");
+    assert!(matches!(connected.leg, UpstreamLeg::Tcp(_)));
+    assert_round_trip(connected.leg, b"nil agent payload").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), connection.accept_bi())
+            .await
+            .is_err(),
+        "a nil agent ID must not route through the matching agent"
+    );
+
+    connection.close(0u32.into(), b"test done");
+    echo_task.abort();
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn gateway_jmux_connects_directly_for_a_nil_agent_despite_a_matching_route() {
+    let listener = bind_test_listener().await;
+    let (agent_id, connection) = listener.connect_agent("ignored-jmux-agent").await;
+    let _ctrl = advertise_routes(
+        &connection,
+        listener.handle.registry(),
+        agent_id,
+        1,
+        vec!["127.0.0.0/8".parse().expect("parse test subnet")],
+        vec![],
+    )
+    .await;
+    let direct = DirectTarget::bind().await;
+    let mut jmux = JmuxSession::start(&direct.addr, Some(Uuid::nil()), Some(listener.handle.clone()));
+
+    jmux.open(40, &direct.addr).await;
+    let Message::OpenSuccess(success) = receive_jmux_message(&mut jmux.peer).await else {
+        panic!("expected OPEN SUCCESS");
+    };
+    assert_eq!(success.recipient_channel_id, 40);
+    tokio::time::timeout(Duration::from_secs(5), direct.listener.accept())
+        .await
+        .expect("a nil agent ID must connect directly")
+        .expect("accept direct JMUX connection");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), connection.accept_bi())
+            .await
+            .is_err(),
+        "a nil agent ID must not route through the matching agent"
+    );
+
+    jmux.stop().await;
+    connection.close(0u32.into(), b"test done");
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn gateway_jmux_connects_directly_for_a_nil_agent_when_agent_tunnel_is_disabled() {
+    let direct = DirectTarget::bind().await;
+    let mut jmux = JmuxSession::start(&direct.addr, Some(Uuid::nil()), None);
+
+    jmux.open(41, &direct.addr).await;
+    let Message::OpenSuccess(success) = receive_jmux_message(&mut jmux.peer).await else {
+        panic!("expected OPEN SUCCESS");
+    };
+    assert_eq!(success.recipient_channel_id, 41);
+    tokio::time::timeout(Duration::from_secs(5), direct.listener.accept())
+        .await
+        .expect("a nil agent ID must connect directly")
+        .expect("accept direct JMUX connection");
 
     jmux.stop().await;
 }
