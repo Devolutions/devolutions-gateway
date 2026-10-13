@@ -21,6 +21,10 @@ public class JmuxClaims : IGatewayClaims
     [JsonPropertyName("jet_rec")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public RecordingPolicy? RecordingPolicy { get; set; }
+    /// <summary>
+    /// Agent Tunnel agent to route through. <see cref="Guid.Empty"/> asks for a direct connection
+    /// with no agent. Leave it null to let the Gateway pick an agent by its advertised routes.
+    /// </summary>
     [JsonPropertyName("jet_agent_id")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? AgentId { get; set; }
