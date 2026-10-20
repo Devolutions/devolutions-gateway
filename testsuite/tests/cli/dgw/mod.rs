@@ -4,6 +4,7 @@ mod heartbeat;
 mod kdc_proxy;
 mod preflight;
 mod recording_search;
+mod recording_search_bench;
 mod subscriber;
 mod tls_anchoring;
 mod traffic_audit;
