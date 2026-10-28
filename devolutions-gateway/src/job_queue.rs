@@ -11,7 +11,7 @@ use job_queue_libsql::libsql;
 use time::OffsetDateTime;
 use tokio::sync::{Notify, mpsc};
 
-use crate::provisioner_tasks::runner::{ProvisionerTaskJob, ProvisionerTaskJobQueue, ProvisionerTaskRunner};
+use crate::provisioner_tasks::runner::{ProvisionerTaskJobQueue, ProvisionerTaskRunner};
 
 pub struct JobQueueCtx {
     notify_runner: Arc<Notify>,
@@ -98,9 +98,19 @@ pub struct DurableJobQueue(DynJobQueue);
 
 #[async_trait]
 impl ProvisionerTaskJobQueue for DurableJobQueue {
-    async fn push(&self, job: ProvisionerTaskJob, schedule_for: Option<OffsetDateTime>) -> anyhow::Result<()> {
-        let job: DynJob = Box::new(job);
+    async fn push(&self, job: DynJob, schedule_for: Option<OffsetDateTime>) -> anyhow::Result<()> {
         self.0.push_job(&job, schedule_for).await
+    }
+}
+
+/// Hands the job to the job queue task, which stores it later: for tests, which take the jobs from its channel.
+#[async_trait]
+impl ProvisionerTaskJobQueue for JobQueueHandle {
+    async fn push(&self, job: DynJob, schedule_for: Option<OffsetDateTime>) -> anyhow::Result<()> {
+        self.0
+            .send(JobMessage { job, schedule_for })
+            .await
+            .context("couldn't enqueue job")
     }
 }
 
@@ -310,6 +320,10 @@ impl JobReader for DgwJobReader {
         use crate::api::jrec::DeleteRecordingsJob;
         use crate::recording::RemuxJob;
 
+        if let Some(job) = self.tasks.read_job(name, json) {
+            return job;
+        }
+
         match name {
             RemuxJob::NAME => {
                 let job: RemuxJob = serde_json::from_str(json).context("failed to deserialize RemuxJob")?;
@@ -318,10 +332,6 @@ impl JobReader for DgwJobReader {
             DeleteRecordingsJob::NAME => {
                 let job: DeleteRecordingsJob =
                     serde_json::from_str(json).context("failed to deserialize DeleteRecordingsJob")?;
-                Ok(Box::new(job))
-            }
-            ProvisionerTaskJob::NAME => {
-                let job = ProvisionerTaskJob::read_json(json, self.tasks.clone())?;
                 Ok(Box::new(job))
             }
             _ => anyhow::bail!("unknown job name: {name}"),

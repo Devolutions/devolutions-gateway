@@ -7,7 +7,9 @@ use crate::api::preflight::PreflightAlertStatus;
 use crate::config::dto::{DataEncoding, PubKeyFormat, Subscriber};
 use crate::provisioner_tasks::Permanent;
 use crate::provisioner_tasks::ai::AiProvider;
-use crate::provisioner_tasks::recording_ai_analysis::{BadAnswer, Failure, Recoverable};
+use crate::provisioner_tasks::recording_ai_analysis::{
+    Analysis, BadAnswer, Failure, Params, Recoverable, Running, TokenUsage,
+};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -343,6 +345,66 @@ const _: fn(&BadAnswer) -> AiAnalysisBadAnswer = |why| match why {
     BadAnswer::Truncated => AiAnalysisBadAnswer::Truncated,
     BadAnswer::Refused => AiAnalysisBadAnswer::Refused,
     BadAnswer::NotExpectedJson => AiAnalysisBadAnswer::NotExpectedJson,
+};
+
+const _: fn(Params, Running, Analysis, TokenUsage) = |params, running, succeeded, usage| {
+    let Params {
+        provider,
+        model,
+        max_output_tokens,
+        language,
+    } = params;
+    let _ = AiAnalysisParams {
+        provider,
+        model,
+        max_output_tokens,
+        language: language.map(|language| language.as_str().to_owned()),
+    };
+
+    let TokenUsage {
+        input_tokens,
+        output_tokens,
+        unreported_requests,
+    } = usage;
+    let _ = AiAnalysisUsage {
+        input_tokens,
+        output_tokens,
+        unreported_requests,
+    };
+
+    let Running {
+        step,
+        done,
+        total,
+        usage: _,
+    } = running;
+    let _ = AiAnalysisRunningPayload {
+        step: step.to_owned(),
+        done,
+        total,
+        usage: AiAnalysisUsage {
+            input_tokens,
+            output_tokens,
+            unreported_requests,
+        },
+    };
+
+    let Analysis {
+        file_name,
+        model,
+        usage: _,
+        prompt_version,
+    } = succeeded;
+    let _ = AiAnalysisSucceededPayload {
+        file_name,
+        model,
+        usage: AiAnalysisUsage {
+            input_tokens,
+            output_tokens,
+            unreported_requests,
+        },
+        prompt_version,
+    };
 };
 
 #[allow(unused)]

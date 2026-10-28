@@ -12,7 +12,7 @@ use provisioner_task::{NewProvisionerTaskRecord, ProvisionerTaskState};
 
 use super::*;
 use crate::job_queue::{JobMessage, JobQueueReceiver};
-use crate::provisioner_tasks::runner::{MAX_ATTEMPTS, ProvisionerTaskJob, ProvisionerTaskRunner};
+use crate::provisioner_tasks::runner::{MAX_ATTEMPTS, ProvisionerTaskRunner, TaskJob};
 use crate::recording::RecordingManagerTask;
 use crate::{DgwState, MockHandles};
 
@@ -123,7 +123,7 @@ impl Harness {
     }
 
     /// The job holding the current token of the Task, as the job queue would run it.
-    async fn job(&self, task_id: Uuid) -> ProvisionerTaskJob {
+    async fn job(&self, task_id: Uuid) -> TaskJob<RecordingAiAnalysis> {
         // Read as of long ago, so reading never fails the Task in place of the job.
         let job_token = self
             .state
@@ -136,16 +136,11 @@ impl Harness {
             .job_token;
         let json = json!({ "taskId": task_id, "jobToken": job_token }).to_string();
 
-        ProvisionerTaskJob::read_json(&json, self.state.provisioner_tasks.clone()).expect("valid job")
+        TaskJob::read_json(&json, &self.state.provisioner_tasks).expect("valid job")
     }
 
     async fn run(&self, task_id: Uuid) -> anyhow::Result<()> {
         self.job(task_id).await.run().await
-    }
-
-    /// Takes every queued job.
-    fn queued_jobs(&mut self) -> Vec<JobMessage> {
-        std::iter::from_fn(|| self.job_queue_rx.try_recv().ok()).collect()
     }
 
     /// Records a Task directly, as if it was created at `created_at`.
@@ -362,7 +357,7 @@ async fn start_records_the_task_keeps_the_key_and_queues_a_job() {
     assert_eq!(access.base_url.expect("base URL").as_str(), "https://ai.example/v1/");
 
     let JobMessage { job, schedule_for } = harness.job_queue_rx.try_recv().expect("job queued");
-    assert_eq!(job.name(), ProvisionerTaskJob::NAME);
+    assert_eq!(job.name(), KIND);
     assert_eq!(
         job.write_json().expect("job JSON"),
         format!(r#"{{"taskId":"{task_id}","jobToken":"{}"}}"#, task.job_token)
@@ -522,22 +517,14 @@ async fn refuses_invalid_ai_settings() {
 // oracle: intent devolutions-gateway/src/provisioner_tasks/INTENT.md §AI analysis
 #[tokio::test]
 async fn retry_resumes_at_the_first_chunk_without_a_checkpoint() {
-    let mut harness = Harness::new().await;
+    let harness = Harness::new().await;
     // About 1 MB of transcript: three chunks.
     let session_id = harness.write_long_session(10_000);
     let (settings, requests) = spawn_ai_provider(|index| if index == 1 { 503 } else { 0 }).await;
     let task_id = harness.start_created(session_id, settings).await;
     let workspace = harness.workspace(session_id);
 
-    harness
-        .run(task_id)
-        .await
-        .expect("the job queues the next attempt itself");
-    // oracle: mutant a recoverable failure is retried at once, without the delay a busy provider asks for
-    assert!(
-        harness.queued_jobs().iter().any(|job| job.schedule_for.is_some()),
-        "a provider outage is retried"
-    );
+    assert!(harness.run(task_id).await.is_err(), "a provider outage is retried");
 
     let task = harness.task(task_id).await;
     assert_eq!(task.state, ProvisionerTaskState::Running);
@@ -676,26 +663,17 @@ async fn recording_deleted_after_start_fails() {
 // oracle: intent devolutions-gateway/src/provisioner_tasks/INTENT.md §Management
 #[tokio::test]
 async fn transient_errors_fail_the_task_once_attempts_are_exhausted() {
-    let mut harness = Harness::new().await;
+    let harness = Harness::new().await;
     let session_id = harness.write_long_session(10);
     let (settings, requests) = spawn_ai_provider(|_| 503).await;
     let task_id = harness.start_created(session_id, settings).await;
 
     for attempt in 1..MAX_ATTEMPTS {
-        harness
-            .run(task_id)
-            .await
-            .expect("the job queues the next attempt itself");
-        // oracle: mutant a recoverable failure is retried at once, without the delay a busy provider asks for
-        assert!(
-            harness.queued_jobs().iter().any(|job| job.schedule_for.is_some()),
-            "attempt {attempt} is retried"
-        );
+        assert!(harness.run(task_id).await.is_err(), "attempt {attempt} is retried");
         assert_eq!(harness.task(task_id).await.state, ProvisionerTaskState::Running);
     }
 
     harness.run(task_id).await.expect("the last attempt is not retried");
-    assert!(harness.queued_jobs().is_empty(), "no attempt after the last");
 
     let task = harness.task(task_id).await;
     assert_eq!(task.state, ProvisionerTaskState::Failed);
@@ -924,10 +902,7 @@ async fn a_restart_fails_an_unfinished_analysis_at_once_and_ends_it() {
     let session_id = harness.write_long_session(10_000);
     let (settings, requests) = spawn_ai_provider(|index| if index == 1 { 503 } else { 0 }).await;
     let task_id = harness.start_created(session_id, settings).await;
-    harness
-        .run(task_id)
-        .await
-        .expect("the job queues the next attempt itself");
+    harness.run(task_id).await.expect_err("the job queue retries the job");
     // As if Gateway stopped after an attempt wrote its log, before its success was recorded.
     let dir = harness.recording_path.join(session_id.to_string());
     let log = dir.join(format!(".ai-analysis-{task_id}.slog"));
@@ -1183,10 +1158,7 @@ async fn a_new_task_never_resumes_from_an_earlier_task() {
     let session_id = harness.write_long_session(10_000);
     let (settings, requests) = spawn_ai_provider(|index| if index == 1 { 503 } else { 0 }).await;
     let first = harness.start_created(session_id, settings.clone()).await;
-    harness
-        .run(first)
-        .await
-        .expect("the job queues the next attempt itself");
+    harness.run(first).await.expect_err("the job queue retries the job");
     assert!(harness.workspace(session_id).join("chunk-0000.json").exists());
     harness
         .state

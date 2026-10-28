@@ -1,5 +1,5 @@
-//! Work the provisioner asks Gateway to do: each request is a Task recorded in `gateway.db`, run as a job on the job
-//! queue by the [`runner::ProvisionerTaskRunner`].
+//! Work the provisioner asks Gateway to do: each request is a Task recorded in `gateway.db`, run on the job queue as a
+//! [`runner::TaskJob`].
 
 pub mod ai;
 pub mod recording_ai_analysis;
@@ -65,23 +65,4 @@ pub enum Permanent<F, R> {
     /// A failure of the Task's own kind of work, which names its own `kind`.
     #[serde(untagged)]
     Kind(F),
-}
-
-impl<F, R> Permanent<F, R> {
-    /// The same failure, with the failures of its kind converted by `kind` and `last`.
-    pub fn try_map<G, S, E>(
-        self,
-        kind: impl FnOnce(F) -> Result<G, E>,
-        last: impl FnOnce(R) -> Result<S, E>,
-    ) -> Result<Permanent<G, S>, E> {
-        Ok(match self {
-            Self::InvalidTask => Permanent::InvalidTask,
-            Self::Panicked => Permanent::Panicked,
-            Self::Internal => Permanent::Internal,
-            Self::AttemptsExhausted { last: failure } => Permanent::AttemptsExhausted { last: last(failure)? },
-            Self::DeadlinePassed => Permanent::DeadlinePassed,
-            Self::NotQueued => Permanent::NotQueued,
-            Self::Kind(failure) => Permanent::Kind(kind(failure)?),
-        })
-    }
 }

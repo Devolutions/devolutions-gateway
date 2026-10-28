@@ -1,27 +1,24 @@
 //! Runs provisioner tasks: the one place that keeps a task's record and the job running it in step.
 //!
-//! Each kind of work is a [`ProvisionerTask`]: what one attempt does, what its payloads hold, and what to do once it has
-//! ended.
-//! [`ProvisionerTaskRunner`] does the rest for every task. It creates the record, queues the job, starts each attempt,
-//! retries recoverable failures, moves the deadline ahead with each progress, cancels an attempt once the deadline passes,
-//! and records how the task ended.
+//! Each kind of work implements [`ProvisionerTask`]: what one attempt does, what its payloads hold, and what cleanup
+//! runs once the task finishes.
+//! Its job is a [`TaskJob<T>`], an ordinary [`job_queue::Job`] wrapper that runs each attempt in three steps:
+//! [`TaskJob::prelude`] records the start of the attempt, [`TaskJob::body`] runs [`ProvisionerTask::run`], and
+//! [`TaskJob::completion`] records a terminal outcome or returns a recoverable error for the job queue to retry.
+//! [`ProvisionerTaskRunner`] creates the records, reads them, and recovers unfinished records at startup.
 //!
 //! The record is the source of truth and the job only wakes it up.
-//! Each record names the one job allowed to run it, by its token, so a stale or duplicate job stops without running
-//! anything.
+//! Each record names the one job allowed to run it, by its token, so a stale job stops without running anything.
 //! At startup, before any job runs, [`ProvisionerTaskRunner::resume`] hands every unfinished record to a new job, which
 //! also covers a record created just before a crash, before its job was queued.
-//! A record whose end fails is handed to a new job that ends it again later, since the job queue gives up on a job
-//! after a few failed runs; that job is stored, so a restart runs it too.
 
-#[cfg(test)]
-mod tests;
-
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use job_queue::{DynJob, Job};
 use parking_lot::Mutex;
 use provisioner_task::{
     AttemptStart, CreateOutcome, DynProvisionerTaskStore, NewProvisionerTaskRecord, ProvisionerTaskRecord,
@@ -35,39 +32,22 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{AttemptError, Permanent};
-use crate::job_queue::JobQueueHandle;
 
-/// Time before a record whose end failed is ended again.
+/// Time before a record whose cleanup failed is retried.
 const END_RETRY_DELAY: time::Duration = time::Duration::minutes(5);
 
 /// Attempts a record gets: a recoverable failure of the last one fails the record.
 pub const MAX_ATTEMPTS: u32 = 5;
-
-/// Time before the attempt that follows attempt number `attempts`: 30 seconds, doubled after each attempt.
-fn retry_delay(attempts: u32) -> time::Duration {
-    time::Duration::seconds(30) * 2i32.saturating_pow(attempts.saturating_sub(1))
-}
 
 /// Where the runner queues the jobs of its records.
 #[async_trait]
 pub trait ProvisionerTaskJobQueue: Send + Sync {
     /// Queues `job` to run at `schedule_for`, or at once without it, and returns once it is stored, so a record never
     /// waits for a job that was lost.
-    async fn push(&self, job: ProvisionerTaskJob, schedule_for: Option<OffsetDateTime>) -> anyhow::Result<()>;
+    async fn push(&self, job: DynJob, schedule_for: Option<OffsetDateTime>) -> anyhow::Result<()>;
 }
 
 pub type DynProvisionerTaskJobQueue = Arc<dyn ProvisionerTaskJobQueue>;
-
-/// Hands the job to the job queue task, which stores it later: for tests, which take the jobs from its channel.
-#[async_trait]
-impl ProvisionerTaskJobQueue for JobQueueHandle {
-    async fn push(&self, job: ProvisionerTaskJob, schedule_for: Option<OffsetDateTime>) -> anyhow::Result<()> {
-        match schedule_for {
-            Some(schedule_for) => self.schedule(job, schedule_for).await,
-            None => self.enqueue(job).await,
-        }
-    }
-}
 
 /// A provisioner task: the work Gateway does for one kind of request, such as `recording-ai-analysis`.
 ///
@@ -75,20 +55,20 @@ impl ProvisionerTaskJobQueue for JobQueueHandle {
 /// through [`Attempt`] and the parameters.
 #[async_trait]
 pub trait ProvisionerTask: Send + Sync + 'static {
-    /// The kind written in the records of this task.
+    /// The kind written in the records of this task, and the name of its jobs.
     const KIND: &'static str;
 
     /// What the record keeps as asked; never secrets, since records are kept and returned to callers.
-    type Params: Serialize + DeserializeOwned + Send;
+    type Params: Serialize + DeserializeOwned + Send + 'static;
 
     /// The payload of a `succeeded` record.
-    type Output: Serialize + Send;
+    type Output: Serialize + Send + 'static;
 
     /// Why an attempt of this task fails for good, next to the failures any task may have.
-    type Failure: Serialize + Send;
+    type Failure: Serialize + Send + Sync + 'static;
 
     /// Why an attempt of this task fails for now, so a later attempt may succeed.
-    type Recoverable: Serialize + Send;
+    type Recoverable: Serialize + Send + Sync + 'static;
 
     /// Time from the creation of a record until its first attempt must start.
     fn start_window(&self) -> time::Duration;
@@ -102,7 +82,11 @@ pub trait ProvisionerTask: Send + Sync + 'static {
     fn starting_payload(&self, last: &serde_json::Value) -> serde_json::Value;
 
     /// The payload of a record that failed with `error`, from `last`, its payload until then: `null` if it never ran.
-    fn failed_payload(&self, error: &AnyPermanent, last: &serde_json::Value) -> serde_json::Value;
+    fn failed_payload(
+        &self,
+        error: &Permanent<Self::Failure, Self::Recoverable>,
+        last: &serde_json::Value,
+    ) -> serde_json::Value;
 
     /// Why an unfinished record fails when Gateway starts again, for a task that cannot outlive a restart, such as one
     /// whose secrets are kept in memory only; `None` for a task that goes on.
@@ -144,12 +128,6 @@ pub struct Attempt {
     progress_timeout: time::Duration,
     store: DynProvisionerTaskStore,
     latest: Arc<Mutex<Latest>>,
-}
-
-/// An attempt the prelude started: the task that runs it, and the record as the attempt started.
-struct Started {
-    task: Arc<dyn AnyProvisionerTask>,
-    record: ProvisionerTaskRecord,
 }
 
 /// What the runner knows of the running record: the last payload of the attempt, and the deadline it stored.
@@ -195,98 +173,90 @@ impl Attempt {
     }
 }
 
-/// [`Permanent`] with the failures of its kind of task as JSON, as the runner holds every kind together.
-pub type AnyPermanent = Permanent<serde_json::Value, serde_json::Value>;
-
-/// [`AttemptError`] with the failures of its kind of task as JSON.
-type AnyAttemptError = AttemptError<serde_json::Value, serde_json::Value>;
-
-/// `error` with the failures of its kind as JSON; one that cannot be written as JSON is an internal failure.
-fn erase_permanent<F: Serialize, R: Serialize>(error: Permanent<F, R>) -> AnyPermanent {
-    error
-        .try_map(serde_json::to_value, serde_json::to_value)
-        .unwrap_or_else(|error| {
-            error!(%error, "Failed to write a Task failure as JSON");
-            Permanent::Internal
-        })
+/// `value` as JSON for the logs, empty if it cannot be written.
+fn log_json(value: &impl Serialize) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or_default()
 }
 
-fn erase_attempt_error<F: Serialize, R: Serialize>(error: AttemptError<F, R>) -> AnyAttemptError {
-    match error {
-        AttemptError::Recoverable(error) => match serde_json::to_value(error) {
-            Ok(error) => AttemptError::Recoverable(error),
-            Err(error) => {
-                error!(%error, "Failed to write a Task failure as JSON");
-                AttemptError::Permanent(Permanent::Internal)
-            }
-        },
-        AttemptError::Permanent(error) => AttemptError::Permanent(erase_permanent(error)),
+/// The deadline `timeout` after `now`, in whole seconds as the store keeps it, so the runner and the store agree on when
+/// it passes.
+fn deadline(now: OffsetDateTime, timeout: time::Duration) -> OffsetDateTime {
+    (now + timeout).truncate_to_second()
+}
+
+struct TaskEntry<T> {
+    task: Arc<T>,
+    store: DynProvisionerTaskStore,
+    job_queue: DynProvisionerTaskJobQueue,
+}
+
+impl<T> Clone for TaskEntry<T> {
+    fn clone(&self) -> Self {
+        Self {
+            task: Arc::clone(&self.task),
+            store: Arc::clone(&self.store),
+            job_queue: Arc::clone(&self.job_queue),
+        }
     }
 }
 
-/// [`ProvisionerTask`] with its types erased, so the runner can hold every task together.
+impl<T: ProvisionerTask> TaskEntry<T> {
+    fn job(&self, task_id: Uuid, job_token: Uuid) -> TaskJob<T> {
+        TaskJob {
+            task_id,
+            job_token,
+            entry: self.clone(),
+        }
+    }
+}
+
+/// Operations [`ProvisionerTaskRunner`] needs on each registered task kind without knowing its associated types.
 #[async_trait]
-trait AnyProvisionerTask: Send + Sync {
+trait RegisteredTask: Any + Send + Sync {
     fn start_window(&self) -> time::Duration;
 
-    fn progress_timeout(&self) -> time::Duration;
+    fn read_job(&self, json: &str) -> anyhow::Result<DynJob>;
 
-    fn starting_payload(&self, last: &serde_json::Value) -> serde_json::Value;
+    async fn enqueue(&self, task_id: Uuid, job_token: Uuid, schedule_for: Option<OffsetDateTime>)
+    -> anyhow::Result<()>;
 
-    fn failed_payload(&self, error: &AnyPermanent, last: &serde_json::Value) -> serde_json::Value;
+    async fn fail_not_queued(&self, task_id: Uuid, job_token: Uuid, last: &serde_json::Value);
 
-    fn restart_failure(&self) -> Option<AnyPermanent>;
-
-    async fn run(&self, attempt: &Attempt, params: serde_json::Value) -> Result<serde_json::Value, AnyAttemptError>;
-
-    async fn on_end(&self, record: &ProvisionerTaskRecord) -> anyhow::Result<()>;
+    fn restart_failure_payload(&self, last: &serde_json::Value) -> Option<serde_json::Value>;
 }
 
 #[async_trait]
-impl<T: ProvisionerTask> AnyProvisionerTask for T {
+impl<T: ProvisionerTask> RegisteredTask for TaskEntry<T> {
     fn start_window(&self) -> time::Duration {
-        ProvisionerTask::start_window(self)
+        self.task.start_window()
     }
 
-    fn progress_timeout(&self) -> time::Duration {
-        ProvisionerTask::progress_timeout(self)
+    fn read_job(&self, json: &str) -> anyhow::Result<DynJob> {
+        let def: JobDef = serde_json::from_str(json).context("failed to deserialize TaskJob")?;
+        Ok(Box::new(self.job(def.task_id, def.job_token)))
     }
 
-    fn starting_payload(&self, last: &serde_json::Value) -> serde_json::Value {
-        ProvisionerTask::starting_payload(self, last)
+    async fn enqueue(
+        &self,
+        task_id: Uuid,
+        job_token: Uuid,
+        schedule_for: Option<OffsetDateTime>,
+    ) -> anyhow::Result<()> {
+        let job: DynJob = Box::new(self.job(task_id, job_token));
+        self.job_queue.push(job, schedule_for).await
     }
 
-    fn failed_payload(&self, error: &AnyPermanent, last: &serde_json::Value) -> serde_json::Value {
-        ProvisionerTask::failed_payload(self, error, last)
+    async fn fail_not_queued(&self, task_id: Uuid, job_token: Uuid, last: &serde_json::Value) {
+        self.job(task_id, job_token).fail_not_queued(last).await;
     }
 
-    fn restart_failure(&self) -> Option<AnyPermanent> {
-        ProvisionerTask::restart_failure(self)
-            .map(|failure| erase_permanent(Permanent::<_, T::Recoverable>::Kind(failure)))
-    }
-
-    async fn run(&self, attempt: &Attempt, params: serde_json::Value) -> Result<serde_json::Value, AnyAttemptError> {
-        let params = serde_json::from_value(params).map_err(|error| {
-            warn!(task.id = %attempt.task_id, %error, "Invalid Task parameters");
-            AnyAttemptError::Permanent(Permanent::InvalidTask)
-        })?;
-
-        let output = ProvisionerTask::run(self, attempt, params)
-            .await
-            .map_err(erase_attempt_error)?;
-
-        serde_json::to_value(output).map_err(|error| {
-            error!(task.id = %attempt.task_id, %error, "Failed to serialize the Task result");
-            AnyAttemptError::Permanent(Permanent::Internal)
-        })
-    }
-
-    async fn on_end(&self, record: &ProvisionerTaskRecord) -> anyhow::Result<()> {
-        ProvisionerTask::on_end(self, record).await
+    fn restart_failure_payload(&self, last: &serde_json::Value) -> Option<serde_json::Value> {
+        let failure = Permanent::Kind(self.task.restart_failure()?);
+        Some(self.task.failed_payload(&failure, last))
     }
 }
 
-/// Creates provisioner task records and runs them as jobs on the job queue.
+/// Creates, reads, and recovers provisioner task records across all registered [`ProvisionerTask`] kinds.
 #[derive(Clone)]
 pub struct ProvisionerTaskRunner {
     inner: Arc<Inner>,
@@ -294,22 +264,25 @@ pub struct ProvisionerTaskRunner {
 
 struct Inner {
     store: DynProvisionerTaskStore,
-    job_queue: DynProvisionerTaskJobQueue,
-    /// Kind → the task that runs records of this kind.
-    tasks: HashMap<&'static str, Arc<dyn AnyProvisionerTask>>,
+    tasks: HashMap<&'static str, Arc<dyn RegisteredTask>>,
 }
 
 pub struct ProvisionerTaskRunnerBuilder {
     store: DynProvisionerTaskStore,
     job_queue: DynProvisionerTaskJobQueue,
-    tasks: HashMap<&'static str, Arc<dyn AnyProvisionerTask>>,
+    tasks: HashMap<&'static str, Arc<dyn RegisteredTask>>,
 }
 
 impl ProvisionerTaskRunnerBuilder {
-    /// Registers `task`, so records of its kind can be created and run.
+    /// Registers `task`, so records of its kind can be created and run as [`TaskJob<T>`].
     #[must_use]
     pub fn register<T: ProvisionerTask>(mut self, task: T) -> Self {
-        self.tasks.insert(T::KIND, Arc::new(task));
+        let entry = Arc::new(TaskEntry {
+            task: Arc::new(task),
+            store: Arc::clone(&self.store),
+            job_queue: Arc::clone(&self.job_queue),
+        });
+        self.tasks.insert(T::KIND, entry);
         self
     }
 
@@ -317,7 +290,6 @@ impl ProvisionerTaskRunnerBuilder {
         ProvisionerTaskRunner {
             inner: Arc::new(Inner {
                 store: self.store,
-                job_queue: self.job_queue,
                 tasks: self.tasks,
             }),
         }
@@ -341,7 +313,13 @@ impl ProvisionerTaskRunner {
         self.inner.store.get(id, now).await
     }
 
-    /// Creates a record for the task `T` and queues the job that runs it.
+    /// Deserializes a queued [`TaskJob<T>`] for the registered task kind named `name`.
+    pub fn read_job(&self, name: &str, json: &str) -> Option<anyhow::Result<DynJob>> {
+        let task = self.task(name)?;
+        Some(task.read_job(json))
+    }
+
+    /// Creates a record for the task `T` and queues the [`TaskJob<T>`] that runs it.
     ///
     /// `on_created` runs only for a new record, before its job is queued, so what the job needs is in place before it
     /// can run; if it fails, the record fails and no job is queued. A known ID or a busy target creates nothing and
@@ -379,14 +357,13 @@ impl ProvisionerTaskRunner {
         };
 
         let queued = match on_created(record) {
-            Ok(()) => self.enqueue(id, job_token, None).await,
+            Ok(()) => task.enqueue(id, job_token, None).await,
             Err(error) => Err(error.context("prepare the Task")),
         };
 
         if let Err(error) = queued {
             error!(task.id = %id, task.kind = T::KIND, error = format!("{error:#}"), "Failed to queue the Task");
-            self.fail_not_queued(task.as_ref(), id, job_token, &serde_json::Value::Null)
-                .await;
+            task.fail_not_queued(id, job_token, &serde_json::Value::Null).await;
             return Err(error);
         }
 
@@ -395,19 +372,37 @@ impl ProvisionerTaskRunner {
         Ok(outcome)
     }
 
-    /// Hands every unfinished record to a new job, since a record created just before Gateway stopped may have none.
+    /// Hands every unfinished record to a new [`TaskJob<T>`], since a record created just before Gateway stopped may
+    /// have none.
     ///
     /// Each record gets a new `job_token`, so a job left from before finds itself superseded and stops, and the job
     /// queue is never read.
-    /// A record whose task cannot outlive a restart fails first, and its new job only ends it.
-    /// A record that was waiting to retry runs at once, since retry timing is no promise to the caller.
+    /// The replacement job is queued before a task that cannot outlive a restart is marked failed, so a crash in
+    /// between never leaves a finished record without a job to run [`ProvisionerTask::on_end`].
     /// Call it at startup, before the job runner claims any job, so no job runs an attempt meanwhile.
-    /// A record whose new job cannot be queued is failed, since no job is left to run it.
     pub async fn resume(&self) -> anyhow::Result<()> {
         let now = OffsetDateTime::now_utc();
         let records = self.inner.store.list_unfinished(now).await?;
 
         for record in records {
+            let Some(task) = self.task(&record.kind) else {
+                error!(task.id = %record.id, task.kind = %record.kind, "Task of an unknown kind");
+                if let Err(error) = self
+                    .inner
+                    .store
+                    .fail(record.id, json!({ "error": Permanent::<(), ()>::InvalidTask }), now)
+                    .await
+                {
+                    error!(
+                        task.id = %record.id,
+                        task.kind = %record.kind,
+                        error = format!("{error:#}"),
+                        "Failed to fail the Task of an unknown kind"
+                    );
+                }
+                continue;
+            };
+
             let job_token = Uuid::new_v4();
 
             match self.inner.store.replace_job_token(record.id, job_token, now).await {
@@ -424,46 +419,33 @@ impl ProvisionerTaskRunner {
                 }
             }
 
-            let task = self.task(&record.kind);
+            if let Err(error) = task.enqueue(record.id, job_token, None).await {
+                error!(
+                    task.id = %record.id,
+                    task.kind = %record.kind,
+                    error = format!("{error:#}"),
+                    "Failed to queue the Task again"
+                );
+                task.fail_not_queued(record.id, job_token, &record.payload).await;
+                continue;
+            }
 
-            if let Some(task) = &task
-                && let Some(failure) = task.restart_failure()
-            {
-                match self
-                    .inner
-                    .store
-                    .fail(record.id, task.failed_payload(&failure, &record.payload), now)
-                    .await
-                {
+            info!(task.id = %record.id, task.kind = %record.kind, "Task queued again");
+
+            if let Some(payload) = task.restart_failure_payload(&record.payload) {
+                match self.inner.store.fail(record.id, payload, now).await {
                     Ok(_) => info!(
                         task.id = %record.id,
                         task.kind = %record.kind,
-                        ?failure,
                         "Task failed, since it cannot outlive a restart"
                     ),
-                    // Its new job runs the attempt then, which fails the same way.
+                    // Its new job is already queued and fails the same way when it runs.
                     Err(error) => error!(
                         task.id = %record.id,
                         task.kind = %record.kind,
                         error = format!("{error:#}"),
                         "Failed to fail the Task that cannot outlive a restart"
                     ),
-                }
-            }
-
-            match self.enqueue(record.id, job_token, None).await {
-                Ok(()) => info!(task.id = %record.id, task.kind = %record.kind, "Task queued again"),
-                Err(error) => {
-                    error!(
-                        task.id = %record.id,
-                        task.kind = %record.kind,
-                        error = format!("{error:#}"),
-                        "Failed to queue the Task again"
-                    );
-                    if let Some(task) = &task {
-                        self.fail_not_queued(task.as_ref(), record.id, job_token, &record.payload)
-                            .await;
-                    }
                 }
             }
         }
@@ -476,113 +458,151 @@ impl ProvisionerTaskRunner {
         &self.inner.store
     }
 
-    /// The task that runs records of `kind`.
-    fn task(&self, kind: &str) -> Option<Arc<dyn AnyProvisionerTask>> {
+    fn task(&self, kind: &str) -> Option<Arc<dyn RegisteredTask>> {
         self.inner.tasks.get(kind).cloned()
     }
 
-    async fn enqueue(
-        &self,
-        task_id: Uuid,
-        job_token: Uuid,
-        schedule_for: Option<OffsetDateTime>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .job_queue
-            .push(
-                ProvisionerTaskJob {
-                    task_id,
-                    job_token,
-                    runner: self.clone(),
-                },
-                schedule_for,
-            )
-            .await
+    fn entry<T: ProvisionerTask>(&self) -> Option<Arc<TaskEntry<T>>> {
+        let task: Arc<dyn Any + Send + Sync> = self.task(T::KIND)?;
+        Arc::downcast::<TaskEntry<T>>(task).ok()
+    }
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobDef {
+    task_id: Uuid,
+    job_token: Uuid,
+}
+
+/// The job wrapper around a [`ProvisionerTask`] `T`.
+///
+/// It implements [`job_queue::Job`] and executes one attempt in three steps: [`TaskJob::prelude`], [`TaskJob::body`],
+/// and [`TaskJob::completion`].
+pub struct TaskJob<T> {
+    task_id: Uuid,
+    job_token: Uuid,
+    entry: TaskEntry<T>,
+}
+
+impl<T: ProvisionerTask> TaskJob<T> {
+    pub fn read_json(json: &str, runner: &ProvisionerTaskRunner) -> anyhow::Result<Self> {
+        let def: JobDef = serde_json::from_str(json).context("failed to deserialize TaskJob")?;
+        let entry = runner.entry::<T>().context("unregistered provisioner task")?;
+
+        Ok(entry.job(def.task_id, def.job_token))
     }
 
-    /// Runs one attempt for the job holding `job_token`, in three steps.
+    /// The prelude: loads the record, verifies ownership and retry budget, and marks the attempt `running`.
     ///
-    /// The prelude marks the start of the attempt on the record, the body runs the work of the task, and the completion
-    /// records how it ended, then ends the record or queues its next attempt.
-    /// The record counts its attempts, and the job queues the next one itself, so the job queue retries a job only when
-    /// what it had to record or queue could not be stored.
-    async fn run_attempt(&self, task_id: Uuid, job_token: Uuid) -> anyhow::Result<()> {
-        let Some(started) = self.begin_attempt(task_id, job_token).await? else {
-            return Ok(());
-        };
-
-        let (outcome, latest) = self.execute(&started).await;
-
-        self.complete(&started, job_token, outcome, latest).await
-    }
-
-    /// The prelude: marks the start of one more attempt on the record, unless another job holds it or it has ended.
-    ///
-    /// A record that has ended is ended again instead, since its end may have been cut short.
-    async fn begin_attempt(&self, task_id: Uuid, job_token: Uuid) -> anyhow::Result<Option<Started>> {
-        let store = &self.inner.store;
+    /// A finished record skips the body and runs [`ProvisionerTask::on_end`] instead.
+    async fn prelude(&self) -> anyhow::Result<Option<ProvisionerTaskRecord>> {
+        let TaskEntry { task, store, .. } = &self.entry;
         let now = OffsetDateTime::now_utc();
 
         // The starting payload carries over what earlier attempts reported, so the record is read first.
-        let Some(record) = store.get(task_id, now).await? else {
-            debug!(task.id = %task_id, "Task is unknown, so this attempt does not run");
+        let Some(record) = store.get(self.task_id, now).await? else {
+            debug!(task.id = %self.task_id, "Task is unknown, so this attempt does not run");
             return Ok(None);
         };
 
-        let Some(task) = self.task(&record.kind) else {
-            if record.job_token == job_token && !record.state.is_finished() {
-                error!(task.id = %task_id, task.kind = %record.kind, "Task of an unknown kind");
-                // Without its kind, nothing else of the payload is known, so it holds the error alone.
-                store
-                    .fail(task_id, json!({ "error": AnyPermanent::InvalidTask }), now)
-                    .await
-                    .context("record the Task failure")?;
-            }
+        if record.job_token != self.job_token {
+            debug!(task.id = %self.task_id, "Another job runs this Task, so this one stops");
             return Ok(None);
-        };
+        }
+
+        if record.state.is_finished() {
+            debug!(task.id = %self.task_id, "Task is over, so this attempt does not run");
+            self.end_record(&record).await?;
+            return Ok(None);
+        }
+
+        if record.kind != T::KIND {
+            error!(task.id = %self.task_id, task.kind = %record.kind, "Task of an unknown kind");
+            store
+                .fail(
+                    self.task_id,
+                    json!({ "error": Permanent::<T::Failure, T::Recoverable>::InvalidTask }),
+                    now,
+                )
+                .await
+                .context("record the Task failure")?;
+            return Ok(None);
+        }
+
+        if MAX_ATTEMPTS <= record.attempts {
+            warn!(
+                task.id = %self.task_id,
+                task.kind = %record.kind,
+                attempts = record.attempts,
+                "Task has no attempts left, so it fails without running another"
+            );
+            self.fail_terminal(&Permanent::Internal, &record.payload, record.deadline_at)
+                .await?;
+            return Ok(None);
+        }
 
         let starting_payload = task.starting_payload(&record.payload);
         let deadline_at = deadline(now, task.progress_timeout());
 
         match store
-            .start_attempt(task_id, job_token, starting_payload, deadline_at, now)
+            .start_attempt(self.task_id, self.job_token, starting_payload, deadline_at, now)
             .await?
         {
-            AttemptStart::Started(record) => Ok(Some(Started { task, record })),
+            AttemptStart::Started(record) => Ok(Some(record)),
             AttemptStart::Finished(record) => {
-                debug!(task.id = %task_id, "Task is over, so this attempt does not run");
-                self.end_record(task.as_ref(), &record, job_token).await?;
+                debug!(task.id = %self.task_id, "Task is over, so this attempt does not run");
+                self.end_record(&record).await?;
                 Ok(None)
             }
             AttemptStart::Superseded => {
-                debug!(task.id = %task_id, "Another job runs this Task, so this one stops");
+                debug!(task.id = %self.task_id, "Another job runs this Task, so this one stops");
                 Ok(None)
             }
             AttemptStart::Unknown => {
-                debug!(task.id = %task_id, "Task is unknown, so this attempt does not run");
+                debug!(task.id = %self.task_id, "Task is unknown, so this attempt does not run");
                 Ok(None)
             }
         }
     }
 
-    /// The body: runs the attempt of the task, and cancels it once the record is past its deadline.
-    ///
-    /// Returns how the attempt ended, with the last payload it reported and the deadline it last set.
-    async fn execute(&self, started: &Started) -> (Result<serde_json::Value, AnyAttemptError>, Latest) {
-        let Started { task, record } = started;
-        let cancel = CancellationToken::new();
+    /// The body: runs [`ProvisionerTask::run`] and cancels it once the record is past its deadline.
+    async fn body(
+        &self,
+        record: &ProvisionerTaskRecord,
+    ) -> (Result<T::Output, AttemptError<T::Failure, T::Recoverable>>, Latest) {
         let latest = Arc::new(Mutex::new(Latest {
             payload: record.payload.clone(),
             deadline_at: record.deadline_at,
         }));
+        let take_latest = |latest: &Mutex<Latest>| {
+            let latest = latest.lock();
+            Latest {
+                payload: latest.payload.clone(),
+                deadline_at: latest.deadline_at,
+            }
+        };
+
+        let params = match serde_json::from_value::<T::Params>(record.params.clone()) {
+            Ok(params) => params,
+            Err(error) => {
+                warn!(task.id = %record.id, %error, "Invalid Task parameters");
+                return (
+                    Err(AttemptError::Permanent(Permanent::InvalidTask)),
+                    take_latest(&latest),
+                );
+            }
+        };
+
+        let cancel = CancellationToken::new();
         let attempt = Attempt {
             task_id: record.id,
             target: record.target.clone(),
             attempts: record.attempts,
             payload: record.payload.clone(),
             cancel: cancel.clone(),
-            progress_timeout: task.progress_timeout(),
-            store: Arc::clone(&self.inner.store),
+            progress_timeout: self.entry.task.progress_timeout(),
+            store: Arc::clone(&self.entry.store),
             latest: Arc::clone(&latest),
         };
 
@@ -590,8 +610,7 @@ impl ProvisionerTaskRunner {
 
         // The attempt has its own Tokio task, so a panic fails the record instead of leaving it running.
         let mut handle = tokio::spawn({
-            let task = Arc::clone(task);
-            let params = record.params.clone();
+            let task = Arc::clone(&self.entry.task);
             async move { task.run(&attempt, params).await }
         });
 
@@ -630,223 +649,190 @@ impl ProvisionerTaskRunner {
             Err(_) => Err(AttemptError::Permanent(Permanent::Panicked)),
         };
 
-        let latest = latest.lock();
-
-        (
-            outcome,
-            Latest {
-                payload: latest.payload.clone(),
-                deadline_at: latest.deadline_at,
-            },
-        )
+        (outcome, take_latest(&latest))
     }
 
-    /// The completion: records how the attempt ended, then ends the record or queues its next attempt.
-    ///
-    /// Recording the end and dropping what the record kept are separate steps, so a failed drop never undoes the end.
-    async fn complete(
+    /// The completion: records how the attempt ended and runs [`ProvisionerTask::on_end`], or returns a recoverable
+    /// error so the job queue retries the job.
+    async fn completion(
         &self,
-        started: &Started,
-        job_token: Uuid,
-        outcome: Result<serde_json::Value, AnyAttemptError>,
+        record: &ProvisionerTaskRecord,
+        outcome: Result<T::Output, AttemptError<T::Failure, T::Recoverable>>,
         latest: Latest,
     ) -> anyhow::Result<()> {
-        let Started { task, record } = started;
+        let store = &self.entry.store;
         let (task_id, attempts) = (record.id, record.attempts);
-        let store = &self.inner.store;
         let last = &latest.payload;
 
         match outcome {
-            Ok(output) => match store.succeed(task_id, output, OffsetDateTime::now_utc()).await {
-                Ok(ended) => {
-                    if ended {
-                        info!(task.id = %task_id, task.kind = %record.kind, attempts, "Task succeeded");
-                    } else {
-                        warn!(
-                            task.id = %task_id,
-                            task.kind = %record.kind,
-                            "Task attempt succeeded after the Task had ended, such as past its deadline; the Task keeps its earlier end"
-                        );
+            Ok(output) => {
+                let output = match serde_json::to_value(output) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        error!(task.id = %task_id, %error, "Failed to serialize the Task result");
+                        return self.fail_terminal(&Permanent::Internal, last, latest.deadline_at).await;
                     }
+                };
 
-                    self.end(task.as_ref(), task_id, job_token).await?;
-                }
-                // A success that cannot be recorded fails the Task instead of being retried, since a retry would do
-                // the work again, such as paying for a second analysis.
-                Err(error) => {
-                    error!(
-                        task.id = %task_id,
-                        error = format!("{error:#}"),
-                        "Failed to record the Task success; the Task fails instead"
-                    );
-
-                    let payload = task.failed_payload(&Permanent::Internal, last);
-
-                    match store.fail(task_id, payload, OffsetDateTime::now_utc()).await {
-                        // The job retries only when the end could not be queued again, which then only ends the Task.
-                        Ok(_) => self.end(task.as_ref(), task_id, job_token).await?,
-                        Err(error) => {
-                            error!(task.id = %task_id, error = format!("{error:#}"), "Failed to fail the Task; it fails at its deadline");
-
-                            // The store fails the Task once its deadline passes, so a job that runs after it only ends it.
-                            let after_deadline = latest.deadline_at + time::Duration::SECOND;
-
-                            if let Err(error) = self.enqueue(task_id, job_token, Some(after_deadline)).await {
-                                error!(task.id = %task_id, error = format!("{error:#}"), "Failed to queue the end of the Task");
-                            }
+                match store.succeed(task_id, output, OffsetDateTime::now_utc()).await {
+                    Ok(ended) => {
+                        if ended {
+                            info!(task.id = %task_id, task.kind = %record.kind, attempts, "Task succeeded");
+                        } else {
+                            warn!(
+                                task.id = %task_id,
+                                task.kind = %record.kind,
+                                "Task attempt succeeded after the Task had ended, such as past its deadline; the Task keeps its earlier end"
+                            );
                         }
+
+                        self.end().await
+                    }
+                    // A success that cannot be recorded fails the Task instead of being retried, since a retry would do
+                    // the work again, such as paying for a second analysis.
+                    Err(error) => {
+                        error!(
+                            task.id = %task_id,
+                            error = format!("{error:#}"),
+                            "Failed to record the Task success; the Task fails instead"
+                        );
+                        self.fail_terminal(&Permanent::Internal, last, latest.deadline_at).await
                     }
                 }
-            },
+            }
             Err(AttemptError::Recoverable(error)) if attempts < MAX_ATTEMPTS => {
-                let retry_at = OffsetDateTime::now_utc() + retry_delay(attempts);
+                let error = log_json(&error);
                 warn!(
                     task.id = %task_id,
                     task.kind = %record.kind,
                     attempts,
                     %error,
-                    %retry_at,
-                    "Task attempt failed; it will be retried"
+                    "Task attempt failed; the job queue retries it later"
                 );
-                self.enqueue(task_id, job_token, Some(retry_at))
-                    .await
-                    .context("queue the next attempt")?;
+                anyhow::bail!("task attempt {attempts} failed with {error}")
             }
             Err(AttemptError::Recoverable(error)) => {
                 warn!(
                     task.id = %task_id,
                     task.kind = %record.kind,
                     attempts,
-                    %error,
+                    error = %log_json(&error),
                     "Task failed after its last attempt"
                 );
-                self.fail(
-                    task.as_ref(),
-                    task_id,
-                    job_token,
-                    &Permanent::AttemptsExhausted { last: error },
-                    last,
-                )
-                .await?;
+                self.fail_terminal(&Permanent::AttemptsExhausted { last: error }, last, latest.deadline_at)
+                    .await
             }
             Err(AttemptError::Permanent(error)) => {
                 warn!(
                     task.id = %task_id,
                     task.kind = %record.kind,
                     attempts,
-                    error = %serde_json::to_value(&error).unwrap_or_default(),
+                    error = %log_json(&error),
                     "Task failed"
                 );
-                self.fail(task.as_ref(), task_id, job_token, &error, last).await?;
+                self.fail_terminal(&error, last, latest.deadline_at).await
             }
         }
-
-        Ok(())
     }
 
-    /// Records the failure, then ends the record.
+    /// Records a terminal failure and runs [`ProvisionerTask::on_end`].
     ///
-    /// If the failure cannot be recorded, nothing is dropped, since the record may still run, and the error is returned so
-    /// the job queue tries again.
-    async fn fail(
+    /// If the failure cannot be recorded, the job does not return an error to the queue, because that would run the
+    /// body again before the deadline; instead, a wake-up job is scheduled for after `deadline_at`, when the store
+    /// fails the overdue record and only [`ProvisionerTask::on_end`] runs.
+    async fn fail_terminal(
         &self,
-        task: &dyn AnyProvisionerTask,
-        task_id: Uuid,
-        job_token: Uuid,
-        error: &AnyPermanent,
+        error: &Permanent<T::Failure, T::Recoverable>,
         last: &serde_json::Value,
+        deadline_at: OffsetDateTime,
     ) -> anyhow::Result<()> {
-        self.inner
-            .store
-            .fail(task_id, task.failed_payload(error, last), OffsetDateTime::now_utc())
-            .await
-            .context("record the Task failure")?;
+        let payload = self.entry.task.failed_payload(error, last);
 
-        self.end(task, task_id, job_token).await
+        match self
+            .entry
+            .store
+            .fail(self.task_id, payload, OffsetDateTime::now_utc())
+            .await
+        {
+            Ok(_) => self.end().await,
+            Err(error) => {
+                error!(
+                    task.id = %self.task_id,
+                    error = format!("{error:#}"),
+                    "Failed to fail the Task; it fails at its deadline"
+                );
+
+                let after_deadline = deadline_at + time::Duration::SECOND;
+
+                if let Err(error) = self
+                    .entry
+                    .enqueue(self.task_id, self.job_token, Some(after_deadline))
+                    .await
+                {
+                    error!(task.id = %self.task_id, error = format!("{error:#}"), "Failed to queue the end of the Task");
+                }
+
+                Ok(())
+            }
+        }
     }
 
     /// Fails a record no job will run.
-    async fn fail_not_queued(
-        &self,
-        task: &dyn AnyProvisionerTask,
-        task_id: Uuid,
-        job_token: Uuid,
-        last: &serde_json::Value,
-    ) {
-        if let Err(error) = self.fail(task, task_id, job_token, &Permanent::NotQueued, last).await {
-            error!(task.id = %task_id, error = format!("{error:#}"), "Failed to end the Task that has no job");
+    async fn fail_not_queued(&self, last: &serde_json::Value) {
+        let payload = self.entry.task.failed_payload(&Permanent::NotQueued, last);
+
+        match self
+            .entry
+            .store
+            .fail(self.task_id, payload, OffsetDateTime::now_utc())
+            .await
+        {
+            Ok(_) => {
+                if let Err(error) = self.end().await {
+                    error!(task.id = %self.task_id, error = format!("{error:#}"), "Failed to end the Task that has no job");
+                }
+            }
+            Err(error) => {
+                error!(task.id = %self.task_id, error = format!("{error:#}"), "Failed to end the Task that has no job");
+            }
         }
     }
 
     /// Ends the record, read again so its task sees how it ended.
-    async fn end(&self, task: &dyn AnyProvisionerTask, task_id: Uuid, job_token: Uuid) -> anyhow::Result<()> {
-        match self.inner.store.get(task_id, OffsetDateTime::now_utc()).await {
-            Ok(Some(record)) => self.end_record(task, &record, job_token).await,
+    async fn end(&self) -> anyhow::Result<()> {
+        match self.entry.store.get(self.task_id, OffsetDateTime::now_utc()).await {
+            Ok(Some(record)) => self.end_record(&record).await,
             Ok(None) => Ok(()),
-            Err(error) => self.end_later(task_id, job_token, error).await,
+            Err(error) => self.end_later(error).await,
         }
     }
 
-    async fn end_record(
-        &self,
-        task: &dyn AnyProvisionerTask,
-        record: &ProvisionerTaskRecord,
-        job_token: Uuid,
-    ) -> anyhow::Result<()> {
-        match task.on_end(record).await {
+    async fn end_record(&self, record: &ProvisionerTaskRecord) -> anyhow::Result<()> {
+        match self.entry.task.on_end(record).await {
             Ok(()) => Ok(()),
-            Err(error) => self.end_later(record.id, job_token, error).await,
+            Err(error) => self.end_later(error).await,
         }
     }
 
-    /// Hands the record to a new job that ends it again later; an error means that job could not be queued.
-    async fn end_later(&self, task_id: Uuid, job_token: Uuid, error: anyhow::Error) -> anyhow::Result<()> {
-        warn!(task.id = %task_id, error = format!("{error:#}"), "Failed to end the Task; it is ended again later");
+    /// Schedules a job that runs [`ProvisionerTask::on_end`] again later.
+    async fn end_later(&self, error: anyhow::Error) -> anyhow::Result<()> {
+        warn!(task.id = %self.task_id, error = format!("{error:#}"), "Failed to end the Task; it is ended again later");
 
-        self.enqueue(task_id, job_token, Some(OffsetDateTime::now_utc() + END_RETRY_DELAY))
+        self.entry
+            .enqueue(
+                self.task_id,
+                self.job_token,
+                Some(OffsetDateTime::now_utc() + END_RETRY_DELAY),
+            )
             .await
             .context("queue the end of the Task again")
     }
 }
 
-/// The deadline `timeout` after `now`, in whole seconds as the store keeps it, so the runner and the store agree on when
-/// it passes.
-fn deadline(now: OffsetDateTime, timeout: time::Duration) -> OffsetDateTime {
-    (now + timeout).truncate_to_second()
-}
-
-#[derive(Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JobDef {
-    task_id: Uuid,
-    job_token: Uuid,
-}
-
-/// The job of a provisioner task record: it only wakes the record up, and the record decides what runs.
-pub struct ProvisionerTaskJob {
-    task_id: Uuid,
-    job_token: Uuid,
-    runner: ProvisionerTaskRunner,
-}
-
-impl ProvisionerTaskJob {
-    pub const NAME: &'static str = "provisioner-task";
-
-    pub fn read_json(json: &str, runner: ProvisionerTaskRunner) -> anyhow::Result<Self> {
-        let def: JobDef = serde_json::from_str(json).context("failed to deserialize ProvisionerTaskJob")?;
-
-        Ok(Self {
-            task_id: def.task_id,
-            job_token: def.job_token,
-            runner,
-        })
-    }
-}
-
 #[async_trait]
-impl job_queue::Job for ProvisionerTaskJob {
+impl<T: ProvisionerTask> Job for TaskJob<T> {
     fn name(&self) -> &str {
-        Self::NAME
+        T::KIND
     }
 
     fn write_json(&self) -> anyhow::Result<String> {
@@ -854,10 +840,19 @@ impl job_queue::Job for ProvisionerTaskJob {
             task_id: self.task_id,
             job_token: self.job_token,
         })
-        .context("failed to serialize ProvisionerTaskJob")
+        .context("failed to serialize TaskJob")
     }
 
     async fn run(&mut self) -> anyhow::Result<()> {
-        self.runner.run_attempt(self.task_id, self.job_token).await
+        let Some(record) = self.prelude().await? else {
+            return Ok(());
+        };
+
+        let (outcome, latest) = self.body(&record).await;
+
+        self.completion(&record, outcome, latest).await
     }
 }
+
+#[cfg(test)]
+mod tests;

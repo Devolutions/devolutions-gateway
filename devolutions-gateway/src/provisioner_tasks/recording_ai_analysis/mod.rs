@@ -12,8 +12,6 @@
 //! The API key and the working files go away when the Task ends.
 
 mod failure;
-#[cfg(test)]
-mod tests;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Weak};
@@ -34,7 +32,7 @@ use uuid::Uuid;
 pub use self::failure::{AnalysisError, BadAnswer, Failure, Recoverable};
 use super::Permanent;
 use super::ai::{AiAccess, AiProvider, AiSettings, AiSettingsError, ClientError};
-use super::runner::{AnyPermanent, Attempt, ProvisionerTask};
+use super::runner::{Attempt, ProvisionerTask};
 use crate::DgwState;
 use crate::artifacts::ArtifactKind;
 use crate::config::ConfHandle;
@@ -54,11 +52,11 @@ pub const PROGRESS_TIMEOUT: time::Duration = time::Duration::minutes(30);
 /// It mirrors [`UsageSoFar`], so a change in the AI crate never changes what we store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TokenUsage {
-    input_tokens: u64,
-    output_tokens: u64,
+pub(crate) struct TokenUsage {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
     /// Requests whose tokens the provider did not report, so the two counts are short of what it billed.
-    unreported_requests: u64,
+    pub(crate) unreported_requests: u64,
 }
 
 impl TokenUsage {
@@ -83,14 +81,14 @@ impl TokenUsage {
 /// Payload of a running AI analysis Task: how far it is, and the tokens it used so far.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Running {
+pub(crate) struct Running {
     /// `preparing` until the analysis reports its stage: `reading`, `describing` or `writing`.
-    step: &'static str,
+    pub(crate) step: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    done: Option<u64>,
+    pub(crate) done: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    total: Option<u64>,
-    usage: TokenUsage,
+    pub(crate) total: Option<u64>,
+    pub(crate) usage: TokenUsage,
 }
 
 /// What a caller asks for when it starts an AI analysis.
@@ -136,11 +134,11 @@ pub enum StartError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Params {
-    provider: AiProvider,
-    model: String,
-    max_output_tokens: Option<u32>,
+    pub(crate) provider: AiProvider,
+    pub(crate) model: String,
+    pub(crate) max_output_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    language: Option<Language>,
+    pub(crate) language: Option<Language>,
 }
 
 /// Result payload of a successful AI analysis.
@@ -148,14 +146,14 @@ pub struct Params {
 #[serde(rename_all = "camelCase")]
 pub struct Analysis {
     /// Name of the new log in the session manifest, such as `ai-analysis-0.slog`.
-    file_name: String,
+    pub(crate) file_name: String,
     /// Model that wrote the log, as reported by the AI provider; the requested model when it reports none.
-    model: String,
+    pub(crate) model: String,
     /// Tokens the AI provider counted for the Task, over all its attempts.
-    usage: TokenUsage,
+    pub(crate) usage: TokenUsage,
     /// Versions of the prompts that wrote the log, such as
     /// `session-actions-3f9a1c2b7e4d0a51+session-summary-8b20e9a4c1f70d36`.
-    prompt_version: String,
+    pub(crate) prompt_version: String,
 }
 
 /// Records an AI analysis Task, whose job the [`ProvisionerTaskRunner`](super::runner::ProvisionerTaskRunner) queues.
@@ -359,7 +357,7 @@ impl ProvisionerTask for RecordingAiAnalysis {
         })
     }
 
-    fn failed_payload(&self, error: &AnyPermanent, last: &serde_json::Value) -> serde_json::Value {
+    fn failed_payload(&self, error: &Permanent<Failure, Recoverable>, last: &serde_json::Value) -> serde_json::Value {
         json!({ "error": error, "usage": TokenUsage::of(last) })
     }
 
@@ -656,3 +654,6 @@ fn analysis_manifest(manifest: &JrecManifest) -> Result<RecordingManifest, Recor
         recordings,
     })
 }
+
+#[cfg(test)]
+mod tests;

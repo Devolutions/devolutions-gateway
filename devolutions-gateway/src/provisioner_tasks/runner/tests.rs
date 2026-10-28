@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use provisioner_task::{ProvisionerTaskState, ProvisionerTaskStore};
 
 use super::*;
-use crate::job_queue::{JobMessage, JobQueueReceiver};
+use crate::job_queue::{JobMessage, JobQueueHandle, JobQueueReceiver};
 
 const KIND: &str = "test.echo";
 
@@ -72,7 +72,11 @@ impl ProvisionerTask for Echo {
         json!({ "after": last })
     }
 
-    fn failed_payload(&self, error: &AnyPermanent, last: &serde_json::Value) -> serde_json::Value {
+    fn failed_payload(
+        &self,
+        error: &Permanent<EchoFailure, EchoRecoverable>,
+        last: &serde_json::Value,
+    ) -> serde_json::Value {
         json!({ "error": error, "last": last })
     }
 
@@ -269,7 +273,7 @@ impl Harness {
         id
     }
 
-    fn queued_job(&mut self) -> Box<dyn job_queue::Job> {
+    fn queued_job(&mut self) -> DynJob {
         let JobMessage { job, .. } = self.job_queue_rx.try_recv().expect("a queued job");
         job
     }
@@ -446,6 +450,27 @@ async fn a_task_that_cannot_outlive_a_restart_fails_at_startup_and_is_ended() {
     assert_eq!(*harness.ended.lock(), [id]);
 }
 
+// oracle: mutant resume records restart_failure before queuing the replacement job, so a failure to queue strands cleanup
+#[tokio::test]
+async fn a_task_that_cannot_outlive_a_restart_and_cannot_be_queued_ends_at_startup() {
+    let mut harness = Harness::build(
+        |value| Ok(json!(value)),
+        time::Duration::hours(1),
+        Some(EchoFailure::Gone),
+    )
+    .await;
+    let id = harness.create(1).await;
+    harness.queued_job();
+    harness.job_queue_rx.close();
+
+    harness.runner.resume().await.expect("resume");
+
+    let task = harness.task(id).await;
+    assert_eq!(task.state, ProvisionerTaskState::Failed);
+    assert_eq!(task.payload["error"], json!({ "kind": "notQueued" }));
+    assert_eq!(*harness.ended.lock(), [id]);
+}
+
 // oracle: mutant a Task whose failure at startup cannot be recorded gets no new job, so nothing ends it
 #[tokio::test]
 async fn a_task_whose_restart_failure_cannot_be_recorded_still_gets_a_new_job() {
@@ -477,15 +502,14 @@ async fn resume_keeps_the_attempts_a_task_made() {
         .queued_job()
         .run()
         .await
-        .expect("the job queues the next attempt itself");
-    harness.queued_jobs();
+        .expect_err("the job queue retries the job");
 
     harness.runner.resume().await.expect("resume");
     harness
         .queued_job()
         .run()
         .await
-        .expect("the job queues the next attempt itself");
+        .expect_err("the job queue retries the job");
 
     assert_eq!(harness.task(id).await.attempts, 2);
 }
@@ -530,19 +554,12 @@ async fn a_recoverable_failure_is_retried_up_to_the_last_attempt() {
     let mut job = harness.queued_job();
 
     for attempt in 1..MAX_ATTEMPTS {
-        job.run().await.expect("the job queues the next attempt itself");
+        job.run().await.expect_err("the job queue retries the job");
         assert_eq!(harness.task(id).await.state, ProvisionerTaskState::Running, "{attempt}");
-
-        let JobMessage {
-            job: next,
-            schedule_for,
-        } = harness.job_queue_rx.try_recv().expect("the next attempt is queued");
-        // oracle: mutant a recoverable failure is retried at once, without the delay a busy provider asks for
         assert!(
-            schedule_for.is_some_and(|at| OffsetDateTime::now_utc() < at),
-            "attempt {attempt} is retried later"
+            harness.job_queue_rx.try_recv().is_err(),
+            "the job queue retries the same job"
         );
-        job = next;
     }
     job.run().await.expect("the last attempt");
     assert!(harness.job_queue_rx.try_recv().is_err(), "no attempt after the last");
@@ -554,6 +571,43 @@ async fn a_recoverable_failure_is_retried_up_to_the_last_attempt() {
         task.payload["error"],
         json!({ "kind": "attemptsExhausted", "last": { "kind": "busy" } })
     );
+}
+
+// oracle: mutant a terminal failure whose database write fails returns an error to the queue, so the body runs again
+#[tokio::test]
+async fn a_terminal_failure_that_cannot_be_recorded_does_not_rerun_the_body() {
+    let mut harness = Harness::new(|_| Err(AttemptError::Recoverable(EchoRecoverable::Busy))).await;
+    let id = harness.create(1).await;
+    let mut job = harness.queued_job();
+    for _ in 1..MAX_ATTEMPTS {
+        job.run().await.expect_err("the job queue retries the job");
+    }
+    harness.failure_failures.store(1, Ordering::SeqCst);
+
+    job.run()
+        .await
+        .expect("a failed terminal write schedules cleanup after the deadline instead of retrying the body");
+
+    let task = harness.task(id).await;
+    assert_eq!(task.state, ProvisionerTaskState::Running);
+    assert_eq!(
+        harness.runs.load(Ordering::SeqCst),
+        usize::try_from(MAX_ATTEMPTS).expect("usize")
+    );
+    let JobMessage { schedule_for, .. } = harness.job_queue_rx.try_recv().expect("a job ends it later");
+    assert!(
+        schedule_for.is_some_and(|at| task.deadline_at < at),
+        "the job runs once the store fails the Task"
+    );
+
+    // Even if a job wakes up before the deadline, the prelude refuses to start an attempt past MAX_ATTEMPTS.
+    job.run().await.expect("no extra attempt");
+    assert_eq!(
+        harness.runs.load(Ordering::SeqCst),
+        usize::try_from(MAX_ATTEMPTS).expect("usize")
+    );
+    assert_eq!(harness.task(id).await.state, ProvisionerTaskState::Failed);
+    assert_eq!(*harness.ended.lock(), [id]);
 }
 
 // oracle: mutant a success that cannot be recorded is retried, so the work is done and paid for twice
@@ -642,7 +696,9 @@ async fn invalid_parameters_and_unknown_kinds_fail_the_task() {
             .await
             .expect("create");
 
-        harness.runner.run_attempt(id, job_token).await.expect("no retry");
+        let json = json!({ "taskId": id, "jobToken": job_token }).to_string();
+        let mut job = TaskJob::<Echo>::read_json(&json, &harness.runner).expect("valid job");
+        job.run().await.expect("no retry");
 
         let task = harness.task(id).await;
         assert_eq!(task.state, ProvisionerTaskState::Failed, "{kind}");
@@ -717,9 +773,10 @@ async fn the_job_is_read_back_from_its_json() {
     let job = harness.queued_job();
 
     let json = job.write_json().expect("job JSON");
-    let read = ProvisionerTaskJob::read_json(&json, harness.runner.clone()).expect("valid job");
+    let read = TaskJob::<Echo>::read_json(&json, &harness.runner).expect("valid job");
 
     assert_eq!(read.task_id, id);
     assert_eq!(read.job_token, harness.task(id).await.job_token);
-    assert_eq!(job.name(), ProvisionerTaskJob::NAME);
+    assert_eq!(job.name(), KIND);
+    assert!(harness.runner.read_job(KIND, &json).is_some());
 }
