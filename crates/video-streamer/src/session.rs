@@ -111,6 +111,9 @@ impl Default for SessionConfig {
 /// WebSocket subprotocol a client offers to get [`ShadowProtocolVersion::V2`].
 pub const SHADOW_PROTOCOL_V2: &str = "jrec-shadow.v2";
 
+/// WebSocket subprotocol a client offers to get [`ShadowProtocolVersion::V3`].
+pub const SHADOW_PROTOCOL_V3: &str = "jrec-shadow.v3";
+
 /// Shadow wire protocol version negotiated for one session stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShadowProtocolVersion {
@@ -120,6 +123,12 @@ pub enum ShadowProtocolVersion {
     V1,
     /// The session stream carries every output segment, and `SegmentStarted` announces each one after the first.
     V2,
+    /// Same messages as [`ShadowProtocolVersion::V2`], but refills of a quiet live clip are key frames.
+    ///
+    /// Some players, like Media Foundation, read the stream in big blocks and show nothing until a block is full.
+    /// Key frames are much bigger than repeated pictures, so the next block fills in a second or two instead of a
+    /// minute. That costs about 1.2 Mbps per viewer while the screen is still, so only players that need it ask.
+    V3,
 }
 
 /// Converts a recording session into independent VP8 WebM segments over one pull-driven stream.

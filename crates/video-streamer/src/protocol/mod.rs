@@ -4,7 +4,7 @@ use std::future::Future;
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 
-use crate::normalizer::NormalizedSession;
+use crate::normalizer::{NormalizedSession, Refill};
 use crate::session::{RecordingEvent, SessionConfig, ShadowProtocolVersion};
 
 mod message;
@@ -40,7 +40,11 @@ where
             return Err(error);
         }
     };
-    let mut segments = SessionSegments::new(crate::normalizer::normalize(source_stream, config), version);
+    let refill = match version {
+        ShadowProtocolVersion::V1 | ShadowProtocolVersion::V2 => Refill::RepeatPicture,
+        ShadowProtocolVersion::V3 => Refill::KeyFrame,
+    };
+    let mut segments = SessionSegments::new(crate::normalizer::normalize(source_stream, config, refill), version);
     let stream_result = run_started_session(&mut transport, &mut segments).await;
     let shutdown_result = segments.into_inner().shutdown().await;
 

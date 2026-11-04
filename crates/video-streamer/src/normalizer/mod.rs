@@ -28,6 +28,17 @@ const VPX_EFLAG_FORCE_KF: u32 = 0x0000_0001;
 const WEBM_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MAX_WEBM_BLOCK_TIMESTAMP: u64 = 32_767;
 const MAX_CONSECUTIVE_FRAME_SKIPS: u32 = 1;
+// Media Foundation waits for 256 KiB per read, so at this rate (about 1.2 Mbps) a read completes in under 2 s.
+const KEY_FRAME_REFILL_BYTES_PER_SECOND: u64 = 150_000;
+
+/// What a refill of a quiet live clip sends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Refill {
+    /// The last picture again, which costs a few kilobytes once the encoder has it.
+    RepeatPicture,
+    /// A key frame of the last picture, spaced by its size to keep about `KEY_FRAME_REFILL_BYTES_PER_SECOND` flowing.
+    KeyFrame,
+}
 
 /// Experiment counter: frames whose timestamp was moved forward because an earlier output frame already covered it.
 pub(crate) static LATE_FRAMES_MOVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -101,7 +112,7 @@ where
     }
 }
 
-pub(crate) fn normalize<S>(source: S, config: SessionConfig) -> NormalizedSession
+pub(crate) fn normalize<S>(source: S, config: SessionConfig, refill: Refill) -> NormalizedSession
 where
     S: Stream<Item = anyhow::Result<RecordingEvent>> + Send + 'static,
 {
@@ -110,7 +121,8 @@ where
 
     let supervisor = tokio::spawn(async move {
         let worker_sender = output_sender.clone();
-        let mut worker = tokio::task::spawn_blocking(move || normalize_events(input_receiver, worker_sender, config));
+        let mut worker =
+            tokio::task::spawn_blocking(move || normalize_events(input_receiver, worker_sender, config, refill));
         let mut forward = Box::pin(async move {
             tokio::pin!(source);
             // Ticks drive the refill of quiet live clips; with no fill interval, the tick never fires.
@@ -177,6 +189,7 @@ fn normalize_events(
     mut receiver: mpsc::Receiver<anyhow::Result<InputEvent>>,
     sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
     config: SessionConfig,
+    refill: Refill,
 ) -> anyhow::Result<()> {
     let mut phase = SessionPhase::AwaitClip;
     let mut next_segment_sequence = 0;
@@ -186,7 +199,7 @@ fn normalize_events(
             InputEvent::Recording(event) => event,
             InputEvent::Tick => {
                 if let SessionPhase::InClip(clip) = &mut phase {
-                    clip.fill_if_quiet()?;
+                    clip.fill_if_quiet(refill)?;
                 }
                 continue;
             }
@@ -656,7 +669,7 @@ impl ClipNormalizer {
         self.output_segment
             .as_mut()
             .context("output segment is missing")?
-            .encode(picture, frame.timestamp)?;
+            .encode(picture, frame.timestamp, false)?;
         Ok(())
     }
 
@@ -664,7 +677,7 @@ impl ClipNormalizer {
     ///
     /// The refill timestamp follows the source clock: the last source timestamp plus the time elapsed since that
     /// frame. A source frame that arrives later with a smaller timestamp is moved after the refill.
-    fn fill_if_quiet(&mut self) -> anyhow::Result<()> {
+    fn fill_if_quiet(&mut self, refill: Refill) -> anyhow::Result<()> {
         let Some(interval) = self.config.fill_interval else {
             return Ok(());
         };
@@ -688,17 +701,20 @@ impl ClipNormalizer {
         if elapsed < interval {
             return Ok(());
         }
-        let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        let spacing_ms = match refill {
+            Refill::RepeatPicture => u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+            Refill::KeyFrame => segment.last_frame_bytes.saturating_mul(1000) / KEY_FRAME_REFILL_BYTES_PER_SECOND,
+        };
         let timestamp = source_timestamp.saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
         if segment
             .previous_timestamp
-            .is_some_and(|previous| timestamp < previous.saturating_add(interval_ms))
+            .is_some_and(|previous| timestamp < previous.saturating_add(spacing_ms))
         {
             return Ok(());
         }
 
-        perf_trace!(timestamp, "Refill quiet live clip");
-        segment.encode(picture, timestamp)
+        perf_trace!(timestamp, ?refill, "Refill quiet live clip");
+        segment.encode(picture, timestamp, refill == Refill::KeyFrame)
     }
 
     fn should_skip_encode(&mut self, timestamp: u64) -> bool {
@@ -917,6 +933,8 @@ struct OutputSegment {
     origin_timestamp: Option<u64>,
     previous_timestamp: Option<u64>,
     cluster_timestamp: Option<u64>,
+    /// Bytes the encoder produced for the last encoded picture.
+    last_frame_bytes: u64,
     encoder: VpxEncoder,
     writer: WebmWriter<EventWriter>,
 }
@@ -951,12 +969,13 @@ impl OutputSegment {
             origin_timestamp: None,
             previous_timestamp: None,
             cluster_timestamp: None,
+            last_frame_bytes: 0,
             encoder,
             writer,
         })
     }
 
-    fn encode(&mut self, image: &VpxImage<'_>, timestamp: u64) -> anyhow::Result<()> {
+    fn encode(&mut self, image: &VpxImage<'_>, timestamp: u64, force_key_frame: bool) -> anyhow::Result<()> {
         // A refill frame may already cover a source timestamp that arrives late.
         let timestamp = match self.previous_timestamp {
             Some(previous) if timestamp <= previous => {
@@ -980,7 +999,7 @@ impl OutputSegment {
         let cluster_timestamp_expired = self.cluster_timestamp.is_some_and(|cluster_timestamp| {
             relative_timestamp.saturating_sub(cluster_timestamp) > MAX_WEBM_BLOCK_TIMESTAMP
         });
-        let flags = if relative_timestamp == 0 || cluster_timestamp_expired {
+        let flags = if relative_timestamp == 0 || cluster_timestamp_expired || force_key_frame {
             VPX_EFLAG_FORCE_KF
         } else {
             0
@@ -1006,6 +1025,10 @@ impl OutputSegment {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        self.last_frame_bytes = frames
+            .iter()
+            .map(|(_, data)| u64::try_from(data.len()).unwrap_or(u64::MAX))
+            .sum();
         for (timestamp, data) in frames {
             let is_key_frame = is_vpx_key_frame(&data, VpxCodec::VP8);
             anyhow::ensure!(
