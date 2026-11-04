@@ -29,7 +29,7 @@ const WEBM_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MAX_WEBM_BLOCK_TIMESTAMP: u64 = 32_767;
 const MAX_CONSECUTIVE_FRAME_SKIPS: u32 = 1;
 // Media Foundation waits for 256 KiB per read, so at this rate (about 1.2 Mbps) a read completes in under 2 s.
-const KEY_FRAME_REFILL_BYTES_PER_SECOND: u64 = 150_000;
+const KEY_FRAME_REFILL_BYTES_PER_SECOND: u64 = 300_000;
 
 /// What a refill of a quiet live clip sends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
