@@ -698,12 +698,18 @@ impl ClipNormalizer {
 
         // Refills trail the source by `fill_delay`, so a source frame up to that late still lands before them.
         let elapsed = processed_at.elapsed().saturating_sub(self.config.fill_delay);
-        if elapsed < interval {
+        // Key frames keep the byte rate up even between slow source frames: a 1 fps source is never quiet for
+        // long, yet sends far too few bytes for Media Foundation.
+        let quiet = match refill {
+            Refill::RepeatPicture => interval,
+            Refill::KeyFrame => Duration::ZERO,
+        };
+        if elapsed < quiet {
             return Ok(());
         }
         let spacing_ms = match refill {
             Refill::RepeatPicture => u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
-            Refill::KeyFrame => segment.last_frame_bytes.saturating_mul(1000) / KEY_FRAME_REFILL_BYTES_PER_SECOND,
+            Refill::KeyFrame => (segment.last_frame_bytes.saturating_mul(1000) / KEY_FRAME_REFILL_BYTES_PER_SECOND).max(1),
         };
         let timestamp = source_timestamp.saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
         if segment
