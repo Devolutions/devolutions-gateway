@@ -67,8 +67,8 @@ importers:
         specifier: ^0.8.0
         version: 0.8.0
       '@devolutions/iron-remote-desktop-vnc':
-        specifier: 0.8.0
-        version: 0.8.0
+        specifier: 0.8.1
+        version: 0.8.1
       '@devolutions/ldap-wasm-js':
         specifier: ^0.3.5
         version: 0.3.5
@@ -1366,8 +1366,8 @@ packages:
   '@devolutions/iron-remote-desktop-rdp@0.8.0':
     resolution: {integrity: sha512-NlXHd1MvL/lq1yrrzJNQUIPWK89iwsqOpf2avzvGfmNdCKWxQuos50UzU2s8WcF88pxIq+bii7hcdFzT59AwQQ==}
 
-  '@devolutions/iron-remote-desktop-vnc@0.8.0':
-    resolution: {integrity: sha512-v4dZkc3BwnOrtJVZXF0/QDyuFiwYFy1m/o6FGl5xKs3w6X+geUVCCft2TVoqQLy3i9oXvTcgpGDGCjOofhKYKw==, tarball: https://devolutions.jfrog.io/devolutions/api/npm/npm/@devolutions/iron-remote-desktop-vnc/-/@devolutions/iron-remote-desktop-vnc-0.8.0.tgz}
+  '@devolutions/iron-remote-desktop-vnc@0.8.1':
+    resolution: {integrity: sha512-uovkZ/t2RagiTGkYw3DyGX/dS9SJwka76eFELve9ormvnu7cFUFNgoKOEfCHlyxpe4kjmLChogioCiSjt3xXmA==, tarball: https://devolutions.jfrog.io/devolutions/api/npm/npm/@devolutions/iron-remote-desktop-vnc/-/@devolutions/iron-remote-desktop-vnc-0.8.1.tgz}
 
   '@devolutions/iron-remote-desktop@0.12.0':
     resolution: {integrity: sha512-QdSJjec1t2Mu9dmUupF1ofpk5rhzr7FnPOcyfvuu4plVPywZtXE/jvkPTKYHhVrl6oXnPMjBftWh4H8fa7bbrw==}
@@ -8441,7 +8441,7 @@ snapshots:
 
   '@devolutions/iron-remote-desktop-rdp@0.8.0': {}
 
-  '@devolutions/iron-remote-desktop-vnc@0.8.0': {}
+  '@devolutions/iron-remote-desktop-vnc@0.8.1': {}
 
   '@devolutions/iron-remote-desktop@0.12.0': {}
 
