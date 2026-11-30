@@ -15,7 +15,7 @@ pub mod vcpkg;
 pub mod winget;
 
 use anyhow::bail;
-use now_policy_api::{ManagerName, Operation, PackageRequest};
+use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest};
 
 /// Build a command line from a validated request, dispatching to the appropriate
 /// package manager builder.
@@ -47,6 +47,31 @@ fn build_manager_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
         ManagerName::Pip => pip::build_pip_command(request),
         ManagerName::Scoop => scoop::build_scoop_command(request),
         ManagerName::Vcpkg => vcpkg::build_vcpkg_command(request),
+        unsupported => bail!("package manager is not supported by the broker: {unsupported}"),
+    }
+}
+
+/// Build the command line of a run whose token elevation the caller states, with the installer arguments it carries.
+///
+/// [`build_command`] derives the elevation from the request's requested elevation and scope, and passes no installer
+/// arguments; this serves a request that states its run elevation itself.
+pub(crate) fn build_command_as(
+    request: &PackageRequest,
+    elevation: Elevation,
+    installer_arguments: Option<winget::InstallerArguments<'_>>,
+) -> anyhow::Result<Vec<String>> {
+    match request.manager {
+        ManagerName::Bun => bun::build_bun_command_as(request, elevation),
+        ManagerName::Cargo => cargo::build_cargo_command_as(request, elevation),
+        ManagerName::Dotnet => dotnet::build_dotnet_command(request),
+        ManagerName::Npm => npm::build_npm_command_as(request, elevation),
+        ManagerName::Winget => winget::build_winget_command_with(request, installer_arguments),
+        ManagerName::PowerShell => powershell::build_powershell5_command_as(request, elevation),
+        ManagerName::PowerShell7 => powershell::build_powershell7_command_as(request, elevation),
+        ManagerName::Chocolatey => chocolatey::build_chocolatey_command(request),
+        ManagerName::Pip => pip::build_pip_command_as(request, elevation),
+        ManagerName::Scoop => scoop::build_scoop_command_as(request, elevation),
+        ManagerName::Vcpkg => vcpkg::build_vcpkg_command_as(request, elevation),
         unsupported => bail!("package manager is not supported by the broker: {unsupported}"),
     }
 }

@@ -12,6 +12,23 @@ use super::{
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+    build_winget_command_with(request, None)
+}
+
+/// Arguments WinGet hands to the installer it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallerArguments<'a> {
+    /// Arguments added to the ones WinGet passes to the installer.
+    Append(&'a str),
+    /// Arguments replacing the ones WinGet passes to the installer.
+    Replace(&'a str),
+}
+
+/// Build the WinGet command line of a request that may carry installer arguments.
+pub(crate) fn build_winget_command_with(
+    request: &PackageRequest,
+    installer_arguments: Option<InstallerArguments<'_>>,
+) -> anyhow::Result<Vec<String>> {
     let source = if uses_default_source("WinGet", request)? {
         None
     } else {
@@ -101,6 +118,23 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     // `--uninstall-previous` applies to upgrade (remove the previous version).
     if matches!(request.operation, Operation::Update) {
         set_if_true(&mut command, "--uninstall-previous", request.options.uninstall_previous);
+    }
+
+    // The installer arguments come before the custom parameters, so that no custom parameter takes them as its value
+    // or moves them after a `--`.
+    // `winget uninstall` takes neither option.
+    if matches!(request.operation, Operation::Install | Operation::Update) {
+        match installer_arguments {
+            Some(InstallerArguments::Append(arguments)) => {
+                command.push("--custom".to_owned());
+                command.push(arguments.to_owned());
+            }
+            Some(InstallerArguments::Replace(arguments)) => {
+                command.push("--override".to_owned());
+                command.push(arguments.to_owned());
+            }
+            None => {}
+        }
     }
 
     // Append any custom parameters.
