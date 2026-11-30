@@ -2149,3 +2149,24 @@ async fn a_policy_replacement_leaves_its_attempt_and_its_result_under_its_own_re
         ]
     );
 }
+
+// oracle: mutant answering a bypass request the broker cannot serve with a body of the 1.x encoding, or running a
+// command for it
+#[tokio::test]
+async fn a_bypass_request_is_internal_error_and_runs_nothing() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(EXECUTE_BYPASS)
+        .header("content-type", "application/json")
+        .header("x-devolutions-bypass-token", "0123456789abcdef")
+        .body(Body::from(
+            execution_request("request-1", serde_json::json!({})).to_string(),
+        ))
+        .expect("a valid test request");
+
+    let reply = send(&broker.state, &client(), request).await;
+
+    reply.assert_error(500, "InternalError");
+    assert_eq!(broker.runs().await, 0);
+}

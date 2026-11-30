@@ -382,7 +382,14 @@ fn internal_error(error: &dyn std::fmt::Display) -> Response {
     error_response(v2::ErrorCode::InternalError, "the broker failed to answer the request")
 }
 
-/// The response of an endpoint the broker does not answer yet.
+/// The response to a bypass request ([§bypass]), whose outcome `InternalError` replaces ([§errors]).
+///
+/// The broker binds a bypass token to a 1.x request and uses the token up when it checks it.
+/// It can therefore neither compare a 2.0 request with the bound one, nor refuse one without using up its token.
+/// A client treats the outcome of such a request as unknown, and no command runs for it.
+///
+/// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+/// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
 fn not_served() -> Response {
     error_response(v2::ErrorCode::InternalError, "the broker does not serve this endpoint")
 }
