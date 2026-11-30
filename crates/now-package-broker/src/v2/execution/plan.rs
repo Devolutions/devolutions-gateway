@@ -20,6 +20,8 @@ use crate::command_builder::winget::InstallerArguments;
 pub(super) struct Plan {
     /// Image names of the processes to stop first.
     pub(super) kill_processes: Vec<String>,
+    /// The names of `KillBeforeOperation` for which the operation attempts nothing.
+    pub(super) skipped_kill_processes: Vec<String>,
     pub(super) pre_command: Option<String>,
     /// The manager command, the executable first.
     pub(super) command: Vec<String>,
@@ -79,17 +81,18 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     let command = build_command_as(&builder_request, elevation, installer_arguments)?;
 
     // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
-    // A failure to stop a process is ignored, so such a name is left out and the other steps still run.
-    let kill_processes = opt_ins
+    // Nothing is attempted for such a name: it is left out of the plan, so the other steps still run, as they do
+    // after a process could not be stopped, and it is returned beside the plan for the caller to log.
+    let (kill_processes, skipped_kill_processes) = opt_ins
         .kill_before_operation
         .iter()
         .flat_map(|kill| &kill.processes)
-        .filter(|name| crate::evaluator::is_acceptable_kill_process_name(name))
         .cloned()
-        .collect();
+        .partition(|name| crate::evaluator::is_acceptable_kill_process_name(name));
 
     Ok(Plan {
         kill_processes,
+        skipped_kill_processes,
         pre_command: builder_request.options.pre_operation_command.clone(),
         command,
         post_command: builder_request.options.post_operation_command.clone(),
@@ -485,10 +488,10 @@ pub(super) mod tests {
             processes: vec!["Contoso Tool.exe".to_owned(), "helper.EXE".to_owned()],
         });
 
-        assert_eq!(
-            plan(&request).expect("plan").kill_processes,
-            ["Contoso Tool.exe", "helper.EXE"]
-        );
+        let plan = plan(&request).expect("plan");
+
+        assert_eq!(plan.kill_processes, ["Contoso Tool.exe", "helper.EXE"]);
+        assert_eq!(plan.skipped_kill_processes, [""; 0]);
     }
 
     // oracle: mutant handing the executor a name it refuses, which fails the plan before its first step
@@ -499,6 +502,9 @@ pub(super) mod tests {
             processes: vec!["notepad".to_owned(), "tool.exe".to_owned(), r"C:\tool.exe".to_owned()],
         });
 
-        assert_eq!(plan(&request).expect("plan").kill_processes, ["tool.exe"]);
+        let plan = plan(&request).expect("plan");
+
+        assert_eq!(plan.kill_processes, ["tool.exe"]);
+        assert_eq!(plan.skipped_kill_processes, ["notepad", r"C:\tool.exe"]);
     }
 }

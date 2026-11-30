@@ -263,6 +263,9 @@ where
     ///
     /// [§not-runnable]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#not-runnable
     pub fn start(&self, caller: &Caller, request_id: &str, request_key: K, request: &Request, context: C) -> Start<C> {
+        // The plan depends on the request only, so no other request waits for it.
+        let planned = plan(request);
+
         // UNTESTED: Requests of one owner with one request id that arrive together start one operation.
         // A second operation would run the same package request twice.
         // The lookup and the insertion happen under one acquisition of the lock, and no test runs two calls at once;
@@ -280,44 +283,21 @@ where
         let operation_id = format!("op-{}", Uuid::new_v4());
         let user_sid = caller.owner.user_sid();
 
-        let (events, event_pipe) =
+        // The pipe is created while the registry is locked, once the request is known to start an operation.
+        // A channel opened before the lookup, for a request that then has an operation, could only be closed by
+        // finishing it, and a finished channel keeps its pipe open for the 60 seconds it gives a late client.
+        // Creating the pipe waits for no other process.
+        let (events, event_pipe, channel_error) =
             match open_operation_channel_announcing(ChannelVersion::V2_0, &operation_id, user_sid) {
-                Ok((sink, channel)) => (Some(sink), Some(channel.path)),
-                Err(error) => {
-                    // The operation runs without a channel, and its response names no pipe.
-                    warn!(%operation_id, error = format!("{error:#}"), "Failed to create the event channel");
-                    (None, None)
-                }
+                Ok((sink, channel)) => (Some(sink), Some(channel.path), None),
+                // The operation runs without a channel, and its response names no pipe.
+                Err(error) => (None, None, Some(error)),
             };
 
-        let mut record = Record {
-            owner: caller.owner.clone(),
-            request_key,
-            context: context.clone(),
-            event_pipe: event_pipe.clone(),
-            events: events.clone(),
-            cancel: CancellationToken::new(),
-            state: OperationState {
-                status: Status::Starting,
-                started_at: None,
-                completed_at: None,
-                exit_code: None,
-                message: None,
-            },
-            ended: None,
-        };
-
-        let execution = match plan(request) {
+        let cancel = CancellationToken::new();
+        let (execution, skipped_kill_processes, failure) = match planned {
             Ok(plan) => {
-                info!(
-                    %operation_id,
-                    %user_sid,
-                    effective_user = %caller.display_name,
-                    manager = request.manager.as_str(),
-                    operation = request.operation.as_str(),
-                    "Started an operation"
-                );
-                Some(ExecutionContext {
+                let execution = ExecutionContext {
                     kill_processes: plan.kill_processes,
                     pre_command: plan.pre_command,
                     command: plan.command,
@@ -331,17 +311,33 @@ where
                     token_elevation_check: TokenElevationCheck::Exact,
                     custom_install_location: plan.custom_install_location,
                     capture_output: true,
-                    cancel_token: record.cancel.clone(),
-                    event_sink: events,
-                })
+                    cancel_token: cancel.clone(),
+                    event_sink: events.clone(),
+                };
+                (Some(execution), plan.skipped_kill_processes, None)
             }
-            Err(error) => {
-                let reason = format!("{error:#}");
-                warn!(%operation_id, %user_sid, error = %reason, "Operation failed before its first step");
-                record.end(Status::Failed, None, Some(reason));
-                None
-            }
+            Err(error) => (None, Vec::new(), Some(format!("{error:#}"))),
         };
+
+        let mut record = Record {
+            owner: caller.owner.clone(),
+            request_key,
+            context: context.clone(),
+            event_pipe: event_pipe.clone(),
+            events,
+            cancel,
+            state: OperationState {
+                status: Status::Starting,
+                started_at: None,
+                completed_at: None,
+                exit_code: None,
+                message: None,
+            },
+            ended: None,
+        };
+        if let Some(reason) = &failure {
+            record.end(Status::Failed, None, Some(reason.clone()));
+        }
 
         let started = StartedOperation {
             operation_id: operation_id.clone(),
@@ -354,6 +350,31 @@ where
             .insert((caller.owner.clone(), request_id.to_owned()), operation_id.clone());
         state.operations.insert(operation_id.clone(), record);
         drop(state);
+
+        if let Some(error) = channel_error {
+            warn!(%operation_id, error = format!("{error:#}"), "Failed to create the event channel");
+        }
+        for process in &skipped_kill_processes {
+            warn!(
+                %operation_id,
+                %user_sid,
+                %process,
+                "Left a process to stop out of the operation, because its name is not one image name"
+            );
+        }
+        match &failure {
+            Some(reason) => {
+                warn!(%operation_id, %user_sid, error = %reason, "Operation failed before its first step");
+            }
+            None => info!(
+                %operation_id,
+                %user_sid,
+                effective_user = %caller.display_name,
+                manager = request.manager.as_str(),
+                operation = request.operation.as_str(),
+                "Started an operation"
+            ),
+        }
 
         // The steps run once the broker holds the operation, so that every report of theirs finds it.
         if let Some(execution) = execution {
