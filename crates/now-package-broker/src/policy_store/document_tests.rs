@@ -318,27 +318,57 @@ fn format_1_request(store: &PolicyStore, operation: PolicyReplacementOperation) 
     }
 }
 
+/// `text` with its one occurrence of `pattern` replaced by `replacement`.
+///
+/// Panics when `text` does not hold `pattern` exactly once, so a fixture never returns its input unchanged.
+fn replacing(text: &str, pattern: &str, replacement: &str) -> String {
+    assert_eq!(
+        text.matches(pattern).count(),
+        1,
+        "the text holds `{pattern}` once: {text}"
+    );
+    text.replacen(pattern, replacement, 1)
+}
+
+/// The JSON escape that spells `character`, a character of the Basic Multilingual Plane, by its code unit.
+fn json_escape(character: char) -> String {
+    format!(r"\u{:04x}", u32::from(character))
+}
+
 /// The text of a document in format 2.x whose `Revision` is a number larger than any a JSON library need represent.
 fn document_with_huge_revision() -> String {
-    document("corp-baseline", 3).replacen(r#""Revision": 3"#, r#""Revision": 1e999"#, 1)
+    replacing(
+        &document("corp-baseline", 3),
+        r#""Revision": 3"#,
+        r#""Revision": 1e999"#,
+    )
 }
 
 /// The text of a file that gives `first` and then `second` as its `PolicyFormatVersion`.
 fn document_with_format_versions(first: &str, second: &str) -> String {
-    document("corp-baseline", 3).replacen(
+    replacing(
+        &document("corp-baseline", 3),
         r#""PolicyFormatVersion": "2.0.0""#,
         &format!(r#""PolicyFormatVersion": "{first}", "PolicyFormatVersion": "{second}""#),
-        1,
     )
 }
 
 /// `text` with the `Publisher` of its `Metadata` written twice, so an object other than the document repeats a key.
 fn repeating_its_publisher(text: &str) -> String {
-    text.replacen(
+    replacing(
+        text,
         r#""Publisher": "Test""#,
         r#""Publisher": "Test", "Publisher": "Test""#,
-        1,
     )
+}
+
+/// `text` with one more member of the document, whose value nests arrays down to `level`.
+///
+/// The document is level 1, so the value is `level - 1` arrays, each inside the one before.
+fn with_value_nested_to_level(text: &str, level: usize) -> String {
+    let arrays = level - 1;
+    let value = format!("{}{}", "[".repeat(arrays), "]".repeat(arrays));
+    replacing(text, r#""Metadata""#, &format!(r#""Nested": {value}, "Metadata""#))
 }
 
 /// `text` with one more `PolicyFormatVersion`, of value `version`, as the last member of the document.
@@ -1019,6 +1049,16 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
         Some(PolicyReadOnlyReason::UnsupportedFormat),
     );
     let writable = (PolicyWriteCapability::Writable, None);
+    let with_escaped_key = replacing(
+        &document("corp-baseline", 3),
+        r#""PolicyFormatVersion""#,
+        &format!(r#""PolicyFormat{}ersion""#, json_escape('V')),
+    );
+    let with_escaped_version = replacing(
+        &document("corp-baseline", 3),
+        r#""2.0.0""#,
+        &format!(r#""2.0.{}""#, json_escape('0')),
+    );
     let cases = [
         ("valid document", document("corp-baseline", 3), unwritable),
         (
@@ -1033,7 +1073,7 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
         ),
         (
             "document without a required key that is not the format version",
-            document("corp-baseline", 3).replace(r#""Publisher": "Test", "#, ""),
+            replacing(&document("corp-baseline", 3), r#""Publisher": "Test", "#, ""),
             unwritable,
         ),
         (
@@ -1063,7 +1103,7 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
         ),
         (
             "file that repeats a key of another object, with a format version that is no string",
-            repeating_its_publisher(&document("corp-baseline", 3).replace(r#""2.0.0""#, "2")),
+            repeating_its_publisher(&replacing(&document("corp-baseline", 3), r#""2.0.0""#, "2")),
             writable,
         ),
         (
@@ -1101,14 +1141,62 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             ending_with_format_version(&repeating_its_publisher(&document("corp-baseline", 3)), "2.0.0"),
             unwritable,
         ),
+        // CONTRACT.policy.md §json: "Keys match only with their exact characters, after JSON escapes are decoded."
+        // The reader reads the key as `PolicyFormatVersion` and accepts the document.
+        (
+            "document that spells its format version key with an escape",
+            with_escaped_key.clone(),
+            unwritable,
+        ),
+        // The reader reports the repeated key alone, and the member decides, read with its escape decoded.
+        (
+            "document that spells its format version key with an escape and repeats a key of another object",
+            repeating_its_publisher(&with_escaped_key),
+            unwritable,
+        ),
+        // CONTRACT.policy.md §json: "A policy document is one JSON value as RFC 8259 defines it", where an escape
+        // spells the character it names.
+        // The reader reads the value as `2.0.0` and accepts the document.
+        (
+            "document that spells its format version with an escape",
+            with_escaped_version.clone(),
+            unwritable,
+        ),
+        // The reader reports the repeated key alone, and the member decides, read with its escape decoded.
+        (
+            "document that spells its format version with an escape and repeats a key of another object",
+            repeating_its_publisher(&with_escaped_version),
+            unwritable,
+        ),
+        // CONTRACT.policy.md §json: a document is malformed when it "nests arrays and objects more than 64 levels
+        // deep, counting the top-level object as level 1".
+        // The reader reads a value nested to level 64 and reports the key of that value as unknown.
+        (
+            "document with a value nested to level 64",
+            with_value_nested_to_level(&document("corp-baseline", 3), 64),
+            unwritable,
+        ),
+        // The reader reports the repeated key alone, and the member decides, the nested value skipped.
+        (
+            "document with a value nested to level 64 that repeats a key of another object",
+            repeating_its_publisher(&with_value_nested_to_level(&document("corp-baseline", 3), 64)),
+            unwritable,
+        ),
+        // The reader reports a value nested to level 65 as a malformed document, repeated key or not, so nothing
+        // tells the format of the file.
+        (
+            "file with a value nested to level 65 that repeats a key of another object",
+            repeating_its_publisher(&with_value_nested_to_level(&document("corp-baseline", 3), 65)),
+            writable,
+        ),
         (
             "file with another format version",
-            document("corp-baseline", 3).replace("2.0.0", "1.0.0"),
+            replacing(&document("corp-baseline", 3), "2.0.0", "1.0.0"),
             writable,
         ),
         (
             "file with a format version that is no string",
-            document("corp-baseline", 3).replace(r#""2.0.0""#, "2"),
+            replacing(&document("corp-baseline", 3), r#""2.0.0""#, "2"),
             writable,
         ),
         (
