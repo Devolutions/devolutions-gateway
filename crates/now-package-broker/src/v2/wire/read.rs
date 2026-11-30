@@ -887,6 +887,42 @@ mod tests {
         assert_eq!(failing_bodies(&bodies, evaluation_is_bad), NONE);
     }
 
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §json
+    #[test]
+    fn repeated_key_is_bad_request_in_every_request() {
+        const EXECUTION: &str = r#"{"RequestId":"request-1","Operation":"Install","Manager":"Winget","Source":{"Name":"winget"},"Package":{"Id":"Git.Git"},"Elevation":"NonElevated","OptIns":{"NoUpgrade":{}}}"#;
+        const VALIDATION: &str = r#"{"Document":"{}"}"#;
+        const REPLACEMENT: &str = r#"{"ExpectedStoreToken":"token-1","Document":"{}"}"#;
+        let request_id_twice = EXECUTION.replacen(
+            r#""RequestId":"request-1""#,
+            r#""RequestId":"request-1","RequestId":"request-1""#,
+            1,
+        );
+        let no_upgrade_twice = EXECUTION.replacen(r#""NoUpgrade":{}"#, r#""NoUpgrade":{},"NoUpgrade":{}"#, 1);
+        let document_twice = VALIDATION.replacen(r#""Document":"{}""#, r#""Document":"{}","Document":"{}""#, 1);
+        let store_token_twice = REPLACEMENT.replacen(
+            r#""ExpectedStoreToken":"token-1""#,
+            r#""ExpectedStoreToken":"token-1","ExpectedStoreToken":"token-1""#,
+            1,
+        );
+
+        assert!(execution_is_ok(EXECUTION.as_bytes()));
+        assert!(bypass_is_ok(EXECUTION.as_bytes()));
+        assert!(validation_is_ok(VALIDATION.as_bytes()));
+        assert!(replacement_is_ok(REPLACEMENT.as_bytes()));
+        assert_ne!(request_id_twice, EXECUTION);
+        assert_ne!(no_upgrade_twice, EXECUTION);
+        assert_ne!(document_twice, VALIDATION);
+        assert_ne!(store_token_twice, REPLACEMENT);
+
+        assert!(execution_is_bad(request_id_twice.as_bytes()));
+        assert!(execution_is_bad(no_upgrade_twice.as_bytes()));
+        assert!(bypass_is_bad(request_id_twice.as_bytes()));
+        assert!(bypass_is_bad(no_upgrade_twice.as_bytes()));
+        assert!(validation_is_bad(document_twice.as_bytes()));
+        assert!(replacement_is_bad(store_token_twice.as_bytes()));
+    }
+
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §json
     #[test]
     fn key_order_and_whitespace_carry_no_meaning() {
