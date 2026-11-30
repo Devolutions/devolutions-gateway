@@ -15,7 +15,12 @@ use super::{quote_powershell_literal, uses_default_source};
 /// can materialize it in a protected temporary `.ps1` file and replace the
 /// PowerShell host with a trusted system path.
 pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_scoop_request(request)?;
+    build_scoop_command_as(request, crate::evaluator::effective_execution_elevation(request))
+}
+
+/// Build the command of a run whose token has the elevation `elevation`.
+pub(crate) fn build_scoop_command_as(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
+    validate_scoop_request(request, elevation)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -75,7 +80,7 @@ pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
     ])
 }
 
-fn validate_scoop_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_scoop_request(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<()> {
     // UNTESTED: refusing every update keeps Scoop from updating an app from a bucket other than the one the
     // request names, until the broker reads the bucket recorded at install (`scoop-install.json` or
     // `install.json` in the app's current version directory).
@@ -89,7 +94,7 @@ fn validate_scoop_request(request: &PackageRequest) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("Scoop machine/global scope is not supported by the broker");
     }
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!(
             "Scoop elevated execution is not supported by the broker because scoop.ps1 is resolved from the target user profile"
         );

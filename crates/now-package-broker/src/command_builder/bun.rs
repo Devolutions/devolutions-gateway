@@ -22,7 +22,12 @@ const BUN_SOURCE_URL: &str = "https://www.npmjs.com";
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_bun_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_bun_request(request)?;
+    build_bun_command_as(request, crate::evaluator::effective_execution_elevation(request))
+}
+
+/// Build the command of a run whose token has the elevation `elevation`.
+pub(crate) fn build_bun_command_as(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
+    validate_bun_request(request, elevation)?;
 
     let operation = match request.operation {
         Operation::Install | Operation::Update => "add",
@@ -44,12 +49,12 @@ pub fn build_bun_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
     ])
 }
 
-fn validate_bun_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_bun_request(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("machine-scope Bun package operations are not supported by the broker");
     }
 
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("elevated Bun package operations are not supported by the broker");
     }
 

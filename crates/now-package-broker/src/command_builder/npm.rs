@@ -28,7 +28,12 @@ const SCRIPT_PREFIX: &str = "$ErrorActionPreference = 'Stop'; \
 
 /// Build an npm command from a validated request.
 pub fn build_npm_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_npm_request(request)?;
+    build_npm_command_as(request, crate::evaluator::effective_execution_elevation(request))
+}
+
+/// Build the command of a run whose token has the elevation `elevation`.
+pub(crate) fn build_npm_command_as(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
+    validate_npm_request(request, elevation)?;
 
     let mut script = String::from(SCRIPT_PREFIX);
 
@@ -55,11 +60,11 @@ pub fn build_npm_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
     ])
 }
 
-fn validate_npm_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_npm_request(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("npm machine-scope operations are not supported by the broker");
     }
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("npm elevated operations are not supported by the broker");
     }
     if request.source.url.is_some() {

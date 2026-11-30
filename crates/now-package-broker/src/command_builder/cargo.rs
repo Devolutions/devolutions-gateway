@@ -14,7 +14,12 @@ const CARGO_VERSION_EXTRA_CHARACTERS: &[char] = &['=', '~', '*'];
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_cargo_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_cargo_request(request)?;
+    build_cargo_command_as(request, crate::evaluator::effective_execution_elevation(request))
+}
+
+/// Build the command of a run whose token has the elevation `elevation`.
+pub(crate) fn build_cargo_command_as(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
+    validate_cargo_request(request, elevation)?;
 
     let operation = match request.operation {
         Operation::Install | Operation::Update => "install",
@@ -60,11 +65,11 @@ pub fn build_cargo_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
     Ok(command)
 }
 
-fn validate_cargo_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_cargo_request(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("cargo machine-scope operations are not supported by the broker");
     }
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("cargo elevated operations are not supported by the broker");
     }
     if !uses_default_source("cargo", request)? {

@@ -44,7 +44,15 @@ const SCRIPT_SUFFIX: &str = "; exit 0";
 
 /// Build a Windows PowerShell 5.x (PowerShellGet) command from a validated request.
 pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, false)?;
+    build_powershell5_command_as(request, crate::evaluator::effective_execution_elevation(request))
+}
+
+/// Build the Windows PowerShell command of a run whose token has the elevation `elevation`.
+pub(crate) fn build_powershell5_command_as(
+    request: &PackageRequest,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_powershell_request(request, false, elevation)?;
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
@@ -102,7 +110,15 @@ pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec
 
 /// Build a PowerShell 7.x (PSResourceGet) command from a validated request.
 pub fn build_powershell7_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_powershell7(request, false)
+    build_powershell7_command_as(request, crate::evaluator::effective_execution_elevation(request))
+}
+
+/// Build the PowerShell 7 command of a run whose token has the elevation `elevation`.
+pub(crate) fn build_powershell7_command_as(
+    request: &PackageRequest,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    build_powershell7(request, false, elevation)
 }
 
 /// Build a PowerShell 7.x command for a remote grant.
@@ -111,11 +127,15 @@ pub fn build_powershell7_command(request: &PackageRequest) -> anyhow::Result<Vec
 /// passes an authorized installed scope to uninstall.
 /// The caller must enforce the grant's target-user token and requested elevation.
 pub(super) fn build_powershell7_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_powershell7(request, true)
+    build_powershell7(request, true, crate::evaluator::effective_execution_elevation(request))
 }
 
-fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, remote_grant)?;
+fn build_powershell7(
+    request: &PackageRequest,
+    remote_grant: bool,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_powershell_request(request, remote_grant, elevation)?;
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
@@ -185,7 +205,11 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
     ])
 }
 
-fn validate_powershell_request(request: &PackageRequest, allow_default_update_source: bool) -> anyhow::Result<()> {
+fn validate_powershell_request(
+    request: &PackageRequest,
+    allow_default_update_source: bool,
+    elevation: Elevation,
+) -> anyhow::Result<()> {
     if request.source.url.is_some() {
         bail!("PowerShell package sources with URLs are not supported by the broker");
     }
@@ -203,9 +227,7 @@ fn validate_powershell_request(request: &PackageRequest, allow_default_update_so
     // The executor points an elevated Windows PowerShell run at an empty store, where PowerShellGet registers
     // only its built-in PSGallery; PSResourceGet's store can't be moved.
     // Uninstall downloads nothing, so it resolves no repository.
-    if request.operation != Operation::Uninstall
-        && crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated
-    {
+    if request.operation != Operation::Uninstall && elevation == Elevation::Elevated {
         if request.manager == ManagerName::PowerShell7 {
             bail!(
                 "elevated PowerShell 7 installs and updates are not supported by the broker, \
