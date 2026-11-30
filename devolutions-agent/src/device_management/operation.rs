@@ -3330,6 +3330,8 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
     async fn a_queued_operation_is_unknown_when_the_journal_is_refused_and_full() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let root = test_tempdir()?;
         let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
         let mut journal = OperationJournal::open(data)?;
@@ -3339,12 +3341,19 @@ mod tests {
         let stalled = Arc::clone(&coordinator.admission)
             .try_acquire_many_owned(u32::try_from(coordinator.admission.available_permits())?)?;
         let (reply, result) = response();
+        let executions = Arc::new(AtomicUsize::new(0));
         coordinator.submit(
             Arc::clone(&journal),
             "authority".to_owned(),
             request_with_id(&numbered_id(0)),
             reply,
-            |_| async { panic!("a refused journal must not dispatch an operation") },
+            {
+                let executions = Arc::clone(&executions);
+                move |pending| async move {
+                    executions.fetch_add(1, Ordering::SeqCst);
+                    pending.finish(Outcome::Succeeded, false).await
+                }
+            },
         );
 
         journal.admit("authority", &request_with_id(&numbered_id(1)))?;
@@ -3354,12 +3363,15 @@ mod tests {
 
         let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
     async fn in_flight_redelivery_receives_the_original_result_during_refusal() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let root = test_tempdir()?;
         let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
         let journal = Arc::new(OperationJournal::open(data)?);
@@ -3383,19 +3395,26 @@ mod tests {
         std::fs::remove_file(data.join("package-operations").join("records").join("journal.json"))?;
         assert!(journal.admit("authority", &request_with_id(&numbered_id(0))).is_err());
 
-        let (reply, result) = response();
-        coordinator.submit(
-            Arc::clone(&journal),
-            "authority".to_owned(),
-            request,
-            reply,
-            |_| async { panic!("a redelivery must not execute again") },
-        );
+        let (reply, mut result) = response();
+        let redeliveries = Arc::new(AtomicUsize::new(0));
+        coordinator.submit(Arc::clone(&journal), "authority".to_owned(), request, reply, {
+            let redeliveries = Arc::clone(&redeliveries);
+            move |pending| async move {
+                redeliveries.fetch_add(1, Ordering::SeqCst);
+                pending.finish(Outcome::Succeeded, false).await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            result.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
         release.send(()).expect("operation is waiting");
 
         let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
         assert!(result.success);
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unspecified));
+        assert_eq!(redeliveries.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
