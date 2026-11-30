@@ -448,6 +448,10 @@ mod tests {
             .unset("Elevation is absent", "/Elevation")
             .unset("Source.Name is absent", "/Source/Name")
             .unset("Package.Id is absent", "/Package/Id")
+            .set("Source is the list of its members", "/Source", json!(["winget"]))
+            .set("Package is the list of its members", "/Package", json!(["Git.Git"]))
+            .set("OptIns is the list of its members", "/OptIns", json!([{}]))
+            .set("NoUpgrade is a list", "/OptIns/NoUpgrade", json!([]))
             .set("unknown member", "/Extra", json!("x"))
             .set("member spelled in lower case", "/scope", json!("User"))
             .set("unknown member of Source", "/Source/Url", json!("https://example.test"))
@@ -561,6 +565,31 @@ mod tests {
 
         cases
             .unset("Source is absent", "/Source")
+            .set(
+                "CustomInstallLocation is the list of its members",
+                "/OptIns/CustomInstallLocation",
+                json!(["C:\\Apps"]),
+            )
+            .set(
+                "CustomParameters is the list of its members",
+                "/OptIns/CustomParameters",
+                json!([["-q"]]),
+            )
+            .set(
+                "InstallerArguments is the list of its members",
+                "/OptIns/InstallerArguments",
+                json!(["/S", "Append"]),
+            )
+            .set(
+                "PrePostCommands is the list of its members",
+                "/OptIns/PrePostCommands",
+                json!(["echo", "echo"]),
+            )
+            .set(
+                "KillBeforeOperation is the list of its members",
+                "/OptIns/KillBeforeOperation",
+                json!([["notepad.exe"]]),
+            )
             .set(
                 "CustomInstallLocation without Path",
                 "/OptIns/CustomInstallLocation",
