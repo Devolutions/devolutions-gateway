@@ -543,7 +543,14 @@ fn prepare_main_command_in(
     requires_elevation: bool,
 ) -> anyhow::Result<PreparedCommand> {
     if let Some((script, command_arg_index)) = powershell_inline_script(command) {
-        return prepare_powershell_script(command, command_arg_index, script, user_env, requires_elevation);
+        return prepare_powershell_script(
+            command,
+            command_arg_index,
+            script,
+            temp_dir,
+            user_env,
+            requires_elevation,
+        );
     }
 
     if executable_is(command, "winget.exe") {
@@ -643,11 +650,35 @@ fn prepare_powershell_script(
     command: &[String],
     command_arg_index: usize,
     script: &str,
+    temp_dir: Option<&Path>,
     user_env: Option<&UserEnv<'_>>,
     requires_elevation: bool,
 ) -> anyhow::Result<PreparedCommand> {
     command.first().context("empty PowerShell command")?;
     let is_windows_powershell = executable_is(command, "powershell.exe");
+
+    // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
+    // PowerShellGet reads repository registrations from `$env:LOCALAPPDATA`, which the user can edit, and has no
+    // machine-wide registrations. Pointed at an empty administrator-only folder, it registers only its built-in
+    // PSGallery there.
+    // UNTESTED: PowerShellGet 1.0.0.1 and 2.x read `$env:LOCALAPPDATA` when the module is imported, and create
+    // the built-in PSGallery in an empty store. If a PowerShellGet version reads the store from elsewhere, an elevated
+    // install could use the user's repositories again; check with an edited PSGallery `SourceLocation` in the user's
+    // `PSRepositories.xml`.
+    let (script, store) = if is_windows_powershell && requires_elevation {
+        let store = AdminOnlyTempDir::create(temp_dir)?;
+        let path = store
+            .path()
+            .to_str()
+            .context("PowerShellGet store path is not valid Unicode")?;
+        let script = format!(
+            "$env:LOCALAPPDATA = {};\r\n{script}",
+            crate::command_builder::quote_powershell_literal(path)
+        );
+        (script, Some(store))
+    } else {
+        (script.to_owned(), None)
+    };
 
     let mut prepared = command[..command_arg_index].to_vec();
     let mut exe_guard = None;
@@ -662,9 +693,11 @@ fn prepare_powershell_script(
         executable.display().to_string()
     };
     prepared.push("-Command".to_owned());
-    prepared.push(powershell_inline_command(script));
+    prepared.push(powershell_inline_command(&script));
 
-    Ok(PreparedCommand::raw(&prepared).with_exe_guard(exe_guard))
+    Ok(PreparedCommand::raw(&prepared)
+        .with_exe_guard(exe_guard)
+        .with_temp_dir(store))
 }
 
 /// Returns the `-Command` text that runs `script` inline and exits with the script's own exit code.
@@ -765,6 +798,29 @@ fn prepare_chocolatey_script_in_with_default_install_root(
         resolve_trusted_chocolatey_executable(user_env, default_install_root, requires_elevation)?;
     append_batch_set_value(&mut script, "ChocolateyInstall", &install_root.display().to_string())?;
     script.push_str("\r\n");
+    // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
+    // Chocolatey reads its sources from `config\chocolatey.config` under the install root, and reads a name that no
+    // configured source has as a folder relative to its current directory, such as the user-writable
+    // `System32\Tasks`. So that file must be administrator-only, and the run starts in its folder, where
+    // non-administrators cannot add entries.
+    // UNTESTED: The elevated script changes into the verified folder before it runs choco, and Chocolatey reads
+    // sources only from that file and resolves an unconfigured name against its current directory. Tests can't
+    // create administrator-owned files, so a script without the change of folder, or a Chocolatey with another
+    // source input, would let a user redirect elevated installs; check with a source name that no configured
+    // source has and a matching folder under `System32\Tasks`.
+    if requires_elevation {
+        let opener: &dyn policy_security::PathOpener = match user_env {
+            Some(env) => env,
+            None => &policy_security::ServiceOpener,
+        };
+        let config_folder = policy_security::verify_elevated_configuration_file(
+            opener,
+            &install_root.join("config").join("chocolatey.config"),
+            "Chocolatey configuration file",
+        )?;
+        append_batch_change_directory(&mut script, &config_folder.display().to_string())?;
+        script.push_str("\r\n");
+    }
     append_batch_executable(&mut script, &executable.display().to_string())?;
     for arg in args {
         script.push(' ');
@@ -1079,6 +1135,72 @@ fn broker_temp_script(extension: &str, temp_dir: Option<&Path>) -> anyhow::Resul
         create_file_with_security_descriptor(path, &security_descriptor)
     })
     .context("failed to create broker temporary script")
+}
+
+// Only SYSTEM and built-in Administrators have access to what is created inside, and the owner to the folder itself.
+// The DACL is protected (`P`) so permissive entries are never inherited from the parent directory.
+const ADMIN_ONLY_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)";
+
+/// A folder created for one command with [`ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
+///
+/// The broker runs elevated commands as SYSTEM, so the owner is SYSTEM or built-in Administrators.
+struct AdminOnlyTempDir {
+    path: PathBuf,
+}
+
+impl AdminOnlyTempDir {
+    /// Creates the folder in `parent`, or in the broker's temporary folder.
+    ///
+    /// The security descriptor is supplied at creation time, so the folder never exists with
+    /// permissions inherited from its parent.
+    fn create(parent: Option<&Path>) -> anyhow::Result<Self> {
+        let descriptor = OwnedSecurityDescriptor::from_sddl(ADMIN_ONLY_DIRECTORY_DACL)
+            .context("failed to build broker folder security descriptor")?;
+        let parent = parent.map_or_else(std::env::temp_dir, Path::to_owned);
+        let path = parent.join(format!("devolutions-broker-{}", uuid::Uuid::new_v4()));
+        create_directory_with_security_descriptor(&path, &descriptor)
+            .with_context(|| format!("failed to create broker folder {}", path.display()))?;
+
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for AdminOnlyTempDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            warn!(%error, path = %self.path.display(), "Failed to remove broker folder");
+        }
+    }
+}
+
+/// Creates the folder at `path` with `descriptor`, failing if it already exists.
+fn create_directory_with_security_descriptor(path: &Path, descriptor: &OwnedSecurityDescriptor) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::FALSE;
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    let security_attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("SECURITY_ATTRIBUTES size fits in u32"),
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: FALSE,
+    };
+    let path = WideString::from(path);
+
+    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to
+    // a valid structure that outlives the call; the kernel copies the descriptor at creation.
+    unsafe {
+        CreateDirectoryW(
+            path.as_pcwstr(),
+            Some(&security_attributes as *const SECURITY_ATTRIBUTES),
+        )
+    }
+    .context("CreateDirectoryW failed")?;
+
+    Ok(())
 }
 
 /// A self-relative security descriptor allocated with `LocalAlloc`, freed on drop.
@@ -1440,6 +1562,19 @@ fn append_batch_argument(script: &mut String, value: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Append a command that makes the broker-resolved folder `path` current, ending the script if it can't.
+fn append_batch_change_directory(script: &mut String, path: &str) -> anyhow::Result<()> {
+    if path.contains(['\0', '\r', '\n', '"']) {
+        bail!("batch working folder cannot contain control line separators or quotes");
+    }
+
+    script.push_str("cd /d \"");
+    script.push_str(&path.replace('%', "%%"));
+    script.push_str("\" || exit /b 1");
+
+    Ok(())
+}
+
 fn append_batch_set_value(script: &mut String, name: &str, value: &str) -> anyhow::Result<()> {
     if value.contains(['\0', '\r', '\n', '"']) {
         bail!("batch environment values cannot contain control line separators or quotes");
@@ -1460,6 +1595,8 @@ struct PreparedCommand {
     /// Keeps a verified elevated executable embedded in the generated script locked
     /// against modification and replacement until the command has finished running.
     _exe_guard: Option<policy_security::VerifiedExecutable>,
+    /// A folder the command uses, removed once the command has finished running.
+    temp_dir: Option<AdminOnlyTempDir>,
 }
 
 impl PreparedCommand {
@@ -1468,6 +1605,7 @@ impl PreparedCommand {
             command: command.to_vec(),
             _script: None,
             _exe_guard: None,
+            temp_dir: None,
         }
     }
 
@@ -1476,11 +1614,17 @@ impl PreparedCommand {
             command,
             _script: Some(script),
             _exe_guard: None,
+            temp_dir: None,
         }
     }
 
     fn with_exe_guard(mut self, exe_guard: Option<policy_security::VerifiedExecutable>) -> Self {
         self._exe_guard = exe_guard;
+        self
+    }
+
+    fn with_temp_dir(mut self, temp_dir: Option<AdminOnlyTempDir>) -> Self {
+        self.temp_dir = temp_dir;
         self
     }
 
@@ -1587,6 +1731,46 @@ mod tests {
 
         let script = std::fs::read_to_string(&command.args()[5]).expect("read temp script");
         assert_eq!(script, "@chcp 65001 > nul\r\necho héllo");
+    }
+
+    // oracle: reference PowerShellGet v2 2.2.5.1 `PartOne.ps1`, which locates the repository store under
+    // `$env:LOCALAPPDATA` when the module is imported
+    #[test]
+    fn elevated_windows_powershell_uses_an_admin_only_repository_store() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            "Install-Module -Name 'Pester'; exit 0",
+        ]
+        .map(str::to_owned);
+
+        let prepared =
+            prepare_main_command_in(&command, Some(temp_dir.path()), None, true).expect("prepare elevated command");
+        let store = prepared
+            .temp_dir
+            .as_ref()
+            .expect("elevated run gets a store")
+            .path()
+            .to_owned();
+        assert_eq!(store.parent(), Some(temp_dir.path()));
+        assert_eq!(read_file_dacl_sddl(&store), super::ADMIN_ONLY_DIRECTORY_DACL);
+        let script = prepared.args().last().expect("inline script");
+        let assignment = script
+            .find(&format!("$env:LOCALAPPDATA = '{}';", store.display()))
+            .expect("the store replaces LOCALAPPDATA");
+        assert!(
+            assignment < script.find("Install-Module").expect("script body"),
+            "{script}"
+        );
+        drop(prepared);
+        assert!(!store.exists(), "the store is removed with the command");
+
+        let prepared =
+            prepare_main_command_in(&command, Some(temp_dir.path()), None, false).expect("prepare standard command");
+        assert!(prepared.temp_dir.is_none());
+        assert!(!prepared.args().last().expect("inline script").contains("LOCALAPPDATA"));
     }
 
     // oracle: mutant writing the script to a temporary `.ps1` file, which a `Restricted` execution policy refuses to run

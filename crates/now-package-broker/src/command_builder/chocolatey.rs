@@ -156,6 +156,12 @@ fn validate_chocolatey_package_id(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Chocolatey source types, which `--source` selects before it looks up configured source names.
+///
+/// Each type runs another installer, such as pip or gem, found through the environment.
+/// Chocolatey compares them ignoring case, and accepts `windowsfeature` for `windowsfeatures`.
+const CHOCOLATEY_SOURCE_TYPES: [&str; 5] = ["cygwin", "python", "ruby", "windowsfeature", "windowsfeatures"];
+
 /// The named source for `--source`, or `None` to use Chocolatey's configured default sources.
 fn chocolatey_source(request: &PackageRequest) -> anyhow::Result<Option<&str>> {
     if uses_default_source("Chocolatey", request)? {
@@ -166,6 +172,12 @@ fn chocolatey_source(request: &PackageRequest) -> anyhow::Result<Option<&str>> {
         bail!("Chocolatey package source name is required");
     }
     validate_source_name("Chocolatey", source)?;
+    if CHOCOLATEY_SOURCE_TYPES
+        .iter()
+        .any(|source_type| source_type.eq_ignore_ascii_case(source))
+    {
+        bail!("Chocolatey package source name '{source}' selects a Chocolatey source type, not a configured source");
+    }
     Ok(Some(source))
 }
 
@@ -428,6 +440,24 @@ mod tests {
             let mut request = make_request();
             request.source.name = source.to_owned();
             build_chocolatey_command(&request).expect_err("unsupported source must be rejected");
+        }
+    }
+
+    // oracle: reference chocolatey/choco 2.7.5 `GenericRunner.SetSourceType`, which matches `--source` against
+    // the source types of `SourceTypes.cs` ignoring case, before any configured source name
+    #[test]
+    fn source_type_names_are_rejected() {
+        for source in ["cygwin", "python", "Ruby", "WINDOWSFEATURE", "windowsfeatures"] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            let error = build_chocolatey_command(&request).expect_err(source);
+            assert!(error.to_string().contains("source type"), "{source}: {error:#}");
+        }
+
+        for source in ["pythons", "rubygems", "cygwin-mirror"] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            build_chocolatey_command(&request).expect(source);
         }
     }
 }
