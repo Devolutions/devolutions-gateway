@@ -1,0 +1,340 @@
+//! Environment of the processes the broker runs with an elevated token.
+//!
+//! The elevated token is the requesting user's linked token.
+//! The environment block Windows builds for it holds the variables the user sets under `HKCU\Environment` and
+//! `HKCU\Volatile Environment`, and several of those make a process load code the user chose:
+//! `COR_PROFILER` for .NET Framework, `DOTNET_STARTUP_HOOKS` for .NET, `PSModulePath` for PowerShell,
+//! `NUGET_PLUGIN_PATHS` for NuGet credential providers, and the proxy variables, which route downloads through a
+//! server the user picks.
+//! An elevated process therefore gets the machine environment and a few variables the broker sets, with its
+//! profile folders in a folder that only administrators can write.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, bail};
+use tracing::warn;
+use win_api_wrappers::utils::{self, WideString};
+
+use super::OwnedSecurityDescriptor;
+
+/// DACL of the profile folders of an elevated process.
+///
+/// Only SYSTEM and built-in Administrators have access to what is created inside, and the owner to each folder itself.
+/// The DACL is protected (`P`) so permissive entries are never inherited from the parent folder.
+pub(super) const ADMIN_ONLY_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)";
+
+/// The environment block of an elevated process, and the profile folder it points to.
+///
+/// The folder is removed on drop, so the value must outlive every process started with it.
+pub(super) struct ElevatedEnvironment {
+    vars: HashMap<String, String>,
+    profile: PathBuf,
+}
+
+impl ElevatedEnvironment {
+    /// Builds the environment with a new profile folder inside `parent`, or inside the broker's temporary folder.
+    ///
+    /// The folder has a random name and gets its DACL at creation, so other users can't predict, enter or rename it,
+    /// even when the parent folder lets them add entries, as SYSTEM's `Windows\Temp` does on older Windows versions.
+    // UNTESTED: An elevated process can create files in these folders, and WinGet, Chocolatey and Windows
+    // PowerShell installs succeed with this profile. Tests can't obtain an elevated token or create SYSTEM-owned
+    // folders, so a profile the elevated token can't write would break elevated runs; check an elevated install
+    // with each manager when changing the folders or their DACL.
+    pub(super) fn create(parent: Option<&Path>) -> anyhow::Result<Self> {
+        // SECURITY: Without a token, `CreateEnvironmentBlock` reads only the machine variables, so nothing from the
+        // user's registry hive or the broker's own environment reaches the elevated process.
+        let machine = utils::environment_block(None, false).context("failed to load the machine environment block")?;
+
+        let parent = parent.map_or_else(std::env::temp_dir, Path::to_owned);
+        let folders = ProfileFolders::new(&parent.join(format!("devolutions-broker-profile-{}", uuid::Uuid::new_v4())));
+        let descriptor = OwnedSecurityDescriptor::from_sddl(ADMIN_ONLY_DIRECTORY_DACL)
+            .context("failed to build the elevated profile security descriptor")?;
+
+        // The random name is new, so a failure here leaves nothing behind that drop would have to remove.
+        create_directory_with_security_descriptor(&folders.profile, &descriptor)
+            .with_context(|| format!("failed to create elevated profile folder {}", folders.profile.display()))?;
+        let mut environment = Self {
+            vars: HashMap::new(),
+            profile: folders.profile.clone(),
+        };
+
+        // Each folder gets the descriptor at creation, so none ever exists with permissions inherited from its parent.
+        for folder in [
+            &folders.app_data_root,
+            &folders.app_data,
+            &folders.local_app_data,
+            &folders.temp,
+        ] {
+            create_directory_with_security_descriptor(folder, &descriptor)
+                .with_context(|| format!("failed to create elevated profile folder {}", folder.display()))?;
+        }
+        environment.vars = elevated_variables(machine, &folders)?;
+
+        Ok(environment)
+    }
+
+    pub(super) fn vars(&self) -> &HashMap<String, String> {
+        &self.vars
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile(&self) -> &Path {
+        &self.profile
+    }
+}
+
+impl Drop for ElevatedEnvironment {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.profile) {
+            warn!(%error, path = %self.profile.display(), "Failed to remove elevated profile folder");
+        }
+    }
+}
+
+/// The folders an elevated process uses as its profile, laid out as in a user profile.
+struct ProfileFolders {
+    profile: PathBuf,
+    app_data_root: PathBuf,
+    app_data: PathBuf,
+    local_app_data: PathBuf,
+    temp: PathBuf,
+}
+
+impl ProfileFolders {
+    fn new(profile: &Path) -> Self {
+        let app_data_root = profile.join("AppData");
+        let local_app_data = app_data_root.join("Local");
+
+        Self {
+            profile: profile.to_owned(),
+            app_data: app_data_root.join("Roaming"),
+            temp: local_app_data.join("Temp"),
+            local_app_data,
+            app_data_root,
+        }
+    }
+}
+
+/// Returns the environment of an elevated process: the `machine` variables, with the profile variables pointing
+/// into `folders`.
+///
+/// Package managers find their caches, downloads and per-user configuration through these variables, and .NET
+/// and the shell resolve the AppData known folders through them, so the user can't plant or swap files there.
+fn elevated_variables(
+    mut vars: HashMap<String, String>,
+    folders: &ProfileFolders,
+) -> anyhow::Result<HashMap<String, String>> {
+    let module_path = windows_powershell_module_path(&vars)?;
+
+    for (name, folder) in [
+        ("USERPROFILE", &folders.profile),
+        ("APPDATA", &folders.app_data),
+        ("LOCALAPPDATA", &folders.local_app_data),
+        ("TEMP", &folders.temp),
+        ("TMP", &folders.temp),
+    ] {
+        let folder = folder
+            .to_str()
+            .context("elevated profile folder path is not valid Unicode")?;
+        set_var(&mut vars, name, folder);
+    }
+    set_var(&mut vars, "PSModulePath", &module_path);
+
+    Ok(vars)
+}
+
+/// Returns the `PSModulePath` of an elevated process: the Windows PowerShell module folders under the system
+/// folder, then under Program Files.
+///
+/// SECURITY: Windows PowerShell, including a PowerShell host inside another process such as Chocolatey, puts the
+/// user's module folders first when the process `PSModulePath` equals the machine value.
+/// It reads them from `HKCU\Environment` and the user's Documents folder, not from the process environment, so the
+/// value must differ from the machine value, which lists Program Files first.
+// UNTESTED: A PowerShell host inside another process applies the same rule as `powershell.exe`, which the tests run.
+// If Chocolatey's host computed the path differently, its package scripts could import the user's modules; check
+// with a package script that prints `$env:PSModulePath` in an elevated run.
+fn windows_powershell_module_path(machine: &HashMap<String, String>) -> anyhow::Result<String> {
+    let system_root = var(machine, "SystemRoot").context("the machine environment has no SystemRoot")?;
+    let program_files = var(machine, "ProgramFiles").context("the machine environment has no ProgramFiles")?;
+    let module_path =
+        format!(r"{system_root}\System32\WindowsPowerShell\v1.0\Modules;{program_files}\WindowsPowerShell\Modules");
+
+    if let Some(machine_value) = var(machine, "PSModulePath")
+        && expand_variables(machine_value, machine).eq_ignore_ascii_case(&module_path)
+    {
+        bail!(
+            "the machine PSModulePath equals the elevated module path, \
+             so Windows PowerShell would add the user's module folders to it"
+        );
+    }
+
+    Ok(module_path)
+}
+
+/// Expands each `%NAME%` reference in `value` that names a variable in `vars`, as the machine block can hold
+/// references to variables defined after the one that uses them.
+fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut rest = value;
+
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            break;
+        };
+
+        expanded.push_str(&rest[..start]);
+        match var(vars, &after[..end]) {
+            Some(replacement) => {
+                expanded.push_str(replacement);
+                rest = &after[end + 1..];
+            }
+            None => {
+                // An unknown name stays as written; its closing `%` may open the next reference.
+                expanded.push('%');
+                rest = after;
+            }
+        }
+    }
+    expanded.push_str(rest);
+
+    expanded
+}
+
+/// Environment variable names are case-insensitive on Windows.
+fn var<'a>(vars: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    vars.iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Sets `name` to `value`, replacing the variable under any casing of its name.
+fn set_var(vars: &mut HashMap<String, String>, name: &str, value: &str) {
+    vars.retain(|candidate, _| !candidate.eq_ignore_ascii_case(name));
+    vars.insert(name.to_owned(), value.to_owned());
+}
+
+/// Creates the folder at `path` with `descriptor`, failing if it already exists.
+pub(super) fn create_directory_with_security_descriptor(
+    path: &Path,
+    descriptor: &OwnedSecurityDescriptor,
+) -> anyhow::Result<()> {
+    use windows::Win32::Foundation::FALSE;
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    let security_attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("SECURITY_ATTRIBUTES size fits in u32"),
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: FALSE,
+    };
+    let path = WideString::from(path);
+
+    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to
+    // a valid structure that outlives the call; the kernel copies the descriptor at creation.
+    unsafe {
+        CreateDirectoryW(
+            path.as_pcwstr(),
+            Some(&security_attributes as *const SECURITY_ATTRIBUTES),
+        )
+    }
+    .context("CreateDirectoryW failed")?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Variables the broker sets in an elevated process instead of taking them from the machine.
+    const BROKER_SET: [&str; 6] = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PSModulePath"];
+
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_environment_is_the_machine_environment_with_an_admin_only_profile() {
+        let machine = utils::environment_block(None, false).expect("load the machine environment block");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path())).expect("build the elevated environment");
+        let vars = elevated.vars();
+
+        for (name, value) in &machine {
+            if !BROKER_SET.iter().any(|set| set.eq_ignore_ascii_case(name)) {
+                assert_eq!(var(vars, name), Some(value.as_str()), "machine variable {name}");
+            }
+        }
+        for (name, value) in vars {
+            if BROKER_SET.iter().any(|set| set.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            assert_eq!(
+                var(&machine, name),
+                Some(value.as_str()),
+                "{name} is not a machine variable"
+            );
+        }
+        for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"] {
+            let folder = Path::new(var(vars, name).unwrap_or_else(|| panic!("{name} is set")));
+            assert!(folder.starts_with(elevated.profile()), "{name} is {}", folder.display());
+            assert_eq!(
+                super::super::tests::read_file_dacl_sddl(folder),
+                ADMIN_ONLY_DIRECTORY_DACL,
+                "{name} folder"
+            );
+        }
+
+        let profile = elevated.profile().to_owned();
+        drop(elevated);
+        assert!(!profile.exists(), "the profile folder is removed with the environment");
+    }
+
+    // oracle: reference powershell.exe (Windows PowerShell 5.1), run live with the elevated environment
+    #[test]
+    fn windows_powershell_keeps_the_elevated_module_path() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path())).expect("build the elevated environment");
+        let machine_folders = ["SystemRoot", "ProgramFiles"].map(|name| {
+            PathBuf::from(
+                var(elevated.vars(), name)
+                    .unwrap_or_else(|| panic!("{name} is set"))
+                    .to_lowercase(),
+            )
+        });
+
+        let output = std::process::Command::new(super::super::trusted_windows_powershell_executable())
+            .args(["-NoProfile", "-NonInteractive", "-Command", "$env:PSModulePath"])
+            .env_clear()
+            .envs(elevated.vars())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run Windows PowerShell");
+        assert!(output.status.success(), "{output:?}");
+
+        let module_path = String::from_utf8_lossy(&output.stdout);
+        for folder in module_path.trim().split(';').filter(|folder| !folder.is_empty()) {
+            let folder = PathBuf::from(folder.to_lowercase());
+            assert!(
+                machine_folders.iter().any(|machine| folder.starts_with(machine)),
+                "Windows PowerShell added {} to the module path {module_path}",
+                folder.display()
+            );
+        }
+    }
+
+    // oracle: mutant dropping the check against a machine PSModulePath that Windows PowerShell would extend
+    #[test]
+    fn a_machine_module_path_equal_to_the_elevated_one_is_refused() {
+        let machine = HashMap::from([
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
+            (
+                "PSModulePath".to_owned(),
+                r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%ProgramFiles%\WindowsPowerShell\Modules"
+                    .to_owned(),
+            ),
+        ]);
+
+        windows_powershell_module_path(&machine).expect_err("Windows PowerShell would extend this path");
+    }
+}

@@ -25,13 +25,15 @@ use super::{
 use crate::command_builder::BATCH_METACHARACTERS;
 use crate::policy_security;
 
+mod elevated_env;
 mod privileges;
 mod process;
 mod token;
 mod user_env;
 
+use elevated_env::{ADMIN_ONLY_DIRECTORY_DACL, ElevatedEnvironment, create_directory_with_security_descriptor};
 use privileges::SharedPrivileges;
-use process::{OutputCapture, create_process};
+use process::{ChildEnvironment, OutputCapture, create_process};
 use token::{detect_running_as_system, find_user_session, get_elevated_token, user_session_token};
 use user_env::UserEnv;
 
@@ -406,6 +408,20 @@ fn run_plan(
         _ => None,
     };
 
+    // SECURITY: Every elevated process of the plan gets the machine environment, with profile folders that only
+    // administrators can write; see `elevated_env`.
+    // UNTESTED: Elevated plans pass this environment to every process they create. Tests can't obtain an elevated
+    // token, and a call that passed `ChildEnvironment::User` would run an elevated process with the user's
+    // environment, or fail in `create_process`; check that each `create_process` call below passes `child_env`.
+    let elevated_env = if requires_elevation {
+        Some(ElevatedEnvironment::create(None)?)
+    } else {
+        None
+    };
+    let child_env = elevated_env
+        .as_ref()
+        .map_or(ChildEnvironment::User, ChildEnvironment::Elevated);
+
     // Elevated kills are limited to the requester's processes in the requester's session.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
         Some(account_display_name(&ctx.user_sid)?)
@@ -422,7 +438,7 @@ fn run_plan(
             &kill_cmd,
             session_id,
             OutputCapture::disabled(),
-            requires_elevation,
+            child_env,
             None,
             Some(&ctx.cancel_token),
         ) {
@@ -441,7 +457,7 @@ fn run_plan(
             command.args(),
             session_id,
             OutputCapture::new(ctx.capture_output, ctx.event_sink.as_ref()),
-            requires_elevation,
+            child_env,
             None,
             Some(&ctx.cancel_token),
         )
@@ -466,7 +482,7 @@ fn run_plan(
         command.args(),
         session_id,
         OutputCapture::new(ctx.capture_output, ctx.event_sink.as_ref()),
-        requires_elevation,
+        child_env,
         process_started,
         Some(&ctx.cancel_token),
     )?;
@@ -486,7 +502,7 @@ fn run_plan(
                         command.args(),
                         session_id,
                         OutputCapture::disabled(),
-                        requires_elevation,
+                        child_env,
                         None,
                         Some(&ctx.cancel_token),
                     ) {
@@ -680,6 +696,16 @@ fn prepare_powershell_script(
         (script.to_owned(), None)
     };
 
+    // SECURITY: PowerShell adds the user's module folders to `PSModulePath` when it starts, from
+    // `HKCU\Environment`, the user's Documents folder and the user's PowerShell configuration, so an elevated run
+    // could load the user's version of a module it imports, such as PowerShellGet.
+    // The script first resets the path to the host's own modules and the machine-wide modules folder.
+    let script = if requires_elevation {
+        format!("{}\r\n{script}", powershell_machine_module_path(is_windows_powershell))
+    } else {
+        script
+    };
+
     let mut prepared = command[..command_arg_index].to_vec();
     let mut exe_guard = None;
     prepared[0] = if is_windows_powershell {
@@ -698,6 +724,18 @@ fn prepare_powershell_script(
     Ok(PreparedCommand::raw(&prepared)
         .with_exe_guard(exe_guard)
         .with_temp_dir(store))
+}
+
+/// Returns the statement that sets `PSModulePath` to the PowerShell host's own modules folder, then the
+/// machine-wide modules folder of that PowerShell edition.
+///
+/// Elevated runs get `ProgramFiles` from the machine environment.
+fn powershell_machine_module_path(is_windows_powershell: bool) -> &'static str {
+    if is_windows_powershell {
+        r"$env:PSModulePath = $PSHOME + '\Modules;' + $env:ProgramFiles + '\WindowsPowerShell\Modules'"
+    } else {
+        r"$env:PSModulePath = $PSHOME + '\Modules;' + $env:ProgramFiles + '\PowerShell\Modules'"
+    }
 }
 
 /// Returns the `-Command` text that runs `script` inline and exits with the script's own exit code.
@@ -820,6 +858,7 @@ fn prepare_chocolatey_script_in_with_default_install_root(
         )?;
         append_batch_change_directory(&mut script, &config_folder.display().to_string())?;
         script.push_str("\r\n");
+        ensure_chocolatey_http_cache(&system_program_data_dir()?)?;
     }
     append_batch_executable(&mut script, &executable.display().to_string())?;
     for arg in args {
@@ -851,6 +890,38 @@ fn prepare_chocolatey_script_in_with_default_install_root(
     ];
 
     Ok(PreparedCommand::with_script(prepared, temp_script).with_exe_guard(exe_guard))
+}
+
+/// Folder of the HTTP cache that elevated Chocolatey runs use, under `ProgramData`.
+///
+/// Chocolatey appends `HttpCache` to its `ProgramData\Chocolatey` path without a separator.
+const CHOCOLATEY_HTTP_CACHE_FOLDER: &str = "ChocolateyHttpCache";
+
+/// DACL Chocolatey gives its HTTP cache folder: administrators change it, and users read it.
+const CHOCOLATEY_HTTP_CACHE_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+/// Create the HTTP cache folder of elevated Chocolatey runs in `program_data` when it is missing, and verify that
+/// only administrators can change it.
+///
+/// SECURITY: An elevated Chocolatey run keeps its HTTP cache of feed responses in this folder, and a feed response
+/// names where each package is downloaded from.
+/// Users can create folders in `ProgramData`, so one could create this folder before Chocolatey does and plant
+/// responses that make an elevated run install a package of their choice.
+// UNTESTED: A folder the broker creates as SYSTEM, or the one Chocolatey created, passes the verification, and
+// elevated Chocolatey 2.x runs use this folder. Tests can't create SYSTEM-owned folders, so a verification that
+// refused the broker's own folder would block every elevated Chocolatey run; check an elevated Chocolatey install
+// on a machine without the folder, and one where Chocolatey already created it.
+fn ensure_chocolatey_http_cache(program_data: &Path) -> anyhow::Result<()> {
+    let folder = program_data.join(CHOCOLATEY_HTTP_CACHE_FOLDER);
+    let descriptor = OwnedSecurityDescriptor::from_sddl(CHOCOLATEY_HTTP_CACHE_DACL)
+        .context("failed to build the Chocolatey HTTP cache security descriptor")?;
+
+    // An existing folder is left as it is, and the verification below decides whether it can be used.
+    if let Err(error) = create_directory_with_security_descriptor(&folder, &descriptor) {
+        debug!(error = format!("{error:#}"), folder = %folder.display(), "Did not create the Chocolatey HTTP cache folder");
+    }
+
+    policy_security::verify_elevated_cache_folder(&folder, "Chocolatey HTTP cache folder")
 }
 
 fn prepare_vcpkg_script(
@@ -1137,10 +1208,6 @@ fn broker_temp_script(extension: &str, temp_dir: Option<&Path>) -> anyhow::Resul
     .context("failed to create broker temporary script")
 }
 
-// Only SYSTEM and built-in Administrators have access to what is created inside, and the owner to the folder itself.
-// The DACL is protected (`P`) so permissive entries are never inherited from the parent directory.
-const ADMIN_ONLY_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)";
-
 /// A folder created for one command with [`ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
 ///
 /// The broker runs elevated commands as SYSTEM, so the owner is SYSTEM or built-in Administrators.
@@ -1175,32 +1242,6 @@ impl Drop for AdminOnlyTempDir {
             warn!(%error, path = %self.path.display(), "Failed to remove broker folder");
         }
     }
-}
-
-/// Creates the folder at `path` with `descriptor`, failing if it already exists.
-fn create_directory_with_security_descriptor(path: &Path, descriptor: &OwnedSecurityDescriptor) -> anyhow::Result<()> {
-    use windows::Win32::Foundation::FALSE;
-    use windows::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
-
-    let security_attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("SECURITY_ATTRIBUTES size fits in u32"),
-        lpSecurityDescriptor: descriptor.0.0,
-        bInheritHandle: FALSE,
-    };
-    let path = WideString::from(path);
-
-    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to
-    // a valid structure that outlives the call; the kernel copies the descriptor at creation.
-    unsafe {
-        CreateDirectoryW(
-            path.as_pcwstr(),
-            Some(&security_attributes as *const SECURITY_ATTRIBUTES),
-        )
-    }
-    .context("CreateDirectoryW failed")?;
-
-    Ok(())
 }
 
 /// A self-relative security descriptor allocated with `LocalAlloc`, freed on drop.
@@ -1869,6 +1910,47 @@ mod tests {
         }
     }
 
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_powershell_scripts_ignore_module_folders_added_for_the_user() {
+        let modules = tempfile::tempdir().expect("create module folder");
+        let module = modules.path().join("BrokerUserModule");
+        std::fs::create_dir(&module).expect("create module");
+        std::fs::write(module.join("BrokerUserModule.psm1"), "function Get-BrokerUserMarker {}").expect("write module");
+        let module_path = format!(
+            "{};{}",
+            modules.path().display(),
+            std::env::var("PSModulePath").unwrap_or_default()
+        );
+        let script = "if (Get-Module -ListAvailable -Name BrokerUserModule) { exit 3 }; exit 0";
+
+        for host in powershell_hosts() {
+            let command = powershell_under_restricted_policy(host, script);
+            let run = |requires_elevation| {
+                use std::os::windows::process::CommandExt as _;
+
+                let temp_dir = tempfile::tempdir().expect("create temp dir");
+                let prepared = prepare_main_command_in(&command, Some(temp_dir.path()), None, requires_elevation)
+                    .expect("prepare PowerShell command");
+                std::process::Command::new(&prepared.args()[0])
+                    .raw_arg(win_api_wrappers::utils::CommandLine::new(prepared.args()[1..].to_vec()).to_command_line())
+                    .env("PSModulePath", &module_path)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("run PowerShell")
+                    .status
+                    .code()
+            };
+
+            assert_eq!(run(false), Some(3), "{host}: a standard run finds the user's module");
+            assert_eq!(
+                run(true),
+                Some(0),
+                "{host}: an elevated run must not find the user's module"
+            );
+        }
+    }
+
     /// Runs `script` as the executor prepares it, under a `Restricted` execution policy for this process only, as on a default Windows client.
     fn run_powershell_script(host: &str, script: &str) -> Option<i32> {
         super::run_prepared_for_test(&powershell_under_restricted_policy(host, script), None)
@@ -2470,7 +2552,7 @@ mod tests {
     }
 
     /// Reads back the DACL of `path` as an SDDL string (`D:...`).
-    fn read_file_dacl_sddl(path: &Path) -> String {
+    pub(super) fn read_file_dacl_sddl(path: &Path) -> String {
         use win_api_wrappers::utils::WideString;
         use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
         use windows::Win32::Security::Authorization::{
@@ -3086,5 +3168,36 @@ mod tests {
         assert_eq!(command.args()[4], "install");
         assert_eq!(command.args()[5], "requests==2.31.0");
         assert_eq!(command.args()[6], "--no-input");
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn chocolatey_http_cache_created_by_a_user_is_refused() {
+        let program_data = tempfile::tempdir().expect("create temp dir");
+        std::fs::create_dir(program_data.path().join("ChocolateyHttpCache"))
+            .expect("create the cache folder as a user");
+
+        let error = super::ensure_chocolatey_http_cache(program_data.path())
+            .expect_err("a cache folder a user created must be refused");
+
+        assert!(
+            format!("{error:#}").contains("Chocolatey HTTP cache folder"),
+            "{error:#}"
+        );
+    }
+
+    // oracle: reference the DACL Chocolatey 2.7.4 gives `ProgramData\ChocolateyHttpCache`
+    #[test]
+    fn missing_chocolatey_http_cache_is_created_for_administrators() {
+        let program_data = tempfile::tempdir().expect("create temp dir");
+
+        // Verification fails because the test user owns what it creates; the folder's DACL is what matters here.
+        let _ = super::ensure_chocolatey_http_cache(program_data.path());
+
+        let dacl = read_file_dacl_sddl(&program_data.path().join("ChocolateyHttpCache"));
+        assert_eq!(
+            dacl.strip_prefix("D:P"),
+            Some("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)")
+        );
     }
 }
