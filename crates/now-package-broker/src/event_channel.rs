@@ -510,22 +510,26 @@ fn overflow_frame(stream: OutputStream, bytes_skipped: u32) -> EventFrame {
 
 /// The protocol version an event channel announces in its `Hello` frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChannelVersion {
-    major: u16,
-    minor: u16,
-}
-
-impl ChannelVersion {
+pub enum ChannelVersion {
     /// The version of the channel of an operation started on a 1.x route.
-    pub const V1_0: Self = Self {
-        major: now_policy_api::event_channel::EVENT_CHANNEL_VERSION_MAJOR,
-        minor: now_policy_api::event_channel::EVENT_CHANNEL_VERSION_MINOR,
-    };
-
+    V1_0,
     /// The version of the channel of an operation started by a 2.0 request ([§frames]).
     ///
     /// [§frames]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#frames
-    pub const V2_0: Self = Self { major: 2, minor: 0 };
+    V2_0,
+}
+
+impl ChannelVersion {
+    /// The major and minor numbers of the version.
+    #[cfg(windows)]
+    fn numbers(self) -> (u16, u16) {
+        use now_policy_api::event_channel::{EVENT_CHANNEL_VERSION_MAJOR, EVENT_CHANNEL_VERSION_MINOR};
+
+        match self {
+            Self::V1_0 => (EVENT_CHANNEL_VERSION_MAJOR, EVENT_CHANNEL_VERSION_MINOR),
+            Self::V2_0 => (2, 0),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -652,9 +656,10 @@ mod windows_channel {
         debug!(operation_id, "Client connected to the event channel");
         let mut server = server;
 
+        let (version_major, version_minor) = version.numbers();
         let hello = EventFrame::Hello {
-            version_major: version.major,
-            version_minor: version.minor,
+            version_major,
+            version_minor,
         };
         if let Err(error) = write_frame(&mut server, &hello).await {
             sink.abandon();
@@ -733,15 +738,19 @@ mod windows_channel {
             .context("failed to create Administrators SID")?;
 
         // UNTESTED: A process of the local system or of an elevated member of the Administrators group opens the pipe
-        // of a 2.0 operation for reading, and cannot open it for writing.
-        // Full control would let them write to the channel and change who can open the pipe.
+        // of a 2.0 operation for reading, and no entry grants it write access to the data of the pipe.
+        // Full control would let those two principals write to the channel.
+        // The entries do not decide what the owner of the pipe can do: it keeps the right to read and to change the
+        // DACL.
         // The tests read these entries and open the pipe as the user that runs them only; when changing the entries
         // or how the descriptor is built from them, open such a pipe for reading and for writing from a process of
         // each of the two principals.
-        let privileged_access = if version == ChannelVersion::V2_0 {
-            FILE_GENERIC_READ.0
-        } else {
-            GENERIC_ALL.0
+        //
+        // Full control is for the version existing 1.x clients use, and no other: a version added to the type gets
+        // its access decided here.
+        let privileged_access = match version {
+            ChannelVersion::V1_0 => GENERIC_ALL.0,
+            ChannelVersion::V2_0 => FILE_GENERIC_READ.0,
         };
 
         Ok([
