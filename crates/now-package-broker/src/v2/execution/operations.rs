@@ -236,6 +236,9 @@ struct EndOnDrop<K, C> {
 
 impl<K, C> Drop for EndOnDrop<K, C> {
     fn drop(&mut self) {
+        // Nothing here may panic: this runs while a panic of the task unwinds, where a second panic aborts the
+        // broker. The registry lock is never poisoned, and the event sink takes a status update and a finish without
+        // panicking, even on a queue whose lock a panic poisoned.
         let mut state = self.operations.inner.state.lock();
         if let Some(record) = state.operations.get_mut(&self.operation_id)
             && !record.state.status.is_terminal()

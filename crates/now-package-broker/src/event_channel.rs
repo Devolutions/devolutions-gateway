@@ -263,8 +263,11 @@ impl OperationEventSink {
     }
 
     /// Queue a `StatusUpdated` notification frame.
+    ///
+    /// Never panics: an operation may be ended while a panic unwinds, where a second panic aborts the process.
+    /// A queue whose lock is poisoned is used as it is.
     pub fn status_updated(&self) {
-        let mut state = self.queue.state.lock().expect("event queue lock poisoned");
+        let mut state = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return;
         }
@@ -277,8 +280,10 @@ impl OperationEventSink {
     ///
     /// Flushes buffered incomplete UTF-8 sequences first, so `Finish` is always
     /// the last frame.
+    ///
+    /// Never panics, for the reason [`Self::status_updated`] does not.
     pub fn finish(&self) {
-        let mut state = self.queue.state.lock().expect("event queue lock poisoned");
+        let mut state = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return;
         }
@@ -1128,6 +1133,25 @@ mod tests {
         sink.finish();
 
         assert_eq!(sink.next_frame().await, None);
+    }
+
+    // oracle: mutant panicking in a status update or a finish on a poisoned queue lock, which aborts the broker when an operation is ended while a panic unwinds
+    #[test]
+    fn a_status_update_and_a_finish_close_a_queue_whose_lock_is_poisoned() {
+        let sink = OperationEventSink::new();
+        let poisoner = sink.clone();
+        std::thread::spawn(move || {
+            let _state = poisoner.queue.state.lock().expect("lock the queue");
+            panic!("poison the queue lock");
+        })
+        .join()
+        .expect_err("the thread panics");
+        assert!(sink.queue.state.is_poisoned());
+
+        sink.status_updated();
+        sink.finish();
+
+        assert!(sink.queue.finished.is_cancelled());
     }
 }
 
