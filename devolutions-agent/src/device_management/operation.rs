@@ -3160,14 +3160,16 @@ mod tests {
         let coordinator = Arc::new(Coordinator::default());
         let admission = Arc::clone(&coordinator.admission).try_acquire_owned()?;
         let queued = request_with_id(&numbered_id(0));
+        let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (reply, result) = response();
-        coordinator.submit(
-            Arc::clone(&journal),
-            "authority".to_owned(),
-            queued.clone(),
-            reply,
-            |_| async { panic!("a refused journal must not dispatch an operation") },
-        );
+        coordinator.submit(Arc::clone(&journal), "authority".to_owned(), queued.clone(), reply, {
+            let dispatched = Arc::clone(&dispatched);
+            move |_| async move {
+                // A panic here would be reported as `UNKNOWN`, which this test expects, so dispatch is recorded.
+                dispatched.store(true, Ordering::SeqCst);
+                unknown(false)
+            }
+        });
 
         // The failed admission takes the last index space and refuses the journal while the first one is queued.
         journal.fail_index_write_for_test();
@@ -3179,6 +3181,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
         assert_eq!(result.operation_id, queued.operation_id);
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
+        assert!(!dispatched.load(Ordering::SeqCst));
         Ok(())
     }
 
@@ -3212,14 +3215,17 @@ mod tests {
         coordinator.submit(
             Arc::clone(&journal),
             "authority".to_owned(),
-            running,
+            running.clone(),
             reply,
             |_| async { panic!("a redelivery must not execute again") },
         );
         release_tx
             .send(())
             .expect("the running operation waits for its release");
-        assert!(tokio::time::timeout(Duration::from_secs(10), result).await??.success);
+        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        assert_eq!(result.operation_id, running.operation_id);
+        assert!(result.success);
+        assert_eq!(result.status, i32::from(PackageOperationStatus::Unspecified));
         Ok(())
     }
 

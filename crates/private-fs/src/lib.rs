@@ -307,6 +307,8 @@ impl Dir {
 /// The identity of a file or directory: its volume, and its file ID or inode number on that volume.
 ///
 /// It survives a rename, and tells a replacement apart from the original even when their content is the same.
+/// On Linux and macOS, that holds only while the original exists or is open, because a new file may reuse its inode
+/// number afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileId(sys::FileId);
 
