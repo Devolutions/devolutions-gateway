@@ -5,9 +5,11 @@
 
 mod convert;
 mod read;
+mod route;
 
 pub use convert::{bypass_package_request, decision, evaluator_request, policy_error, timestamp};
 pub use read::{
     BadRequest, read_bypass_request, read_evaluation_request, read_execution_request, read_replacement_request,
     read_validation_request,
 };
+pub use route::{OperationNotFound, Route, UnknownEndpoint, route};
