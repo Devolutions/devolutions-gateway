@@ -2119,7 +2119,7 @@ async fn a_replacement_whose_written_file_does_not_hold_the_document_is_activati
 }
 
 // oracle: mutant recording the attempt or the result of a 2.0 policy replacement as the 1.x request, or recording an
-// attempt without its result, or one for a request whose body the broker refused
+// attempt without its result, or nothing for a request whose body the broker refused
 #[tokio::test]
 async fn a_policy_replacement_leaves_its_attempt_and_its_result_under_its_own_request() {
     let file = TestPolicyFile::holding(Some(&document("corp-baseline", 3)));
@@ -2152,9 +2152,82 @@ async fn a_policy_replacement_leaves_its_attempt_and_its_result_under_its_own_re
             (Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED), intent.clone()),
             (Some(agent_sysevent_codes::POLICY_CHANGE_SUCCEEDED), intent.clone()),
             (Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED), intent.clone()),
-            (Some(agent_sysevent_codes::POLICY_CHANGE_FAILED), intent),
+            (Some(agent_sysevent_codes::POLICY_CHANGE_FAILED), intent.clone()),
+            (Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED), intent.clone()),
+            (Some(agent_sysevent_codes::POLICY_WRITE_DENIED), intent),
         ]
     );
+}
+
+/// A request body the broker fails to read, as that of a client that stops sending it.
+struct BrokenBody;
+
+impl hyper::body::Body for BrokenBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())))
+    }
+}
+
+// oracle: mutant leaving no record of a 2.0 policy replacement refused for its body, or recording it as the 1.x
+// request, without its attempt or under another reason, or recording a request to another endpoint
+#[tokio::test]
+async fn a_policy_replacement_refused_for_its_body_leaves_its_attempt_and_its_rejection() {
+    let state = Arc::new(state());
+    let records = || -> Vec<_> {
+        crate::audit::tests::take_events()
+            .into_iter()
+            .map(|entry| {
+                let field = |name: &str| {
+                    entry
+                        .fields
+                        .iter()
+                        .find_map(|(field, value)| (field == name).then(|| value.clone()))
+                };
+                (entry.event_code, field("intent"), field("reason"))
+            })
+            .collect()
+    };
+    let intent = Some("POST /v2/policy".to_owned());
+
+    for (case, body, status, code) in [
+        (
+            "too large",
+            Body::from(vec![b'x'; DOCUMENT_LIMIT + 1]),
+            413,
+            "RequestTooLarge",
+        ),
+        ("not read", Body::new(BrokenBody), 400, "BadRequest"),
+        ("malformed", Body::from("{"), 400, "BadRequest"),
+    ] {
+        records();
+
+        let reply = send(&state, &administrator(), post_json(REPLACE, body)).await;
+
+        reply.assert_error(status, code);
+        assert_eq!(
+            records(),
+            [
+                (Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED), intent.clone(), None),
+                (
+                    Some(agent_sysevent_codes::POLICY_WRITE_DENIED),
+                    intent.clone(),
+                    Some("request_rejected".to_owned())
+                ),
+            ],
+            "{case}"
+        );
+    }
+
+    let validation = send(&state, &administrator(), post_json(VALIDATE, "{")).await;
+
+    validation.assert_error(400, "BadRequest");
+    assert_eq!(records(), []);
 }
 
 const BYPASS_TOKEN_HEADER: &str = "x-devolutions-bypass-token";

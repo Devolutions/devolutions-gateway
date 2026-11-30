@@ -7,9 +7,9 @@
 use axum::http::StatusCode;
 use axum::response::Response;
 use now_policy_api::v2;
+use tracing::error;
 
 use super::{Connection, error_body, error_response, internal_error, json};
-use crate::audit::WriteAudit;
 use crate::policy_store::DocumentReplacement;
 use crate::v2::wire;
 
@@ -30,17 +30,12 @@ impl Connection {
     ///
     /// The attempt is recorded once the store can decide the request, and the store records its result.
     pub(super) async fn replace(&self, request: &v2::ReplacementRequest) -> Response {
-        let begin_audit = || {
-            WriteAudit::begin_document(
-                self.client.user_sid(),
-                self.client.executable_path(),
-                &self.configured_policy_path(),
-            )
-        };
         let replacement = self
             .state
             .policy_store
-            .replace_document(&request.expected_store_token, &request.document, begin_audit)
+            .replace_document(&request.expected_store_token, &request.document, || {
+                self.begin_replacement_audit()
+            })
             .await;
 
         match replacement {
@@ -74,7 +69,18 @@ impl Connection {
             Ok(DocumentReplacement::Replaced(management)) => {
                 json(StatusCode::OK, &v2::ReplacementResponse { management })
             }
-            Err(error) => internal_error(&error),
+            Err(error) => {
+                // UNTESTED: A replacement the policy store fails to decide names its client in the log.
+                // The store fails before the attempt is recorded, so this line is the only trace of who asked.
+                // When this changes, check that every failure of `replace_document` still comes before its attempt is
+                // recorded, and that the line keeps the SID and the executable of the client.
+                error!(
+                    user_sid = %self.client.user_sid(),
+                    executable = %self.client.executable_path().display(),
+                    "Failed to decide a policy replacement"
+                );
+                internal_error(&error)
+            }
         }
     }
 }

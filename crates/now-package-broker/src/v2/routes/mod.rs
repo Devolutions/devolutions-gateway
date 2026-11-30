@@ -30,7 +30,7 @@ use tracing::{error, warn};
 pub use self::held::HeldOperations;
 use super::policy::{EvaluationError, is_not_runnable};
 use super::wire;
-use crate::audit::DenialReason;
+use crate::audit::{DenialReason, WriteAudit};
 use crate::auth::PipeClient;
 use crate::server::BrokerState;
 
@@ -125,14 +125,19 @@ impl Connection {
 
         let body = match read_body(body, body_limit).await {
             Ok(body) => body,
-            Err(BodyError::TooLarge) => {
-                return error_response(
-                    v2::ErrorCode::RequestTooLarge,
-                    "the request body is larger than the limit of its endpoint",
-                );
-            }
-            Err(BodyError::Unreadable) => {
-                return error_response(v2::ErrorCode::BadRequest, "the request body could not be read");
+            Err(error) => {
+                if endpoint == v2::Endpoint::Replace {
+                    self.record_rejected_replacement();
+                }
+                return match error {
+                    BodyError::TooLarge => error_response(
+                        v2::ErrorCode::RequestTooLarge,
+                        "the request body is larger than the limit of its endpoint",
+                    ),
+                    BodyError::Unreadable => {
+                        error_response(v2::ErrorCode::BadRequest, "the request body could not be read")
+                    }
+                };
             }
         };
 
@@ -180,6 +185,26 @@ impl Connection {
             &self.configured_policy_path(),
             reason,
         );
+    }
+
+    /// Records the attempt of a client that may replace the policy.
+    ///
+    /// The returned audit records the rejection of the request when it is dropped before the policy store records a
+    /// result in it.
+    fn begin_replacement_audit(&self) -> WriteAudit {
+        WriteAudit::begin_document(
+            self.client.user_sid(),
+            self.client.executable_path(),
+            &self.configured_policy_path(),
+        )
+    }
+
+    /// Records the attempt and the rejection of a policy replacement refused for its body.
+    ///
+    /// The request is one of a client that may replace the policy, so it leaves the records a replacement the policy
+    /// store refuses does.
+    fn record_rejected_replacement(&self) {
+        drop(self.begin_replacement_audit());
     }
 
     fn configured_policy_path(&self) -> PathBuf {
@@ -304,7 +329,10 @@ impl Connection {
             },
             v2::Endpoint::Replace => match wire::read_replacement_request(body) {
                 Ok(request) => self.replace(&request).await,
-                Err(error) => bad_request(&error),
+                Err(error) => {
+                    self.record_rejected_replacement();
+                    bad_request(&error)
+                }
             },
         }
     }
