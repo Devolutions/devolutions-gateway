@@ -29,8 +29,9 @@ pub(crate) use windows::{output_of_prepared_for_test, run_prepared_for_test};
 /// How strictly the executor checks the elevation of the token that launches the plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenElevationCheck {
-    /// Local-policy behavior: the token is obtained according to the request and only
-    /// pre/post operation commands are checked against it.
+    /// Local-policy behavior: the token is obtained according to the request.
+    /// An elevated token is refused for a standard plan and for pre/post operation commands;
+    /// a standard token for an elevated plan is not checked.
     #[default]
     Unchecked,
     /// The launching token must match the requested elevation, independently of the manager scope.
