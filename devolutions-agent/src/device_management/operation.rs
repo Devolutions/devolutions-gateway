@@ -463,6 +463,7 @@ impl Coordinator {
             .expect("admission semaphore stays open");
         // An earlier admission may have used the last index space while this one waited.
         // Refusal is checked last: it never clears, so one that latches during the capacity check still wins.
+        // UNTESTED: No test makes refusal latch during the capacity check; keep refusal checked after capacity.
         if !journal.has_index_capacity(&name) && !journal.is_unavailable() {
             drop(admission);
             drop(worker);
