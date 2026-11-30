@@ -39,6 +39,8 @@ pub mod remote_grant;
 pub mod server;
 #[cfg(windows)]
 pub mod task;
+#[cfg(windows)]
+pub mod v2;
 
 #[cfg(all(test, windows))]
 mod scenario_tests;

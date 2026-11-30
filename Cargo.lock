@@ -5209,6 +5209,7 @@ dependencies = [
  "notify 7.0.0",
  "now-policy",
  "now-policy-api",
+ "now-policy-eval",
  "now-policy-server-template",
  "parking_lot",
  "regex",
@@ -5261,6 +5262,11 @@ dependencies = [
  "strum",
  "thiserror 2.0.20",
 ]
+
+[[package]]
+name = "now-policy-eval"
+version = "0.0.0"
+source = "git+https://github.com/Devolutions/now-libraries?rev=bd8760e4664835d3b420aa481ed00c753848a115#bd8760e4664835d3b420aa481ed00c753848a115"
 
 [[package]]
 name = "now-policy-server-template"
