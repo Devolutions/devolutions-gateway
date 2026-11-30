@@ -7,11 +7,12 @@ use axum::http::{Method, Request};
 use axum::response::Response;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower_service::Service as _;
+use win_api_wrappers::identity::sid::Sid;
 
 use crate::auth::PipeClient;
 use crate::executor::{CommandExecutor, ExecutionContext, ExecutionOutput, ProcessStartedCallback};
 use crate::operation_tracker::OperationTracker;
-use crate::policy_store::PolicyStore;
+use crate::policy_store::{PolicyStore, TestPolicyFile};
 use crate::remote_grant::RemoteGrantStore;
 use crate::server::{BrokerState, build_busy_router, build_router_for_client, serve_connection};
 
@@ -589,4 +590,260 @@ async fn a_refused_policy_replacement_leaves_a_denial_record() {
             ),
         ]
     );
+}
+
+/// A valid 2.x policy document with `rules` as its `Rules` and `enforcement` as extra top-level members.
+fn document_with(id: &str, revision: u32, rules: &str, enforcement: &str) -> String {
+    format!(
+        r#"{{
+  "PolicyFormatVersion": "2.0.0",
+  "Metadata": {{ "Id": "{id}", "Publisher": "Test", "Revision": {revision}, "PublishedAt": "2026-01-01T00:00:00Z" }},
+  {enforcement}
+  "TrustedSources": [{{ "Manager": "Winget", "AnySource": true }}],
+  "Rules": {rules}
+}}"#
+    )
+}
+
+/// A valid 2.x policy document that allows nothing.
+fn document(id: &str, revision: u32) -> String {
+    document_with(id, revision, "[]", "")
+}
+
+/// The text of a policy file in format 1.x.
+fn format_1_document(id: &str, revision: u32) -> String {
+    let draft: now_policy::PolicyDraftDocument = serde_json::from_value(serde_json::json!({
+        "PolicyFormatVersion": "1.0.0",
+        "Metadata": { "Id": id, "Publisher": "Test" },
+        "Enforcement": { "DefaultDecision": "Deny" },
+        "Rules": []
+    }))
+    .expect("a valid 1.x draft");
+    let policy = draft
+        .into_policy_document(revision, chrono::Utc::now())
+        .expect("a valid 1.x policy");
+
+    serde_json::to_string_pretty(&policy).expect("the policy serializes")
+}
+
+/// A broker whose policy file holds `content`, or that has no policy file.
+fn state_with_policy_file(content: Option<&str>) -> BrokerState {
+    BrokerState {
+        policy_store: TestPolicyFile::holding(content).store(),
+        ..state()
+    }
+}
+
+/// An executor that finds the given managers for every user, and starts nothing.
+struct ProbingExecutor(Vec<now_policy_api::ManagerName>);
+
+#[async_trait]
+impl CommandExecutor for ProbingExecutor {
+    async fn execute(
+        &self,
+        _context: &ExecutionContext,
+        _process_started: Option<ProcessStartedCallback>,
+    ) -> anyhow::Result<ExecutionOutput> {
+        anyhow::bail!("this test starts no operation")
+    }
+
+    async fn probe_managers(&self, _user_sid: &Sid) -> Vec<now_policy_api::ManagerName> {
+        self.0.clone()
+    }
+}
+
+/// An executor that panics when asked which managers a user has.
+struct PanickingExecutor;
+
+#[async_trait]
+impl CommandExecutor for PanickingExecutor {
+    async fn execute(
+        &self,
+        _context: &ExecutionContext,
+        _process_started: Option<ProcessStartedCallback>,
+    ) -> anyhow::Result<ExecutionOutput> {
+        anyhow::bail!("this test starts no operation")
+    }
+
+    async fn probe_managers(&self, _user_sid: &Sid) -> Vec<now_policy_api::ManagerName> {
+        panic!("the probe fails")
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §health
+#[tokio::test]
+async fn health_is_ready_exactly_when_the_broker_holds_an_accepted_policy() {
+    for (policy_file, status) in [
+        (Some(document("corp-baseline", 3)), "Ready"),
+        (None, "Paused"),
+        (Some(format_1_document("legacy", 3)), "Paused"),
+        (Some("{".to_owned()), "Paused"),
+    ] {
+        let state = Arc::new(state_with_policy_file(policy_file.as_deref()));
+
+        let reply = send(&state, &client(), get("/v2/health")).await;
+
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+        assert_eq!(reply.body, serde_json::json!({ "Status": status }), "{policy_file:?}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
+#[tokio::test]
+async fn health_answers_a_client_the_broker_does_not_authenticate() {
+    let state = Arc::new(unauthenticating_state());
+
+    let reply = send(&state, &standard_user(), get("/v2/health")).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.members(), ["Status"]);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §transport
+#[tokio::test]
+async fn an_endpoint_without_a_body_ignores_the_content_type() {
+    let state = Arc::new(state());
+
+    for content_type in [None, Some("text/plain"), Some("application/json")] {
+        let reply = send(
+            &state,
+            &client(),
+            request(Method::GET, "/v2/health", content_type, Body::empty()),
+        )
+        .await;
+
+        assert_eq!(reply.status, 200, "{content_type:?}: {reply:?}");
+    }
+}
+
+/// The strings of a list member of a JSON object.
+fn strings<'a>(object: &'a serde_json::Value, member: &str) -> Vec<&'a str> {
+    object[member]
+        .as_array()
+        .expect("the member is a list")
+        .iter()
+        .map(|value| value.as_str().expect("the list holds strings"))
+        .collect()
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §capabilities
+#[tokio::test]
+async fn capabilities_name_the_version_the_timeout_and_each_manager_once() {
+    use now_policy_api::ManagerName;
+
+    const OPT_INS: [&str; 9] = [
+        "Interactive",
+        "SkipHashCheck",
+        "CustomInstallLocation",
+        "CustomParameters",
+        "InstallerArguments",
+        "PrePostCommands",
+        "KillBeforeOperation",
+        "UninstallPrevious",
+        "NoUpgrade",
+    ];
+
+    let state = Arc::new(BrokerState {
+        executor: Arc::new(ProbingExecutor(vec![ManagerName::Winget, ManagerName::Npm])),
+        ..state()
+    });
+
+    let reply = send(&state, &client(), get("/v2/capabilities")).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+    assert_eq!(
+        reply.members(),
+        ["Managers", "OperationTimeoutSeconds", "ServerVersion"],
+        "{reply:?}"
+    );
+    let version = reply.body["ServerVersion"].as_str().expect("ServerVersion is a string");
+    assert!((1..=128).contains(&version.len()), "{reply:?}");
+    let timeout = reply.body["OperationTimeoutSeconds"]
+        .as_u64()
+        .expect("OperationTimeoutSeconds is an integer");
+    assert!((1..=2_147_483_647).contains(&timeout), "{reply:?}");
+
+    let mut names = Vec::new();
+    for manager in reply.body["Managers"].as_array().expect("Managers is a list") {
+        let mut members: Vec<&str> = manager
+            .as_object()
+            .expect("a manager capability is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            ["Architectures", "Manager", "Operations", "OptIns", "Scopes"],
+            "{manager}"
+        );
+        let operations = strings(manager, "Operations");
+        assert!(!operations.is_empty(), "{manager}");
+        assert!(
+            operations
+                .iter()
+                .all(|operation| ["Install", "Update", "Uninstall"].contains(operation)),
+            "{manager}"
+        );
+        assert!(
+            strings(manager, "Scopes")
+                .iter()
+                .all(|scope| ["User", "Machine"].contains(scope)),
+            "{manager}"
+        );
+        assert!(
+            strings(manager, "Architectures")
+                .iter()
+                .all(|architecture| ["X86", "X64", "Arm64", "Neutral"].contains(architecture)),
+            "{manager}"
+        );
+        assert!(
+            strings(manager, "OptIns").iter().all(|opt_in| OPT_INS.contains(opt_in)),
+            "{manager}"
+        );
+        names.push(manager["Manager"].as_str().expect("Manager is a string"));
+    }
+    names.sort_unstable();
+    // The managers are those the test made the broker find for the client's user.
+    assert_eq!(names, ["Npm", "Winget"], "{reply:?}");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
+#[tokio::test]
+async fn capabilities_refuse_a_client_the_broker_does_not_authenticate() {
+    let state = Arc::new(unauthenticating_state());
+
+    let reply = send(&state, &client(), get("/v2/capabilities")).await;
+
+    reply.assert_error(401, "Unauthenticated");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
+#[tokio::test]
+async fn a_request_whose_answer_panics_is_internal_error() {
+    let state = Arc::new(BrokerState {
+        executor: Arc::new(PanickingExecutor),
+        ..state()
+    });
+
+    let reply = send(&state, &client(), get("/v2/capabilities")).await;
+
+    reply.assert_error(500, "InternalError");
+}
+
+// oracle: mutant a policy file in format 1.x stops the 1.x routes from answering, or one in format 2.x gives them a policy
+#[tokio::test]
+async fn the_1_x_routes_hold_a_policy_exactly_when_the_file_is_in_format_1() {
+    for (policy_file, status) in [
+        (format_1_document("legacy", 3), "Ready"),
+        (document("corp-baseline", 3), "Paused"),
+    ] {
+        let state = Arc::new(state_with_policy_file(Some(&policy_file)));
+
+        let reply = send(&state, &client(), get("/v1/health")).await;
+
+        assert_eq!((reply.status, &reply.body["Status"]), (200, &serde_json::json!(status)));
+    }
 }

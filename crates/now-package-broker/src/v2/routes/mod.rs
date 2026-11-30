@@ -5,6 +5,8 @@
 //! [§endpoints]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#endpoints
 //! [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
 
+mod capabilities;
+
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -177,14 +179,37 @@ impl Connection {
         PathBuf::from(self.state.policy_store.management_snapshot().configured_path)
     }
 
+    /// Tells whether the broker holds an accepted policy ([§health]).
+    ///
+    /// [§health]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#health
+    fn health(&self) -> Response {
+        let status = if self.state.policy_store.accepted_policy().is_some() {
+            v2::HealthStatus::Ready
+        } else {
+            v2::HealthStatus::Paused
+        };
+
+        json(StatusCode::OK, &v2::HealthResponse { status })
+    }
+
+    /// Names the managers the broker finds for the client's user ([§capabilities]).
+    ///
+    /// [§capabilities]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#capabilities
+    async fn capabilities(&self) -> Response {
+        let managers = self.state.probed_manager_capabilities(self.client.user_sid()).await;
+
+        match capabilities::response(managers) {
+            Ok(response) => json(StatusCode::OK, &response),
+            Err(error) => internal_error(&error),
+        }
+    }
+
     /// Answers a request that passed every check made before its body is read.
     async fn serve(&self, route: &wire::Route, body: &[u8]) -> Response {
         match route.endpoint {
-            v2::Endpoint::Health
-            | v2::Endpoint::Capabilities
-            | v2::Endpoint::Status
-            | v2::Endpoint::Cancel
-            | v2::Endpoint::Management => not_served(),
+            v2::Endpoint::Health => self.health(),
+            v2::Endpoint::Capabilities => self.capabilities().await,
+            v2::Endpoint::Status | v2::Endpoint::Cancel | v2::Endpoint::Management => not_served(),
             v2::Endpoint::Evaluate => match wire::read_evaluation_request(body) {
                 Ok(_request) => not_served(),
                 Err(error) => bad_request(&error),
@@ -258,6 +283,16 @@ fn has_json_media_type(headers: &HeaderMap) -> bool {
 
 fn bad_request(error: &wire::BadRequest) -> Response {
     error_response(v2::ErrorCode::BadRequest, &error.to_string())
+}
+
+/// The response to a request the broker failed to answer for a reason no other code names ([§errors]).
+///
+/// The reason goes to the log only, because a message carries no meaning a client may depend on.
+///
+/// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
+fn internal_error(error: &dyn std::fmt::Display) -> Response {
+    error!(%error, "Failed to answer a package broker request");
+    error_response(v2::ErrorCode::InternalError, "the broker failed to answer the request")
 }
 
 /// The response of an endpoint the broker does not answer yet.

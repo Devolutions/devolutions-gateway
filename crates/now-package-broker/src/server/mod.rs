@@ -740,7 +740,7 @@ impl BrokerState {
     ///
     /// Availability is probed through the executor (mirroring execution-time resolution)
     /// and cached per user for [`MANAGER_PROBE_TTL`].
-    async fn probed_manager_capabilities(&self, user_sid: &Sid) -> Vec<ManagerCapability> {
+    pub(crate) async fn probed_manager_capabilities(&self, user_sid: &Sid) -> Vec<ManagerCapability> {
         let user_key = user_sid.to_string();
 
         let available = match self.manager_probe_cache.get_fresh(&user_key) {
