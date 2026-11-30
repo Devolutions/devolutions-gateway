@@ -2,6 +2,8 @@
 //!
 //! Handles running commands under the specified user identity.
 
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use now_policy_api::{Elevation, ManagerName, Scope};
@@ -27,8 +29,9 @@ pub(crate) use windows::{output_of_prepared_for_test, run_prepared_for_test};
 /// How strictly the executor checks the elevation of the token that launches the plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TokenElevationCheck {
-    /// Local-policy behavior: the token is obtained according to the request and only
-    /// pre/post operation commands are checked against it.
+    /// Local-policy behavior: the token is obtained according to the request.
+    /// An elevated token is refused for a standard plan and for pre/post operation commands;
+    /// a standard token for an elevated plan is not checked.
     #[default]
     Unchecked,
     /// The launching token must match the requested elevation, independently of the manager scope.
@@ -66,12 +69,23 @@ pub struct ExecutionContext {
     /// Session selection uses this SID so distinct accounts sharing the same name
     /// (e.g. `MACHINE\alice` vs `DOMAIN\alice`) cannot be confused with one another.
     pub user_sid: Sid,
-    /// Requested elevation level.
+    /// Session of the authenticated pipe client, captured from its token at connect.
+    ///
+    /// The plan runs in this session, and kill-before-operation only targets processes in it.
+    pub session_id: u32,
+    /// Execution elevation.
+    ///
+    /// On the local-policy route, as decided by `evaluator::effective_execution_elevation`.
+    /// On the remote-grant route, the requested elevation, which the grant binds.
     pub elevation: Elevation,
     /// Installation scope passed to the manager.
     pub scope: Option<Scope>,
     /// Whether the actual launching token's elevation must match the requirement exactly.
     pub token_elevation_check: TokenElevationCheck,
+    /// Normalized custom install location, when the request selects a known one.
+    ///
+    /// Elevated execution requires it to be writable by administrators only.
+    pub custom_install_location: Option<PathBuf>,
     /// When true, capture the main command's combined stdout+stderr.
     ///
     /// Since API v0.3 this only controls whether output frames are pushed on the
@@ -92,10 +106,17 @@ pub struct ExecutionContext {
 }
 
 impl ExecutionContext {
-    #[cfg(windows)]
-    fn requires_elevation(&self) -> bool {
-        self.elevation == Elevation::Elevated
-            || (self.token_elevation_check == TokenElevationCheck::Unchecked && self.scope == Some(Scope::Machine))
+    /// Whether the plan runs with the elevated (linked) token.
+    ///
+    /// An exact check follows the requested elevation regardless of the manager scope, so a
+    /// remote grant can use a machine selector under a standard token.
+    pub fn requires_elevation(&self) -> bool {
+        match self.token_elevation_check {
+            TokenElevationCheck::Exact => self.elevation == Elevation::Elevated,
+            TokenElevationCheck::Unchecked => {
+                crate::evaluator::effective_elevation(self.elevation, self.scope) == Elevation::Elevated
+            }
+        }
     }
 }
 
@@ -171,6 +192,7 @@ impl CommandExecutor for DryRunExecutor {
         info!(
             effective_user = %ctx.effective_user,
             user_sid = %ctx.user_sid,
+            session_id = ctx.session_id,
             kill_processes = ?ctx.kill_processes,
             has_pre_command = ctx.pre_command.is_some(),
             command_len = ctx.command.len(),
