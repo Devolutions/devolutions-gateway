@@ -14,7 +14,9 @@ use crate::executor::{CommandExecutor, ExecutionContext, ExecutionOutput, Proces
 use crate::operation_tracker::OperationTracker;
 use crate::policy_store::{PolicyStore, TestPolicyFile, TestWriteFault};
 use crate::remote_grant::RemoteGrantStore;
-use crate::server::{BrokerState, build_busy_router, build_router_for_client, serve_connection};
+use crate::server::{
+    BrokerState, build_busy_router, build_router_for_client, serve_connection, serve_unidentified_connection,
+};
 
 const EVALUATE: &str = "/v2/package-requests/evaluate";
 const EXECUTE: &str = "/v2/package-requests/execute";
@@ -591,6 +593,175 @@ async fn a_refused_policy_replacement_leaves_a_denial_record() {
             ),
         ]
     );
+}
+
+/// The user of a client whose process the broker did not identify.
+///
+/// The test process runs as no such user, so a record that names it is one of that client.
+fn unidentified_user() -> Sid {
+    Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("a SID")
+}
+
+/// Returns the router of a connected client whose process the broker did not identify.
+///
+/// The broker authenticates the test process, so it refuses nothing because of that process.
+fn unidentified_router(state: BrokerState) -> axum::Router {
+    let other = axum::Router::new().fallback(|| async { axum::Json(serde_json::json!({ "Router": "other" })) });
+
+    super::route_unidentified(Arc::new(state), unidentified_user(), other)
+}
+
+async fn send_unidentified(state: BrokerState, request: Request<Body>) -> Reply {
+    let mut router = unidentified_router(state);
+
+    reply(router.call(request).await.expect("the router is infallible")).await
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §health
+#[tokio::test]
+async fn health_answers_a_client_whose_process_the_broker_did_not_identify() {
+    for (policy_file, status) in [(Some(document("corp-baseline", 3)), "Ready"), (None, "Paused")] {
+        let state = state_with_policy_file(policy_file.as_deref());
+
+        let reply = send_unidentified(state, get("/v2/health")).await;
+
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+        assert_eq!(reply.body, serde_json::json!({ "Status": status }), "{policy_file:?}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §endpoints
+#[tokio::test]
+async fn a_body_sent_to_health_by_a_client_the_broker_did_not_identify_is_request_too_large() {
+    let reply = send_unidentified(state(), request(Method::GET, "/v2/health", None, "x")).await;
+
+    reply.assert_error(413, "RequestTooLarge");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
+#[tokio::test]
+async fn an_endpoint_for_authenticated_clients_is_unauthenticated_for_a_client_the_broker_did_not_identify() {
+    for request in [
+        get("/v2/capabilities"),
+        post_json(EVALUATE, "{}"),
+        post_json(EXECUTE, "{}"),
+        post_json(EXECUTE_BYPASS, "{}"),
+        get("/v2/operations/op-1"),
+        post("/v2/operations/op-1/cancel"),
+        get("/v2/policy/management"),
+        post_json(VALIDATE, "{}"),
+        post_json(REPLACE, "{}"),
+    ] {
+        let target = format!("{} {}", request.method(), request.uri());
+
+        let reply = send_unidentified(state(), request).await;
+
+        assert_eq!(
+            (reply.status, &reply.body["Code"]),
+            (401, &serde_json::json!("Unauthenticated")),
+            "{target}"
+        );
+        assert_eq!(reply.members(), ["Code", "Message"], "{target}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
+#[tokio::test]
+async fn a_client_the_broker_did_not_identify_is_answered_in_order_without_any_byte_of_the_body() {
+    for (path, content_type, status, code) in [
+        ("/v2/unknown", "text/plain", 404, "UnknownEndpoint"),
+        (EVALUATE, "text/plain", 415, "UnsupportedMediaType"),
+        (REPLACE, "text/plain", 415, "UnsupportedMediaType"),
+        (EVALUATE, "application/json", 401, "Unauthenticated"),
+        (REPLACE, "application/json", 401, "Unauthenticated"),
+    ] {
+        let reply = exchange(
+            unidentified_router(state()),
+            &header_announcing_a_body(path, content_type),
+        )
+        .await;
+
+        reply.assert_error(status, code);
+    }
+}
+
+// oracle: mutant leaving no denial record of a policy replacement by a client the broker did not identify, or naming in the record a caller the broker does not know
+#[tokio::test]
+async fn a_policy_replacement_by_a_client_the_broker_did_not_identify_leaves_a_denial_record() {
+    crate::audit::tests::take_events();
+
+    let evaluation = send_unidentified(state(), post_json(EVALUATE, "{}")).await;
+    let replacement = send_unidentified(state(), post_json(REPLACE, "{}")).await;
+
+    evaluation.assert_error(401, "Unauthenticated");
+    replacement.assert_error(401, "Unauthenticated");
+    let records: Vec<_> = crate::audit::tests::take_events()
+        .into_iter()
+        .map(|entry| {
+            let field = |name: &str| {
+                entry
+                    .fields
+                    .iter()
+                    .find_map(|(field, value)| (field == name).then(|| value.clone()))
+                    .expect("a denial field")
+            };
+            (
+                entry.event_code,
+                field("intent"),
+                field("reason"),
+                field("actor_sid"),
+                field("actor_exe"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        records,
+        [(
+            Some(agent_sysevent_codes::POLICY_WRITE_DENIED),
+            "POST /v2/policy".to_owned(),
+            "authentication_failed".to_owned(),
+            "S-1-1-0".to_owned(),
+            String::new(),
+        )]
+    );
+}
+
+// oracle: mutant answering in the 2.0 encoding a request whose path does not start with `/v2/`, sent by a client the broker did not identify
+#[tokio::test]
+async fn a_path_outside_the_prefix_from_a_client_the_broker_did_not_identify_reaches_the_other_router() {
+    for path in ["/v1/health", "/v2", "/v20/health", "/V2/health", "/"] {
+        let reply = send_unidentified(state(), get(path)).await;
+
+        assert_eq!(reply.body, serde_json::json!({ "Router": "other" }), "{path}");
+    }
+}
+
+// oracle: mutant sending a response to a request whose path does not start with `/v2/` on the connection of a client the broker did not identify, which no 1.x route serves
+#[tokio::test]
+async fn a_request_outside_the_prefix_from_a_client_the_broker_did_not_identify_gets_no_response() {
+    for request in [
+        "GET /v1/health HTTP/1.1\r\nHost: broker\r\n\r\n",
+        "GET /v2 HTTP/1.1\r\nHost: broker\r\n\r\n",
+        "PUT /v1/policy HTTP/1.1\r\nHost: broker\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let serving = tokio::spawn(serve_unidentified_connection(
+            server,
+            Arc::new(state()),
+            unidentified_user(),
+        ));
+
+        client.write_all(request.as_bytes()).await.expect("write the request");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+            .await
+            .expect("the broker closes the connection")
+            .expect("read to the end of the connection");
+        serving.await.expect("the connection is served without a panic");
+
+        assert_eq!(String::from_utf8_lossy(&response), "", "{request}");
+    }
 }
 
 /// A valid 2.x policy document with `rules` as its `Rules` and `enforcement` as extra top-level members.

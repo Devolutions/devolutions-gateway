@@ -47,6 +47,7 @@ mod responses;
 pub use connection::serve_connection;
 #[cfg(test)]
 pub(crate) use connection::serve_connection_with_header_timeout;
+pub(crate) use connection::serve_unidentified_connection;
 pub(crate) use pipe_identity::PipeIdentity;
 use responses::{
     api_version, diagnostics, error_response, filter_manager_capabilities, new_operation_id, parse_rule_id,

@@ -13,19 +13,21 @@ mod policy;
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes, HttpBody as _, to_bytes};
 use axum::extract::Request;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use chrono::Utc;
 use now_policy_api::v2;
 use tower_service::Service as _;
 use tracing::{error, warn};
+use win_api_wrappers::identity::sid::Sid;
 
 pub use self::held::HeldOperations;
 use super::policy::{EvaluationError, is_not_runnable};
@@ -53,6 +55,29 @@ pub(crate) fn route_connection(state: Arc<BrokerState>, client: PipeClient, othe
         async move {
             if is_v2(&request) {
                 CatchPanic(Box::pin(connection.respond(request))).await
+            } else {
+                forward(other, request).await
+            }
+        }
+    })
+}
+
+/// Returns a router that answers the requests of the 2.0 encoding of one connected client whose process the broker did not identify, and sends every other request to `other`.
+///
+/// The broker authenticates no such client, so the client gets the answers of one it does not authenticate ([§authentication]).
+/// `user_sid` is the user the client process seemed to run as; it names the client in a denial record, and nothing else uses it.
+///
+/// [§authentication]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#authentication
+pub(crate) fn route_unidentified(state: Arc<BrokerState>, user_sid: Sid, other: axum::Router) -> axum::Router {
+    let client = Arc::new(UnidentifiedClient { state, user_sid });
+
+    axum::Router::new().fallback(move |request: Request| {
+        let client = Arc::clone(&client);
+        let other = other.clone();
+
+        async move {
+            if is_v2(&request) {
+                CatchPanic(Box::pin(client.respond(request))).await
             } else {
                 forward(other, request).await
             }
@@ -106,38 +131,23 @@ impl Connection {
     async fn respond(self: Arc<Self>, request: Request) -> Response {
         let (parts, body) = request.into_parts();
 
-        let Ok(route) = wire::route(parts.method.as_str(), parts.uri.path()) else {
-            return error_response(v2::ErrorCode::UnknownEndpoint, "the method and path match no endpoint");
+        let route = match find_endpoint(&parts) {
+            Ok(route) => route,
+            Err(response) => return *response,
         };
         let endpoint = route.endpoint;
-        let body_limit = endpoint.body_limit();
-
-        if 0 < body_limit && !has_json_media_type(&parts.headers) {
-            return error_response(
-                v2::ErrorCode::UnsupportedMediaType,
-                "the content type of the request is not application/json",
-            );
-        }
 
         if let Some(response) = self.refuse_client(endpoint) {
             return response;
         }
 
-        let body = match read_body(body, body_limit).await {
+        let body = match read_body(body, endpoint.body_limit()).await {
             Ok(body) => body,
             Err(error) => {
                 if endpoint == v2::Endpoint::Replace {
                     self.record_rejected_replacement();
                 }
-                return match error {
-                    BodyError::TooLarge => error_response(
-                        v2::ErrorCode::RequestTooLarge,
-                        "the request body is larger than the limit of its endpoint",
-                    ),
-                    BodyError::Unreadable => {
-                        error_response(v2::ErrorCode::BadRequest, "the request body could not be read")
-                    }
-                };
+                return unread_body(&error);
             }
         };
 
@@ -161,10 +171,7 @@ impl Connection {
             if must_be_administrator {
                 self.record_replacement_denial(DenialReason::AuthenticationFailed);
             }
-            return Some(error_response(
-                v2::ErrorCode::Unauthenticated,
-                "the client process is not authenticated",
-            ));
+            return Some(unauthenticated());
         }
 
         if must_be_administrator && !self.client.is_elevated_administrator() {
@@ -182,7 +189,7 @@ impl Connection {
         crate::audit::document_write_denied(
             self.client.user_sid(),
             self.client.executable_path(),
-            &self.configured_policy_path(),
+            &configured_policy_path(&self.state),
             reason,
         );
     }
@@ -195,7 +202,7 @@ impl Connection {
         WriteAudit::begin_document(
             self.client.user_sid(),
             self.client.executable_path(),
-            &self.configured_policy_path(),
+            &configured_policy_path(&self.state),
         )
     }
 
@@ -205,23 +212,6 @@ impl Connection {
     /// store refuses does.
     fn record_rejected_replacement(&self) {
         drop(self.begin_replacement_audit());
-    }
-
-    fn configured_policy_path(&self) -> PathBuf {
-        PathBuf::from(self.state.policy_store.management_snapshot().configured_path)
-    }
-
-    /// Tells whether the broker holds an accepted policy ([§health]).
-    ///
-    /// [§health]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#health
-    fn health(&self) -> Response {
-        let status = if self.state.policy_store.accepted_policy().is_some() {
-            v2::HealthStatus::Ready
-        } else {
-            v2::HealthStatus::Paused
-        };
-
-        json(StatusCode::OK, &v2::HealthResponse { status })
     }
 
     /// Names the managers the broker finds for the client's user ([§capabilities]).
@@ -308,7 +298,7 @@ impl Connection {
     /// Answers a request that passed every check made before its body is read.
     async fn serve(&self, route: &wire::Route, headers: &HeaderMap, body: &[u8]) -> Response {
         match route.endpoint {
-            v2::Endpoint::Health => self.health(),
+            v2::Endpoint::Health => health(&self.state),
             v2::Endpoint::Capabilities => self.capabilities().await,
             v2::Endpoint::Status => self.status(route),
             v2::Endpoint::Cancel => self.cancel(route),
@@ -338,6 +328,110 @@ impl Connection {
             },
         }
     }
+}
+
+/// One connected client whose process the broker did not identify, and the broker it reached.
+///
+/// Nothing the broker read about such a client is confirmed, so this client owns nothing, starts nothing, and is
+/// never named to the policy store.
+struct UnidentifiedClient {
+    state: Arc<BrokerState>,
+    /// The user the client process seemed to run as when it connected.
+    user_sid: Sid,
+}
+
+impl UnidentifiedClient {
+    /// Answers one request whose path starts with [`PATH_PREFIX`].
+    ///
+    /// The checks run in the order of the outcomes of [§errors].
+    /// The broker does not authenticate the client, so a request to an endpoint whose client must be authenticated
+    /// is `Unauthenticated`, and its body is never read ([§authentication]).
+    ///
+    /// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
+    /// [§authentication]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#authentication
+    async fn respond(self: Arc<Self>, request: Request) -> Response {
+        let (parts, body) = request.into_parts();
+
+        let endpoint = match find_endpoint(&parts) {
+            Ok(route) => route.endpoint,
+            Err(response) => return *response,
+        };
+
+        match endpoint {
+            // The only endpoint that answers any client.
+            v2::Endpoint::Health => match read_body(body, endpoint.body_limit()).await {
+                Ok(_empty) => health(&self.state),
+                Err(error) => unread_body(&error),
+            },
+            v2::Endpoint::Replace => {
+                // The executable of the client is not known, so the record names none.
+                crate::audit::document_write_denied(
+                    &self.user_sid,
+                    Path::new(""),
+                    &configured_policy_path(&self.state),
+                    DenialReason::AuthenticationFailed,
+                );
+                unauthenticated()
+            }
+            v2::Endpoint::Capabilities
+            | v2::Endpoint::Evaluate
+            | v2::Endpoint::Execute
+            | v2::Endpoint::ExecuteBypass
+            | v2::Endpoint::Status
+            | v2::Endpoint::Cancel
+            | v2::Endpoint::Management
+            | v2::Endpoint::Validate => unauthenticated(),
+        }
+    }
+}
+
+/// Finds the endpoint of a request, and checks that a request to an endpoint that takes a body gives its media type
+/// as JSON.
+///
+/// The error is the response of a request that meets `UnknownEndpoint` or `UnsupportedMediaType`, the outcomes of
+/// [§errors] that come before any about the client.
+///
+/// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
+fn find_endpoint(parts: &Parts) -> Result<wire::Route, Box<Response>> {
+    let Ok(route) = wire::route(parts.method.as_str(), parts.uri.path()) else {
+        return Err(Box::new(error_response(
+            v2::ErrorCode::UnknownEndpoint,
+            "the method and path match no endpoint",
+        )));
+    };
+
+    if 0 < route.endpoint.body_limit() && !has_json_media_type(&parts.headers) {
+        return Err(Box::new(error_response(
+            v2::ErrorCode::UnsupportedMediaType,
+            "the content type of the request is not application/json",
+        )));
+    }
+
+    Ok(route)
+}
+
+fn unauthenticated() -> Response {
+    error_response(
+        v2::ErrorCode::Unauthenticated,
+        "the client process is not authenticated",
+    )
+}
+
+fn configured_policy_path(state: &BrokerState) -> PathBuf {
+    PathBuf::from(state.policy_store.management_snapshot().configured_path)
+}
+
+/// Tells whether the broker holds an accepted policy ([§health]).
+///
+/// [§health]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#health
+fn health(state: &BrokerState) -> Response {
+    let status = if state.policy_store.accepted_policy().is_some() {
+        v2::HealthStatus::Ready
+    } else {
+        v2::HealthStatus::Paused
+    };
+
+    json(StatusCode::OK, &v2::HealthResponse { status })
 }
 
 /// A package request and the decision the accepted policy gave it.
@@ -380,6 +474,17 @@ async fn read_body(body: Body, limit: usize) -> Result<Bytes, BodyError> {
             BodyError::Unreadable
         }
     })
+}
+
+/// Returns the response to a request whose body was not read.
+fn unread_body(error: &BodyError) -> Response {
+    match error {
+        BodyError::TooLarge => error_response(
+            v2::ErrorCode::RequestTooLarge,
+            "the request body is larger than the limit of its endpoint",
+        ),
+        BodyError::Unreadable => error_response(v2::ErrorCode::BadRequest, "the request body could not be read"),
+    }
 }
 
 /// Tells whether the request has the media type `application/json`, whatever its parameters ([§transport]).

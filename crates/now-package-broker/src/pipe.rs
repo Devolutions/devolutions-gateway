@@ -20,7 +20,10 @@ use windows::Win32::Security::Authorization::SET_ACCESS;
 use windows::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA};
 
 use crate::auth::{PipeClient, connected_pipe_client_user_sid};
-use crate::server::{BrokerState, PipeIdentity, build_busy_router, build_router_for_pipe, serve_connection};
+use crate::server::{
+    BrokerState, PipeIdentity, build_busy_router, build_router_for_pipe, serve_connection,
+    serve_unidentified_connection,
+};
 
 /// Default pipe name for the package broker.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\Devolutions.Now.PackageBroker.v1";
@@ -147,14 +150,9 @@ async fn accept_connections(
                 let serve = admission.serve(
                     server,
                     permit,
-                    PipeClient::from_connected_pipe,
-                    PipeClient::user_sid,
-                    |server, client| async move {
-                        info!("Client connected to named pipe");
-                        let router = build_router_for_pipe(state, client, PipeIdentity::of(&server));
-                        serve_connection(server, router).await;
-                        info!("Client disconnected from named pipe");
-                    },
+                    capture_connected_client,
+                    ConnectedClient::user_sid,
+                    |server, client| serve_client(state, server, client),
                 );
 
                 // Enforce a deadline so idle or slow clients cannot pin
@@ -170,6 +168,76 @@ async fn accept_connections(
     info!("Pipe server shutting down");
 
     Ok(())
+}
+
+/// A connected client, as far as the broker identified its process.
+enum ConnectedClient {
+    Identified(Box<PipeClient>),
+    /// A client whose process the broker failed to identify, and which it therefore never authenticates.
+    Unidentified {
+        /// The user the client process seemed to run as when it connected.
+        user_sid: Sid,
+    },
+}
+
+impl ConnectedClient {
+    /// Identifies the process on the other end of `server` with `identify`.
+    ///
+    /// A client whose process is not identified stays connected, because the broker answers some requests whoever
+    /// sends them.
+    /// It is refused when its user cannot be looked up either, since the limit of connections per user needs one.
+    fn capture(
+        server: &NamedPipeServer,
+        identify: fn(&NamedPipeServer) -> anyhow::Result<PipeClient>,
+    ) -> anyhow::Result<Self> {
+        let error = match identify(server) {
+            Ok(client) => return Ok(Self::Identified(Box::new(client))),
+            Err(error) => error,
+        };
+
+        match connected_pipe_client_user_sid(server) {
+            Ok(user_sid) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    %user_sid,
+                    "Failed to identify named pipe client; none of its requests is authenticated"
+                );
+                Ok(Self::Unidentified { user_sid })
+            }
+            Err(_) => Err(error),
+        }
+    }
+
+    fn user_sid(&self) -> &Sid {
+        match self {
+            Self::Identified(client) => client.user_sid(),
+            Self::Unidentified { user_sid } => user_sid,
+        }
+    }
+}
+
+// UNTESTED: The pipe server identifies a client process with `PipeClient::from_connected_pipe`, and a process that
+// capture refuses, such as one whose executable is on a network share, is served as an unidentified client.
+// A weaker capture here would let the routes trust a process the broker did not verify.
+// The tests pass their own capture to `ConnectedClient::capture`, so none runs this function or a capture that fails
+// on a real process.
+// When changing this, check that the accept loop still captures with this function, and that it passes the full
+// identity capture.
+fn capture_connected_client(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+    ConnectedClient::capture(server, PipeClient::from_connected_pipe)
+}
+
+/// Serve the requests of an admitted client until its connection ends.
+async fn serve_client(state: Arc<BrokerState>, server: NamedPipeServer, client: ConnectedClient) {
+    info!("Client connected to named pipe");
+    match client {
+        ConnectedClient::Identified(client) => {
+            let router = build_router_for_pipe(state, *client, PipeIdentity::of(&server));
+            serve_connection(server, router).await;
+        }
+        ConnectedClient::Unidentified { user_sid } => serve_unidentified_connection(server, state, user_sid).await,
+    }
+    info!("Client disconnected from named pipe");
 }
 
 /// Concurrency limits applied by [`accept_loop`].
@@ -1626,6 +1694,130 @@ mod tests {
         let user_sid = connected_pipe_client_user_sid(&server).expect("look up the client user");
 
         assert!(user_sid == current_user_sid());
+    }
+
+    /// A broker without a policy that authenticates the test process.
+    fn broker_state() -> Arc<BrokerState> {
+        Arc::new(BrokerState {
+            policy_store: crate::policy_store::PolicyStore::for_tests(None),
+            executor: Arc::new(crate::executor::DryRunExecutor),
+            pipe_name: "test-pipe".to_owned(),
+            tracker: crate::operation_tracker::OperationTracker::new(),
+            skip_signature_validation: true,
+            manager_probe_cache: Default::default(),
+            remote_grants: crate::remote_grant::RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
+            operations: Default::default(),
+        })
+    }
+
+    fn capture_the_test_process(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+        ConnectedClient::capture(server, |_server| PipeClient::from_current_process())
+    }
+
+    fn capture_no_process(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+        ConnectedClient::capture(server, |_server| anyhow::bail!("the test identifies no client process"))
+    }
+
+    /// Connects a client, admits and serves it like the pipe server does with `capture` as the identity capture,
+    /// and returns what the client reads once it wrote `request`, up to the end of the connection.
+    async fn exchange_captured(
+        tag: &str,
+        capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
+        request: &str,
+    ) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let pipe_name = unique_pipe_name(tag);
+        let connection_permits = Arc::new(Semaphore::new(1));
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)));
+        let server = create_owned_test_instance(&pipe_name, true).expect("create pipe instance");
+        let mut client = open_client(&pipe_name).expect("open client");
+        server.connect().await.expect("accept client");
+        let permit = Arc::clone(&connection_permits)
+            .try_acquire_owned()
+            .expect("connection slot");
+        let state = broker_state();
+        let serving = tokio::spawn(async move {
+            admission
+                .serve(server, permit, capture, ConnectedClient::user_sid, |server, client| {
+                    serve_client(state, server, client)
+                })
+                .await;
+        });
+
+        client.write_all(request.as_bytes()).await.expect("write request");
+        let mut response = Vec::new();
+        // The end of a pipe whose server closed reads as an error or as the end of the stream.
+        let _ = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+            .await
+            .expect("the connection is closed promptly");
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("the serving task ends")
+            .expect("the serving task does not panic");
+
+        String::from_utf8(response).expect("UTF-8 response")
+    }
+
+    fn json_body(response: &str) -> serde_json::Value {
+        let body = response.split_once("\r\n\r\n").expect("response body").1;
+        serde_json::from_str(body).expect("JSON response body")
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_whose_process_is_not_identified_is_answered_as_one_the_broker_does_not_authenticate() {
+        let health = exchange_captured(
+            "unidentified-health",
+            capture_no_process,
+            "GET /v2/health HTTP/1.1\r\nHost: broker\r\n\r\n",
+        )
+        .await;
+        let capabilities = exchange_captured(
+            "unidentified-capabilities",
+            capture_no_process,
+            "GET /v2/capabilities HTTP/1.1\r\nHost: broker\r\n\r\n",
+        )
+        .await;
+
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+        assert_eq!(json_body(&health), serde_json::json!({ "Status": "Paused" }));
+        assert!(capabilities.starts_with("HTTP/1.1 401"), "{capabilities}");
+        assert_eq!(json_body(&capabilities)["Code"], "Unauthenticated", "{capabilities}");
+    }
+
+    // oracle: mutant sending a response to a 1.x request of a client whose process is not identified, which no 1.x route serves
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_whose_process_is_not_identified_gets_no_response_to_a_1_x_request() {
+        let response = exchange_captured(
+            "unidentified-v1",
+            capture_no_process,
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+
+        assert_eq!(response, "");
+    }
+
+    // oracle: mutant serving a client whose process is identified as one whose process is not, so that no request of its is authenticated
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_whose_process_is_identified_is_served_as_that_process() {
+        let v1_health = exchange_captured(
+            "identified-v1",
+            capture_the_test_process,
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        let capabilities = exchange_captured(
+            "identified-capabilities",
+            capture_the_test_process,
+            "GET /v2/capabilities HTTP/1.1\r\nHost: broker\r\n\r\n",
+        )
+        .await;
+
+        assert!(v1_health.starts_with("HTTP/1.1 200"), "{v1_health}");
+        assert!(capabilities.starts_with("HTTP/1.1 200"), "{capabilities}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
