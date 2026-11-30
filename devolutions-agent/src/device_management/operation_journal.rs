@@ -570,9 +570,6 @@ impl OperationJournal {
             .open_dir(RECORDS_NAME, &directory_rule(), Share::Shared)
             .context("open package operation records directory")?
             .context("package operation records directory is missing")?;
-        // UNTESTED: On Windows, a records directory removed or replaced while the journal is open fails this check.
-        // Windows tests can't move it, because the journal lock holds the parent directory open exclusively.
-        // The Unix tests cover this; if that lock changes, check that a moved or replaced directory refuses writes.
         ensure!(
             self.directory.is_same_directory(&directory)?,
             "package operation records directory was replaced while open"
@@ -2144,6 +2141,9 @@ mod tests {
         Ok(())
     }
 
+    // UNTESTED: On Windows, replacing the records directory during admission must refuse new writes.
+    // NTFS prevents renaming it while admission holds the index open.
+    // When changing how admission holds the index, check whether replacement can occur and still refuses writes.
     #[cfg(unix)]
     #[test]
     fn records_directory_replaced_during_admission_refuses_it() -> anyhow::Result<()> {
@@ -2231,7 +2231,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn removed_live_records_directory_refuses_new_writes() -> anyhow::Result<()> {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -2241,7 +2240,7 @@ mod tests {
         journal.admit("authority", &existing)?;
         journal.complete("authority", &existing, Outcome::Succeeded)?;
         let records = journal_path(&data);
-        std::fs::rename(&records, data.join(DIRECTORY_NAME).join("moved-records"))?;
+        std::fs::rename(&records, data.join("moved-records"))?;
 
         assert!(journal.admit("authority", &request("new", "pkg")).is_err());
         assert!(!records.exists());
@@ -2252,7 +2251,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn replaced_live_records_directory_refuses_new_writes() -> anyhow::Result<()> {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -2263,7 +2261,7 @@ mod tests {
         journal.complete("authority", &existing, Outcome::Succeeded)?;
         let records = journal_path(&data);
         let saved_index = std::fs::read(records.join(INDEX_NAME))?;
-        std::fs::rename(&records, data.join(DIRECTORY_NAME).join("moved-records"))?;
+        std::fs::rename(&records, data.join("moved-records"))?;
         let replacement = journal
             ._lock
             .dir
