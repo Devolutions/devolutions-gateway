@@ -12,7 +12,7 @@ use win_api_wrappers::identity::sid::Sid;
 use crate::auth::PipeClient;
 use crate::executor::{CommandExecutor, ExecutionContext, ExecutionOutput, ProcessStartedCallback};
 use crate::operation_tracker::OperationTracker;
-use crate::policy_store::{PolicyStore, TestPolicyFile};
+use crate::policy_store::{PolicyStore, TestPolicyFile, TestWriteFault};
 use crate::remote_grant::RemoteGrantStore;
 use crate::server::{BrokerState, build_busy_router, build_router_for_client, serve_connection};
 
@@ -1758,4 +1758,394 @@ async fn an_allowed_uninstall_of_another_package_runs() {
     broker.step(Step::Launch(at(0)));
     broker.wait_for(operation_id(&started), "Running").await;
     assert_eq!(broker.runs().await, 1);
+}
+
+const MANAGEMENT: &str = "/v2/policy/management";
+
+/// A broker that reads `file` as its policy file.
+fn broker_reading(file: &Arc<TestPolicyFile>) -> Arc<BrokerState> {
+    Arc::new(BrokerState {
+        policy_store: file.store(),
+        ..state()
+    })
+}
+
+/// The policy management state the broker reports, checked to be alone in its response.
+async fn management(state: &Arc<BrokerState>) -> serde_json::Value {
+    let reply = send(state, &client(), get(MANAGEMENT)).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+    assert_eq!(reply.members(), ["Management"], "{reply:?}");
+    reply.body["Management"].clone()
+}
+
+fn members_of(object: &serde_json::Value) -> Vec<&str> {
+    let mut members: Vec<&str> = object
+        .as_object()
+        .expect("a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    members.sort_unstable();
+    members
+}
+
+/// The store token of a policy management state, checked against the domain of store tokens.
+fn store_token(management: &serde_json::Value) -> &str {
+    let token = management["StoreToken"].as_str().expect("StoreToken is a string");
+    assert!((1..=512).contains(&token.len()), "{token}");
+    assert!(
+        token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._~:-".contains(&byte)),
+        "{token}"
+    );
+    assert!(token.as_bytes()[0].is_ascii_alphanumeric(), "{token}");
+    token
+}
+
+/// A document that has the one defect of a key the policy contract does not define, at `/Extra`.
+fn document_with_an_unknown_key(id: &str, revision: u32) -> String {
+    document_with(id, revision, "[]", r#""Extra": 1,"#)
+}
+
+fn unknown_key_errors() -> serde_json::Value {
+    serde_json::json!([{ "Code": "UnknownKey", "Pointer": "/Extra" }])
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[tokio::test]
+async fn the_management_state_of_an_accepted_policy_is_active_with_the_text_of_the_file() {
+    let text = document("corp-baseline", 3);
+    let state = broker_reading(&TestPolicyFile::holding(Some(&text)));
+
+    let management = management(&state).await;
+
+    assert_eq!(
+        members_of(&management),
+        ["Document", "Path", "State", "StoreToken"],
+        "{management}"
+    );
+    assert_eq!(management["State"], "Active");
+    assert_eq!(management["Document"], text);
+    assert!(!management["Path"].as_str().expect("Path is a string").is_empty());
+    store_token(&management);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[tokio::test]
+async fn the_management_state_without_a_policy_file_is_missing() {
+    let state = broker_reading(&TestPolicyFile::holding(None));
+
+    let management = management(&state).await;
+
+    assert_eq!(members_of(&management), ["Path", "State", "StoreToken"], "{management}");
+    assert_eq!(management["State"], "Missing");
+    store_token(&management);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[tokio::test]
+async fn the_management_state_of_a_file_that_is_not_a_valid_document_is_invalid_with_its_errors() {
+    let state = broker_reading(&TestPolicyFile::holding(Some(&document_with_an_unknown_key(
+        "corp-baseline",
+        3,
+    ))));
+
+    let management = management(&state).await;
+
+    assert_eq!(
+        members_of(&management),
+        ["Errors", "InvalidReason", "Path", "State", "StoreToken"],
+        "{management}"
+    );
+    assert_eq!(management["State"], "Invalid");
+    assert_eq!(management["InvalidReason"], "InvalidDocument");
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §errors
+    assert_eq!(management["Errors"], unknown_key_errors());
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[tokio::test]
+async fn the_management_state_of_a_file_the_broker_cannot_write_has_a_read_only_reason() {
+    let state = broker_reading(&TestPolicyFile::read_only(&document("corp-baseline", 3)));
+
+    let management = management(&state).await;
+
+    assert_eq!(
+        members_of(&management),
+        ["Document", "Path", "ReadOnlyReason", "State", "StoreToken"],
+        "{management}"
+    );
+    assert_eq!(management["ReadOnlyReason"], "UnsafePath");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §validation
+#[tokio::test]
+async fn a_validation_reports_the_policy_errors_of_the_document_and_changes_nothing() {
+    let held = document("corp-baseline", 3);
+    let file = TestPolicyFile::holding(Some(&held));
+    let state = broker_reading(&file);
+    let before = management(&state).await;
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §errors
+    for (text, errors) in [
+        (document("other", 1), serde_json::json!([])),
+        // A document is valid whatever the accepted policy is, so a lower revision of it has no error.
+        (document("corp-baseline", 2), serde_json::json!([])),
+        (
+            "{".to_owned(),
+            serde_json::json!([{ "Code": "MalformedDocument", "Pointer": "" }]),
+        ),
+        (document_with_an_unknown_key("other", 1), unknown_key_errors()),
+    ] {
+        let reply = send(
+            &state,
+            &client(),
+            post_value(VALIDATE, &serde_json::json!({ "Document": text })),
+        )
+        .await;
+
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+        assert_eq!(reply.body, serde_json::json!({ "Errors": errors }), "{text}");
+    }
+
+    assert_eq!(file.content().as_deref(), Some(held.as_bytes()));
+    assert_eq!(management(&state).await, before);
+}
+
+/// Sends a policy replacement from an elevated administrator.
+async fn replace(state: &Arc<BrokerState>, expected_store_token: &str, text: &str) -> Reply {
+    send(
+        state,
+        &administrator(),
+        post_value(
+            REPLACE,
+            &serde_json::json!({ "ExpectedStoreToken": expected_store_token, "Document": text }),
+        ),
+    )
+    .await
+}
+
+/// Checks an error response that carries the policy management state after the request, and returns that state.
+#[track_caller]
+fn assert_policy_state_error(reply: &Reply, status: u16, code: &str) -> serde_json::Value {
+    assert_eq!(
+        (reply.status, &reply.body["Code"]),
+        (status, &serde_json::json!(code)),
+        "{reply:?}"
+    );
+    assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+    assert_eq!(reply.members(), ["Code", "Management", "Message"], "{reply:?}");
+    reply.body["Management"].clone()
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn a_replacement_writes_the_document_and_holds_it_as_the_accepted_policy() {
+    for (held, text) in [
+        (
+            Some(document("corp-baseline", 3)),
+            document_with("corp-baseline", 4, ALLOW_ALL, ""),
+        ),
+        // A document whose id differs from the accepted policy's may have any revision.
+        (
+            Some(document("corp-baseline", 3)),
+            document_with("other", 1, ALLOW_ALL, ""),
+        ),
+        // So may any document while the broker holds no accepted policy.
+        (None, document_with("corp-baseline", 1, ALLOW_ALL, "")),
+        (Some("{".to_owned()), document_with("corp-baseline", 1, ALLOW_ALL, "")),
+    ] {
+        let file = TestPolicyFile::holding(held.as_deref());
+        let state = broker_reading(&file);
+        let before = management(&state).await;
+        let expected_store_token = store_token(&before);
+
+        let reply = replace(&state, expected_store_token, &text).await;
+
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+        assert_eq!(reply.members(), ["Management"], "{reply:?}");
+        let after = &reply.body["Management"];
+        assert_eq!(after["State"], "Active");
+        assert_eq!(after["Document"], text);
+        assert_ne!(store_token(after), expected_store_token);
+        assert_eq!(file.content().as_deref(), Some(text.as_bytes()));
+        assert_eq!(&management(&state).await, after);
+
+        // A package request evaluated after the response is evaluated against the new policy.
+        let evaluation = send(
+            &state,
+            &client(),
+            post_value(EVALUATE, &package_request(serde_json::json!({}))),
+        )
+        .await;
+        assert_eq!(evaluation.body["Decision"]["Outcome"], "Allow", "{evaluation:?}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn a_replacement_with_another_store_token_than_the_current_one_is_stale_store_token() {
+    let held = document("corp-baseline", 3);
+    // The outcome comes before those of a file the broker cannot write and of a document that is not valid.
+    for (file, text) in [
+        (TestPolicyFile::holding(Some(&held)), document("corp-baseline", 4)),
+        (TestPolicyFile::read_only(&held), "{".to_owned()),
+    ] {
+        let state = broker_reading(&file);
+        let before = management(&state).await;
+
+        let reply = replace(&state, "not-the-current-token", &text).await;
+
+        let after = assert_policy_state_error(&reply, 409, "StaleStoreToken");
+        assert_eq!(after, before);
+        assert_eq!(file.content().as_deref(), Some(held.as_bytes()));
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn a_replacement_of_a_file_the_broker_cannot_write_is_policy_not_writable() {
+    let held = document("corp-baseline", 3);
+    // The outcome comes before that of a document that is not valid.
+    for text in [document("corp-baseline", 4), "{".to_owned()] {
+        let file = TestPolicyFile::read_only(&held);
+        let state = broker_reading(&file);
+        let before = management(&state).await;
+
+        let reply = replace(&state, store_token(&before), &text).await;
+
+        let after = assert_policy_state_error(&reply, 409, "PolicyNotWritable");
+        assert_eq!(after["ReadOnlyReason"], "UnsafePath");
+        assert_eq!(after["Document"], held);
+        assert_eq!(file.content().as_deref(), Some(held.as_bytes()));
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn a_replacement_with_a_document_that_is_not_valid_is_invalid_policy() {
+    let held = document("corp-baseline", 3);
+    let file = TestPolicyFile::holding(Some(&held));
+    let state = broker_reading(&file);
+    let before = management(&state).await;
+
+    // The outcome comes before that of a revision that is not higher.
+    let reply = replace(
+        &state,
+        store_token(&before),
+        &document_with_an_unknown_key("corp-baseline", 2),
+    )
+    .await;
+
+    assert_eq!(
+        (reply.status, &reply.body["Code"]),
+        (422, &serde_json::json!("InvalidPolicy")),
+        "{reply:?}"
+    );
+    assert_eq!(reply.members(), ["Code", "Errors", "Message"], "{reply:?}");
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §errors
+    assert_eq!(reply.body["Errors"], unknown_key_errors());
+    assert_eq!(file.content().as_deref(), Some(held.as_bytes()));
+    assert_eq!(management(&state).await, before);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn a_replacement_with_the_id_of_the_accepted_policy_and_no_higher_revision_is_revision_not_higher() {
+    let held = document("corp-baseline", 3);
+    for revision in [3, 2] {
+        let file = TestPolicyFile::holding(Some(&held));
+        let state = broker_reading(&file);
+        let before = management(&state).await;
+
+        let reply = replace(
+            &state,
+            store_token(&before),
+            &document_with("corp-baseline", revision, ALLOW_ALL, ""),
+        )
+        .await;
+
+        let after = assert_policy_state_error(&reply, 409, "RevisionNotHigher");
+        assert_eq!(after, before);
+        assert_eq!(file.content().as_deref(), Some(held.as_bytes()));
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn a_replacement_the_broker_fails_to_write_is_persistence_failed() {
+    let held = document("corp-baseline", 3);
+    let file = TestPolicyFile::holding(Some(&held));
+    let state = broker_reading(&file);
+    let before = management(&state).await;
+    file.fail_next_write(TestWriteFault::Refused);
+
+    let reply = replace(&state, store_token(&before), &document("corp-baseline", 4)).await;
+
+    reply.assert_error(500, "PersistenceFailed");
+    assert_eq!(file.content().as_deref(), Some(held.as_bytes()));
+    assert_eq!(management(&state).await, before);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn a_replacement_whose_written_file_does_not_hold_the_document_is_activation_failed() {
+    let file = TestPolicyFile::holding(Some(&document("corp-baseline", 3)));
+    let state = broker_reading(&file);
+    let before = management(&state).await;
+    file.fail_next_write(TestWriteFault::Garbled);
+
+    let reply = replace(&state, store_token(&before), &document("corp-baseline", 4)).await;
+
+    let after = assert_policy_state_error(&reply, 500, "ActivationFailed");
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+    // The file holds bytes that are not a valid document, so the broker holds no accepted policy.
+    assert_eq!(after["State"], "Invalid");
+    assert_eq!(after, management(&state).await);
+    let health = send(&state, &client(), get("/v2/health")).await;
+    assert_eq!(health.body, serde_json::json!({ "Status": "Paused" }));
+}
+
+// oracle: mutant recording the attempt or the result of a 2.0 policy replacement as the 1.x request, or recording an
+// attempt without its result, or one for a request whose body the broker refused
+#[tokio::test]
+async fn a_policy_replacement_leaves_its_attempt_and_its_result_under_its_own_request() {
+    let file = TestPolicyFile::holding(Some(&document("corp-baseline", 3)));
+    let state = broker_reading(&file);
+    let before = management(&state).await;
+    crate::audit::tests::take_events();
+
+    let replaced = replace(&state, store_token(&before), &document("corp-baseline", 4)).await;
+    let outdated = replace(&state, store_token(&before), &document("corp-baseline", 5)).await;
+    let malformed = send(&state, &administrator(), post_json(REPLACE, "{")).await;
+
+    assert_eq!(replaced.status, 200, "{replaced:?}");
+    assert_policy_state_error(&outdated, 409, "StaleStoreToken");
+    malformed.assert_error(400, "BadRequest");
+    let records: Vec<_> = crate::audit::tests::take_events()
+        .into_iter()
+        .map(|entry| {
+            let intent = entry
+                .fields
+                .iter()
+                .find_map(|(field, value)| (field == "intent").then(|| value.clone()))
+                .expect("an intent field");
+            (entry.event_code, intent)
+        })
+        .collect();
+    let intent = "POST /v2/policy".to_owned();
+    assert_eq!(
+        records,
+        [
+            (Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED), intent.clone()),
+            (Some(agent_sysevent_codes::POLICY_CHANGE_SUCCEEDED), intent.clone()),
+            (Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED), intent.clone()),
+            (Some(agent_sysevent_codes::POLICY_CHANGE_FAILED), intent),
+        ]
+    );
 }

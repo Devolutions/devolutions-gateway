@@ -8,6 +8,7 @@
 mod capabilities;
 mod held;
 mod operations;
+mod policy;
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -283,7 +284,7 @@ impl Connection {
             v2::Endpoint::Capabilities => self.capabilities().await,
             v2::Endpoint::Status => self.status(route),
             v2::Endpoint::Cancel => self.cancel(route),
-            v2::Endpoint::Management => not_served(),
+            v2::Endpoint::Management => self.management(),
             v2::Endpoint::Evaluate => match wire::read_evaluation_request(body) {
                 Ok(request) => self.evaluate(&request),
                 Err(error) => bad_request(&error),
@@ -297,11 +298,11 @@ impl Connection {
                 Err(error) => bad_request(&error),
             },
             v2::Endpoint::Validate => match wire::read_validation_request(body) {
-                Ok(_request) => not_served(),
+                Ok(request) => policy::validate(&request),
                 Err(error) => bad_request(&error),
             },
             v2::Endpoint::Replace => match wire::read_replacement_request(body) {
-                Ok(_request) => not_served(),
+                Ok(request) => self.replace(&request).await,
                 Err(error) => bad_request(&error),
             },
         }

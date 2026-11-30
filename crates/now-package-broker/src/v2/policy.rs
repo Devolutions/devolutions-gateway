@@ -26,7 +26,7 @@ impl AcceptedPolicy {
     /// The errors are those the policy contract has a reader report for the document, and there is at least one.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Vec<PolicyError>> {
         let policy = now_policy_eval::parse_policy(bytes)
-            .map_err(|errors| errors.into_iter().map(policy_error).collect::<Vec<_>>())?;
+            .map_err(|errors| errors.iter().map(super::wire::policy_error).collect::<Vec<_>>())?;
 
         // A valid document is UTF-8 and carries its identity, so neither step fails after the reader accepted the bytes.
         // Reporting the whole document as malformed keeps an unexpected disagreement between the two readers from
@@ -128,28 +128,6 @@ pub fn is_not_runnable(request: &Request, decision: &Decision) -> bool {
     decision.outcome == Outcome::Allow
         && request.opt_ins.pre_post_commands.is_some()
         && request.elevation == Elevation::Elevated
-}
-
-fn policy_error(error: now_policy_eval::ValidationError) -> PolicyError {
-    use now_policy_eval::ErrorCode;
-
-    let code = match error.code {
-        ErrorCode::DocumentTooLarge => PolicyErrorCode::DocumentTooLarge,
-        ErrorCode::MalformedDocument => PolicyErrorCode::MalformedDocument,
-        ErrorCode::DuplicateKey => PolicyErrorCode::DuplicateKey,
-        ErrorCode::UnsupportedFormatVersion => PolicyErrorCode::UnsupportedFormatVersion,
-        ErrorCode::MissingKey => PolicyErrorCode::MissingKey,
-        ErrorCode::UnknownKey => PolicyErrorCode::UnknownKey,
-        ErrorCode::ConflictingKeys => PolicyErrorCode::ConflictingKeys,
-        ErrorCode::WrongType => PolicyErrorCode::WrongType,
-        ErrorCode::InvalidValue => PolicyErrorCode::InvalidValue,
-        ErrorCode::DuplicateRuleId => PolicyErrorCode::DuplicateRuleId,
-    };
-
-    PolicyError {
-        code,
-        pointer: error.pointer,
-    }
 }
 
 /// Reads `Metadata.Id` and `Metadata.Revision` from the text of a valid document.

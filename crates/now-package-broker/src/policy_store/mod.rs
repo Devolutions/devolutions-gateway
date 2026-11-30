@@ -674,10 +674,6 @@ impl PolicyStore {
     ///
     /// Fails when [`Self::policy_management`] does, before it calls `begin_audit` and before it reads or writes the
     /// policy file, because most outcomes carry a policy management state.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no endpoint of the 2.0 encoding replaces the policy yet")
-    )]
     pub(crate) async fn replace_document(
         &self,
         expected_store_token: &v2::StoreToken,
@@ -1311,6 +1307,17 @@ pub(crate) struct TestPolicyFile {
     /// Stands in for the identity of the file, which every write changes.
     generation: std::sync::atomic::AtomicU32,
     read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+    next_write: parking_lot::Mutex<Option<TestWriteFault>>,
+}
+
+/// What goes wrong with a write to a [`TestPolicyFile`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TestWriteFault {
+    /// The write fails and leaves the file as it was.
+    Refused,
+    /// The write leaves the file with other bytes than the ones to write.
+    Garbled,
 }
 
 #[cfg(test)]
@@ -1320,11 +1327,30 @@ impl TestPolicyFile {
         Self::new(content, None)
     }
 
+    /// A file with `content` at a path the store does not write to.
+    pub(crate) fn read_only(content: &str) -> Arc<Self> {
+        Self::new(
+            Some(content),
+            Some((PolicyWriteCapability::ReadOnly, PolicyReadOnlyReason::UnsafePath)),
+        )
+    }
+
+    /// The bytes the file holds, when it exists.
+    pub(crate) fn content(&self) -> Option<Vec<u8>> {
+        self.content.lock().clone()
+    }
+
+    /// Makes the next write to the file go wrong as `fault` says.
+    pub(crate) fn fail_next_write(&self, fault: TestWriteFault) {
+        *self.next_write.lock() = Some(fault);
+    }
+
     fn new(content: Option<&str>, read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>) -> Arc<Self> {
         Arc::new(Self {
             content: parking_lot::Mutex::new(content.map(|content| content.as_bytes().to_vec())),
             generation: std::sync::atomic::AtomicU32::new(1),
             read_only,
+            next_write: parking_lot::Mutex::new(None),
         })
     }
 
@@ -1386,6 +1412,7 @@ impl PolicyStorage for TestPolicyFile {
 
     fn write_document(
         &self,
+        _source: PolicyConfigurationSource,
         _configured_path: &Path,
         observation: &mut Observation,
         bytes: &[u8],
@@ -1395,7 +1422,16 @@ impl PolicyStorage for TestPolicyFile {
                 "the file is not the one the observation saw"
             )));
         }
-        *self.content.lock() = Some(bytes.to_vec());
+        let written = match self.next_write.lock().take() {
+            Some(TestWriteFault::Refused) => {
+                return Err(WriteFailure::PrePublication(anyhow::anyhow!(
+                    "the file cannot be written"
+                )));
+            }
+            Some(TestWriteFault::Garbled) => b"{".to_vec(),
+            None => bytes.to_vec(),
+        };
+        *self.content.lock() = Some(written);
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.observation())
     }

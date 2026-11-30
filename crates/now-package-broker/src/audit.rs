@@ -553,6 +553,13 @@ impl WriteAudit {
         Self::begin_with_recorder(actor_sid, actor_exe, path, Arc::clone(recorder()))
     }
 
+    /// Records the attempt of a caller authorized to replace the policy through the 2.0 encoding.
+    ///
+    /// The returned audit pairs the attempt with a result as [`Self::begin`] does.
+    pub(crate) fn begin_document(actor_sid: &Sid, actor_exe: &Path, path: &Path) -> Self {
+        Self::begin_as(DOCUMENT_INTENT, actor_sid, actor_exe, path, Arc::clone(recorder()))
+    }
+
     fn begin_with_recorder(actor_sid: &Sid, actor_exe: &Path, path: &Path, recorder: Arc<dyn AuditRecorder>) -> Self {
         Self::begin_as(INTENT, actor_sid, actor_exe, path, recorder)
     }
