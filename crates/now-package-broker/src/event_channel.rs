@@ -508,15 +508,35 @@ fn overflow_frame(stream: OutputStream, bytes_skipped: u32) -> EventFrame {
     }
 }
 
+/// The protocol version an event channel announces in its `Hello` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelVersion {
+    major: u16,
+    minor: u16,
+}
+
+impl ChannelVersion {
+    /// The version of the channel of an operation started on a 1.x route.
+    pub const V1_0: Self = Self {
+        major: now_policy_api::event_channel::EVENT_CHANNEL_VERSION_MAJOR,
+        minor: now_policy_api::event_channel::EVENT_CHANNEL_VERSION_MINOR,
+    };
+
+    /// The version of the channel of an operation started by a 2.0 request ([§frames]).
+    ///
+    /// [§frames]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#frames
+    pub const V2_0: Self = Self { major: 2, minor: 0 };
+}
+
 #[cfg(windows)]
-pub use windows_channel::open_operation_channel;
+pub use windows_channel::{open_operation_channel, open_operation_channel_announcing};
 
 #[cfg(windows)]
 mod windows_channel {
     use std::time::Duration;
 
     use anyhow::Context as _;
-    use now_policy_api::event_channel::{EVENT_CHANNEL_VERSION_MAJOR, EVENT_CHANNEL_VERSION_MINOR, EventFrame};
+    use now_policy_api::event_channel::EventFrame;
     use now_policy_api::{EventChannel, EventChannelKind};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -529,7 +549,7 @@ mod windows_channel {
     use windows::Win32::Security::Authorization::SET_ACCESS;
     use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 
-    use super::{OperationEventSink, operation_pipe_name};
+    use super::{ChannelVersion, OperationEventSink, operation_pipe_name};
 
     /// How long the channel stays available for a late client connection after the
     /// operation finished without any client having connected.
@@ -553,6 +573,17 @@ mod windows_channel {
     /// `client_sid` is the authenticated requesting user; only that user (plus
     /// SYSTEM and Administrators) can open the pipe.
     pub fn open_operation_channel(
+        operation_id: &str,
+        client_sid: &Sid,
+    ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
+        open_operation_channel_announcing(ChannelVersion::V1_0, operation_id, client_sid)
+    }
+
+    /// Create the event channel for an operation, whose `Hello` frame announces `version`.
+    ///
+    /// It is otherwise [`open_operation_channel`].
+    pub fn open_operation_channel_announcing(
+        version: ChannelVersion,
         operation_id: &str,
         client_sid: &Sid,
     ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
@@ -588,14 +619,19 @@ mod windows_channel {
         let writer_sink = sink.clone();
         let operation_id = operation_id.to_owned();
         tokio::spawn(async move {
-            run_channel(server, writer_sink, &operation_id).await;
+            run_channel(version, server, writer_sink, &operation_id).await;
         });
 
         Ok((sink, descriptor))
     }
 
     /// Serve one client connection on the operation's event pipe, best-effort.
-    async fn run_channel(server: NamedPipeServer, sink: OperationEventSink, operation_id: &str) {
+    async fn run_channel(
+        version: ChannelVersion,
+        server: NamedPipeServer,
+        sink: OperationEventSink,
+        operation_id: &str,
+    ) {
         // Wait for a client; once the operation finishes without one, linger only
         // for a bounded grace period so late clients can still fetch the frames.
         let connected = tokio::select! {
@@ -616,8 +652,8 @@ mod windows_channel {
         let mut server = server;
 
         let hello = EventFrame::Hello {
-            version_major: EVENT_CHANNEL_VERSION_MAJOR,
-            version_minor: EVENT_CHANNEL_VERSION_MINOR,
+            version_major: version.major,
+            version_minor: version.minor,
         };
         if let Err(error) = write_frame(&mut server, &hello).await {
             sink.abandon();
@@ -1122,6 +1158,51 @@ mod pipe_tests {
             Some(&EventFrame::Hello {
                 version_major: EVENT_CHANNEL_VERSION_MAJOR,
                 version_minor: EVENT_CHANNEL_VERSION_MINOR,
+            })
+        );
+    }
+
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §frames
+    #[tokio::test]
+    async fn the_channel_of_a_2_0_operation_announces_version_2_0() {
+        let operation_id = test_operation_id("hello-2-0");
+        let (sink, descriptor) =
+            open_operation_channel_announcing(ChannelVersion::V2_0, &operation_id, &current_user_sid())
+                .expect("open channel");
+
+        let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .write(false)
+            .open(format!(r"\\.\pipe\{}", descriptor.path))
+            .expect("connect to event channel pipe");
+        let mut frame = [0u8; 10];
+        client.read_exact(&mut frame).await.expect("first frame");
+        sink.finish();
+
+        assert_eq!(
+            frame,
+            [
+                0x04, 0x00, 0x00, 0x00, // Body size.
+                0x00, 0x00, // HELLO.
+                0x02, 0x00, // Major version.
+                0x00, 0x00, // Minor version.
+            ]
+        );
+    }
+
+    // oracle: reference now-policy-api 0.7.1 EVENT_CHANNEL_VERSION_MAJOR and EVENT_CHANNEL_VERSION_MINOR
+    #[tokio::test]
+    async fn the_channel_of_a_1_x_operation_announces_version_1_0() {
+        let operation_id = test_operation_id("hello-1-0");
+        let (sink, descriptor) = open_operation_channel(&operation_id, &current_user_sid()).expect("open channel");
+        sink.finish();
+
+        let frames = read_all_frames(&descriptor.path).await;
+
+        assert_eq!(
+            frames.first(),
+            Some(&EventFrame::Hello {
+                version_major: 1,
+                version_minor: 0,
             })
         );
     }
