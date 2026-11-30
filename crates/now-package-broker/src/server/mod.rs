@@ -31,23 +31,23 @@ use tracing::{info, trace, warn};
 use win_api_wrappers::identity::sid::Sid;
 
 use crate::auth::PipeClient;
+use crate::bypass_token::BypassTokenStore;
 use crate::command_builder::build_command;
 use crate::evaluator;
 use crate::executor::{CommandExecutor, ExecutionContext, TokenElevationCheck};
 use crate::operation_tracker::OperationTracker;
 use crate::policy_store::PolicyStore;
-use crate::remote_grant::RemoteGrantStore;
 
+mod bypass;
 mod connection;
 mod execution;
-mod grant;
 mod pipe_identity;
 mod responses;
 
+pub(crate) use bypass::presented_bypass_token;
 pub use connection::serve_connection;
 #[cfg(test)]
 pub(crate) use connection::serve_connection_with_header_timeout;
-pub(crate) use grant::presented_grant;
 pub(crate) use pipe_identity::PipeIdentity;
 use responses::{
     api_version, diagnostics, error_response, filter_manager_capabilities, new_operation_id, parse_rule_id,
@@ -186,8 +186,8 @@ pub struct BrokerState {
     pub tracker: OperationTracker,
     pub skip_signature_validation: bool,
     pub manager_probe_cache: ManagerProbeCache,
-    /// Grants the Agent issues and the grant route consumes; the Agent also reads each grant's outcome here.
-    pub remote_grants: RemoteGrantStore,
+    /// Bypass tokens the Agent issues and the bypass route consumes; the Agent also reads each bypass token's outcome here.
+    pub bypass_tokens: BypassTokenStore,
     /// Reads the MSI product code of the installed Devolutions Agent, which no route uninstalls.
     ///
     /// `Ok(None)` means that no Agent MSI is installed.
@@ -251,13 +251,13 @@ pub(crate) fn unauthenticated_client_response() -> Response {
 
 /// Build the axum router for a single authenticated pipe client.
 ///
-/// Without a pipe identity the grant route rejects every request because it cannot confirm the client's security context.
+/// Without a pipe identity the bypass route rejects every request because it cannot confirm the client's security context.
 #[cfg(test)]
 pub(crate) fn build_router_for_client(state: Arc<BrokerState>, client: PipeClient) -> axum::Router {
     build_router(state, client, None)
 }
 
-/// Build the router for a connected pipe, whose identity the grant route confirms per request.
+/// Build the router for a connected pipe, whose identity the bypass route confirms per request.
 pub(crate) fn build_router_for_pipe(
     state: Arc<BrokerState>,
     client: PipeClient,
@@ -273,7 +273,7 @@ fn build_router(state: Arc<BrokerState>, client: PipeClient, identity: Option<Pi
         identity,
     });
     axum::Router::from(now_policy_server_template::api_router_from_shared(server))
-        .layer(middleware::from_fn(grant::normalize_grant_request))
+        .layer(middleware::from_fn(bypass::normalize_bypass_request))
         .layer(middleware::from_fn(reject_duplicate_policy_json_members))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -658,9 +658,9 @@ impl PackageBrokerServer for BrokerConnection {
     async fn execute_grant(
         &self,
         request: PackageRequest,
-        grant: now_policy_api::PackageGrant,
+        bypass_token: now_policy_api::PackageGrant,
     ) -> Result<now_policy_api::GrantExecutionResponse, ErrorResponse> {
-        grant::execute_grant(&self.state, &self.client, self.identity.as_ref(), request, grant)
+        bypass::execute_bypass(&self.state, &self.client, self.identity.as_ref(), request, bypass_token)
             .await
             .map_err(|error| *error)
     }
@@ -1102,7 +1102,7 @@ impl BrokerState {
     /// Rejects a request that uninstalls the Devolutions Agent, which hosts the broker.
     ///
     /// Every route that executes a request applies this before it starts or spends anything, so no policy and no
-    /// remote grant can lift it.
+    /// bypass token can lift it.
     fn reject_agent_uninstall(&self, request: &PackageRequest) -> Result<(), Box<ErrorResponse>> {
         if evaluator::uninstalls_protected_package(request, self.installed_agent_product_code(request)?) {
             warn!(
@@ -1273,7 +1273,7 @@ mod tests {
             tracker: OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
-            remote_grants: RemoteGrantStore::new(),
+            bypass_tokens: BypassTokenStore::new(),
             agent_product_code: || Ok(None),
         }
     }
@@ -2085,7 +2085,7 @@ mod tests {
             tracker: OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache,
-            remote_grants: RemoteGrantStore::new(),
+            bypass_tokens: BypassTokenStore::new(),
             agent_product_code: || Ok(None),
         });
         (state, executor)
@@ -2269,7 +2269,7 @@ mod tests {
             tracker: OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
-            remote_grants: RemoteGrantStore::new(),
+            bypass_tokens: BypassTokenStore::new(),
             agent_product_code: || Ok(None),
         }
     }

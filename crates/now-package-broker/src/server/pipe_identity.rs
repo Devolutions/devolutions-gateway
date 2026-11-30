@@ -1,7 +1,7 @@
 //! The security context of the connected named-pipe client.
 //!
 //! The process that connected is not necessarily the one writing: a handle can be inherited or duplicated.
-//! The grant route checks the pipe's impersonation token, which Windows associates with the last message read.
+//! The bypass route checks the pipe's impersonation token, which Windows associates with the last message read.
 
 use std::os::windows::io::AsRawHandle as _;
 

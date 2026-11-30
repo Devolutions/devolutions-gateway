@@ -238,7 +238,7 @@ mod tests {
         request.package.version = Some(VersionString("1.2.3".to_owned()));
         request.options.no_upgrade = true;
 
-        let command = super::super::build_remote_grant_command(&request).expect("build remote command");
+        let command = super::super::build_bypass_command(&request).expect("build remote command");
 
         assert!(command.contains(&"--no-upgrade".to_owned()));
         assert!(command.contains(&"--version".to_owned()));

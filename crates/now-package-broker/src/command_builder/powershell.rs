@@ -105,17 +105,17 @@ pub fn build_powershell7_command(request: &PackageRequest) -> anyhow::Result<Vec
     build_powershell7(request, false)
 }
 
-/// Build a PowerShell 7.x command for a remote grant.
+/// Build a PowerShell 7.x command for a bypass request.
 ///
 /// Unlike [`build_powershell7_command`], this accepts an update with an empty source and
 /// passes an authorized installed scope to uninstall.
-/// The caller must enforce the grant's target-user token and requested elevation.
-pub(super) fn build_powershell7_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+/// The caller must enforce the bypass token's target-user token and requested elevation.
+pub(super) fn build_powershell7_bypass_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     build_powershell7(request, true)
 }
 
-fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, remote_grant)?;
+fn build_powershell7(request: &PackageRequest, bypass: bool) -> anyhow::Result<Vec<String>> {
+    validate_powershell_request(request, bypass)?;
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
@@ -167,7 +167,7 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
             Some(Scope::Machine) => append_raw(&mut script, "-Scope AllUsers"),
             Some(Scope::User) | None => append_raw(&mut script, "-Scope CurrentUser"),
         }
-    } else if remote_grant {
+    } else if bypass {
         match request.options.scope {
             Some(Scope::Machine) => append_raw(&mut script, "-Scope AllUsers"),
             Some(Scope::User) => append_raw(&mut script, "-Scope CurrentUser"),
@@ -369,35 +369,35 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn remote_grant_allows_powershell7_default_source_update_only() {
+    fn bypass_allows_powershell7_default_source_update_only() {
         let mut request = make_request(ManagerName::PowerShell7);
         request.operation = Operation::Update;
         request.source.name = String::new();
 
         build_powershell7_command(&request).expect_err("local policy requires a named source");
 
-        let cmd = build_powershell7_remote_grant_command(&request).expect("grant update");
+        let cmd = build_powershell7_bypass_command(&request).expect("bypass token update");
         let script = script_of(&cmd);
         // oracle: reference PSResourceGet 1.2.0 `Update-PSResource`, the cmdlet that updates a resource
         assert!(script.contains("Update-PSResource"), "{script}");
         assert!(!script.contains("-Repository"), "{script}");
 
         request.operation = Operation::Install;
-        build_powershell7_remote_grant_command(&request).expect_err("install still needs a source");
+        build_powershell7_bypass_command(&request).expect_err("install still needs a source");
 
         request.operation = Operation::Update;
         request.source.url = Some("https://example.test/feed".to_owned());
-        build_powershell7_remote_grant_command(&request).expect_err("URLs remain unsupported");
+        build_powershell7_bypass_command(&request).expect_err("URLs remain unsupported");
     }
 
-    // oracle: mutant making the remote-grant update command differ from the local one, such as dropping `-Repository`, when the request names a source
+    // oracle: mutant making the bypass update command differ from the local one, such as dropping `-Repository`, when the request names a source
     #[test]
-    fn remote_grant_named_source_update_is_unchanged() {
+    fn bypass_named_source_update_is_unchanged() {
         let mut request = make_request(ManagerName::PowerShell7);
         request.operation = Operation::Update;
 
         assert_eq!(
-            build_powershell7_remote_grant_command(&request).expect("grant"),
+            build_powershell7_bypass_command(&request).expect("bypass token"),
             build_powershell7_command(&request).expect("local"),
         );
     }
@@ -406,19 +406,19 @@ mod tests {
     // The cmdlet's scope parameter selects the resource to remove:
     // https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.psresourceget/uninstall-psresource
     #[test]
-    fn remote_grant_powershell7_uninstall_selects_reported_scope() {
+    fn bypass_powershell7_uninstall_selects_reported_scope() {
         let mut request = make_request(ManagerName::PowerShell7);
         request.operation = Operation::Uninstall;
         request.source.name = String::new();
         request.options.scope = Some(Scope::Machine);
 
-        let remote = build_powershell7_remote_grant_command(&request).expect("grant uninstall");
+        let remote = build_powershell7_bypass_command(&request).expect("bypass token uninstall");
         assert!(script_of(&remote).contains("-Scope AllUsers"));
         let local = build_powershell7_command(&request).expect("local uninstall");
         assert!(!script_of(&local).contains("-Scope"));
 
         request.options.scope = None;
-        let remote = build_powershell7_remote_grant_command(&request).expect("grant uninstall");
+        let remote = build_powershell7_bypass_command(&request).expect("bypass token uninstall");
         assert!(!script_of(&remote).contains("-Scope"));
     }
 

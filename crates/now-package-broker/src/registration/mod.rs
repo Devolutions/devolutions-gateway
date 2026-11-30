@@ -3,7 +3,7 @@
 //! Serves the UniGetUI registration pipe described in the package-management contract.
 //! A client is registered only after its connected process and pipe impersonation token agree on its identity.
 //! Only then does the Agent send it `Request` frames, and it accepts a `Response` only for an outstanding request.
-//! Registration itself issues no grant, and a response never establishes the identity of whoever wrote it.
+//! Registration itself issues no bypass token, and a response never establishes the identity of whoever wrote it.
 
 mod dispatch;
 mod protocol;

@@ -55,10 +55,10 @@ const MAX_CONCURRENT_REQUESTS: usize = 8;
 // UNTESTED: The non-operation request cap prevents their workers from growing without bound.
 // Check that permits stay held for each worker's lifetime when changing dispatch.
 
-// Each package-operation worker causes at most one concurrent Broker execution pipe connection presenting its grant.
+// Each package-operation worker causes at most one concurrent Broker execution pipe connection presenting its bypass token.
 #[cfg(windows)]
 const _: () = assert!(
-    MAX_CONCURRENT_REQUESTS <= now_package_broker::pipe::MAX_CONCURRENT_GRANT_CONNECTIONS,
+    MAX_CONCURRENT_REQUESTS <= now_package_broker::pipe::MAX_CONCURRENT_BYPASS_CONNECTIONS,
     "the Broker could refuse concurrent package operations as busy"
 );
 

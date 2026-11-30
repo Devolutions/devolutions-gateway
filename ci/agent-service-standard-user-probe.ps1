@@ -8,8 +8,8 @@ starts it, and verifies the SCM state, the configured account and the live servi
 A freshly created standard user then verifies its own token (unelevated, not SYSTEM, medium integrity)
 and records OpenProcess results, with Win32 error codes, against the exact live service PID.
 
-The probe sends no grant and writes no package.
-It does not prove any remote-grant, server-authentication or event-privacy property.
+The probe sends no bypass token and writes no package.
+It does not prove any bypass-token, server-authentication or event-privacy property.
 
 Installing a service is only allowed on a disposable GitHub-hosted runner.
 The probe refuses to run if a `devolutions-agent` service already exists,
