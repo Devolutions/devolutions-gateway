@@ -1258,8 +1258,9 @@ mod tests {
             ]
         );
 
+        // The contract states only the least time an ended operation is held, so the time itself is the broker's.
         let after = Instant::now();
-        fixture.operations.evict_expired(after + Duration::from_secs(300));
+        fixture.operations.evict_expired(after + RETENTION);
         assert_eq!(fixture.operations.status(&caller.owner, &started.operation_id), None);
         assert_eq!(
             fixture.operations.existing(&caller.owner, "request-1", &"request"),
@@ -1313,7 +1314,8 @@ mod tests {
             .await;
         let after = Instant::now();
 
-        fixture.operations.evict_expired(after + Duration::from_secs(300));
+        // The contract states only the least time an ended operation is held, so the time itself is the broker's.
+        fixture.operations.evict_expired(after + RETENTION);
 
         assert_eq!(fixture.operations.status(&alice.owner, &first.operation_id), None);
         assert_eq!(fixture.operations.existing(&alice.owner, "request-1", &"request"), None);
