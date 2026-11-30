@@ -1091,6 +1091,9 @@ impl BrokerState {
     ///
     /// Every route that executes a request applies this before it starts or spends anything, so no policy and no
     /// remote grant can lift it.
+    /// For a remote grant, this realizes the rule of the Agent's device-management [intent].
+    ///
+    /// [intent]: ../../../../devolutions-agent/src/device_management/INTENT.md#device-management-remote-operations
     fn reject_agent_uninstall(&self, request: &PackageRequest) -> Result<(), Box<ErrorResponse>> {
         if evaluator::uninstalls_protected_package(request, self.installed_agent_product_code(request)?) {
             warn!(
