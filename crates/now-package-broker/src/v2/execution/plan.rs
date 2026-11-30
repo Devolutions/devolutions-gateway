@@ -109,6 +109,49 @@ fn updates_from_recorded_source(manager: Manager) -> bool {
     matches!(manager, Manager::Scoop | Manager::PowerShell)
 }
 
+/// Whether the command of `request` must tell its manager that the version it names is a pre-release.
+///
+/// A 2.0 request has no member that asks for pre-release versions: it names its version, and that version is the one
+/// its command installs.
+/// PowerShellGet and PSResourceGet leave pre-releases out of what they find unless told to include them, so a command
+/// that names one needs the option to find it.
+/// The option is set for these two managers only, because the builders of several others refuse a request that has
+/// it.
+fn names_pre_release(request: &Request) -> bool {
+    matches!(request.manager, Manager::PowerShell | Manager::PowerShell7)
+        && request.package.version.as_deref().is_some_and(is_pre_release)
+}
+
+/// Whether `version` is a version that has a pre-release ([§version-scheme]).
+///
+/// [§version-scheme]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#version-scheme
+fn is_pre_release(version: &str) -> bool {
+    fn is_numeric(text: &str) -> bool {
+        text.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    // The build metadata may have a `-`, which starts no pre-release.
+    let (version, build_metadata) = version.split_once('+').unwrap_or((version, ""));
+    let Some((release, pre_release)) = version.split_once('-') else {
+        return false;
+    };
+
+    release
+        .split('.')
+        .all(|component| !component.is_empty() && is_numeric(component))
+        && pre_release.split('.').all(|identifier| {
+            !identifier.is_empty()
+                && identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !(is_numeric(identifier) && 1 < identifier.len() && identifier.starts_with('0'))
+        })
+        && build_metadata
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+}
+
 /// Rewrites `request` as the 1.x request the command builders read.
 ///
 /// The builders read the operation, manager, source, package and options only.
@@ -168,8 +211,7 @@ fn builder_request(request: &Request, elevation: v1::Elevation) -> v1::PackageRe
             }),
             interactive: opt_ins.interactive,
             skip_hash_check: opt_ins.skip_hash_check,
-            // A 2.0 request has no member that asks for pre-release versions.
-            pre_release: false,
+            pre_release: names_pre_release(request),
             custom_install_location: opt_ins
                 .custom_install_location
                 .as_ref()
@@ -506,5 +548,128 @@ pub(super) mod tests {
 
         assert_eq!(plan.kill_processes, ["tool.exe"]);
         assert_eq!(plan.skipped_kill_processes, ["notepad", r"C:\tool.exe"]);
+    }
+
+    /// An operation on the version `version` of a module of the PowerShell Gallery.
+    fn gallery_module(operation: Operation, manager: Manager, version: &str) -> Request {
+        Request {
+            operation,
+            manager,
+            source: Source {
+                name: "PSGallery".to_owned(),
+            },
+            package: Package {
+                id: "Pester".to_owned(),
+                version: Some(version.to_owned()),
+                architecture: None,
+            },
+            scope: None,
+            elevation: Elevation::NonElevated,
+            opt_ins: OptIns::default(),
+        }
+    }
+
+    /// The words of the script that the PowerShell command of `request` runs, without the `;` that ends a statement.
+    fn script_words(request: &Request) -> Vec<String> {
+        let command = plan(request)
+            .unwrap_or_else(|error| panic!("{} {:?}: {error:#}", request.manager.as_str(), request.package.version))
+            .command;
+        let script = command.last().expect("script");
+        script
+            .split_whitespace()
+            .map(|word| word.trim_end_matches(';').to_owned())
+            .collect()
+    }
+
+    // oracle: reference PowerShellGet, "Prerelease module versions" on Microsoft Learn: "To install a prerelease, always specify -AllowPrerelease. Specifying a prerelease version string is not sufficient."
+    #[test]
+    fn a_windows_powershell_install_pinned_to_a_pre_release_allows_pre_releases() {
+        let words = script_words(&gallery_module(Operation::Install, Manager::PowerShell, "2.0.0-beta1"));
+
+        assert_eq!(
+            position(&words, "-RequiredVersion") + 1,
+            position(&words, "'2.0.0-beta1'")
+        );
+        position(&words, "-AllowPrerelease");
+    }
+
+    // oracle: reference PSResourceGet on Microsoft Learn, `-Prerelease` of Install-PSResource: "When specified, includes prerelease versions in search results returned."; of Update-PSResource: "When specified, allows updating to a prerelease version."
+    #[test]
+    fn a_powershell_7_install_or_update_pinned_to_a_pre_release_includes_pre_releases() {
+        for operation in [Operation::Install, Operation::Update] {
+            let words = script_words(&gallery_module(operation, Manager::PowerShell7, "2.0.0-beta1"));
+
+            assert_eq!(
+                position(&words, "-Version") + 1,
+                position(&words, "'2.0.0-beta1'"),
+                "{}",
+                operation.as_str()
+            );
+            position(&words, "-Prerelease");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §version-scheme
+    #[test]
+    fn a_powershell_command_pinned_to_a_version_that_is_no_pre_release_asks_for_none() {
+        for (manager, option) in [
+            (Manager::PowerShell, "-AllowPrerelease"),
+            (Manager::PowerShell7, "-Prerelease"),
+        ] {
+            // The build metadata of the second version has a `-`, and the version has no pre-release.
+            for version in ["2.0.0", "2.0.0+build-1"] {
+                let words = script_words(&gallery_module(Operation::Install, manager, version));
+
+                assert!(
+                    !words.iter().any(|word| word == option),
+                    "{} {version}: {words:?}",
+                    manager.as_str()
+                );
+            }
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §version-scheme
+    #[test]
+    fn a_version_is_a_pre_release_when_it_is_a_version_that_has_a_pre_release() {
+        for (version, expected) in [
+            ("2.0.0-beta1", true),
+            ("v1.0-rc.1", true),
+            ("V3-alpha", true),
+            ("1.2.3.4-x-y.0", true),
+            ("1.0.0-beta+exp.sha-1", true),
+            ("2.0.0", false),
+            ("v2.0", false),
+            // The `-` is in the build metadata.
+            ("2.0.0+build-1", false),
+            // No version: a pre-release identifier is empty, has a leading zero, or has another character.
+            ("2.0.0-", false),
+            ("2.0.0-a..b", false),
+            ("2.0.0-01", false),
+            ("2.0.0-beta_1", false),
+            // No version: a release component is empty or is not made of digits.
+            ("-beta", false),
+            ("2..0-beta", false),
+            ("2.x-beta", false),
+            ("vv2-beta", false),
+            // No version: the build metadata has another character.
+            ("2.0.0-beta+a_b", false),
+            // No version: a range of PowerShell 7.
+            ("[1.0.0-beta, 2.0.0)", false),
+        ] {
+            assert_eq!(is_pre_release(version), expected, "{version}");
+        }
+    }
+
+    // oracle: mutant asking for pre-releases under every manager, whose builders refuse a request that asks for them
+    #[test]
+    fn a_version_with_a_pre_release_gets_a_plan_under_a_manager_that_is_told_nothing_about_it() {
+        let mut request = winget_install();
+        request.manager = Manager::Npm;
+        request.source.name = "npm".to_owned();
+        request.package.id = "left-pad".to_owned();
+        request.package.version = Some("2.0.0-beta.1".to_owned());
+
+        plan(&request).expect("plan");
     }
 }
