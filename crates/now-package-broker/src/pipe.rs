@@ -1894,6 +1894,161 @@ mod tests {
             .expect("the sender is alive")
     }
 
+    /// A grant admission over `store` whose router reports each grant request it serves on the returned receiver,
+    /// then holds it until the returned semaphore grants a permit.
+    fn held_grant_admission(
+        max_connections: usize,
+        store: crate::remote_grant::RemoteGrantStore,
+    ) -> (
+        Arc<GrantAdmission>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        Arc<Semaphore>,
+    ) {
+        let (served_tx, served) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let admission = Arc::new(GrantAdmission::new(
+            max_connections,
+            move |grant| store.pending(grant),
+            {
+                let release = Arc::clone(&release);
+                move |_server| {
+                    let served_tx = served_tx.clone();
+                    let release = Arc::clone(&release);
+                    Ok(axum::Router::new().route(
+                        "/v1/package-operations/execute-grant",
+                        axum::routing::post(move || async move {
+                            served_tx.send(()).expect("the test holds the receiver");
+                            release.acquire().await.expect("release semaphore").forget();
+                            "served"
+                        }),
+                    ))
+                }
+            },
+        ));
+
+        (admission, served, release)
+    }
+
+    async fn write_request(client: &mut tokio::net::windows::named_pipe::NamedPipeClient, request: &str) {
+        use tokio::io::AsyncWriteExt as _;
+
+        client.write_all(request.as_bytes()).await.expect("write request");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_grant_the_agent_can_run_at_once_is_served_while_one_user_holds_all_of_its_connections() {
+        let pipe_name = unique_pipe_name("grant-per-user");
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grants: Vec<_> = (0..MAX_CONCURRENT_GRANT_CONNECTIONS)
+            .map(|_| issue_grant(&store))
+            .collect();
+        let (grant_admission, mut grant_served, release_grants) =
+            held_grant_admission(MAX_CONCURRENT_GRANT_CONNECTIONS, store);
+        let connection_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+        let admission = Arc::new(UserAdmission::new(
+            MAX_CONCURRENT_CONNECTIONS_PER_USER,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
+            grant_admission,
+        ));
+        let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
+        let release_local = Arc::new(Semaphore::new(0));
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS_PER_USER {
+            held.push(
+                connect_admitted(
+                    &pipe_name,
+                    &admission,
+                    &connection_permits,
+                    served_tx.clone(),
+                    Arc::clone(&release_local),
+                )
+                .await,
+            );
+            recv_within(&mut served, "a local client is served").await;
+        }
+
+        for grant in &grants {
+            let (mut client, task) = connect_admitted(
+                &pipe_name,
+                &admission,
+                &connection_permits,
+                served_tx.clone(),
+                Arc::clone(&release_local),
+            )
+            .await;
+            write_request(&mut client, &grant_request(grant)).await;
+            recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
+            held.push((client, task));
+        }
+
+        assert!(served.try_recv().is_err(), "no grant client is served as a local one");
+        release_grants.add_permits(MAX_CONCURRENT_GRANT_CONNECTIONS);
+        release_local.add_permits(MAX_CONCURRENT_CONNECTIONS_PER_USER);
+        for (_client, task) in held {
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("a released connection ends")
+                .expect("the connection task does not panic");
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_grant_the_agent_can_run_at_once_is_served_while_local_connections_hold_every_slot() {
+        let pipe_name = unique_pipe_name("grant-overall");
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grants: Vec<_> = (0..MAX_CONCURRENT_GRANT_CONNECTIONS)
+            .map(|_| issue_grant(&store))
+            .collect();
+        let (grant_admission, mut grant_served, release_grants) =
+            held_grant_admission(MAX_CONCURRENT_GRANT_CONNECTIONS, store);
+        let (shutdown, mut dispatched, task) = spawn_accept_loop(
+            &pipe_name,
+            limits(MAX_CONCURRENT_CONNECTIONS, MAX_CONCURRENT_BUSY_REPLIES),
+        );
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            let client = open_client_when_listening(&pipe_name).await;
+            let (server, admission) = next_dispatched(&mut dispatched).await;
+            assert!(matches!(admission, Admission::Serve(_)));
+            held.push((client, server, admission));
+        }
+
+        let mut grant_clients = Vec::new();
+        for grant in &grants {
+            let mut client = open_client_when_listening(&pipe_name).await;
+            let (server, admission) = next_dispatched(&mut dispatched).await;
+            let Admission::Busy(permit) = admission else {
+                panic!("a client over the connection limit is handed off as over the limit");
+            };
+            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grant_admission)));
+            write_request(&mut client, &grant_request(grant)).await;
+            recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
+            grant_clients.push((client, serving));
+        }
+
+        release_grants.add_permits(MAX_CONCURRENT_GRANT_CONNECTIONS);
+        for (mut client, serving) in grant_clients {
+            let mut response = Vec::new();
+            {
+                use tokio::io::AsyncReadExt as _;
+                client.read_to_end(&mut response).await.expect("read grant response");
+            }
+            assert!(
+                response.starts_with(b"HTTP/1.1 200"),
+                "{}",
+                String::from_utf8_lossy(&response)
+            );
+            serving.await.expect("serving task");
+        }
+        drop(held);
+        shutdown.cancel();
+        task.await.expect("accept loop task");
+    }
+
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_client_over_the_per_user_limit_presenting_a_pending_grant_is_served() {
@@ -1904,27 +2059,7 @@ mod tests {
         let pipe_name = unique_pipe_name("grant");
         let store = crate::remote_grant::RemoteGrantStore::new();
         let grants = [issue_grant(&store), issue_grant(&store), issue_grant(&store)];
-        let (grant_served_tx, mut grant_served) = tokio::sync::mpsc::unbounded_channel();
-        let release_grant = Arc::new(Semaphore::new(0));
-        let admission = Arc::new(GrantAdmission::new(
-            MAX_GRANT_CONNECTIONS,
-            move |grant| store.pending(grant),
-            {
-                let release_grant = Arc::clone(&release_grant);
-                move |_server| {
-                    let grant_served_tx = grant_served_tx.clone();
-                    let release_grant = Arc::clone(&release_grant);
-                    Ok(axum::Router::new().route(
-                        "/v1/package-operations/execute-grant",
-                        axum::routing::post(move || async move {
-                            grant_served_tx.send(()).expect("the test holds the receiver");
-                            release_grant.acquire().await.expect("release semaphore").forget();
-                            "served"
-                        }),
-                    ))
-                }
-            },
-        ));
+        let (admission, mut grant_served, release_grant) = held_grant_admission(MAX_GRANT_CONNECTIONS, store);
         let busy_replies = Arc::new(Semaphore::new(1));
         let connection_permits = Arc::new(Semaphore::new(8));
         let admission = Arc::new(UserAdmission::new(1, Arc::clone(&busy_replies), admission));
