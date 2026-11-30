@@ -695,7 +695,8 @@ impl WriteAudit {
 
     /// Records that a policy replacement of the 2.0 encoding replaced the policy.
     ///
-    /// `old` is the id and revision of the accepted policy the replacement took the place of.
+    /// `old` is the id and revision of the policy the replacement took the place of: the accepted policy, or the 1.x
+    /// policy the 1.x endpoints enforced from a file the 2.0 endpoints held no accepted policy for.
     pub(crate) fn document_succeeded_at(
         &self,
         path: &Path,

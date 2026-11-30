@@ -191,8 +191,10 @@ impl DocumentView {
 /// Converts a 1.x policy and reads the result as the text of a 2.x policy file.
 ///
 /// A conversion whose document is not valid is no exact conversion, so it is refused like any other.
-/// A refusal is reported here, where the store builds the view of a file it observed anew, so it is logged once for
-/// each change of the file and never when the state is only read.
+/// A refusal is logged here, where the store builds a view: when it loads the file, and each time what it observes of
+/// the file differs from what it last published, in content, identity, security, or whether the file can be written.
+/// A change of security or of write capability therefore logs the refusal of unchanged bytes again.
+/// Reading the state builds no view, so it logs nothing.
 fn converted(policy: &PolicyDocument, convert: Converter) -> Option<AcceptedPolicy> {
     let Ok(Conversion { document, differences }) = convert(policy) else {
         tracing::warn!(

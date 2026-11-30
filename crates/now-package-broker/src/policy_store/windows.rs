@@ -1056,86 +1056,6 @@ pub(super) fn test_security_digest(generation: u32) -> [u8; 32] {
     sha256_digest(&generation.to_le_bytes())
 }
 
-/// Observes `content` as the policy file of a fake storage, exactly as the content of a real file is read.
-///
-/// `target_generation` stands in for the identity of the file, and `read_only` makes the storage refuse writes.
-#[cfg(test)]
-pub(super) fn test_file_observation(
-    content: &[u8],
-    target_generation: u32,
-    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
-) -> DiskObservation {
-    let (write_capability, read_only_reason) = match read_only {
-        Some((capability, reason)) => (capability, Some(reason)),
-        None => (PolicyWriteCapability::Writable, None),
-    };
-    observation_from_parts(
-        Path::new(r"C:\policy.json"),
-        content,
-        VerifiedIdentity {
-            parent: test_identity(1),
-            dir_security_digest: test_security_digest(1),
-            ancestor_security_digest: test_security_digest(1),
-            target: test_identity(target_generation),
-            security_digest: test_security_digest(1),
-        },
-        write_capability,
-        read_only_reason,
-        read_only.is_none().then(test_hosting_directory),
-        None,
-    )
-}
-
-/// Observes a fake storage that holds no policy file.
-#[cfg(test)]
-pub(super) fn test_missing_file_observation(
-    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
-) -> DiskObservation {
-    let (write_capability, read_only_reason) = match read_only {
-        Some((capability, reason)) => (capability, Some(reason)),
-        None => (PolicyWriteCapability::Writable, None),
-    };
-    DiskObservation {
-        state: PolicyManagementState::Missing,
-        policy: None,
-        invalid_diagnostics: None,
-        fingerprint: DiskFingerprint::test_missing(1, 1),
-        write_capability,
-        read_only_reason,
-        canonical_path: PathBuf::from(r"C:\policy.json"),
-        hosting_dir: read_only.is_none().then(test_hosting_directory),
-        retained_target: None,
-        document: DocumentObservation {
-            content: FileContent::Missing,
-            read_only_reason: document::read_only_reason(read_only_reason),
-        },
-    }
-}
-
-/// Observes a fake storage that fails on its policy file for `reason`, before it reads any content.
-#[cfg(test)]
-pub(super) fn test_failed_observation(
-    reason: validation::DiskFailureReason,
-    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
-) -> DiskObservation {
-    let (write_capability, read_only_reason) = match read_only {
-        Some((capability, reason)) => (capability, Some(reason)),
-        None => (PolicyWriteCapability::Writable, None),
-    };
-    invalid_observation(
-        Path::new(r"C:\policy.json"),
-        reason,
-        InvalidContext::default(),
-        write_capability,
-        read_only_reason,
-    )
-}
-
-#[cfg(test)]
-fn test_hosting_directory() -> VerifiedHostingDirectory {
-    VerifiedHostingDirectory::for_fake_storage(PathBuf::from(r"C:\"), test_identity(1), test_security_digest(1))
-}
-
 pub(super) fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1242,7 +1162,9 @@ pub(super) struct DiskObservation {
     pub read_only_reason: Option<PolicyReadOnlyReason>,
     /// Canonical path formed from the verified parent handle and exact configured `.json` leaf name; see item 22.
     /// Falls back to the literal configured path when the path cannot be canonicalized.
-    /// Trusted target access, publication, display, and watching use this path as applicable.
+    /// Trusted target access, publication, watching, and the path the 1.x management state shows use this path as
+    /// applicable.
+    /// The policy management state of the 2.0 endpoints carries the configured path instead.
     /// `PolicyStore` retains the original configured path for authoritative re-observation and security-chain validation.
     pub canonical_path: PathBuf,
     /// The hosting directory verified during this observation.
@@ -3461,6 +3383,86 @@ fn move_replace(from: &Path, to: &Path) -> anyhow::Result<()> {
         .context("MoveFileExW replacement failed")
 }
 
+/// Observes `content` as the policy file of a fake storage, exactly as the content of a real file is read.
+///
+/// `target_generation` stands in for the identity of the file, and `read_only` makes the storage refuse writes.
+#[cfg(test)]
+pub(super) fn test_file_observation(
+    content: &[u8],
+    target_generation: u32,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    observation_from_parts(
+        Path::new(r"C:\policy.json"),
+        content,
+        VerifiedIdentity {
+            parent: test_identity(1),
+            dir_security_digest: test_security_digest(1),
+            ancestor_security_digest: test_security_digest(1),
+            target: test_identity(target_generation),
+            security_digest: test_security_digest(1),
+        },
+        write_capability,
+        read_only_reason,
+        read_only.is_none().then(test_hosting_directory),
+        None,
+    )
+}
+
+/// Observes a fake storage that holds no policy file.
+#[cfg(test)]
+pub(super) fn test_missing_file_observation(
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    DiskObservation {
+        state: PolicyManagementState::Missing,
+        policy: None,
+        invalid_diagnostics: None,
+        fingerprint: DiskFingerprint::test_missing(1, 1),
+        write_capability,
+        read_only_reason,
+        canonical_path: PathBuf::from(r"C:\policy.json"),
+        hosting_dir: read_only.is_none().then(test_hosting_directory),
+        retained_target: None,
+        document: DocumentObservation {
+            content: FileContent::Missing,
+            read_only_reason: document::read_only_reason(read_only_reason),
+        },
+    }
+}
+
+/// Observes a fake storage that fails on its policy file for `reason`, before it reads any content.
+#[cfg(test)]
+pub(super) fn test_failed_observation(
+    reason: validation::DiskFailureReason,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    invalid_observation(
+        Path::new(r"C:\policy.json"),
+        reason,
+        InvalidContext::default(),
+        write_capability,
+        read_only_reason,
+    )
+}
+
+#[cfg(test)]
+fn test_hosting_directory() -> VerifiedHostingDirectory {
+    VerifiedHostingDirectory::for_fake_storage(PathBuf::from(r"C:\"), test_identity(1), test_security_digest(1))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -4303,21 +4305,37 @@ mod tests {
         assert!(!marker_path.exists());
     }
 
-    // oracle: mutant recovery refuses a published replacement in one of the two formats, or accepts one that is no policy
+    // oracle: mutant recovery refuses a published replacement in one of the two formats, or accepts an invalid one
     #[test]
     fn published_replacement_is_a_valid_policy_of_either_format() {
+        let mut without_publisher: serde_json::Value = serde_json::from_slice(&valid_committed_policy_bytes()).unwrap();
+        without_publisher["Metadata"]["Publisher"] = serde_json::json!("");
+
         let cases = [
             (
                 "2.x document",
                 crate::v2::policy::tests::document("corp-baseline", 3).into_bytes(),
-                true,
+                None,
             ),
-            ("1.x policy", valid_committed_policy_bytes(), true),
-            ("JSON object that is no policy", b"{}".to_vec(), false),
+            ("1.x policy", valid_committed_policy_bytes(), None),
+            (
+                "1.x policy with an empty publisher",
+                serde_json::to_vec(&without_publisher).unwrap(),
+                Some("transaction final replacement failed committed-policy validation"),
+            ),
+            (
+                "JSON object that is no policy",
+                b"{}".to_vec(),
+                Some("transaction final replacement is not a policy document"),
+            ),
         ];
 
-        for (name, content, expected) in cases {
-            assert_eq!(verify_replacement_content(&content).is_ok(), expected, "{name}");
+        for (name, content, refusal) in cases {
+            let refused = verify_replacement_content(&content)
+                .err()
+                .map(|error| error.to_string());
+
+            assert_eq!(refused.as_deref(), refusal, "{name}");
         }
     }
 

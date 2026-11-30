@@ -129,9 +129,12 @@ impl PolicyStorage for FilePolicyStorage {
     }
 
     // UNTESTED: a missing file is created without ever replacing one that appeared since, any other file is replaced
-    // through the handle its observation retained, and the returned observation is read after the write.
-    // No test runs it, because writing needs a directory secured for the broker.
-    // When changing it, check the three against how `create` and `replace` write a 1.x policy.
+    // through the handle its observation retained, and the returned observation is read after the write, with the
+    // configuration source of the store, which decides how the directory of the file is verified.
+    // No test runs it, because writing needs a directory secured for the broker, and the storage doubles ignore the
+    // source.
+    // When changing it, check the first three against how `create` and `replace` write a 1.x policy, and that the
+    // source reaches `windows::observe` unchanged.
     fn write_document(
         &self,
         source: PolicyConfigurationSource,
