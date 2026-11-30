@@ -405,7 +405,11 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
   }
 
   protected handleSessionTerminatedWithError(error: unknown): void {
-    if (this.credentialsPromptCancelled) {
+    // The flag describes this failure only, so a later failure before any prompt does not read as a cancellation.
+    const cancelled = this.credentialsPromptCancelled;
+    this.credentialsPromptCancelled = false;
+
+    if (cancelled) {
       this.sessionTerminationMessage = {
         summary: 'Connection cancelled',
         severity: 'warn',
