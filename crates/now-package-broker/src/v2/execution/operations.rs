@@ -223,6 +223,30 @@ fn truncated(mut text: String, max_bytes: usize) -> String {
     text
 }
 
+/// Ends its operation `Failed` when dropped while the operation has not ended.
+///
+/// The task that runs the steps of an operation holds one.
+/// An operation whose task ended without recording an end, as when a step panics, would otherwise keep a status that
+/// is not terminal: the broker would hold it for ever, its request id would never be unused again, and its event
+/// channel would never get `FINISH`.
+struct EndOnDrop<K, C> {
+    operations: Operations<K, C>,
+    operation_id: String,
+}
+
+impl<K, C> Drop for EndOnDrop<K, C> {
+    fn drop(&mut self) {
+        let mut state = self.operations.inner.state.lock();
+        if let Some(record) = state.operations.get_mut(&self.operation_id)
+            && !record.state.status.is_terminal()
+        {
+            warn!(operation_id = %self.operation_id, "Operation stopped before its steps reported how it ended");
+            let message = "the broker stopped running the operation before it ended".to_owned();
+            record.end(Status::Failed, None, Some(message));
+        }
+    }
+}
+
 impl<K, C> Clone for Operations<K, C> {
     fn clone(&self) -> Self {
         Self {
@@ -378,7 +402,16 @@ where
 
         // The steps run once the broker holds the operation, so that every report of theirs finds it.
         if let Some(execution) = execution {
-            tokio::spawn(self.clone().run(operation_id, execution));
+            let operations = self.clone();
+            let unfinished = EndOnDrop {
+                operations: self.clone(),
+                operation_id: operation_id.clone(),
+            };
+            tokio::spawn(async move {
+                // Dropped after the steps, however the task ends.
+                let _unfinished = unfinished;
+                operations.run(operation_id, execution).await;
+            });
         }
 
         Start::Started(started)
@@ -545,6 +578,8 @@ mod tests {
         Fail(String),
         /// Runs until the operation is canceled.
         RunUntilCanceled,
+        /// The task running the steps panics.
+        Panic,
     }
 
     /// An executor that records what it was asked to run and does what the test tells it.
@@ -576,6 +611,7 @@ mod tests {
                         ctx.cancel_token.cancelled().await;
                         return Err(OperationCanceled.into());
                     }
+                    Step::Panic => panic!("a step panicked, as the test asked"),
                 }
             }
         }
@@ -1124,22 +1160,37 @@ mod tests {
         );
     }
 
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §frames
-    #[tokio::test]
-    async fn the_event_channel_of_an_operation_announces_version_2_0_and_tells_each_status_change() {
-        use tokio::io::AsyncReadExt as _;
+    /// A caller whose user is the one running the tests, which is the only one they can open an event pipe as.
+    fn current_user() -> Caller {
         use win_api_wrappers::process::Process;
         use windows::Win32::Security::TOKEN_QUERY;
 
-        let fixture = Fixture::new();
-        // The pipe only lets the user of the operation's owner read it.
         let current_user = Process::current_process()
             .token(TOKEN_QUERY)
             .expect("open current process token")
             .sid_and_attributes()
             .expect("query token user SID")
             .sid;
-        let caller = caller(Owner::new(&current_user, std::path::Path::new(r"C:\Tools\client.exe")));
+        caller(Owner::new(&current_user, std::path::Path::new(r"C:\Tools\client.exe")))
+    }
+
+    /// Reads the next `N` bytes of the event channel `client` is connected to.
+    async fn read_frames<const N: usize>(client: &mut tokio::net::windows::named_pipe::NamedPipeClient) -> [u8; N] {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut frames = [0u8; N];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut frames))
+            .await
+            .expect("the frames in time")
+            .expect("the frames");
+        frames
+    }
+
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §frames
+    #[tokio::test]
+    async fn the_event_channel_of_an_operation_announces_version_2_0_and_tells_each_status_change() {
+        let fixture = Fixture::new();
+        let caller = current_user();
 
         let started = fixture.start(&caller, "request-1", &winget_install());
 
@@ -1158,11 +1209,7 @@ mod tests {
             .expect("connect to the event channel pipe");
         fixture.step(Step::Launch(at(5)));
         fixture.step(Step::Exit(0));
-        let mut frames = [0u8; 28];
-        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut frames))
-            .await
-            .expect("the frames in time")
-            .expect("the frames");
+        let frames: [u8; 28] = read_frames(&mut client).await;
 
         // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §frame-order
         assert_eq!(
@@ -1173,6 +1220,46 @@ mod tests {
                 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // STATUS_UPDATED, for `Completed`.
                 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, // FINISH.
             ]
+        );
+    }
+
+    // An operation whose manager process did not exit with code 0 and that no cancel request ended "ended otherwise".
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §operations
+    #[tokio::test]
+    async fn an_operation_whose_steps_stop_without_an_end_fails_and_is_held_no_longer_than_another() {
+        let fixture = Fixture::new();
+        let caller = current_user();
+        let started = fixture.start(&caller, "request-1", &winget_install());
+        let pipe = started.event_pipe.as_deref().expect("event pipe");
+        let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .write(false)
+            .open(format!(r"\\.\pipe\{pipe}"))
+            .expect("connect to the event channel pipe");
+
+        fixture.step(Step::Panic);
+
+        let failed = fixture
+            .wait_for(&caller.owner, &started.operation_id, Status::Failed)
+            .await;
+        // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §status
+        assert_eq!((failed.started_at, failed.exit_code), (None, None));
+        assert!(failed.completed_at.is_some());
+        // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §frame-order
+        assert_eq!(
+            read_frames(&mut client).await,
+            [
+                0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // HELLO, version 2.0.
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // STATUS_UPDATED, for `Failed`.
+                0x00, 0x00, 0x00, 0x00, 0x02, 0x00, // FINISH.
+            ]
+        );
+
+        let after = Instant::now();
+        fixture.operations.evict_expired(after + Duration::from_secs(300));
+        assert_eq!(fixture.operations.status(&caller.owner, &started.operation_id), None);
+        assert_eq!(
+            fixture.operations.existing(&caller.owner, "request-1", &"request"),
+            None
         );
     }
 
