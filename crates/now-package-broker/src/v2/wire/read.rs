@@ -967,7 +967,14 @@ mod tests {
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §opt-ins
     #[test]
     fn every_member_of_a_package_request_is_read() {
-        let body = json!({
+        let request = read_evaluation_request(&bytes(&full_package_request_body())).expect("package request");
+
+        assert_eq!(request, full_package_request());
+    }
+
+    /// A body with every member of a package request.
+    fn full_package_request_body() -> Value {
+        json!({
             "Operation": "Update",
             "Manager": "Chocolatey",
             "Source": { "Name": "community" },
@@ -975,14 +982,10 @@ mod tests {
             "Scope": "Machine",
             "Elevation": "Elevated",
             "OptIns": opt_ins(),
-        });
-
-        let request = read_evaluation_request(&bytes(&body)).expect("package request");
-
-        assert_eq!(request, full_package_request());
+        })
     }
 
-    /// The package request whose members are those of the body in `every_member_of_a_package_request_is_read`.
+    /// The package request whose members are those of `full_package_request_body`.
     fn full_package_request() -> v2::PackageRequest {
         v2::PackageRequest {
             operation: v2::Operation::Update,
@@ -1108,11 +1111,7 @@ mod tests {
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §execute
     #[test]
     fn execution_request_is_a_package_request_with_a_request_id() {
-        let body = with(
-            &serde_json::to_value(full_package_request()).expect("package request"),
-            "/RequestId",
-            json!("request-1"),
-        );
+        let body = with(&full_package_request_body(), "/RequestId", json!("request-1"));
 
         let request = read_execution_request(&bytes(&body)).expect("execution request");
 
