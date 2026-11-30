@@ -269,9 +269,54 @@ pub(crate) mod tests {
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §errors
     #[test]
     fn document_with_one_defect_reports_that_error() {
+        let mut larger_than_4_mib = document("corp-baseline", 1).into_bytes();
+        larger_than_4_mib.resize(4 * 1024 * 1024 + 1, b' ');
+
         let cases = [
+            (
+                "larger than 4 MiB",
+                larger_than_4_mib,
+                error(PolicyErrorCode::DocumentTooLarge, ""),
+            ),
             ("not JSON", b"{".to_vec(), error(PolicyErrorCode::MalformedDocument, "")),
             ("not UTF-8", vec![0xFF], error(PolicyErrorCode::MalformedDocument, "")),
+            (
+                "repeated key",
+                document("corp-baseline", 1)
+                    .replace(r#""Publisher": "Test""#, r#""Publisher": "Test", "Publisher": "Test""#)
+                    .into_bytes(),
+                error(PolicyErrorCode::DuplicateKey, "/Metadata/Publisher"),
+            ),
+            (
+                "missing required key",
+                document("corp-baseline", 1)
+                    .replace(r#""Publisher": "Test", "#, "")
+                    .into_bytes(),
+                error(PolicyErrorCode::MissingKey, "/Metadata/Publisher"),
+            ),
+            (
+                "source selector with both of its exclusive keys",
+                document("corp-baseline", 1)
+                    .replace(r#""AnySource": true"#, r#""Source": "winget", "AnySource": true"#)
+                    .into_bytes(),
+                error(PolicyErrorCode::ConflictingKeys, "/TrustedSources/0/AnySource"),
+            ),
+            (
+                "rules that are no list",
+                document_with("corp-baseline", 1, "{}", "").into_bytes(),
+                error(PolicyErrorCode::WrongType, "/Rules"),
+            ),
+            (
+                "two rules with the same id",
+                document_with(
+                    "corp-baseline",
+                    1,
+                    r#"[{ "Id": "rule", "Decision": "Allow", "Select": {} }, { "Id": "rule", "Decision": "Deny", "Select": {} }]"#,
+                    "",
+                )
+                .into_bytes(),
+                error(PolicyErrorCode::DuplicateRuleId, "/Rules/1/Id"),
+            ),
             (
                 "earlier format version",
                 document("corp-baseline", 1).replace("2.0.0", "1.0.0").into_bytes(),
