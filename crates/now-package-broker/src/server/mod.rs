@@ -1021,6 +1021,20 @@ impl BrokerState {
             )));
         }
 
+        // A request that acts machine-wide with the standard token, without asking for the machine scope, would
+        // install, update or uninstall for every user without saying so. Like the gates above, this is not
+        // bypassable by audit mode.
+        if evaluator::has_unannounced_machine_scope(request) {
+            warn!(
+                request_id = %request.request_id,
+                "Rejecting request: machine-wide operation without the machine scope"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "an operation that acts machine-wide must request the machine scope",
+            )));
+        }
+
         let received_at = Utc::now();
         let policy = self
             .active_policy_snapshot()
@@ -1159,15 +1173,17 @@ impl PackageRequestClientOwner for PackageRequest {
 
 /// Normalize equivalent request spellings before policy evaluation and command building.
 ///
-/// An empty or whitespace-only custom install location means "not set", so every component
-/// (policy evaluation, the command builders and operation tracking) sees `None`.
+/// An empty custom install location means "not set", so every component (policy evaluation, the command
+/// builders and operation tracking) sees `None`.
+/// A whitespace-only location is kept, so it asks for a custom install location and fails the install
+/// location check.
 /// Kill-before-operation names without an extension get `.exe` appended.
 fn normalize_request(mut request: PackageRequest) -> PackageRequest {
     if request
         .options
         .custom_install_location
         .as_deref()
-        .is_some_and(|location| location.trim().is_empty())
+        .is_some_and(str::is_empty)
     {
         request.options.custom_install_location = None;
     }
@@ -1816,6 +1832,47 @@ mod tests {
         }
     }
 
+    // oracle: mutant advertising a custom parameter or an operation that the command builder refuses
+    #[test]
+    fn capabilities_advertise_only_what_the_command_builders_accept() {
+        let capabilities = supported_manager_capabilities();
+        for (manager, source, id, parameter) in [
+            (ManagerName::PowerShell, "PSGallery", "Pester", "-AllowClobber"),
+            (ManagerName::PowerShell7, "PSGallery", "Pester", "-NoClobber"),
+            (ManagerName::Scoop, "main", "7zip", "--no-cache"),
+        ] {
+            let capability = capabilities
+                .iter()
+                .find(|capability| capability.manager == manager)
+                .expect("advertised manager");
+            let mut request = request();
+            request.manager = manager;
+            request.source.name = source.to_owned();
+            request.package.id = api::PackageIdentifier(id.to_owned());
+
+            for operation in [
+                api::Operation::Install,
+                api::Operation::Update,
+                api::Operation::Uninstall,
+            ] {
+                request.operation = operation;
+                assert_eq!(
+                    capability.operations.contains(&operation),
+                    build_command(&request).is_ok(),
+                    "{manager:?} {operation:?}"
+                );
+            }
+
+            request.operation = api::Operation::Install;
+            request.options.custom_parameters = vec![api::CustomParameterString(parameter.to_owned())];
+            assert_eq!(
+                capability.supports_custom_parameters,
+                build_command(&request).is_ok(),
+                "{manager:?} {parameter}"
+            );
+        }
+    }
+
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn legacy_update_cannot_bypass_a_source_deny_with_an_empty_source() {
@@ -2002,17 +2059,63 @@ mod tests {
 
     #[test]
     fn empty_install_location_is_treated_as_unset() {
-        for location in ["", "  ", "\t"] {
+        let mut request = request();
+        request.options.custom_install_location = Some(String::new());
+        let request = normalize_request(request);
+        assert_eq!(request.options.custom_install_location, None);
+
+        let Ok(evaluated) = state().evaluate_request(&request) else {
+            panic!("expected an empty install location to be treated as unset");
+        };
+        assert!(evaluated.would_execute);
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §install-location
+    #[test]
+    fn whitespace_only_install_location_fails_the_install_location_check() {
+        for location in ["  ", "\t"] {
             let mut request = request();
             request.options.custom_install_location = Some(location.to_owned());
-            let request = normalize_request(request);
-            assert_eq!(request.options.custom_install_location, None, "{location:?}");
 
-            let Ok(evaluated) = state().evaluate_request(&request) else {
-                panic!("expected install location {location:?} to be treated as unset");
+            let Err(error) = state().evaluate_request(&normalize_request(request)) else {
+                panic!("expected install location {location:?} to be rejected");
             };
-            assert!(evaluated.would_execute, "{location:?}");
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{location:?}");
         }
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §reading
+    #[test]
+    fn machine_wide_operation_without_machine_scope_is_rejected_under_permissive_policy() {
+        let mut chocolatey = request();
+        chocolatey.manager = ManagerName::Chocolatey;
+        chocolatey.source.name = "chocolatey".to_owned();
+        chocolatey.client.requested_elevation = Elevation::Standard;
+
+        let mut winget_machine = request();
+        winget_machine.client.requested_elevation = Elevation::Standard;
+        winget_machine.options.custom_parameters = vec![api::CustomParameterString("--scope=machine".to_owned())];
+
+        let mut winget_conflict = request();
+        winget_conflict.options.scope = Some(Scope::User);
+        winget_conflict.options.custom_parameters = vec![api::CustomParameterString("--scope=user".to_owned())];
+
+        for request in [chocolatey, winget_machine, winget_conflict] {
+            let manager = request.manager;
+            let Err(error) = state().evaluate_request(&normalize_request(request)) else {
+                panic!("expected the {manager:?} request to be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{manager:?}");
+        }
+
+        // Asking for elevation runs the machine-wide operation with the token it needs.
+        let mut request = request();
+        request.manager = ManagerName::Chocolatey;
+        request.source.name = "chocolatey".to_owned();
+        let Ok(evaluated) = state().evaluate_request(&normalize_request(request)) else {
+            panic!("expected an elevated Chocolatey request to be evaluated");
+        };
+        assert!(evaluated.would_execute);
     }
 
     #[test]

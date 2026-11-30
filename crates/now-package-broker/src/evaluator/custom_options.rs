@@ -3,12 +3,15 @@
 //! The WinGet and Scoop command builders append custom parameters verbatim, so policy-relevant
 //! options passed there take effect even when the corresponding request field is unset.
 //! The other command builders reject custom parameters.
+//!
+//! Both readers follow the option grammar that the policy contract states for WinGet and Scoop,
+//! so the broker evaluates and refuses the options the contract reads.
 
 use now_policy_api::{Architecture, CustomParameterString, ManagerName, Scope};
 
 /// Policy-relevant options found in custom parameters.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct CustomOptions<'a> {
+pub(crate) struct CustomOptions<'a> {
     pub interactive: bool,
     pub skip_hash_check: bool,
     pub no_upgrade: bool,
@@ -16,6 +19,12 @@ pub(super) struct CustomOptions<'a> {
     /// Whether opaque installer arguments are passed (WinGet `--override` or `--custom`), which may
     /// select an install location that cannot be determined.
     pub installer_arguments: bool,
+    /// Whether an option changes where WinGet gets the package or its dependencies from
+    /// (`--source`, `-s`, `--manifest`, `-m` or `--dependency-source`).
+    pub changes_source: bool,
+    /// Whether an option makes a WinGet upgrade act on every installed package that has an update
+    /// (`--all`, `--recurse` or `-r`).
+    pub selects_all_packages: bool,
     /// Install location values; `None` when the value is missing.
     pub locations: Vec<Option<&'a str>>,
     /// Scope values; `None` when the value is missing or not recognized.
@@ -24,7 +33,7 @@ pub(super) struct CustomOptions<'a> {
     pub architectures: Vec<Option<Architecture>>,
 }
 
-pub(super) fn custom_options(manager: ManagerName, parameters: &[CustomParameterString]) -> CustomOptions<'_> {
+pub(crate) fn custom_options(manager: ManagerName, parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     match manager {
         ManagerName::Winget => winget_options(parameters),
         ManagerName::Scoop => scoop_options(parameters),
@@ -32,75 +41,121 @@ pub(super) fn custom_options(manager: ManagerName, parameters: &[CustomParameter
     }
 }
 
+/// Whether `parameter` names an option whose name contains a code point above U+007F.
+///
+/// The name is the text after the leading `-` characters and before the first `=`.
+/// A manager that compares option names ignoring case may read such a name as an ASCII option,
+/// as Scoop under Windows PowerShell 5.1 reads `--sKip-hash-check`, spelled with U+212A KELVIN SIGN,
+/// as `--skip-hash-check`.
+pub(crate) fn has_non_ascii_option_name(parameter: &str) -> bool {
+    parameter.starts_with('-')
+        && parameter
+            .trim_start_matches('-')
+            .split('=')
+            .next()
+            .is_some_and(|name| !name.is_ascii())
+}
+
 /// Parse WinGet options.
 ///
-/// WinGet matches long option names ignoring letter case and accepts values as the next argument
-/// or after `=`. Values are kept exactly as WinGet receives them.
+/// An element that is exactly `--` ends the options.
+/// Before it, `--name` names a long option, matched ignoring ASCII case, and `-xy` names one short option
+/// for each character before its first `=`, matched exactly, so `-ei` names `-e` and `-i`.
+/// An option that takes a value takes one only when it is a long option or the only short option of its
+/// element: the text after the element's first `=`, or else the next element, which is then only that value.
+/// Values are kept exactly as WinGet receives them.
 fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     let mut options = CustomOptions::default();
     let mut parameters = parameters.iter().map(|parameter| parameter.0.as_str());
 
     while let Some(parameter) = parameters.next() {
-        let Some((name, is_long, attached_value)) = split_option(parameter) else {
+        if parameter == "--" {
+            break;
+        }
+
+        let (names, attached_value) = if let Some(long) = parameter.strip_prefix("--") {
+            let (name, value) = split_at_equals(long);
+            (vec![WingetOption::Long(name)], value)
+        } else if let Some(short) = parameter.strip_prefix('-').filter(|short| !short.is_empty()) {
+            let (names, value) = split_at_equals(short);
+            (names.chars().map(WingetOption::Short).collect(), value)
+        } else {
             continue;
         };
-        let is = |long_name: &str, short_name: Option<&str>| {
-            if is_long {
-                name.eq_ignore_ascii_case(long_name)
-            } else {
-                short_name == Some(name)
-            }
-        };
+        let may_take_value = names.len() == 1;
 
-        if is("location", Some("l")) {
-            options.locations.push(attached_value.or_else(|| parameters.next()));
-        } else if is("scope", None) {
-            let value = attached_value.or_else(|| parameters.next());
-            options.scopes.push(value.and_then(parse_scope));
-        } else if is("architecture", Some("a")) {
-            let value = attached_value.or_else(|| parameters.next());
-            options.architectures.push(value.and_then(parse_architecture));
-        } else if is("interactive", Some("i")) {
-            options.interactive = true;
-        } else if is("override", None) || is("custom", None) {
-            options.installer_arguments = true;
-        } else if is("ignore-security-hash", None) || is("force", None) {
-            options.skip_hash_check = true;
-        } else if is("no-upgrade", None) {
-            options.no_upgrade = true;
-        } else if is("uninstall-previous", None) {
-            options.uninstall_previous = true;
+        for option in names {
+            let is = |long_name: &str, short_name: Option<char>| match option {
+                WingetOption::Long(name) => name.eq_ignore_ascii_case(long_name),
+                WingetOption::Short(name) => short_name == Some(name),
+            };
+            let mut value = || {
+                if may_take_value {
+                    attached_value.or_else(|| parameters.next())
+                } else {
+                    None
+                }
+            };
+
+            if is("location", Some('l')) {
+                options.locations.push(value());
+            } else if is("scope", None) {
+                options.scopes.push(value().and_then(parse_scope));
+            } else if is("architecture", Some('a')) {
+                options.architectures.push(value().and_then(parse_architecture));
+            } else if is("override", None) || is("custom", None) {
+                value();
+                options.installer_arguments = true;
+            } else if is("source", Some('s')) || is("manifest", Some('m')) || is("dependency-source", None) {
+                value();
+                options.changes_source = true;
+            } else if is("version", Some('v')) {
+                value();
+            } else if is("interactive", Some('i')) {
+                options.interactive = true;
+            } else if is("ignore-security-hash", None) || is("force", None) {
+                options.skip_hash_check = true;
+            } else if is("no-upgrade", None) {
+                options.no_upgrade = true;
+            } else if is("uninstall-previous", None) {
+                options.uninstall_previous = true;
+            } else if is("all", None) || is("recurse", Some('r')) {
+                options.selects_all_packages = true;
+            }
         }
     }
 
-    options
+    return options;
+
+    #[derive(Clone, Copy)]
+    enum WingetOption<'a> {
+        Long(&'a str),
+        Short(char),
+    }
 }
 
 /// Parse Scoop options.
 ///
-/// Scoop accepts clustered short options (`-ks`) and matches option names ignoring letter case,
-/// so every letter of a short option is considered.
+/// Scoop matches option names ignoring letter case.
+/// An element starting with `--` names the long option before its first `=`, and every character after
+/// the `-` of a short cluster, `=` and what follows it included, is one of its option names.
 /// An architecture set here is treated as unrecognized because its value may be attached to the cluster.
 fn scoop_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     let mut options = CustomOptions::default();
 
     for parameter in parameters {
-        let Some((name, is_long, _)) = split_option(&parameter.0) else {
-            continue;
-        };
-        let name = name.to_ascii_lowercase();
-
-        if is_long {
-            if name == "skip-hash-check" {
+        if let Some(long) = parameter.0.strip_prefix("--") {
+            let (name, _) = split_at_equals(long);
+            if name.eq_ignore_ascii_case("skip-hash-check") {
                 options.skip_hash_check = true;
-            } else if name == "arch" {
+            } else if name.eq_ignore_ascii_case("arch") {
                 options.architectures.push(None);
             }
-        } else {
-            if name.contains('s') {
+        } else if let Some(cluster) = parameter.0.strip_prefix('-') {
+            if cluster.contains(['s', 'S']) {
                 options.skip_hash_check = true;
             }
-            if name.contains('a') {
+            if cluster.contains(['a', 'A']) {
                 options.architectures.push(None);
             }
         }
@@ -109,21 +164,16 @@ fn scoop_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     options
 }
 
-/// Split an option argument into its name, whether it is a long option, and its attached `=value`.
-fn split_option(parameter: &str) -> Option<(&str, bool, Option<&str>)> {
-    let option = parameter.trim_start();
-    let (option, is_long) = match option.strip_prefix("--") {
-        Some(long) => (long, true),
-        None => (option.strip_prefix('-')?, false),
-    };
-    Some(match option.split_once('=') {
-        Some((name, value)) => (name.trim_end(), is_long, Some(value)),
-        None => (option.trim_end(), is_long, None),
-    })
+/// Split an option at its first `=` into its name and its attached value.
+fn split_at_equals(option: &str) -> (&str, Option<&str>) {
+    match option.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (option, None),
+    }
 }
 
 fn parse_scope(value: &str) -> Option<Scope> {
-    match value.trim() {
+    match value {
         value if value.eq_ignore_ascii_case("user") => Some(Scope::User),
         value if value.eq_ignore_ascii_case("machine") => Some(Scope::Machine),
         _ => None,
@@ -131,7 +181,7 @@ fn parse_scope(value: &str) -> Option<Scope> {
 }
 
 fn parse_architecture(value: &str) -> Option<Architecture> {
-    match value.trim() {
+    match value {
         value if value.eq_ignore_ascii_case("x86") => Some(Architecture::X86),
         value if value.eq_ignore_ascii_case("x64") => Some(Architecture::X64),
         value if value.eq_ignore_ascii_case("arm64") => Some(Architecture::Arm64),
@@ -163,6 +213,16 @@ mod tests {
             .collect()
     }
 
+    fn winget(values: &[&str]) -> CustomOptions<'static> {
+        let parameters = parameters(values).leak();
+        custom_options(ManagerName::Winget, parameters)
+    }
+
+    fn scoop(values: &[&str]) -> CustomOptions<'static> {
+        let parameters = parameters(values).leak();
+        custom_options(ManagerName::Scoop, parameters)
+    }
+
     #[test]
     fn winget_location_values_are_extracted_in_every_accepted_form() {
         for values in [
@@ -172,57 +232,102 @@ mod tests {
             &["-l", r"C:\Tools"],
             &[r"-l=C:\Tools"],
         ] {
-            let parameters = parameters(values);
-            assert_eq!(
-                custom_options(ManagerName::Winget, &parameters).locations,
-                [Some(r"C:\Tools")],
-                "{values:?}"
-            );
+            assert_eq!(winget(values).locations, [Some(r"C:\Tools")], "{values:?}");
         }
-        assert_eq!(
-            custom_options(ManagerName::Winget, &parameters(&["--location"])).locations,
-            [None]
-        );
+        assert_eq!(winget(&["--location"]).locations, [None]);
 
-        let raw = parameters(&["--location", "C:\\Tools\n", "-l=C:\\Tools "]);
         assert_eq!(
-            custom_options(ManagerName::Winget, &raw).locations,
+            winget(&["--location", "C:\\Tools\n", "-l=C:\\Tools "]).locations,
             [Some("C:\\Tools\n"), Some("C:\\Tools ")]
         );
     }
 
     #[test]
     fn winget_policy_relevant_options_are_detected() {
-        let flags = parameters(&[
+        let options = winget(&[
             "--Interactive",
             "--ignore-security-hash",
             "--no-upgrade",
             "--uninstall-previous",
         ]);
-        let options = custom_options(ManagerName::Winget, &flags);
         assert!(options.interactive && options.skip_hash_check && options.no_upgrade && options.uninstall_previous);
 
-        assert!(custom_options(ManagerName::Winget, &parameters(&["-i"])).interactive);
-        assert!(custom_options(ManagerName::Winget, &parameters(&["--FORCE"])).skip_hash_check);
+        assert!(winget(&["-i"]).interactive);
+        assert!(winget(&["--FORCE"]).skip_hash_check);
         for values in [&["--override", "/DIR=C:\\Windows"][..], &["--Custom=/D=C:\\Windows"]] {
-            assert!(
-                custom_options(ManagerName::Winget, &parameters(values)).installer_arguments,
-                "{values:?}"
-            );
+            assert!(winget(values).installer_arguments, "{values:?}");
         }
 
-        let selectors = parameters(&["--scope", "Machine", "-a=x86", "--architecture", "arm"]);
-        let options = custom_options(ManagerName::Winget, &selectors);
+        let options = winget(&["--scope", "Machine", "-a=x86", "--architecture", "arm"]);
         assert_eq!(options.scopes, [Some(Scope::Machine)]);
         assert_eq!(options.architectures, [Some(Architecture::X86), None]);
 
         assert_eq!(
-            custom_options(
-                ManagerName::Winget,
-                &parameters(&["--silent", "--log", r"C:\Temp\log.txt", "-h"])
-            ),
+            winget(&["--silent", "--log", r"C:\Temp\log.txt", "-h"]),
             CustomOptions::default()
         );
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_short_clusters_name_each_character() {
+        assert!(winget(&["-ei"]).interactive);
+        assert!(winget(&["-es"]).changes_source);
+        // `-a` in a cluster takes no value, so the architecture is unknown and the next element is an option.
+        let options = winget(&["-ea", "-i"]);
+        assert_eq!(options.architectures, [None]);
+        assert!(options.interactive);
+        // Short names match with their exact characters.
+        assert_eq!(winget(&["-I", "-S"]), CustomOptions::default());
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_value_is_not_read_as_an_option() {
+        assert!(!winget(&["--override", "--interactive"]).interactive);
+        assert!(!winget(&["--location", "-s"]).changes_source);
+        assert!(!winget(&["-v", "--source"]).changes_source);
+        // An option outside the table takes no value, so its next element is read as an option.
+        assert!(winget(&["--log", "-s"]).changes_source);
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_terminator_ends_the_options() {
+        assert_eq!(winget(&["--", "--source", "-i"]), CustomOptions::default());
+        // A `--` taken as an option's value does not end the options.
+        assert!(winget(&["--location", "--", "-i"]).interactive);
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_source_changing_options_are_detected() {
+        for values in [
+            &["--source", "msstore"][..],
+            &["--SOURCE=msstore"],
+            &["-s", "msstore"],
+            &["-s=msstore"],
+            &["--manifest", r"C:\m.yaml"],
+            &["-m", r"C:\m.yaml"],
+            &["--dependency-source", "other"],
+        ] {
+            assert!(winget(values).changes_source, "{values:?}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_all_packages_options_are_detected() {
+        for values in [&["--all"][..], &["--Recurse"], &["-r"], &["-er"]] {
+            assert!(winget(values).selects_all_packages, "{values:?}");
+        }
+        assert!(!winget(&["-R"]).selects_all_packages);
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_scope_values_are_not_trimmed() {
+        assert_eq!(winget(&["--scope", " machine"]).scopes, [None]);
     }
 
     #[test]
@@ -234,10 +339,7 @@ mod tests {
             &["-S"],
             &["--SKIP-HASH-CHECK"],
         ] {
-            assert!(
-                custom_options(ManagerName::Scoop, &parameters(values)).skip_hash_check,
-                "{values:?}"
-            );
+            assert!(scoop(values).skip_hash_check, "{values:?}");
         }
         for values in [
             &["--arch", "32bit"][..],
@@ -245,16 +347,30 @@ mod tests {
             &["-ka32bit"],
             &["-A", "64bit"],
         ] {
-            assert_eq!(
-                custom_options(ManagerName::Scoop, &parameters(values)).architectures,
-                [None],
-                "{values:?}"
-            );
+            assert_eq!(scoop(values).architectures, [None], "{values:?}");
         }
-        assert_eq!(
-            custom_options(ManagerName::Scoop, &parameters(&["--no-cache", "-k"])),
-            CustomOptions::default()
-        );
+        assert_eq!(scoop(&["--no-cache", "-k"]), CustomOptions::default());
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
+    #[test]
+    fn scoop_short_cluster_options_include_text_after_equals() {
+        assert!(scoop(&["-q=s"]).skip_hash_check);
+        assert_eq!(scoop(&["-k=a"]).architectures, [None]);
+        // A long option's name ends at `=`.
+        assert!(scoop(&["--skip-hash-check=1"]).skip_hash_check);
+        assert!(!scoop(&["--no-cache=s"]).skip_hash_check);
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §reading
+    #[test]
+    fn non_ascii_option_names_are_detected() {
+        for parameter in ["--s\u{212A}ip-hash-check", "-\u{212A}", "---\u{e9}=x"] {
+            assert!(has_non_ascii_option_name(parameter), "{parameter:?}");
+        }
+        for parameter in ["--location=C:\\\u{e9}", "\u{212A}", "-k", "--"] {
+            assert!(!has_non_ascii_option_name(parameter), "{parameter:?}");
+        }
     }
 
     #[test]

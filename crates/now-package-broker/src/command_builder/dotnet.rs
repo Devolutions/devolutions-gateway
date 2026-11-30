@@ -64,12 +64,10 @@ pub fn build_dotnet_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
 }
 
 fn validate_dotnet_request(request: &PackageRequest) -> anyhow::Result<()> {
-    if crate::evaluator::effective_execution_elevation(request) == now_policy_api::Elevation::Elevated
-        && !trusted_dotnet_executable_is_program_files_path()
-    {
-        bail!("elevated .NET tool operations require the trusted Program Files dotnet.exe path");
+    // `dotnet tool` reads an element starting with `-` as an option, so such an id names no package.
+    if request.package.id.0.starts_with('-') {
+        bail!(".NET package id cannot start with a hyphen");
     }
-
     if request.options.interactive {
         bail!(".NET interactive operations are not supported by the broker");
     }
@@ -138,16 +136,6 @@ pub(crate) fn trusted_dotnet_executable() -> String {
         .filter(|path| trusted_program_files_path(path))
         .unwrap_or_else(|| r"C:\Program Files".to_owned());
     format!("{}\\dotnet\\dotnet.exe", program_files.trim_end_matches(['\\', '/']))
-}
-
-fn trusted_dotnet_executable_is_program_files_path() -> bool {
-    trusted_dotnet_executable()
-        .to_lowercase()
-        .starts_with(r"c:\program files\dotnet\dotnet.exe")
-        || std::env::var("ProgramFiles")
-            .ok()
-            .filter(|path| trusted_program_files_path(path))
-            .is_some()
 }
 
 fn trusted_program_files_path(path: &str) -> bool {
@@ -296,6 +284,20 @@ mod tests {
         assert!(cmd.contains(&"--tool-path".to_owned()));
         assert!(cmd.contains(&r"C:\Tools\dotnet".to_owned()));
         assert!(!cmd.contains(&"--global".to_owned()));
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-dotnet
+    #[test]
+    fn package_id_starting_with_a_hyphen_is_rejected() {
+        for id in ["-h", "--add-source"] {
+            let mut request = make_request();
+            request.package.id = PackageIdentifier::from(id.to_owned());
+            build_dotnet_command(&request).expect_err(id);
+        }
+
+        let mut request = make_request();
+        request.package.id = PackageIdentifier::from("dotnet-ef".to_owned());
+        build_dotnet_command(&request).expect("inner hyphen is accepted");
     }
 
     #[test]

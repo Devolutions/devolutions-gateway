@@ -84,6 +84,7 @@ mod version;
 mod wildcard;
 
 pub(crate) use builtin_rules::{is_acceptable_kill_process_name, normalize_kill_process_name};
+pub(crate) use custom_options::{custom_options, has_non_ascii_option_name};
 pub(crate) use wildcard::has_powershell_wildcard_syntax;
 
 #[cfg(test)]
@@ -122,7 +123,7 @@ struct RequestFlags {
 
 impl RequestFlags {
     fn from_request(request: &PackageRequest) -> Self {
-        let custom = custom_options::custom_options(request.manager, &request.options.custom_parameters);
+        let custom = custom_options(request.manager, &request.options.custom_parameters);
 
         let mut locations = request
             .options
@@ -202,6 +203,23 @@ pub(crate) fn has_unacceptable_kill_process_name(request: &PackageRequest) -> bo
         .kill_before_operation
         .iter()
         .any(|process| !is_acceptable_kill_process_name(&normalize_kill_process_name(&process.0)))
+}
+
+/// Whether the request runs with the standard token although it acts machine-wide, or with a scope that its
+/// custom parameters leave unknown, without asking for the machine scope in its scope option.
+///
+/// Such a request would install, update or uninstall machine-wide without saying so, as Chocolatey does when
+/// the scope is absent or WinGet does with `--scope machine` in its custom parameters.
+/// The server rejects it before policy evaluation so audit mode cannot override the rejection.
+pub(crate) fn has_unannounced_machine_scope(request: &PackageRequest) -> bool {
+    if effective_execution_elevation(request) != Elevation::Standard {
+        return false;
+    }
+
+    let custom = custom_options(request.manager, &request.options.custom_parameters);
+    let custom_scope_is_unknown = custom_options::resolve(request.options.scope, &custom.scopes) == Some(None);
+
+    custom_scope_is_unknown || matching::effective_scope(request) == Some(Scope::Machine)
 }
 
 /// Whether the request uninstalls a package the broker protects, such as the Devolutions Agent.
