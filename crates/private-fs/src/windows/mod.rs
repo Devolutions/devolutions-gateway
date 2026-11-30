@@ -460,6 +460,13 @@ fn entry_kind(attributes: u32, tag: u32) -> EntryKind {
     }
 }
 
+/// The volume serial number and the file ID on that volume.
+pub(crate) type FileId = (u64, [u8; 16]);
+
+pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
+    nt::file_id(file.as_handle())
+}
+
 pub(crate) fn is_same_directory(first: &Dir, second: &Dir) -> io::Result<bool> {
     Ok(nt::file_id(first.handle())? == nt::file_id(second.handle())?)
 }

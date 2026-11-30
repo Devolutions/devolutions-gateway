@@ -304,6 +304,17 @@ impl Dir {
     }
 }
 
+/// The identity of a file or directory: its volume, and its file ID or inode number on that volume.
+///
+/// It survives a rename, and tells a replacement apart from the original even when their content is the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId(sys::FileId);
+
+/// Returns the identity of an open file or directory.
+pub fn file_id(file: &File) -> std::io::Result<FileId> {
+    sys::file_id(file).map(FileId)
+}
+
 /// Checks an open file, at `path`, against `rule`.
 pub fn check_file(file: &File, path: &Utf8Path, rule: &Rule) -> Result<()> {
     sys::check_file(file, path, rule)

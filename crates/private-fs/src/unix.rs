@@ -41,10 +41,16 @@ pub(crate) struct Dir {
     file: File,
 }
 
+/// The device and the inode number on that device.
+pub(crate) type FileId = (u64, u64);
+
+pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 pub(crate) fn is_same_directory(first: &Dir, second: &Dir) -> io::Result<bool> {
-    let first = first.file.metadata()?;
-    let second = second.file.metadata()?;
-    Ok((first.dev(), first.ino()) == (second.dev(), second.ino()))
+    Ok(file_id(&first.file)? == file_id(&second.file)?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

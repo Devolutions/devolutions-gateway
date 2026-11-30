@@ -3148,6 +3148,82 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: mutant a queued admission checks index capacity after the journal refused writes
+    #[tokio::test]
+    async fn a_queued_operation_is_unknown_if_the_journal_is_refused_and_full_before_its_admission()
+    -> anyhow::Result<()> {
+        let root = test_tempdir()?;
+        let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
+        let mut journal = OperationJournal::open(data)?;
+        journal.limit_index_room_for_test(1);
+        let journal = Arc::new(journal);
+        let coordinator = Arc::new(Coordinator::default());
+        let admission = Arc::clone(&coordinator.admission).try_acquire_owned()?;
+        let queued = request_with_id(&numbered_id(0));
+        let (reply, result) = response();
+        coordinator.submit(
+            Arc::clone(&journal),
+            "authority".to_owned(),
+            queued.clone(),
+            reply,
+            |_| async { panic!("a refused journal must not dispatch an operation") },
+        );
+
+        // The failed admission takes the last index space and refuses the journal while the first one is queued.
+        journal.fail_index_write_for_test();
+        assert!(journal.admit("authority", &request_with_id(&numbered_id(1))).is_err());
+        assert!(journal.is_unavailable());
+        assert!(!journal.has_index_capacity(&record_name(&queued.operation_id)));
+
+        drop(admission);
+        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        assert_eq!(result.operation_id, queued.operation_id);
+        assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
+        Ok(())
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn a_redelivery_during_refusal_receives_the_result_of_its_running_operation() -> anyhow::Result<()> {
+        let (_root, journal) = test_journal()?;
+        let coordinator = Arc::new(Coordinator::default());
+        let running = request_with_id(&numbered_id(0));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (first_reply, _first_result) = response();
+        coordinator.submit(
+            Arc::clone(&journal),
+            "authority".to_owned(),
+            running.clone(),
+            first_reply,
+            move |pending| async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                pending.finish(Outcome::Succeeded, false).await
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(10), started_rx).await??;
+
+        journal.fail_index_write_for_test();
+        assert!(journal.admit("authority", &request_with_id(&numbered_id(1))).is_err());
+        assert!(journal.is_unavailable());
+
+        let (reply, result) = response();
+        coordinator.submit(
+            Arc::clone(&journal),
+            "authority".to_owned(),
+            running,
+            reply,
+            |_| async { panic!("a redelivery must not execute again") },
+        );
+        release_tx
+            .send(())
+            .expect("the running operation waits for its release");
+        assert!(tokio::time::timeout(Duration::from_secs(10), result).await??.success);
+        Ok(())
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
     async fn a_recorded_id_with_a_different_payload_is_unknown_at_capacity() -> anyhow::Result<()> {
         let (_root, journal) = test_journal()?;
