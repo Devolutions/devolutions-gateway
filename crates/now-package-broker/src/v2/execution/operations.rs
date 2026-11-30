@@ -385,7 +385,8 @@ where
             warn!(
                 %operation_id,
                 %user_sid,
-                %process,
+                // The name is the request's, and may hold line breaks and other control characters.
+                ?process,
                 "Left a process to stop out of the operation, because its name is not one image name"
             );
         }
