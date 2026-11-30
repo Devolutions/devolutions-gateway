@@ -224,8 +224,10 @@ struct EvaluatedRequest {
 const BUSY_RETRY_AFTER_SECONDS: &str = "1";
 
 /// Build a router that answers every request with a busy error, for clients over a connection limit.
+///
+/// A request of the 2.0 encoding is answered in that encoding.
 pub(crate) fn build_busy_router() -> axum::Router {
-    axum::Router::new().fallback(|| async {
+    let busy = axum::Router::new().fallback(|| async {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             [(axum::http::header::RETRY_AFTER, BUSY_RETRY_AFTER_SECONDS)],
@@ -234,7 +236,9 @@ pub(crate) fn build_busy_router() -> axum::Router {
                 "package broker is busy; retry later",
             )),
         )
-    })
+    });
+
+    crate::v2::routes::route_busy(busy)
 }
 
 /// Build the axum router for a single authenticated pipe client.
@@ -260,14 +264,17 @@ fn build_router(state: Arc<BrokerState>, client: PipeClient, identity: Option<Pi
         client: client.clone(),
         identity,
     });
-    axum::Router::from(now_policy_server_template::api_router_from_shared(server))
+    let router = axum::Router::from(now_policy_server_template::api_router_from_shared(server))
         .layer(middleware::from_fn(grant::normalize_grant_request))
         .layer(middleware::from_fn(reject_duplicate_policy_json_members))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authenticate_policy_management,
         ))
-        .layer(Extension(client))
+        .layer(Extension(client.clone()));
+
+    // The requests of the 2.0 encoding never reach the router above, and it receives every other request unchanged.
+    crate::v2::routes::route_connection(state, client, router)
 }
 
 async fn reject_duplicate_policy_json_members(request: Request, next: Next) -> Response {

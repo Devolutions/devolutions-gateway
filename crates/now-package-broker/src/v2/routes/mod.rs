@@ -1,0 +1,332 @@
+//! The endpoints of the 2.0 encoding ([§endpoints]).
+//!
+//! A request whose path starts with `/v2/` is answered here, with a response of the 2.0 encoding whatever happens to it, and a request with another path never reaches this module ([§transport]).
+//!
+//! [§endpoints]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#endpoints
+//! [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
+
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use axum::body::{Body, Bytes, HttpBody as _, to_bytes};
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Response;
+use now_policy_api::v2;
+use tower_service::Service as _;
+use tracing::{error, warn};
+
+use super::wire;
+use crate::audit::DenialReason;
+use crate::auth::PipeClient;
+use crate::server::BrokerState;
+
+/// What the path of every request of the 2.0 encoding starts with ([§transport]).
+///
+/// [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
+const PATH_PREFIX: &str = "/v2/";
+
+/// The body of the response sent when no other response can be written.
+const INTERNAL_ERROR_BODY: &str = r#"{"Code":"InternalError","Message":"the broker failed to write its response"}"#;
+
+/// Returns a router that answers the requests of the 2.0 encoding of one connected client, and sends every other request to `other`.
+pub(crate) fn route_connection(state: Arc<BrokerState>, client: PipeClient, other: axum::Router) -> axum::Router {
+    let connection = Arc::new(Connection { state, client });
+
+    axum::Router::new().fallback(move |request: Request| {
+        let connection = Arc::clone(&connection);
+        let other = other.clone();
+
+        async move {
+            if is_v2(&request) {
+                CatchPanic(Box::pin(connection.respond(request))).await
+            } else {
+                forward(other, request).await
+            }
+        }
+    })
+}
+
+/// Returns a router that answers every request of the 2.0 encoding with `BrokerBusy`, and sends every other request to `other` ([§errors]).
+///
+/// The response is sent without reading the request body, and nothing is started or changed.
+///
+/// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
+pub(crate) fn route_busy(other: axum::Router) -> axum::Router {
+    axum::Router::new().fallback(move |request: Request| {
+        let other = other.clone();
+
+        async move {
+            if is_v2(&request) {
+                error_response(v2::ErrorCode::BrokerBusy, "the broker is busy; send the request again")
+            } else {
+                forward(other, request).await
+            }
+        }
+    })
+}
+
+fn is_v2(request: &Request) -> bool {
+    request.uri().path().starts_with(PATH_PREFIX)
+}
+
+async fn forward(mut other: axum::Router, request: Request) -> Response {
+    match other.call(request).await {
+        Ok(response) => response,
+        Err(infallible) => match infallible {},
+    }
+}
+
+/// One connected client and the broker it reached.
+struct Connection {
+    state: Arc<BrokerState>,
+    client: PipeClient,
+}
+
+impl Connection {
+    /// Answers one request whose path starts with [`PATH_PREFIX`].
+    ///
+    /// The checks run in the order of the outcomes of [§errors], so the earliest outcome that applies is the response.
+    /// Nothing reads the body before the client is known to be allowed to send one.
+    ///
+    /// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
+    async fn respond(self: Arc<Self>, request: Request) -> Response {
+        let (parts, body) = request.into_parts();
+
+        let Ok(route) = wire::route(parts.method.as_str(), parts.uri.path()) else {
+            return error_response(v2::ErrorCode::UnknownEndpoint, "the method and path match no endpoint");
+        };
+        let endpoint = route.endpoint;
+        let body_limit = endpoint.body_limit();
+
+        if 0 < body_limit && !has_json_media_type(&parts.headers) {
+            return error_response(
+                v2::ErrorCode::UnsupportedMediaType,
+                "the content type of the request is not application/json",
+            );
+        }
+
+        if let Some(response) = self.refuse_client(endpoint) {
+            return response;
+        }
+
+        let body = match read_body(body, body_limit).await {
+            Ok(body) => body,
+            Err(BodyError::TooLarge) => {
+                return error_response(
+                    v2::ErrorCode::RequestTooLarge,
+                    "the request body is larger than the limit of its endpoint",
+                );
+            }
+            Err(BodyError::Unreadable) => {
+                return error_response(v2::ErrorCode::BadRequest, "the request body could not be read");
+            }
+        };
+
+        self.serve(&route, &body).await
+    }
+
+    /// Returns the response to a client that `endpoint` does not answer ([§authentication]).
+    ///
+    /// A client refused the policy replacement leaves a denial record.
+    ///
+    /// [§authentication]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#authentication
+    fn refuse_client(&self, endpoint: v2::Endpoint) -> Option<Response> {
+        let must_be_administrator = match endpoint.client() {
+            v2::ClientRequirement::Any => return None,
+            v2::ClientRequirement::Authenticated => false,
+            v2::ClientRequirement::ElevatedAdministrator => true,
+        };
+
+        if let Err(error) = self.client.validate_connection(self.state.skip_signature_validation) {
+            warn!(error = format!("{error:#}"), "Rejected package broker request");
+            if must_be_administrator {
+                self.record_replacement_denial(DenialReason::AuthenticationFailed);
+            }
+            return Some(error_response(
+                v2::ErrorCode::Unauthenticated,
+                "the client process is not authenticated",
+            ));
+        }
+
+        if must_be_administrator && !self.client.is_elevated_administrator() {
+            self.record_replacement_denial(DenialReason::AdministratorRequired);
+            return Some(error_response(
+                v2::ErrorCode::AdministratorRequired,
+                "replacing the policy requires an elevated administrator",
+            ));
+        }
+
+        None
+    }
+
+    fn record_replacement_denial(&self, reason: DenialReason) {
+        crate::audit::document_write_denied(
+            self.client.user_sid(),
+            self.client.executable_path(),
+            &self.configured_policy_path(),
+            reason,
+        );
+    }
+
+    fn configured_policy_path(&self) -> PathBuf {
+        PathBuf::from(self.state.policy_store.management_snapshot().configured_path)
+    }
+
+    /// Answers a request that passed every check made before its body is read.
+    async fn serve(&self, route: &wire::Route, body: &[u8]) -> Response {
+        match route.endpoint {
+            v2::Endpoint::Health
+            | v2::Endpoint::Capabilities
+            | v2::Endpoint::Status
+            | v2::Endpoint::Cancel
+            | v2::Endpoint::Management => not_served(),
+            v2::Endpoint::Evaluate => match wire::read_evaluation_request(body) {
+                Ok(_request) => not_served(),
+                Err(error) => bad_request(&error),
+            },
+            v2::Endpoint::Execute => match wire::read_execution_request(body) {
+                Ok(_request) => not_served(),
+                Err(error) => bad_request(&error),
+            },
+            v2::Endpoint::ExecuteBypass => match wire::read_bypass_request(body) {
+                Ok(_request) => not_served(),
+                Err(error) => bad_request(&error),
+            },
+            v2::Endpoint::Validate => match wire::read_validation_request(body) {
+                Ok(_request) => not_served(),
+                Err(error) => bad_request(&error),
+            },
+            v2::Endpoint::Replace => match wire::read_replacement_request(body) {
+                Ok(_request) => not_served(),
+                Err(error) => bad_request(&error),
+            },
+        }
+    }
+}
+
+/// Why a request body was not read.
+enum BodyError {
+    /// The body is larger than the limit of its endpoint.
+    TooLarge,
+    /// The client stopped sending the body, or framed it wrongly.
+    Unreadable,
+}
+
+/// Reads a request body of at most `limit` bytes, counted after the transfer coding is decoded ([§endpoints]).
+///
+/// A body whose declared length is over the limit is refused without waiting for its bytes.
+///
+/// [§endpoints]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#endpoints
+async fn read_body(body: Body, limit: usize) -> Result<Bytes, BodyError> {
+    let declared = body.size_hint().lower();
+    if !usize::try_from(declared).is_ok_and(|declared| declared <= limit) {
+        return Err(BodyError::TooLarge);
+    }
+
+    to_bytes(body, limit).await.map_err(|error| {
+        let too_large =
+            std::error::Error::source(&error).is_some_and(|source| source.is::<http_body_util::LengthLimitError>());
+        if too_large {
+            BodyError::TooLarge
+        } else {
+            BodyError::Unreadable
+        }
+    })
+}
+
+/// Tells whether the request has the media type `application/json`, whatever its parameters ([§transport]).
+///
+/// [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
+fn has_json_media_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let media_type = value
+                .split_once(';')
+                .map_or(value, |(media_type, _parameters)| media_type);
+            media_type
+                .trim_matches([' ', '\t'])
+                .eq_ignore_ascii_case("application/json")
+        })
+}
+
+fn bad_request(error: &wire::BadRequest) -> Response {
+    error_response(v2::ErrorCode::BadRequest, &error.to_string())
+}
+
+/// The response of an endpoint the broker does not answer yet.
+fn not_served() -> Response {
+    error_response(v2::ErrorCode::InternalError, "the broker does not serve this endpoint")
+}
+
+/// Returns the error response for a code whose response has no member besides `Code` and `Message`.
+fn error_response(code: v2::ErrorCode, text: &str) -> Response {
+    error_body(&wire::error_response(code, text))
+}
+
+/// Returns the response that carries `error`, with the HTTP status its code gives ([§errors]).
+///
+/// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
+fn error_body(error: &v2::ErrorResponse) -> Response {
+    match StatusCode::from_u16(error.code.http_status()) {
+        Ok(status) => json(status, error),
+        Err(_) => unwritable_response(),
+    }
+}
+
+/// Returns a response whose body is `value` as JSON ([§transport]).
+///
+/// [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
+fn json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
+    match serde_json::to_vec(value) {
+        Ok(body) => with_json_media_type(status, Body::from(body)),
+        Err(error) => {
+            error!(%error, "Failed to write a package broker response");
+            unwritable_response()
+        }
+    }
+}
+
+fn unwritable_response() -> Response {
+    with_json_media_type(StatusCode::INTERNAL_SERVER_ERROR, Body::from(INTERNAL_ERROR_BODY))
+}
+
+fn with_json_media_type(status: StatusCode, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    response
+}
+
+/// Answers `InternalError` when answering a request panics, so that a `/v2/` request never goes without a response of the 2.0 encoding.
+struct CatchPanic<F>(Pin<Box<F>>);
+
+impl<F: Future<Output = Response>> Future for CatchPanic<F> {
+    type Output = Response;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Response> {
+        let future = self.0.as_mut();
+
+        match std::panic::catch_unwind(AssertUnwindSafe(|| future.poll(context))) {
+            Ok(poll) => poll,
+            Err(_) => {
+                error!("Answering a package broker request panicked");
+                Poll::Ready(error_response(
+                    v2::ErrorCode::InternalError,
+                    "the broker failed to answer the request",
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

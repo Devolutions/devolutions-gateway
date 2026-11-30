@@ -517,6 +517,8 @@ fn wait_for_emission(pending: &AtomicUsize, grace: std::time::Duration) {
 struct WriteAuditState {
     actor_sid: String,
     actor_exe: String,
+    /// The request the write arrived as.
+    intent: &'static str,
     path: PathBuf,
     terminal_recorded: AtomicBool,
     recorder: Arc<dyn AuditRecorder>,
@@ -529,7 +531,7 @@ impl Drop for WriteAuditState {
                 policy_events::policy_write_denied(
                     &self.actor_sid,
                     &self.actor_exe,
-                    INTENT,
+                    self.intent,
                     &self.path,
                     DenialReason::RequestRejected.as_str(),
                 ),
@@ -552,15 +554,26 @@ impl WriteAudit {
     }
 
     fn begin_with_recorder(actor_sid: &Sid, actor_exe: &Path, path: &Path, recorder: Arc<dyn AuditRecorder>) -> Self {
+        Self::begin_as(INTENT, actor_sid, actor_exe, path, recorder)
+    }
+
+    fn begin_as(
+        intent: &'static str,
+        actor_sid: &Sid,
+        actor_exe: &Path,
+        path: &Path,
+        recorder: Arc<dyn AuditRecorder>,
+    ) -> Self {
         let state = Arc::new(WriteAuditState {
             actor_sid: bounded(actor_sid.to_string(), MAX_SID_BYTES),
             actor_exe: bounded(actor_exe.display().to_string(), MAX_PATH_BYTES),
+            intent,
             path: bounded_path(path),
             terminal_recorded: AtomicBool::new(false),
             recorder,
         });
         state.record(
-            policy_events::policy_write_attempted(&state.actor_sid, &state.actor_exe, INTENT, &state.path),
+            policy_events::policy_write_attempted(&state.actor_sid, &state.actor_exe, intent, &state.path),
             EntryClass::Admission,
         );
         Self(state)
@@ -756,11 +769,22 @@ impl WriteAuditState {
 /// logged. The denials that follow within [`DENIAL_SUMMARY_INTERVAL`] are counted and logged as
 /// one summary once the interval elapses or the broker stops.
 pub(crate) fn write_denied(actor_sid: &Sid, actor_exe: &Path, path: &Path, reason: DenialReason) {
+    write_denied_as(INTENT, actor_sid, actor_exe, path, reason);
+}
+
+/// Records that a caller was refused a policy replacement of the 2.0 encoding before its attempt was recorded.
+///
+/// Its denials are logged and counted as [`write_denied`] does, apart from those of the 1.x route.
+pub(crate) fn document_write_denied(actor_sid: &Sid, actor_exe: &Path, path: &Path, reason: DenialReason) {
+    write_denied_as(DOCUMENT_INTENT, actor_sid, actor_exe, path, reason);
+}
+
+fn write_denied_as(intent: &'static str, actor_sid: &Sid, actor_exe: &Path, path: &Path, reason: DenialReason) {
     let actor_sid = bounded(actor_sid.to_string(), MAX_SID_BYTES);
     let actor_exe = bounded(actor_exe.display().to_string(), MAX_PATH_BYTES);
     let path = bounded_path(path);
     record_denials(with_denials(|denials| {
-        denials.deny(actor_sid, &actor_exe, &path, reason, std::time::Instant::now())
+        denials.deny_as(intent, actor_sid, &actor_exe, &path, reason, std::time::Instant::now())
     }));
 }
 
@@ -813,6 +837,8 @@ fn with_denials<R>(f: impl FnOnce(&DenialThrottle) -> R) -> R {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DenialKey {
+    /// The request the denied write arrived as.
+    intent: &'static str,
     actor_sid: String,
     reason: DenialReason,
 }
@@ -825,15 +851,13 @@ struct DenialWindow {
 
 /// Collapses the repeated denials of each caller into its first denial and a periodic summary.
 ///
-/// INVARIANT: at most [`MAX_DENIAL_WINDOWS`] windows plus one overflow window per reason are open.
+/// INVARIANT: at most [`MAX_DENIAL_WINDOWS`] windows plus one overflow window per intent and reason are open.
 #[derive(Default)]
 struct DenialThrottle(parking_lot::Mutex<HashMap<DenialKey, DenialWindow>>);
 
 impl DenialThrottle {
-    /// Counts one denial, and returns the entries to log for it.
-    ///
-    /// The denial is logged when it opens a window for its caller and reason. The summaries of the
-    /// windows that elapsed are returned first.
+    /// Counts one denial of a write through the 1.x route, as [`Self::deny_as`] does.
+    #[cfg(test)]
     fn deny(
         &self,
         actor_sid: String,
@@ -842,16 +866,36 @@ impl DenialThrottle {
         reason: DenialReason,
         now: std::time::Instant,
     ) -> Vec<Entry> {
+        self.deny_as(INTENT, actor_sid, actor_exe, path, reason, now)
+    }
+
+    /// Counts one denial of a write that arrived as `intent`, and returns the entries to log for it.
+    ///
+    /// The denial is logged when it opens a window for its intent, caller and reason. The summaries of the
+    /// windows that elapsed are returned first.
+    fn deny_as(
+        &self,
+        intent: &'static str,
+        actor_sid: String,
+        actor_exe: &str,
+        path: &Path,
+        reason: DenialReason,
+        now: std::time::Instant,
+    ) -> Vec<Entry> {
         let mut windows = self.0.lock();
         let mut entries = summarize(&mut windows, now, false);
-        let key = DenialKey { actor_sid, reason };
+        let key = DenialKey {
+            intent,
+            actor_sid,
+            reason,
+        };
         if let Some(window) = windows.get_mut(&key) {
             window.suppressed = window.suppressed.saturating_add(1);
         } else if windows.len() < MAX_DENIAL_WINDOWS {
             entries.push(policy_events::policy_write_denied(
                 &key.actor_sid,
                 actor_exe,
-                INTENT,
+                intent,
                 path,
                 reason.as_str(),
             ));
@@ -866,6 +910,7 @@ impl DenialThrottle {
             // The overflow window never logs a denial individually, so it counts this one as well.
             let window = windows
                 .entry(DenialKey {
+                    intent,
                     actor_sid: OVERFLOW_ACTOR_SID.to_owned(),
                     reason,
                 })
@@ -900,7 +945,7 @@ fn summarize(windows: &mut HashMap<DenialKey, DenialWindow>, now: std::time::Ins
         if window.suppressed > 0 {
             entries.push(policy_events::policy_write_denied_summary(
                 &key.actor_sid,
-                INTENT,
+                key.intent,
                 key.reason.as_str(),
                 window.suppressed,
                 elapsed.as_secs(),
