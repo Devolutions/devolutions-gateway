@@ -592,6 +592,7 @@ Messages and details contain no grant value, captured output, command preview or
 | Broker over its connection limit, overall or for the caller's user | 503 | `BrokerPaused` |
 
 The Broker chooses the busy reply when it admits the connection, before routing the request, so a busy reply never consumes a grant.
+When its busy replies are also at their limit, the Broker closes the connection without a response, which likewise consumes no grant.
 The Agent never runs more concurrent package operations than the Broker's per-user connection limit, so its own grants alone never exceed that limit for one target user.
 Each rejection starts no work for that request.
 It consumes no grant, except that a consumed grant may have been used by an earlier request.

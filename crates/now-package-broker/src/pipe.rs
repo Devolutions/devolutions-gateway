@@ -1257,13 +1257,18 @@ mod tests {
 
         let mut held_client = open_client_when_listening(&pipe_name).await;
         let mut held = next_dispatched(&mut dispatched).await;
+        let mut rejected_writes = 0;
         for round in 0..ROUNDS {
             // Over both limits, each rejected client writes before the loop disconnects it.
             for rejected in 0..2 {
                 let mut client = open_client_when_listening(&pipe_name).await;
-                let _ = client
+                if client
                     .write_all(format!("REJECTED-{round}-{rejected}").as_bytes())
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    rejected_writes += 1;
+                }
                 let mut buffer = [0u8; 1];
                 let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buffer))
                     .await
@@ -1291,6 +1296,11 @@ mod tests {
                 "round {round}: the first read returns the served client's own bytes"
             );
         }
+        // A write succeeds only while the instance is connected, so stale bytes were in reach.
+        assert!(
+            rejected_writes > 0,
+            "some rejected client wrote before being disconnected"
+        );
 
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), task)
@@ -1393,8 +1403,12 @@ mod tests {
         user_sid
     }
 
+    static ANOTHER_USER_CAPTURED: AtomicBool = AtomicBool::new(false);
+
+    // A group SID is never a token's user SID, so it differs from the caller's whatever account runs the tests.
     fn capture_another_user(_server: &NamedPipeServer) -> anyhow::Result<Sid> {
-        Sid::from_well_known(Security::WinLocalSystemSid, None).context("SYSTEM SID")
+        ANOTHER_USER_CAPTURED.store(true, Ordering::SeqCst);
+        Sid::from_well_known(Security::WinBuiltinAdministratorsSid, None).context("Administrators SID")
     }
 
     // oracle: mutant serving a client whose captured identity belongs to another user than the one admitted
@@ -1425,6 +1439,10 @@ mod tests {
             )
             .await;
 
+        assert!(
+            ANOTHER_USER_CAPTURED.load(Ordering::SeqCst),
+            "the client's identity is captured after its user is admitted"
+        );
         assert!(
             !was_served.load(Ordering::SeqCst),
             "a client whose user changed is not served"
