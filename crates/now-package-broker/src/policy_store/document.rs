@@ -74,7 +74,13 @@ impl DocumentObservation {
 /// Returns the reason a replacement cannot write the file for the reason the storage gives the 1.x endpoints.
 pub(super) fn read_only_reason(reason: Option<PolicyReadOnlyReason>) -> Option<ReadOnlyReason> {
     Some(match reason? {
-        // The storage gives this reason only once it stopped watching the file.
+        // UNTESTED: only the store gives `ManagementDisabled`, once it stopped watching the file, and the state of an
+        // unwatched file already gets `MonitoringUnavailable` from `DocumentView::management`, whatever this arm
+        // returns.
+        // The one test of this arm uses a storage that gives the reason for a watched file, which no storage does, so
+        // no test decides what a client reads through this arm in a flow the broker has.
+        // When a storage starts giving this reason for a watched file, check its contract value before relying on
+        // this arm.
         PolicyReadOnlyReason::ManagementDisabled => ReadOnlyReason::MonitoringUnavailable,
         PolicyReadOnlyReason::UnsupportedFormat => ReadOnlyReason::UnsupportedPath,
         // UNTESTED: the storage never gives `PathNotConfigured`, because the broker always reads a path, so no test

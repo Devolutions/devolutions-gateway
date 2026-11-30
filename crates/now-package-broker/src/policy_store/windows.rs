@@ -1294,10 +1294,11 @@ fn paths_component_matches_case_insensitive(a: &OsStr, b: &OsStr) -> bool {
 /// deterministic way a submitted draft is (item 30): a committed file is never activated
 /// on structural parseability alone.
 ///
-/// A configured path whose shape/extension is unsupported (item 18/22) -- relative,
-/// empty/non-file leaf, trailing separator, `.`/`..` component, or an extension other
-/// than `.json` -- is reported with the shared contract's dedicated
-/// [`PolicyReadOnlyReason::UnsupportedFormat`].
+/// A configured path of unsupported form -- relative, empty/non-file leaf, trailing
+/// separator, or `.`/`..` component -- is reported to the 1.x endpoints with
+/// [`PolicyReadOnlyReason::UnsafePath`], and a path with an extension other than `.json`
+/// with [`PolicyReadOnlyReason::UnsupportedFormat`].
+/// The 2.0 endpoints get [`ReadOnlyReason::UnsupportedPath`] for both.
 pub(super) fn observe(
     source: PolicyConfigurationSource,
     configured_path: &Path,
