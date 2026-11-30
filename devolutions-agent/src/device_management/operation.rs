@@ -298,11 +298,22 @@ impl Coordinator {
             return;
         }
 
+        // Refusal may latch after the check above, and it never clears.
+        // Rechecking it after a capacity failure therefore keeps `UNKNOWN` ahead of that failure.
+        // UNTESTED: No test makes refusal latch between these checks; keep the recheck on every capacity failure.
+        let capacity_failure = |settled| {
+            if journal.is_unavailable() {
+                unknown(false)
+            } else {
+                settled
+            }
+        };
+
         // INVARIANT: The tracked lock stays held from this check through worker acquisition.
         // A queued admission rechecks capacity after acquiring the I/O permit.
         if !journal.has_index_capacity(&name) {
             drop(tracked);
-            reply(result(operation_id, journal_full()));
+            reply(result(operation_id, capacity_failure(journal_full())));
             return;
         }
 
@@ -310,10 +321,10 @@ impl Coordinator {
             drop(tracked);
             reply(result(
                 operation_id,
-                Settled {
+                capacity_failure(Settled {
                     outcome: failure("agent busy: nothing was started"),
                     execution_started: None,
-                },
+                }),
             ));
             return;
         };
@@ -451,7 +462,8 @@ impl Coordinator {
             .await
             .expect("admission semaphore stays open");
         // An earlier admission may have used the last index space while this one waited.
-        if !journal.is_unavailable() && !journal.has_index_capacity(&name) {
+        // Refusal is checked last: it never clears, so one that latches during the capacity check still wins.
+        if !journal.has_index_capacity(&name) && !journal.is_unavailable() {
             drop(admission);
             drop(worker);
             self.finish(name, journal_full());
@@ -3357,6 +3369,7 @@ mod tests {
         );
 
         journal.admit("authority", &request_with_id(&numbered_id(1)))?;
+        assert!(!journal.has_index_capacity(&record_name(&numbered_id(0))));
         std::fs::remove_file(data.join("package-operations").join("records").join("journal.json"))?;
         assert!(journal.admit("authority", &request_with_id(&numbered_id(2))).is_err());
         drop(stalled);
