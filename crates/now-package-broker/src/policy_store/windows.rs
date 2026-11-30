@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
 use now_policy::PolicyDocument;
+use now_policy_api::v2::{InvalidReason, ReadOnlyReason};
 use now_policy_api::{
     API_VERSION_STR, InvalidPolicyDiagnostics, PolicyConfigurationSource, PolicyManagementState, PolicyReadOnlyReason,
     PolicyStoreToken, PolicyWriteCapability,
@@ -1412,13 +1413,21 @@ fn observe_impl(
                 PolicyReadOnlyReason::UnsupportedFormat,
             ),
         };
-        return invalid_observation(
+        let mut observation = invalid_observation(
             configured_path,
             failure,
             InvalidContext::default(),
             PolicyWriteCapability::Unsupported,
             Some(read_only_reason),
         );
+        // The 1.x management state reports a path of unsupported form as failing the storage security checks.
+        // The 2.0 management state keeps those reasons for a path or location that fails the checks, and has one
+        // reason for a path whose form or extension the broker does not read or write.
+        observation.document = DocumentObservation {
+            content: FileContent::Unusable(InvalidReason::UnsupportedPath),
+            read_only_reason: Some(ReadOnlyReason::UnsupportedPath),
+        };
+        return observation;
     }
 
     let dir = configured_path.parent().unwrap_or_else(|| Path::new("."));
@@ -5002,6 +5011,41 @@ mod tests {
     #[test]
     fn other_extension_is_reported_invalid_end_to_end() {
         assert_unsupported_format_is_reported_invalid_end_to_end("policy.txt");
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+    #[test]
+    fn path_of_a_form_or_extension_the_broker_does_not_read_is_an_unsupported_path_for_the_2_0_endpoints() {
+        let paths = [
+            ("relative path", r"relative\policy.json"),
+            ("path ending with a separator", r"C:\ProgramData\Devolutions\"),
+            ("path with a `.` component", r"C:\ProgramData\.\policy.json"),
+            ("path with a `..` component", r"C:\ProgramData\..\policy.json"),
+            ("path that names no file", r"C:\"),
+            ("path with another extension", r"C:\ProgramData\Devolutions\policy.yaml"),
+            ("path without an extension", r"C:\ProgramData\Devolutions\policy"),
+        ];
+
+        for (case, path) in paths {
+            let observation = observe(
+                PolicyConfigurationSource::ConfiguredPath,
+                Path::new(path),
+                &AtomicityProbeCache::new(),
+            );
+
+            assert!(
+                matches!(
+                    observation.document.content,
+                    FileContent::Unusable(InvalidReason::UnsupportedPath)
+                ),
+                "{case}"
+            );
+            assert_eq!(
+                observation.document.read_only_reason,
+                Some(ReadOnlyReason::UnsupportedPath),
+                "{case}"
+            );
+        }
     }
 
     // ─── Strict policy ancestor walk: reparse rejection (item 16) ─────────────
