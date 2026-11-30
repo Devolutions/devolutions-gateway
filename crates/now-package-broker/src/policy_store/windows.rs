@@ -44,7 +44,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
 use crate::policy_security::{self, FileIdentity};
+use crate::policy_store::document::{self, DocumentObservation, FileContent};
 use crate::policy_store::validation;
+use crate::v2::policy::{self as policy_2, AcceptedPolicy};
 
 /// Base file name for the policy file (a fixed name inside its dedicated directory).
 pub(super) const POLICY_FILE_NAME: &str = "package-broker-policy.json";
@@ -1053,6 +1055,67 @@ pub(super) fn test_security_digest(generation: u32) -> [u8; 32] {
     sha256_digest(&generation.to_le_bytes())
 }
 
+/// Observes `content` as the policy file of a fake storage, exactly as the content of a real file is read.
+///
+/// `target_generation` stands in for the identity of the file, and `read_only` makes the storage refuse writes.
+#[cfg(test)]
+pub(super) fn test_file_observation(
+    content: &[u8],
+    target_generation: u32,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    observation_from_parts(
+        Path::new(r"C:\policy.json"),
+        content,
+        VerifiedIdentity {
+            parent: test_identity(1),
+            dir_security_digest: test_security_digest(1),
+            ancestor_security_digest: test_security_digest(1),
+            target: test_identity(target_generation),
+            security_digest: test_security_digest(1),
+        },
+        write_capability,
+        read_only_reason,
+        read_only.is_none().then(test_hosting_directory),
+        None,
+    )
+}
+
+/// Observes a fake storage that holds no policy file.
+#[cfg(test)]
+pub(super) fn test_missing_file_observation(
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    DiskObservation {
+        state: PolicyManagementState::Missing,
+        policy: None,
+        invalid_diagnostics: None,
+        fingerprint: DiskFingerprint::test_missing(1, 1),
+        write_capability,
+        read_only_reason,
+        canonical_path: PathBuf::from(r"C:\policy.json"),
+        hosting_dir: read_only.is_none().then(test_hosting_directory),
+        retained_target: None,
+        document: DocumentObservation {
+            content: FileContent::Missing,
+            read_only_reason: document::read_only_reason(read_only_reason),
+        },
+    }
+}
+
+#[cfg(test)]
+fn test_hosting_directory() -> VerifiedHostingDirectory {
+    VerifiedHostingDirectory::for_fake_storage(PathBuf::from(r"C:\"), test_identity(1), test_security_digest(1))
+}
+
 pub(super) fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -1167,6 +1230,8 @@ pub(super) struct DiskObservation {
     pub hosting_dir: Option<VerifiedHostingDirectory>,
     /// Exact target handle retained by write observations.
     pub retained_target: Option<RetainedPolicyFile>,
+    /// What the same file holds for the 2.0 endpoints.
+    pub document: DocumentObservation,
 }
 
 /// Context accumulated while observation fails partway through, for building the most
@@ -1536,6 +1601,10 @@ fn observe_impl(
                 canonical_path,
                 hosting_dir,
                 retained_target: None,
+                document: DocumentObservation {
+                    content: FileContent::Missing,
+                    read_only_reason: document::read_only_reason(base_read_only_reason),
+                },
             };
         }
         Err(error) => {
@@ -1801,8 +1870,29 @@ fn observation_from_parts(
 
     let content_digest = sha256_digest(content);
 
+    let document_read_only_reason = document::read_only_reason(read_only_reason);
+    let (accepted, is_format_2) = match AcceptedPolicy::from_bytes(content) {
+        Ok(policy) => (FileContent::Accepted(std::sync::Arc::new(policy)), true),
+        Err(errors) => (FileContent::Invalid(errors), policy_2::is_format_2(content)),
+    };
+    // What the 2.0 endpoints read from a file the 1.x reader does not accept.
+    let unread_by_format_1 = DocumentObservation {
+        content: accepted,
+        read_only_reason: document_read_only_reason,
+    };
+    // A file in format 2.x belongs to the 2.0 endpoints, whether or not it is valid.
+    // The 1.x reader reports it as invalid, and a 1.x write would otherwise repair it by overwriting it.
+    let (write_capability, read_only_reason) = if is_format_2 && write_capability == PolicyWriteCapability::Writable {
+        (
+            PolicyWriteCapability::Unsupported,
+            Some(PolicyReadOnlyReason::UnsupportedFormat),
+        )
+    } else {
+        (write_capability, read_only_reason)
+    };
+
     let mut retained_target = retained_target;
-    let mut invalid_with = |reason: validation::DiskFailureReason, hosting_dir| DiskObservation {
+    let mut invalid_with = |reason: validation::DiskFailureReason, hosting_dir, document| DiskObservation {
         state: PolicyManagementState::Invalid,
         policy: None,
         invalid_diagnostics: Some(InvalidPolicyDiagnostics {
@@ -1824,6 +1914,7 @@ fn observation_from_parts(
         canonical_path: path.to_owned(),
         hosting_dir,
         retained_target: retained_target.take(),
+        document,
     };
 
     let policy = match serde_json::from_slice::<PolicyDocument>(content) {
@@ -1834,7 +1925,11 @@ fn observation_from_parts(
             // and could otherwise leak content fragments to any authenticated (but not
             // necessarily elevated) caller of `GET /v1/policy/management`.
             tracing::warn!(%parse_error, "Configured policy file content failed to parse");
-            return invalid_with(validation::DiskFailureReason::MalformedContent, hosting_dir);
+            return invalid_with(
+                validation::DiskFailureReason::MalformedContent,
+                hosting_dir,
+                unread_by_format_1,
+            );
         }
     };
 
@@ -1848,7 +1943,11 @@ fn observation_from_parts(
             findings = ?committed_validation.findings,
             "Configured policy file failed authoritative semantic validation"
         );
-        return invalid_with(validation::DiskFailureReason::FailedSemanticValidation, hosting_dir);
+        return invalid_with(
+            validation::DiskFailureReason::FailedSemanticValidation,
+            hosting_dir,
+            unread_by_format_1,
+        );
     }
 
     DiskObservation {
@@ -1868,6 +1967,11 @@ fn observation_from_parts(
         canonical_path: path.to_owned(),
         hosting_dir,
         retained_target,
+        document: DocumentObservation {
+            // The 1.x reader accepted the bytes, so they are UTF-8 and the text is theirs exactly.
+            content: FileContent::Format1(String::from_utf8_lossy(content).into_owned()),
+            read_only_reason: document_read_only_reason,
+        },
     }
 }
 
@@ -1894,6 +1998,10 @@ fn observe_leaf_under_unverifiable_directory(
             canonical_path: configured_path.to_owned(),
             hosting_dir: None,
             retained_target: None,
+            document: DocumentObservation {
+                content: FileContent::Missing,
+                read_only_reason: document::read_only_reason(Some(read_only_reason)),
+            },
         },
         Ok(_) | Err(_) => invalid_observation(
             configured_path,
@@ -1937,6 +2045,7 @@ fn invalid_observation(
         canonical_path: path.to_owned(),
         hosting_dir: None,
         retained_target: None,
+        document: DocumentObservation::of_storage_failure(reason, read_only_reason),
     }
 }
 
@@ -1984,13 +2093,64 @@ pub(super) fn atomic_replace(
     final_path: &Path,
     bytes: &[u8],
 ) -> Result<PersistedPolicy, WriteFailure> {
+    replace_verified(
+        hosting_dir,
+        observed_target,
+        expected_fingerprint,
+        final_path,
+        bytes,
+        |published| verify_persisted_handle(hosting_dir, published, final_path, bytes),
+    )
+}
+
+/// Conditionally persists `bytes`, the text of a 2.x policy document, as [`atomic_replace`] persists a 1.x policy.
+///
+/// The published file is verified to hold exactly `bytes`.
+/// Whether they are a valid document is for the caller's next observation to tell.
+//
+// UNTESTED: this publication goes through the same transaction as `atomic_replace`, so a file that changed since the
+// observation is never written over and an interruption stays recoverable.
+// No test runs it, because it needs a directory secured for the broker.
+// When changing it, check that it still differs from `atomic_replace` only in how the published file is verified.
+pub(super) fn atomic_replace_document(
+    hosting_dir: &VerifiedHostingDirectory,
+    observed_target: Option<RetainedPolicyFile>,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), WriteFailure> {
+    replace_verified(
+        hosting_dir,
+        observed_target,
+        expected_fingerprint,
+        final_path,
+        bytes,
+        |published| verify_published_bytes(hosting_dir, published, final_path, bytes).map(drop),
+    )
+}
+
+fn replace_verified<T>(
+    hosting_dir: &VerifiedHostingDirectory,
+    observed_target: Option<RetainedPolicyFile>,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+    verify_published: impl FnOnce(&File) -> anyhow::Result<T>,
+) -> Result<T, WriteFailure> {
     let observed_target = observed_target
         .context("replacement observation did not retain the target handle")
         .map_err(WriteFailure::ConcurrentChange)?;
     verify_replacement_evidence(hosting_dir, &observed_target, expected_fingerprint)
         .map_err(WriteFailure::ConcurrentChange)?;
 
-    conditional_replace(hosting_dir, observed_target, expected_fingerprint, final_path, bytes)
+    conditional_replace(
+        hosting_dir,
+        observed_target,
+        expected_fingerprint,
+        final_path,
+        bytes,
+        verify_published,
+    )
 }
 
 fn verify_replacement_evidence(
@@ -2161,13 +2321,14 @@ impl TransactionMarker {
     }
 }
 
-fn conditional_replace(
+fn conditional_replace<T>(
     hosting_dir: &VerifiedHostingDirectory,
     observed_target: RetainedPolicyFile,
     expected_fingerprint: &DiskFingerprint,
     final_path: &Path,
     bytes: &[u8],
-) -> Result<PersistedPolicy, WriteFailure> {
+    verify_published: impl FnOnce(&File) -> anyhow::Result<T>,
+) -> Result<T, WriteFailure> {
     use std::io::Write as _;
 
     let dir_handle = hosting_dir
@@ -2262,8 +2423,7 @@ fn conditional_replace(
         || Ok(()),
     )?;
 
-    let persisted =
-        verify_persisted_handle(hosting_dir, &temp_file, final_path, bytes).map_err(WriteFailure::PostPublication)?;
+    let persisted = verify_published(&temp_file).map_err(WriteFailure::PostPublication)?;
     delete_file_handle(observed_target.handle()).map_err(WriteFailure::PostPublication)?;
     drop(observed_target);
     delete_file_handle(&marker_file).map_err(WriteFailure::PostPublication)?;
@@ -2963,6 +3123,14 @@ fn verify_recovery_final(
     )
     .context("transaction final policy is not the prepared replacement")?;
     let content = read_file_from_start(file)?;
+    // UNTESTED: a replacement that is a valid 2.x document is recovered like one that is a valid 1.x policy.
+    // Otherwise an interruption between publishing a 2.x document and deleting the transaction marker leaves remnants
+    // that fail every later observation.
+    // No test runs it, because preparing the transaction needs a directory secured for the broker.
+    // When changing it, check that both formats still end the recovery as a published replacement.
+    if policy_2::validate(&content).is_empty() {
+        return Ok(RecoveryFinalState::PublishedReplacement);
+    }
     let policy = serde_json::from_slice::<PolicyDocument>(&content)
         .context("transaction final replacement is not a policy document")?;
     let validation = validation::validate_committed_policy(&policy);
@@ -3072,6 +3240,37 @@ pub(super) fn atomic_create(
     final_path: &Path,
     bytes: &[u8],
 ) -> Result<PersistedPolicy, WriteFailure> {
+    create_verified(hosting_dir, expected_fingerprint, final_path, bytes, |published| {
+        verify_persisted_handle(hosting_dir, published, final_path, bytes)
+    })
+}
+
+/// Atomically persists `bytes`, the text of a 2.x policy document, as [`atomic_create`] persists a 1.x policy.
+///
+/// The published file is verified to hold exactly `bytes`.
+/// Whether they are a valid document is for the caller's next observation to tell.
+//
+// UNTESTED: this publication never overwrites an existing destination, exactly as `atomic_create`.
+// No test runs it, because it needs a directory secured for the broker.
+// When changing it, check that it still differs from `atomic_create` only in how the published file is verified.
+pub(super) fn atomic_create_document(
+    hosting_dir: &VerifiedHostingDirectory,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), WriteFailure> {
+    create_verified(hosting_dir, expected_fingerprint, final_path, bytes, |published| {
+        verify_published_bytes(hosting_dir, published, final_path, bytes).map(drop)
+    })
+}
+
+fn create_verified<T>(
+    hosting_dir: &VerifiedHostingDirectory,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+    verify_published: impl FnOnce(&File) -> anyhow::Result<T>,
+) -> Result<T, WriteFailure> {
     use std::io::Write as _;
 
     verify_directory_evidence(hosting_dir, expected_fingerprint).map_err(WriteFailure::ConcurrentChange)?;
@@ -3116,7 +3315,7 @@ pub(super) fn atomic_create(
             (failure, _) => failure,
         });
     }
-    verify_persisted_handle(hosting_dir, &temp_file, final_path, bytes).map_err(WriteFailure::PostPublication)
+    verify_published(&temp_file).map_err(WriteFailure::PostPublication)
 }
 
 fn publish_created_file(
@@ -3148,6 +3347,36 @@ fn verify_persisted_handle(
     final_path: &Path,
     expected_bytes: &[u8],
 ) -> anyhow::Result<PersistedPolicy> {
+    let fingerprint = verify_published_bytes(hosting_dir, final_file, final_path, expected_bytes)?;
+
+    let policy = serde_json::from_slice::<PolicyDocument>(expected_bytes)
+        .context("failed to reparse the freshly persisted policy file")?;
+
+    let committed_validation = validation::validate_committed_policy(&policy);
+    ensure!(
+        committed_validation.is_valid,
+        "freshly persisted policy file failed authoritative semantic validation: {:?}",
+        committed_validation.findings
+    );
+
+    Ok(PersistedPolicy {
+        policy,
+        fingerprint,
+        write_capability: PolicyWriteCapability::Writable,
+        read_only_reason: None,
+        canonical_path: final_path.to_owned(),
+    })
+}
+
+/// Verifies the published handle, directory, ancestor chain and exact bytes, whatever policy format the bytes are in.
+///
+/// Returns the fingerprint an observation gives the file when it holds a policy the 1.x reader accepts.
+fn verify_published_bytes(
+    hosting_dir: &VerifiedHostingDirectory,
+    final_file: &File,
+    final_path: &Path,
+    expected_bytes: &[u8],
+) -> anyhow::Result<DiskFingerprint> {
     let dir_security_digest = hosting_dir
         .verify_unchanged()
         .context("held policy directory changed during replacement")?;
@@ -3176,31 +3405,15 @@ fn verify_persisted_handle(
         bail!("persisted policy file content does not match what was written");
     }
 
-    let policy = serde_json::from_slice::<PolicyDocument>(&persisted)
-        .context("failed to reparse the freshly persisted policy file")?;
-
-    let committed_validation = validation::validate_committed_policy(&policy);
-    ensure!(
-        committed_validation.is_valid,
-        "freshly persisted policy file failed authoritative semantic validation: {:?}",
-        committed_validation.findings
-    );
-
     let content_digest = sha256_digest(&persisted);
 
-    Ok(PersistedPolicy {
-        policy,
-        fingerprint: DiskFingerprint::Active {
-            parent,
-            target,
-            content_digest,
-            security_digest,
-            dir_security_digest,
-            ancestor_security_digest,
-        },
-        write_capability: PolicyWriteCapability::Writable,
-        read_only_reason: None,
-        canonical_path: final_path.to_owned(),
+    Ok(DiskFingerprint::Active {
+        parent,
+        target,
+        content_digest,
+        security_digest,
+        dir_security_digest,
+        ancestor_security_digest,
     })
 }
 

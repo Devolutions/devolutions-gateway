@@ -1,0 +1,794 @@
+//! The policy store as the 2.0 endpoints use it, over a storage double that holds the bytes of one policy file.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use now_policy::PolicyDraftDocument;
+use now_policy_api::v2::{InvalidReason, PolicyError, PolicyErrorCode, PolicyManagement, PolicyState, ReadOnlyReason};
+use now_policy_api::{PolicyConflictHandling, PolicyReplacementRequestKind};
+use win_api_wrappers::identity::sid::Sid;
+
+use super::*;
+use crate::v2::policy::tests::document;
+
+const POLICY_PATH: &str = r"C:\policy.json";
+
+/// What a document write into the storage double does besides, or instead of, publishing the document.
+enum Fault {
+    /// The write fails before anything is published.
+    WriteFails,
+    /// Someone else writes this content first, which the conditional publication does not write over.
+    ChangedBeforeWrite(Vec<u8>),
+    /// The document is published, and someone else writes this content before the file is read again.
+    ChangedAfterWrite(Vec<u8>),
+    /// The document is published, and what the storage does after the publication fails.
+    FailsAfterWrite,
+}
+
+struct FakeFile {
+    content: Option<Vec<u8>>,
+    /// Stands in for the identity of the file, which every write changes.
+    generation: u32,
+}
+
+/// A storage that holds the bytes of one policy file and reads them exactly as the content of a real file is read.
+struct FileDouble {
+    file: parking_lot::Mutex<FakeFile>,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+    fault: parking_lot::Mutex<Option<Fault>>,
+    writes: AtomicUsize,
+}
+
+impl FileDouble {
+    fn holding(content: Option<&str>) -> Arc<Self> {
+        Self::new(content, None)
+    }
+
+    fn read_only(content: &str, capability: PolicyWriteCapability, reason: PolicyReadOnlyReason) -> Arc<Self> {
+        Self::new(Some(content), Some((capability, reason)))
+    }
+
+    fn new(content: Option<&str>, read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>) -> Arc<Self> {
+        Arc::new(Self {
+            file: parking_lot::Mutex::new(FakeFile {
+                content: content.map(|content| content.as_bytes().to_vec()),
+                generation: 1,
+            }),
+            read_only,
+            fault: parking_lot::Mutex::new(None),
+            writes: AtomicUsize::new(0),
+        })
+    }
+
+    fn content(&self) -> Option<Vec<u8>> {
+        self.file.lock().content.clone()
+    }
+
+    /// Writes the file as someone other than the store does.
+    fn set_content(&self, content: &[u8]) {
+        let mut file = self.file.lock();
+        file.content = Some(content.to_vec());
+        file.generation += 1;
+    }
+
+    fn fail_next_write(&self, fault: Fault) {
+        *self.fault.lock() = Some(fault);
+    }
+
+    /// How many times the store wrote the file.
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    fn publish(&self, bytes: &[u8]) {
+        self.set_content(bytes);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn observation(&self) -> Observation {
+        let file = self.file.lock();
+        match &file.content {
+            Some(content) => windows::test_file_observation(content, file.generation, self.read_only),
+            None => windows::test_missing_file_observation(self.read_only),
+        }
+    }
+
+    fn write_format_1(&self, bytes: &[u8]) -> Result<PersistedPolicy, WriteFailure> {
+        self.publish(bytes);
+        let observation = self.observation();
+        let policy = observation
+            .policy
+            .ok_or_else(|| WriteFailure::PostPublication(anyhow::anyhow!("published bytes are no 1.x policy")))?;
+        Ok(PersistedPolicy {
+            policy,
+            fingerprint: observation.fingerprint,
+            write_capability: observation.write_capability,
+            read_only_reason: observation.read_only_reason,
+            canonical_path: observation.canonical_path,
+        })
+    }
+}
+
+impl PolicyStorage for FileDouble {
+    fn observe(&self, _source: PolicyConfigurationSource, _path: &Path) -> Observation {
+        self.observation()
+    }
+
+    fn observe_for_write(&self, source: PolicyConfigurationSource, path: &Path) -> Observation {
+        let mut observation = self.observe(source, path);
+        if observation.state != PolicyManagementState::Missing {
+            observation.retained_target = Some(windows::RetainedPolicyFile::for_fake(observation.fingerprint.clone()));
+        }
+        observation
+    }
+
+    fn create(
+        &self,
+        _source: PolicyConfigurationSource,
+        _configured_path: &Path,
+        _observation: &Observation,
+        bytes: &[u8],
+    ) -> Result<PersistedPolicy, WriteFailure> {
+        self.write_format_1(bytes)
+    }
+
+    fn replace(
+        &self,
+        _source: PolicyConfigurationSource,
+        _configured_path: &Path,
+        _observation: &mut Observation,
+        bytes: &[u8],
+    ) -> Result<PersistedPolicy, WriteFailure> {
+        self.write_format_1(bytes)
+    }
+
+    fn write_document(
+        &self,
+        _configured_path: &Path,
+        observation: &mut Observation,
+        bytes: &[u8],
+    ) -> Result<Observation, WriteFailure> {
+        let fault = self.fault.lock().take();
+        match &fault {
+            Some(Fault::WriteFails) => {
+                return Err(WriteFailure::PrePublication(anyhow::anyhow!(
+                    "injected failure before publication"
+                )));
+            }
+            Some(Fault::ChangedBeforeWrite(content)) => self.set_content(content),
+            Some(Fault::ChangedAfterWrite(_) | Fault::FailsAfterWrite) | None => {}
+        }
+        if self.observation().fingerprint != observation.fingerprint {
+            return Err(WriteFailure::ConcurrentChange(anyhow::anyhow!(
+                "the file is not the one the observation saw"
+            )));
+        }
+        self.publish(bytes);
+        match &fault {
+            Some(Fault::ChangedAfterWrite(content)) => self.set_content(content),
+            Some(Fault::FailsAfterWrite) => {
+                return Err(WriteFailure::PostPublication(anyhow::anyhow!(
+                    "injected failure after publication"
+                )));
+            }
+            Some(Fault::WriteFails | Fault::ChangedBeforeWrite(_)) | None => {}
+        }
+        Ok(self.observation())
+    }
+}
+
+fn store(storage: &Arc<FileDouble>) -> Arc<PolicyStore> {
+    PolicyStore::load_with_storage(
+        Some(PathBuf::from(POLICY_PATH)),
+        Arc::clone(storage) as Arc<dyn PolicyStorage>,
+        Monitoring::Available,
+    )
+}
+
+fn store_converting(storage: &Arc<FileDouble>, converter: format_1::Converter) -> Arc<PolicyStore> {
+    PolicyStore::load_with_converter(
+        Some(PathBuf::from(POLICY_PATH)),
+        Arc::clone(storage) as Arc<dyn PolicyStorage>,
+        Monitoring::Available,
+        converter,
+    )
+}
+
+fn management(store: &PolicyStore) -> PolicyManagement {
+    store
+        .policy_management()
+        .expect("the policy path is one a state carries")
+}
+
+async fn replace(store: &PolicyStore, expected: &v2::StoreToken, document: &str) -> DocumentReplacement {
+    store
+        .replace_document(expected, document, crate::audit::tests::noop())
+        .await
+        .expect("the policy path is one a state carries")
+}
+
+/// The error code a replacement outcome is answered with, or `Replaced`.
+fn code(outcome: &DocumentReplacement) -> &'static str {
+    match outcome {
+        DocumentReplacement::StaleStoreToken(_) => "StaleStoreToken",
+        DocumentReplacement::PolicyNotWritable(_) => "PolicyNotWritable",
+        DocumentReplacement::InvalidPolicy(_) => "InvalidPolicy",
+        DocumentReplacement::RevisionNotHigher(_) => "RevisionNotHigher",
+        DocumentReplacement::PersistenceFailed => "PersistenceFailed",
+        DocumentReplacement::ActivationFailed(_) => "ActivationFailed",
+        DocumentReplacement::Replaced(_) => "Replaced",
+    }
+}
+
+/// The policy management state a replacement outcome carries.
+fn state_after(outcome: DocumentReplacement) -> Option<PolicyManagement> {
+    match outcome {
+        DocumentReplacement::StaleStoreToken(management)
+        | DocumentReplacement::PolicyNotWritable(management)
+        | DocumentReplacement::RevisionNotHigher(management)
+        | DocumentReplacement::ActivationFailed(management)
+        | DocumentReplacement::Replaced(management) => Some(management),
+        DocumentReplacement::InvalidPolicy(_) | DocumentReplacement::PersistenceFailed => None,
+    }
+}
+
+/// The identity of the accepted policy the store holds.
+fn held(store: &PolicyStore) -> Option<(String, u32)> {
+    store
+        .accepted_policy()
+        .map(|policy| (policy.id().to_owned(), policy.revision().get()))
+}
+
+/// A 2.x document whose only defect is the unknown top-level key `Extra`.
+fn document_with_unknown_key(id: &str, revision: u32) -> String {
+    document(id, revision).replacen(r#""Rules""#, "\"Extra\": 1,\n  \"Rules\"", 1)
+}
+
+/// The error a reader reports for [`document_with_unknown_key`].
+fn unknown_key_error() -> PolicyError {
+    PolicyError {
+        code: PolicyErrorCode::UnknownKey,
+        pointer: "/Extra".to_owned(),
+    }
+}
+
+fn format_1_draft(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "PolicyFormatVersion": "1.0.0",
+        "Metadata": { "Id": id, "Publisher": "Test" },
+        "Enforcement": { "DefaultDecision": "Deny" },
+        "Rules": []
+    })
+}
+
+/// The text of a policy file the 1.x reader accepts.
+fn format_1_text(id: &str, revision: u32) -> String {
+    let draft: PolicyDraftDocument = serde_json::from_value(format_1_draft(id)).expect("valid draft");
+    let policy = draft
+        .into_policy_document(revision, Utc::now())
+        .expect("valid committed policy");
+    serde_json::to_string_pretty(&policy).expect("policy serializes")
+}
+
+fn format_1_request(store: &PolicyStore, operation: PolicyReplacementOperation) -> PolicyReplacementRequest {
+    let raw = format_1_draft("legacy");
+    let validation = store.validate_draft(&raw);
+    PolicyReplacementRequest {
+        request_kind: PolicyReplacementRequestKind,
+        request_version: API_VERSION_STR.into(),
+        expected_store_token: store.management_snapshot().store_token,
+        operation,
+        conflict_handling: PolicyConflictHandling::Reject,
+        draft: raw,
+        validation_receipt: validation.validation_receipt.expect("valid receipt"),
+    }
+}
+
+/// Converts a 1.x policy to a 2.x document that keeps its identity, and reports one difference.
+fn convert_keeping_identity(policy: &PolicyDocument) -> Result<format_1::Conversion, format_1::Refused> {
+    Ok(format_1::Conversion {
+        document: document(&policy.metadata.id.0, policy.metadata.revision),
+        differences: vec!["rule priorities are not kept".to_owned()],
+    })
+}
+
+/// Converts every 1.x policy to text that is not a policy document.
+fn convert_to_invalid_document(_policy: &PolicyDocument) -> Result<format_1::Conversion, format_1::Refused> {
+    Ok(format_1::Conversion {
+        document: "{".to_owned(),
+        differences: Vec::new(),
+    })
+}
+
+fn recording_audit() -> (crate::audit::WriteAudit, Arc<crate::audit::tests::Recorder>) {
+    let sid = Sid::from_well_known(::windows::Win32::Security::WinLocalSystemSid, None).expect("resolve SYSTEM SID");
+    crate::audit::tests::begin(&sid, Path::new(r"C:\client.exe"), Path::new(POLICY_PATH))
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn valid_document_file_is_active_with_its_text() {
+    let text = document("corp-baseline", 3);
+    let store = store(&FileDouble::holding(Some(&text)));
+
+    let management = management(&store);
+
+    assert_eq!(management.state, PolicyState::Active);
+    assert_eq!(management.path.as_str(), POLICY_PATH);
+    assert_eq!(management.document.as_deref(), Some(text.as_str()));
+    assert_eq!(management.invalid_reason, None);
+    assert_eq!(management.errors, None);
+    assert_eq!(management.read_only_reason, None);
+    assert_eq!(held(&store), Some(("corp-baseline".to_owned(), 3)));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn invalid_document_file_is_invalid_with_its_errors() {
+    let store = store(&FileDouble::holding(Some(&document_with_unknown_key(
+        "corp-baseline",
+        3,
+    ))));
+
+    let management = management(&store);
+
+    assert_eq!(management.state, PolicyState::Invalid);
+    assert_eq!(management.invalid_reason, Some(InvalidReason::InvalidDocument));
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §errors
+    assert_eq!(management.errors, Some(vec![unknown_key_error()]));
+    assert_eq!(management.document, None);
+    assert_eq!(held(&store), None);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn format_1_file_is_unconvertible_while_the_earlier_endpoints_still_read_it() {
+    let store = store(&FileDouble::holding(Some(&format_1_text("legacy", 2))));
+
+    let management = management(&store);
+
+    assert_eq!(management.state, PolicyState::Invalid);
+    assert_eq!(management.invalid_reason, Some(InvalidReason::Unconvertible));
+    assert_eq!(management.errors, None);
+    assert_eq!(management.document, None);
+    assert_eq!(held(&store), None);
+    // oracle: intent Devolutions/now-libraries@77307f5106d9:policies/INTENT.legacy.md §wire-1
+    assert_eq!(store.management_snapshot().state, PolicyManagementState::Active);
+    assert_eq!(
+        store
+            .active_policy()
+            .map(|policy| (policy.metadata.id.0.clone(), policy.metadata.revision)),
+        Some(("legacy".to_owned(), 2))
+    );
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn missing_file_is_missing() {
+    let store = store(&FileDouble::holding(None));
+
+    let management = management(&store);
+
+    assert_eq!(management.state, PolicyState::Missing);
+    assert_eq!(management.document, None);
+    assert_eq!(management.invalid_reason, None);
+    assert_eq!(management.errors, None);
+    assert_eq!(held(&store), None);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn converted_format_1_policy_is_active_with_the_text_of_its_file() {
+    let text = format_1_text("legacy", 2);
+    let store = store_converting(&FileDouble::holding(Some(&text)), convert_keeping_identity);
+
+    let management = management(&store);
+
+    assert_eq!(management.state, PolicyState::Active);
+    assert_eq!(management.document.as_deref(), Some(text.as_str()));
+    assert_eq!(management.invalid_reason, None);
+    assert_eq!(held(&store), Some(("legacy".to_owned(), 2)));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn conversion_that_is_no_valid_document_is_unconvertible() {
+    let store = store_converting(
+        &FileDouble::holding(Some(&format_1_text("legacy", 2))),
+        convert_to_invalid_document,
+    );
+
+    let management = management(&store);
+
+    assert_eq!(management.state, PolicyState::Invalid);
+    assert_eq!(management.invalid_reason, Some(InvalidReason::Unconvertible));
+    assert_eq!(management.document, None);
+    assert_eq!(held(&store), None);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[tokio::test]
+async fn file_that_cannot_be_watched_is_invalid_and_read_only() {
+    let store = store(&FileDouble::holding(Some(&document("corp-baseline", 3))));
+
+    store.mark_watcher_unavailable().await;
+    let management = management(&store);
+
+    assert_eq!(management.state, PolicyState::Invalid);
+    assert_eq!(management.invalid_reason, Some(InvalidReason::MonitoringUnavailable));
+    assert_eq!(management.read_only_reason, Some(ReadOnlyReason::MonitoringUnavailable));
+    assert_eq!(management.document, None);
+    assert_eq!(held(&store), None);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[tokio::test]
+async fn file_changed_by_someone_else_is_the_accepted_policy_after_a_reload() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    let before = management(&store);
+    let changed = document("corp-baseline", 4);
+
+    storage.set_content(changed.as_bytes());
+    store.reload_from_disk(ReloadCause::ExternalChange).await;
+    let after = management(&store);
+
+    assert_eq!(after.state, PolicyState::Active);
+    assert_eq!(after.document.as_deref(), Some(changed.as_str()));
+    assert_ne!(after.store_token, before.store_token);
+    assert_eq!(held(&store), Some(("corp-baseline".to_owned(), 4)));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn replacement_with_another_store_token_is_stale() {
+    let text = document("corp-baseline", 3);
+    let storage = FileDouble::holding(Some(&text));
+    let store = store(&storage);
+    let expected = v2::StoreToken::parse("not-the-current-token").expect("valid store token");
+
+    let outcome = replace(&store, &expected, &document("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "StaleStoreToken");
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
+    assert_eq!(state_after(outcome), Some(management(&store)));
+    assert_eq!(management(&store).document.as_deref(), Some(text.as_str()));
+    assert_eq!(storage.content(), Some(text.into_bytes()));
+    assert_eq!(storage.writes(), 0);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn replacement_after_the_file_changed_is_stale_and_reports_the_changed_file() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+    let changed = document("corp-baseline", 4);
+
+    storage.set_content(changed.as_bytes());
+    let outcome = replace(&store, &expected, &document("corp-baseline", 5)).await;
+
+    assert_eq!(code(&outcome), "StaleStoreToken");
+    let after = state_after(outcome).expect("a stale replacement carries the state after the request");
+    assert_eq!(after.document.as_deref(), Some(changed.as_str()));
+    assert_ne!(after.store_token, expected);
+    assert_eq!(storage.content(), Some(changed.into_bytes()));
+    assert_eq!(storage.writes(), 0);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn stale_store_token_is_decided_before_writability() {
+    let storage = FileDouble::read_only(
+        &document("corp-baseline", 3),
+        PolicyWriteCapability::ReadOnly,
+        PolicyReadOnlyReason::UnsafePath,
+    );
+    let store = store(&storage);
+    let expected = v2::StoreToken::parse("not-the-current-token").expect("valid store token");
+
+    let outcome = replace(&store, &expected, &document("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "StaleStoreToken");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn read_only_policy_is_not_writable_whatever_the_document() {
+    let text = document("corp-baseline", 3);
+    let storage = FileDouble::read_only(&text, PolicyWriteCapability::ReadOnly, PolicyReadOnlyReason::UnsafePath);
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+
+    let outcome = replace(&store, &expected, &document_with_unknown_key("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "PolicyNotWritable");
+    let after = state_after(outcome).expect("an unwritable replacement carries the state after the request");
+    assert!(after.read_only_reason.is_some());
+    assert_eq!(after.document.as_deref(), Some(text.as_str()));
+    assert_eq!(storage.writes(), 0);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn policy_that_cannot_be_watched_is_not_writable() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    store.mark_watcher_unavailable().await;
+    let expected = management(&store).store_token;
+
+    let outcome = replace(&store, &expected, &document("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "PolicyNotWritable");
+    let after = state_after(outcome).expect("an unwritable replacement carries the state after the request");
+    assert_eq!(after.read_only_reason, Some(ReadOnlyReason::MonitoringUnavailable));
+    assert_eq!(storage.writes(), 0);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn invalid_document_is_refused_with_its_errors_before_its_revision_is_compared() {
+    let text = document("corp-baseline", 3);
+    let storage = FileDouble::holding(Some(&text));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+
+    let outcome = replace(&store, &expected, &document_with_unknown_key("corp-baseline", 2)).await;
+
+    assert!(
+        matches!(&outcome, DocumentReplacement::InvalidPolicy(errors) if *errors == [unknown_key_error()]),
+        "{outcome:?}"
+    );
+    assert_eq!(storage.content(), Some(text.into_bytes()));
+    assert_eq!(held(&store), Some(("corp-baseline".to_owned(), 3)));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn revision_that_is_not_higher_for_the_same_id_is_refused_before_writing() {
+    for (name, revision) in [("equal revision", 3), ("lower revision", 2)] {
+        let text = document("corp-baseline", 3);
+        let storage = FileDouble::holding(Some(&text));
+        let store = store(&storage);
+        let expected = management(&store).store_token;
+        storage.fail_next_write(Fault::WriteFails);
+
+        let outcome = replace(&store, &expected, &document("corp-baseline", revision)).await;
+
+        assert_eq!(code(&outcome), "RevisionNotHigher", "{name}");
+        let after = state_after(outcome).expect("a refused revision carries the state after the request");
+        assert_eq!(after.document.as_deref(), Some(text.as_str()), "{name}");
+        assert_eq!(storage.content(), Some(text.into_bytes()), "{name}");
+        assert_eq!(storage.writes(), 0, "{name}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn accepted_replacement_holds_the_document_exactly_as_sent() {
+    let cases = [
+        (
+            "same id and a higher revision",
+            Some(document("corp-baseline", 3)),
+            document("corp-baseline", 4),
+            ("corp-baseline", 4),
+        ),
+        (
+            "another id and a lower revision",
+            Some(document("corp-baseline", 3)),
+            document("other", 1),
+            ("other", 1),
+        ),
+        ("no file", None, document("corp-baseline", 1), ("corp-baseline", 1)),
+        (
+            "invalid file with a higher revision",
+            Some(document_with_unknown_key("corp-baseline", 9)),
+            document("corp-baseline", 1),
+            ("corp-baseline", 1),
+        ),
+        (
+            "file in an earlier format",
+            Some(format_1_text("corp-baseline", 9)),
+            document("corp-baseline", 1),
+            ("corp-baseline", 1),
+        ),
+        (
+            "document with a byte order mark",
+            Some(document("corp-baseline", 3)),
+            format!("\u{FEFF}{}", document("corp-baseline", 4)),
+            ("corp-baseline", 4),
+        ),
+    ];
+
+    for (name, file, sent, (id, revision)) in cases {
+        let storage = FileDouble::holding(file.as_deref());
+        let store = store(&storage);
+        let expected = management(&store).store_token;
+
+        let outcome = replace(&store, &expected, &sent).await;
+
+        assert_eq!(code(&outcome), "Replaced", "{name}");
+        let after = state_after(outcome).expect("a replacement response carries the state");
+        assert_eq!(after.state, PolicyState::Active, "{name}");
+        assert_eq!(after.document.as_deref(), Some(sent.as_str()), "{name}");
+        assert_ne!(after.store_token, expected, "{name}");
+        assert_eq!(management(&store), after, "{name}");
+        assert_eq!(held(&store), Some((id.to_owned(), revision)), "{name}");
+        assert_eq!(storage.content(), Some(sent.into_bytes()), "{name}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn write_that_fails_leaves_the_policy_as_it_was() {
+    let text = document("corp-baseline", 3);
+    let storage = FileDouble::holding(Some(&text));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+    storage.fail_next_write(Fault::WriteFails);
+
+    let outcome = replace(&store, &expected, &document("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "PersistenceFailed");
+    assert_eq!(storage.content(), Some(text.into_bytes()));
+    assert_eq!(held(&store), Some(("corp-baseline".to_owned(), 3)));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn file_that_changes_before_the_write_is_never_written_over() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+    let changed = document("corp-baseline", 7);
+    storage.fail_next_write(Fault::ChangedBeforeWrite(changed.clone().into_bytes()));
+
+    let outcome = replace(&store, &expected, &document("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "StaleStoreToken");
+    let after = state_after(outcome).expect("a stale replacement carries the state after the request");
+    assert_eq!(after.document.as_deref(), Some(changed.as_str()));
+    assert_eq!(storage.content(), Some(changed.into_bytes()));
+    assert_eq!(storage.writes(), 0);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn written_document_the_broker_does_not_hold_is_an_activation_failure() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+    let sent = document("corp-baseline", 4);
+    storage.fail_next_write(Fault::ChangedAfterWrite(b"{".to_vec()));
+
+    let outcome = replace(&store, &expected, &sent).await;
+
+    assert_eq!(code(&outcome), "ActivationFailed");
+    let after = state_after(outcome).expect("an activation failure carries the state after the request");
+    assert_eq!(after.state, PolicyState::Invalid);
+    assert_eq!(after, management(&store));
+    assert_eq!(held(&store), None);
+    assert_eq!(storage.writes(), 1);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn written_document_the_broker_holds_is_replaced_whatever_failed_after_the_write() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+    let sent = document("corp-baseline", 4);
+    storage.fail_next_write(Fault::FailsAfterWrite);
+
+    let outcome = replace(&store, &expected, &sent).await;
+
+    assert_eq!(code(&outcome), "Replaced");
+    assert_eq!(management(&store).document.as_deref(), Some(sent.as_str()));
+    assert_eq!(held(&store), Some(("corp-baseline".to_owned(), 4)));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn only_one_of_two_replacements_with_the_same_store_token_succeeds() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+    let first = document("corp-baseline", 4);
+    let second = document("corp-baseline", 5);
+
+    let (first_outcome, second_outcome) =
+        tokio::join!(replace(&store, &expected, &first), replace(&store, &expected, &second));
+
+    let mut codes = [code(&first_outcome), code(&second_outcome)];
+    codes.sort_unstable();
+    assert_eq!(codes, ["Replaced", "StaleStoreToken"]);
+    assert_eq!(storage.writes(), 1);
+}
+
+// oracle: mutant a 1.x management write replaces a policy file in format 2.x
+#[tokio::test]
+async fn format_1_write_never_replaces_a_format_2_file() {
+    let files = [
+        ("valid document", document("corp-baseline", 3)),
+        ("invalid document", document_with_unknown_key("corp-baseline", 3)),
+    ];
+    let operations = [
+        PolicyReplacementOperation::Repair,
+        PolicyReplacementOperation::Create,
+        PolicyReplacementOperation::Update,
+        PolicyReplacementOperation::ReplaceIdentity,
+    ];
+
+    for (name, text) in files {
+        for operation in operations {
+            let storage = FileDouble::holding(Some(&text));
+            let store = store(&storage);
+
+            let result = store.replace_for_tests(format_1_request(&store, operation)).await;
+
+            assert!(result.is_err(), "{name}, {operation:?}");
+            assert_eq!(
+                storage.content(),
+                Some(text.clone().into_bytes()),
+                "{name}, {operation:?}"
+            );
+        }
+    }
+}
+
+// oracle: mutant a replacement of the 2.0 encoding leaves no terminal event, or one of another kind
+#[tokio::test]
+async fn replacement_outcome_is_audited_once() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+
+    let (refused_audit, refused) = recording_audit();
+    store
+        .replace_document(&expected, &document("corp-baseline", 3), refused_audit)
+        .await
+        .expect("the policy path is one a state carries");
+    let (accepted_audit, accepted) = recording_audit();
+    store
+        .replace_document(&expected, &document("corp-baseline", 4), accepted_audit)
+        .await
+        .expect("the policy path is one a state carries");
+
+    let codes = |recorder: &crate::audit::tests::Recorder| {
+        recorder
+            .events()
+            .iter()
+            .map(|entry| entry.event_code)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        codes(&refused),
+        [
+            Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED),
+            Some(agent_sysevent_codes::POLICY_CHANGE_FAILED)
+        ]
+    );
+    assert_eq!(
+        codes(&accepted),
+        [
+            Some(agent_sysevent_codes::POLICY_WRITE_ATTEMPTED),
+            Some(agent_sysevent_codes::POLICY_CHANGE_SUCCEEDED)
+        ]
+    );
+}
+
+// oracle: mutant a 2.x policy an administrator wrote and the broker accepted is audited as a rejected change
+#[tokio::test(flavor = "current_thread")]
+async fn accepted_document_written_by_someone_else_is_audited_as_applied() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = store(&storage);
+    crate::audit::tests::take_events();
+
+    storage.set_content(document("corp-baseline", 4).as_bytes());
+    store.reload_from_disk(ReloadCause::ExternalChange).await;
+
+    let codes = crate::audit::tests::take_events()
+        .iter()
+        .map(|entry| entry.event_code)
+        .collect::<Vec<_>>();
+    assert_eq!(codes, [Some(agent_sysevent_codes::POLICY_EXTERNAL_CHANGE_APPLIED)]);
+}

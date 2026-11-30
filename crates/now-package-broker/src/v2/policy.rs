@@ -9,6 +9,9 @@ use now_policy_eval::{Decision, Elevation, Outcome, Policy, Request};
 /// The UTF-8 byte order mark, one of which a reader ignores at the start of a document.
 const BYTE_ORDER_MARK: char = '\u{FEFF}';
 
+/// The `PolicyFormatVersion` of a document in format 2.x.
+const FORMAT_2_VERSION: &str = "2.0.0";
+
 /// A valid 2.x policy document, as the broker holds it once it accepted it.
 ///
 /// The policy keeps the text it was read from, so the broker can evaluate requests against the document and report its identity without reading it again.
@@ -117,6 +120,21 @@ pub fn validate(bytes: &[u8]) -> Vec<PolicyError> {
         Ok(_) => Vec::new(),
         Err(errors) => errors,
     }
+}
+
+/// Returns whether `bytes` hold a document in format 2.x, valid or not.
+///
+/// A document is in format 2.x when its `PolicyFormatVersion` is `"2.0.0"`, so bytes that are not a JSON object with
+/// that member are not, whatever else they hold.
+pub fn is_format_2(bytes: &[u8]) -> bool {
+    let json = bytes
+        .strip_prefix(BYTE_ORDER_MARK.encode_utf8(&mut [0; 4]).as_bytes())
+        .unwrap_or(bytes);
+
+    serde_json::from_slice::<serde_json::Value>(json)
+        .ok()
+        .and_then(|value| Some(value.get("PolicyFormatVersion")?.as_str()? == FORMAT_2_VERSION))
+        .unwrap_or(false)
 }
 
 /// Returns whether the broker refuses to run `request` although `decision`, its decision, allows it.
@@ -260,6 +278,44 @@ pub(crate) mod tests {
         assert_eq!(policy.revision().get(), 2);
     }
 
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §format-version
+    #[test]
+    fn document_is_in_format_2_exactly_when_its_format_version_says_so() {
+        let cases = [
+            ("valid document", document("corp-baseline", 1), true),
+            (
+                "document with a defect elsewhere",
+                document_with("corp-baseline", 1, "[]", r#""Extra": 1,"#),
+                true,
+            ),
+            (
+                "document after a byte order mark",
+                format!("\u{FEFF}{}", document("corp-baseline", 1)),
+                true,
+            ),
+            (
+                "earlier format version",
+                document("corp-baseline", 1).replace("2.0.0", "1.0.0"),
+                false,
+            ),
+            (
+                "format version that is not a string",
+                document("corp-baseline", 1).replace(r#""2.0.0""#, "2"),
+                false,
+            ),
+            (
+                "no format version",
+                r#"{ "Metadata": { "Id": "corp-baseline" } }"#.to_owned(),
+                false,
+            ),
+            ("not JSON", "{".to_owned(), false),
+        ];
+
+        for (name, text, expected) in cases {
+            assert_eq!(is_format_2(text.as_bytes()), expected, "{name}");
+        }
+    }
+
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §validation
     #[test]
     fn valid_document_has_no_errors() {
@@ -270,16 +326,8 @@ pub(crate) mod tests {
     #[test]
     fn document_with_one_defect_reports_that_error() {
         let cases = [
-            (
-                "not JSON",
-                b"{".to_vec(),
-                error(PolicyErrorCode::MalformedDocument, ""),
-            ),
-            (
-                "not UTF-8",
-                vec![0xFF],
-                error(PolicyErrorCode::MalformedDocument, ""),
-            ),
+            ("not JSON", b"{".to_vec(), error(PolicyErrorCode::MalformedDocument, "")),
+            ("not UTF-8", vec![0xFF], error(PolicyErrorCode::MalformedDocument, "")),
             (
                 "earlier format version",
                 document("corp-baseline", 1).replace("2.0.0", "1.0.0").into_bytes(),
@@ -298,7 +346,7 @@ pub(crate) mod tests {
         ];
 
         for (name, bytes, expected) in cases {
-            assert_eq!(validate(&bytes), [expected.clone()], "{name}");
+            assert_eq!(validate(&bytes), std::slice::from_ref(&expected), "{name}");
             assert_eq!(
                 AcceptedPolicy::from_bytes(&bytes).expect_err(name),
                 [expected],
@@ -361,8 +409,7 @@ pub(crate) mod tests {
     fn evaluation_time_after_year_9999_gets_no_decision() {
         let time = Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).single().expect("valid time");
 
-        let result =
-            accepted(&document("corp-baseline", 1)).evaluate(&request(Elevation::NonElevated, false), time);
+        let result = accepted(&document("corp-baseline", 1)).evaluate(&request(Elevation::NonElevated, false), time);
 
         assert_eq!(result, Err(EvaluationError::TimeOutOfRange));
     }
@@ -373,7 +420,9 @@ pub(crate) mod tests {
         let policy = accepted(&document_with("corp-baseline", 1, ALLOW_PRE_POST_COMMANDS, ""));
         let request = request(Elevation::Elevated, true);
 
-        let decision = policy.evaluate(&request, evaluation_time()).expect("well-formed request");
+        let decision = policy
+            .evaluate(&request, evaluation_time())
+            .expect("well-formed request");
 
         assert_eq!(decision.outcome, Outcome::Allow, "the policy grants the opt-in");
         assert!(!decision.audited);
@@ -386,9 +435,15 @@ pub(crate) mod tests {
         let policy = accepted(&document_with("corp-baseline", 1, "[]", AUDIT_MODE));
         let request = request(Elevation::Elevated, true);
 
-        let decision = policy.evaluate(&request, evaluation_time()).expect("well-formed request");
+        let decision = policy
+            .evaluate(&request, evaluation_time())
+            .expect("well-formed request");
 
-        assert_eq!(decision.outcome, Outcome::Allow, "audit mode lets the denied request run");
+        assert_eq!(
+            decision.outcome,
+            Outcome::Allow,
+            "audit mode lets the denied request run"
+        );
         assert!(decision.audited);
         assert!(is_not_runnable(&request, &decision));
     }
@@ -399,7 +454,9 @@ pub(crate) mod tests {
         let policy = accepted(&document("corp-baseline", 1));
         let request = request(Elevation::Elevated, true);
 
-        let decision = policy.evaluate(&request, evaluation_time()).expect("well-formed request");
+        let decision = policy
+            .evaluate(&request, evaluation_time())
+            .expect("well-formed request");
 
         assert_eq!(decision.outcome, Outcome::Deny, "no rule allows the request");
         assert!(!is_not_runnable(&request, &decision));
@@ -416,7 +473,9 @@ pub(crate) mod tests {
             (Elevation::NonElevated, false),
         ] {
             let request = request(elevation, pre_post_commands);
-            let decision = policy.evaluate(&request, evaluation_time()).expect("well-formed request");
+            let decision = policy
+                .evaluate(&request, evaluation_time())
+                .expect("well-formed request");
 
             assert_eq!(decision.outcome, Outcome::Allow, "{elevation:?} {pre_post_commands}");
             assert!(
