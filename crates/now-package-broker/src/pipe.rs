@@ -168,6 +168,7 @@ async fn accept_connections(
                 let serve = admission.serve(
                     server,
                     permit,
+                    connected_pipe_client_user_sid,
                     PipeClient::from_connected_pipe,
                     PipeClient::user_sid,
                     |server, client| async move {
@@ -790,6 +791,7 @@ impl UserAdmission {
         &self,
         server: NamedPipeServer,
         permit: OwnedSemaphorePermit,
+        lookup_user: fn(&NamedPipeServer) -> anyhow::Result<Sid>,
         capture: fn(&NamedPipeServer) -> anyhow::Result<C>,
         client_user: fn(&C) -> &Sid,
         serve: impl FnOnce(NamedPipeServer, C) -> Fut,
@@ -798,7 +800,7 @@ impl UserAdmission {
         Fut: Future<Output = ()>,
     {
         let lookup = spawn_bounded_capture(permit, move || {
-            let user_sid = connected_pipe_client_user_sid(&server);
+            let user_sid = lookup_user(&server);
             (server, user_sid)
         });
         let (permit, server, user_sid) = match lookup.await {
@@ -1647,6 +1649,7 @@ mod tests {
             .serve(
                 server,
                 permit,
+                connected_pipe_client_user_sid,
                 capture_another_user,
                 same_user,
                 |_server, _user| async {
@@ -1702,6 +1705,7 @@ mod tests {
                 .serve(
                     server,
                     permit,
+                    connected_pipe_client_user_sid,
                     connected_pipe_client_user_sid,
                     same_user,
                     |server, _user_sid| async move {
@@ -2045,19 +2049,59 @@ mod tests {
         );
     }
 
+    fn lookup_fails(_server: &NamedPipeServer) -> anyhow::Result<Sid> {
+        anyhow::bail!("injected user lookup failure")
+    }
+
     fn capture_fails(_server: &NamedPipeServer) -> anyhow::Result<Sid> {
         anyhow::bail!("injected capture failure")
     }
 
-    // oracle: mutant logging every rejected client, which lets a local flood of failing connections fill the log
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rejections_of_clients_whose_identity_cannot_be_captured_are_rate_limited_in_the_log() {
+    /// Counts the warnings emitted on the thread it is the default subscriber of.
+    struct WarningCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for WarningCounter {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    // oracle: mutant logging every rejected client, at either site, which lets a local flood of failing connections fill the log
+    #[tokio::test]
+    async fn rejections_of_clients_whose_user_or_identity_cannot_be_captured_are_rate_limited_in_the_log() {
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&warnings)));
         let pipe_name = unique_pipe_name("unauthenticated");
         let connection_permits = Arc::new(Semaphore::new(1));
         let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
         let was_served = AtomicBool::new(false);
 
-        for _ in 0..3 {
+        type Lookup = fn(&NamedPipeServer) -> anyhow::Result<Sid>;
+        let failures: [(Lookup, Lookup); 4] = [
+            (lookup_fails, capture_fails),
+            (lookup_fails, capture_fails),
+            (connected_pipe_client_user_sid, capture_fails),
+            (connected_pipe_client_user_sid, capture_fails),
+        ];
+        for (lookup_user, capture) in failures {
             let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
             let _client = open_client(&pipe_name).expect("open client");
             server.connect().await.expect("accept client");
@@ -2065,17 +2109,24 @@ mod tests {
                 .try_acquire_owned()
                 .expect("connection slot");
             admission
-                .serve(server, permit, capture_fails, same_user, |_server, _user| async {
-                    was_served.store(true, Ordering::SeqCst);
-                })
+                .serve(
+                    server,
+                    permit,
+                    lookup_user,
+                    capture,
+                    same_user,
+                    |_server, _user| async {
+                        was_served.store(true, Ordering::SeqCst);
+                    },
+                )
                 .await;
         }
 
         assert!(!was_served.load(Ordering::SeqCst), "a rejected client is not served");
         assert_eq!(
-            admission.unauthenticated_rejections.lock().suppressed,
-            2,
-            "only the first of the rejections is logged"
+            warnings.load(Ordering::SeqCst),
+            1,
+            "only the first of the rejections is logged, whichever step failed"
         );
     }
 
