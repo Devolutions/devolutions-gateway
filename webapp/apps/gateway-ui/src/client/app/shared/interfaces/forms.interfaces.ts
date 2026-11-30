@@ -26,8 +26,6 @@ export type FormDataUnion =
 export interface RdpFormDataInput {
   autoComplete: AutoCompleteInput;
   hostname: string;
-  username: string;
-  password: string;
   enableDisplayControl: boolean;
   kdcUrl: string;
   preConnectionBlob: string;

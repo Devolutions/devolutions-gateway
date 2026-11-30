@@ -15,7 +15,6 @@ export class RdpFormComponent extends BaseComponent implements OnInit {
   @Input() inputFormData;
 
   showMoreSettingsToggle = false;
-  showPasswordToggle = false;
   showAutoClipboardCheckbox = false;
 
   constructor() {
