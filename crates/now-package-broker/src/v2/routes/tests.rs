@@ -847,3 +847,275 @@ async fn the_1_x_routes_hold_a_policy_exactly_when_the_file_is_in_format_1() {
         assert_eq!((reply.status, &reply.body["Status"]), (200, &serde_json::json!(status)));
     }
 }
+
+/// A rule that allows every plain request.
+const ALLOW_ALL: &str = r#"[{ "Id": "allow-all", "Decision": "Allow", "Reason": "anything goes", "Select": {} }]"#;
+
+/// A rule that allows every request and grants the opt-ins the tests use.
+const ALLOW_WITH_OPT_INS: &str = r#"[{
+    "Id": "allow-opt-ins",
+    "Decision": "Allow",
+    "Select": {},
+    "Grants": { "PrePostCommands": {}, "KillBeforeOperation": {}, "CustomInstallLocation": { "Patterns": ["*"] } }
+}]"#;
+
+const AUDIT_MODE: &str = r#""Enforcement": { "AuditMode": true },"#;
+
+/// A package request to install one version of a package through WinGet, with `members` added or replaced.
+fn package_request(members: serde_json::Value) -> serde_json::Value {
+    let mut request = serde_json::json!({
+        "Operation": "Install",
+        "Manager": "Winget",
+        "Source": { "Name": "winget" },
+        "Package": { "Id": "Git.Git", "Version": "2.45.1" },
+        "Elevation": "NonElevated",
+    });
+    let members = members.as_object().expect("the members are an object").clone();
+    request
+        .as_object_mut()
+        .expect("the request is an object")
+        .extend(members);
+    request
+}
+
+fn post_value(path: &str, body: &serde_json::Value) -> Request<Body> {
+    post_json(path, body.to_string())
+}
+
+/// A broker whose accepted policy has `rules`, and `enforcement` as extra top-level members.
+fn state_with_policy(rules: &str, enforcement: &str) -> BrokerState {
+    state_with_policy_file(Some(&document_with("corp-baseline", 3, rules, enforcement)))
+}
+
+fn decision(outcome: &str, check: &str, opt_ins: &[&str], audited: bool) -> serde_json::Value {
+    serde_json::json!({ "Outcome": outcome, "Check": check, "Rules": [], "OptIns": opt_ins, "Audited": audited })
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §evaluate
+#[tokio::test]
+async fn an_evaluation_without_an_accepted_policy_is_policy_unavailable() {
+    for policy_file in [None, Some(format_1_document("legacy", 3)), Some("{".to_owned())] {
+        let state = Arc::new(state_with_policy_file(policy_file.as_deref()));
+
+        let reply = send(
+            &state,
+            &client(),
+            post_value(EVALUATE, &package_request(serde_json::json!({}))),
+        )
+        .await;
+
+        reply.assert_error(503, "PolicyUnavailable");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §evaluate
+#[tokio::test]
+async fn an_evaluation_names_the_decision_the_policy_and_the_evaluation_time() {
+    let state = Arc::new(state_with_policy(ALLOW_ALL, ""));
+    let before = chrono::Utc::now();
+
+    let reply = send(
+        &state,
+        &client(),
+        post_value(EVALUATE, &package_request(serde_json::json!({}))),
+    )
+    .await;
+
+    let after = chrono::Utc::now();
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+    assert_eq!(reply.members(), ["Decision", "EvaluatedAt", "Policy"], "{reply:?}");
+    assert_eq!(
+        reply.body["Decision"],
+        serde_json::json!({
+            "Outcome": "Allow",
+            "Check": "AllowRules",
+            "Rules": [{ "Id": "allow-all", "Reason": "anything goes" }],
+            "OptIns": [],
+            "Audited": false,
+        })
+    );
+    assert_eq!(
+        reply.body["Policy"],
+        serde_json::json!({ "Id": "corp-baseline", "Revision": 3 })
+    );
+    let evaluated_at = reply.body["EvaluatedAt"].as_str().expect("EvaluatedAt is a string");
+    let evaluated_at = chrono::DateTime::parse_from_rfc3339(evaluated_at).expect("EvaluatedAt is a timestamp");
+    assert!((before..=after).contains(&evaluated_at.to_utc()), "{reply:?}");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §evaluate
+#[tokio::test]
+async fn a_denied_evaluation_is_answered_with_its_decision() {
+    let state = Arc::new(state_with_policy("[]", ""));
+
+    let reply = send(
+        &state,
+        &client(),
+        post_value(EVALUATE, &package_request(serde_json::json!({}))),
+    )
+    .await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.members(), ["Decision", "EvaluatedAt", "Policy"], "{reply:?}");
+    assert_eq!(reply.body["Decision"], decision("Deny", "DefaultDeny", &[], false));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §evaluate
+#[tokio::test]
+async fn an_evaluation_request_with_a_request_id_is_bad_request() {
+    let state = Arc::new(state_with_policy(ALLOW_ALL, ""));
+
+    let reply = send(
+        &state,
+        &client(),
+        post_value(
+            EVALUATE,
+            &package_request(serde_json::json!({ "RequestId": "request-1" })),
+        ),
+    )
+    .await;
+
+    reply.assert_error(400, "BadRequest");
+}
+
+/// The members a request has when it asks to run a command before the manager with an elevated token.
+fn elevated_with_a_command() -> serde_json::Value {
+    serde_json::json!({ "Elevation": "Elevated", "OptIns": { "PrePostCommands": { "Pre": "echo before" } } })
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §not-runnable
+#[tokio::test]
+async fn an_allowed_request_with_commands_for_an_elevated_run_is_not_runnable() {
+    for (rules, enforcement, expected) in [
+        (
+            ALLOW_WITH_OPT_INS,
+            "",
+            serde_json::json!({
+                "Outcome": "Allow",
+                "Check": "AllowRules",
+                "Rules": [{ "Id": "allow-opt-ins" }],
+                "OptIns": [],
+                "Audited": false,
+            }),
+        ),
+        // Audit mode lets the denial of the default decision through, and the request is refused all the same.
+        (
+            "[]",
+            AUDIT_MODE,
+            decision("Allow", "DefaultDeny", &["PrePostCommands"], true),
+        ),
+    ] {
+        let state = Arc::new(state_with_policy(rules, enforcement));
+
+        let request = package_request(elevated_with_a_command());
+
+        let reply = send(&state, &client(), post_value(EVALUATE, &request)).await;
+
+        assert_eq!(
+            (reply.status, &reply.body["Code"]),
+            (422, &serde_json::json!("NotRunnable")),
+            "{reply:?}"
+        );
+        assert_eq!(reply.members(), ["Code", "Decision", "Message"], "{reply:?}");
+        assert_eq!(reply.body["Decision"], expected);
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §not-runnable
+#[tokio::test]
+async fn only_an_allowed_request_with_commands_for_an_elevated_run_is_not_runnable() {
+    // A denied request is answered with its denial.
+    let denying = Arc::new(state_with_policy("[]", ""));
+    let denied = send(
+        &denying,
+        &client(),
+        post_value(EVALUATE, &package_request(elevated_with_a_command())),
+    )
+    .await;
+    assert_eq!(denied.status, 200, "{denied:?}");
+    assert_eq!(
+        denied.body["Decision"],
+        decision("Deny", "DefaultDeny", &["PrePostCommands"], false)
+    );
+
+    // The commands of a run that is not elevated are not refused.
+    let allowing = Arc::new(state_with_policy(ALLOW_WITH_OPT_INS, ""));
+    let allowed = send(
+        &allowing,
+        &client(),
+        post_value(
+            EVALUATE,
+            &package_request(serde_json::json!({ "OptIns": { "PrePostCommands": { "Pre": "echo before" } } })),
+        ),
+    )
+    .await;
+    assert_eq!(allowed.status, 200, "{allowed:?}");
+    assert_eq!(allowed.body["Decision"]["Outcome"], "Allow");
+}
+
+// What the 2.0 encoding does with the requests the 1.x routes refuse before they read the policy.
+// Audit mode is on and the policy grants every opt-in the requests use, so nothing but the rule under test refuses them.
+#[tokio::test]
+async fn a_request_the_contract_refuses_whatever_the_policy_is_refused_in_audit_mode_too() {
+    let state = Arc::new(state_with_policy(ALLOW_WITH_OPT_INS, AUDIT_MODE));
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §reading
+    // A source name that starts with a white space character looks like another, so the request is unreadable.
+    let ambiguous_source = send(
+        &state,
+        &client(),
+        post_value(
+            EVALUATE,
+            &package_request(serde_json::json!({ "Source": { "Name": " winget" } })),
+        ),
+    )
+    .await;
+    assert_eq!(ambiguous_source.status, 200, "{ambiguous_source:?}");
+    assert_eq!(
+        ambiguous_source.body["Decision"],
+        decision("Deny", "UnreadableRequest", &[], false)
+    );
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §install-location
+    // A network path is not a plain local path.
+    let install_location = send(
+        &state,
+        &client(),
+        post_value(
+            EVALUATE,
+            &package_request(serde_json::json!({
+                "OptIns": { "CustomInstallLocation": { "Path": r"\\server\share\git" } },
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(install_location.status, 200, "{install_location:?}");
+    assert_eq!(
+        install_location.body["Decision"],
+        decision("Deny", "InstallLocation", &[], false)
+    );
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §package-request
+    let machine_scope = send(
+        &state,
+        &client(),
+        post_value(EVALUATE, &package_request(serde_json::json!({ "Scope": "Machine" }))),
+    )
+    .await;
+    machine_scope.assert_error(400, "BadRequest");
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §opt-ins
+    let wildcard_image_name = send(
+        &state,
+        &client(),
+        post_value(
+            EVALUATE,
+            &package_request(serde_json::json!({
+                "OptIns": { "KillBeforeOperation": { "Processes": ["git*"] } },
+            })),
+        ),
+    )
+    .await;
+    wildcard_image_name.assert_error(400, "BadRequest");
+}

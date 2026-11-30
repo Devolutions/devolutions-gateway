@@ -18,10 +18,12 @@ use axum::body::{Body, Bytes, HttpBody as _, to_bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use chrono::Utc;
 use now_policy_api::v2;
 use tower_service::Service as _;
 use tracing::{error, warn};
 
+use super::policy::{EvaluationError, is_not_runnable};
 use super::wire;
 use crate::audit::DenialReason;
 use crate::auth::PipeClient;
@@ -204,6 +206,70 @@ impl Connection {
         }
     }
 
+    /// Evaluates a package request, and starts and changes nothing ([§evaluate]).
+    ///
+    /// [§evaluate]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#evaluate
+    fn evaluate(&self, request: &v2::EvaluationRequest) -> Response {
+        match self.decide(request) {
+            Ok(evaluated) => json(
+                StatusCode::OK,
+                &v2::EvaluationResponse {
+                    decision: evaluated.decision,
+                    policy: evaluated.policy,
+                    evaluated_at: evaluated.evaluated_at,
+                },
+            ),
+            Err(response) => *response,
+        }
+    }
+
+    /// Evaluates `request` against the accepted policy at the current time.
+    ///
+    /// The error is the response of a request that gets no evaluation response: `PolicyUnavailable` and `NotRunnable`,
+    /// in that order, are the outcomes an evaluation and an execution request share ([§evaluate], [§execute]).
+    ///
+    /// [§evaluate]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#evaluate
+    /// [§execute]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#execute
+    fn decide(&self, request: &v2::PackageRequest) -> Result<Evaluated, Box<Response>> {
+        let Some(policy) = self.state.policy_store.accepted_policy() else {
+            return Err(Box::new(error_response(
+                v2::ErrorCode::PolicyUnavailable,
+                "the broker holds no accepted policy",
+            )));
+        };
+
+        let evaluated_at = Utc::now();
+        let request = wire::evaluator_request(request);
+        let decision = match policy.evaluate(&request, evaluated_at) {
+            Ok(decision) => decision,
+            // The evaluator reads a package request as the wire contract defines it, so it refuses only a request
+            // the contract does not allow.
+            Err(EvaluationError::BadRequest) => {
+                return Err(Box::new(error_response(
+                    v2::ErrorCode::BadRequest,
+                    "the package request is not well-formed",
+                )));
+            }
+            Err(error @ EvaluationError::TimeOutOfRange) => return Err(Box::new(internal_error(&error))),
+        };
+        let not_runnable = is_not_runnable(&request, &decision);
+        let decision = wire::decision(&decision).map_err(|error| Box::new(internal_error(&error)))?;
+        let evaluated_at = wire::timestamp(evaluated_at).map_err(|error| Box::new(internal_error(&error)))?;
+
+        if not_runnable {
+            return Err(Box::new(error_body(&wire::not_runnable(
+                decision,
+                "the broker never runs a pre-operation or post-operation command with administrator rights",
+            ))));
+        }
+
+        Ok(Evaluated {
+            decision,
+            policy: policy.identity(),
+            evaluated_at,
+        })
+    }
+
     /// Answers a request that passed every check made before its body is read.
     async fn serve(&self, route: &wire::Route, body: &[u8]) -> Response {
         match route.endpoint {
@@ -211,7 +277,7 @@ impl Connection {
             v2::Endpoint::Capabilities => self.capabilities().await,
             v2::Endpoint::Status | v2::Endpoint::Cancel | v2::Endpoint::Management => not_served(),
             v2::Endpoint::Evaluate => match wire::read_evaluation_request(body) {
-                Ok(_request) => not_served(),
+                Ok(request) => self.evaluate(&request),
                 Err(error) => bad_request(&error),
             },
             v2::Endpoint::Execute => match wire::read_execution_request(body) {
@@ -232,6 +298,14 @@ impl Connection {
             },
         }
     }
+}
+
+/// A package request and the decision the accepted policy gave it.
+struct Evaluated {
+    decision: v2::Decision,
+    /// The identity of the policy that decided.
+    policy: v2::PolicyIdentity,
+    evaluated_at: v2::Timestamp,
 }
 
 /// Why a request body was not read.
