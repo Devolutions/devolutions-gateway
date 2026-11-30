@@ -1975,7 +1975,7 @@ mod tests {
         );
         let body = response.split_once("\r\n\r\n").expect("response body").1;
         let error: now_policy_api::ErrorResponse = serde_json::from_str(body).expect("JSON error response");
-        assert_eq!(error.code, now_policy_api::ErrorCode::BrokerPaused);
+        assert_eq!(error.code, now_policy_api::ErrorCode::BrokerBusy);
 
         serving.await.expect("serving task");
     }
