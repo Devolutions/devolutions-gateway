@@ -508,9 +508,8 @@ fn run_plan(
 /// The token actually running the plan is what matters (e.g. a broker launched from an elevated
 /// shell, or a full session token when UAC is disabled), so the caller queries the token itself.
 fn check_execution_token_elevation(ctx: &ExecutionContext, token_is_elevated: bool) -> anyhow::Result<()> {
-    // The token's own elevation is what matters, not how it was obtained, so this also
-    // covers UAC-disabled sessions where the regular token is already elevated.
-    // An exact check also rejects a standard token for an elevated requirement.
+    // An exact check rejects a mismatch in either direction: a standard token for an elevated requirement, and an
+    // elevated token for a standard one, as in a UAC-disabled session where the regular token is already elevated.
     // UNTESTED: The selected execution token has the expected elevation on real UAC-enabled and UAC-disabled systems.
     // A mismatch could run an operation with unintended privileges; check both request levels in SYSTEM mode.
     if ctx.token_elevation_check == TokenElevationCheck::Exact {
