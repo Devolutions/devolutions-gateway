@@ -811,6 +811,122 @@ async fn capabilities_name_the_version_the_timeout_and_each_manager_once() {
     assert_eq!(names, ["Npm", "Winget"], "{reply:?}");
 }
 
+/// The opt-ins the capabilities name for each of `managers`, sorted, by the name of the manager.
+async fn capability_opt_ins(
+    managers: Vec<now_policy_api::ManagerName>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let state = Arc::new(BrokerState {
+        executor: Arc::new(ProbingExecutor(managers)),
+        ..state()
+    });
+
+    let reply = send(&state, &client(), get("/v2/capabilities")).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    reply.body["Managers"]
+        .as_array()
+        .expect("Managers is a list")
+        .iter()
+        .map(|manager| {
+            let mut opt_ins: Vec<String> = strings(manager, "OptIns").into_iter().map(str::to_owned).collect();
+            opt_ins.sort_unstable();
+            let name = manager["Manager"].as_str().expect("Manager is a string");
+            (name.to_owned(), opt_ins)
+        })
+        .collect()
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §managers
+// The opt-ins of a manager are the keys that do not make every request through it unreadable: the reading of the
+// manager names the keys the broker builds no command with, and accepts custom parameters and installer arguments
+// only where it says so.
+#[tokio::test]
+async fn the_capability_of_a_manager_names_the_opt_ins_its_reading_accepts() {
+    use now_policy_api::ManagerName;
+
+    const BROKER_RUN: [&str; 2] = ["KillBeforeOperation", "PrePostCommands"];
+
+    let opt_ins = capability_opt_ins(vec![
+        ManagerName::Winget,
+        ManagerName::Scoop,
+        ManagerName::Vcpkg,
+        ManagerName::Npm,
+        ManagerName::Bun,
+        ManagerName::Cargo,
+        ManagerName::Pip,
+        ManagerName::Dotnet,
+        ManagerName::Chocolatey,
+    ])
+    .await;
+
+    let expected: [(&str, &[&str]); 9] = [
+        (
+            "Winget",
+            &[
+                "CustomInstallLocation",
+                "CustomParameters",
+                "InstallerArguments",
+                "Interactive",
+                "KillBeforeOperation",
+                "NoUpgrade",
+                "PrePostCommands",
+                "SkipHashCheck",
+                "UninstallPrevious",
+            ],
+        ),
+        (
+            "Scoop",
+            &[
+                "CustomParameters",
+                "KillBeforeOperation",
+                "PrePostCommands",
+                "SkipHashCheck",
+            ],
+        ),
+        ("Vcpkg", &BROKER_RUN),
+        ("Npm", &BROKER_RUN),
+        ("Bun", &BROKER_RUN),
+        ("Cargo", &["CustomInstallLocation"]),
+        ("Pip", &BROKER_RUN),
+        (
+            "Dotnet",
+            &["CustomInstallLocation", "KillBeforeOperation", "PrePostCommands"],
+        ),
+        (
+            "Chocolatey",
+            &["Interactive", "KillBeforeOperation", "PrePostCommands", "SkipHashCheck"],
+        ),
+    ];
+    let expected: std::collections::BTreeMap<String, Vec<String>> = expected
+        .into_iter()
+        .map(|(manager, opt_ins)| {
+            (
+                manager.to_owned(),
+                opt_ins.iter().map(|&opt_in| opt_in.to_owned()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(opt_ins, expected);
+}
+
+// oracle: mutant naming for PowerShell or PowerShell7 an opt-in its reading accepts although its command carries
+// nothing for it, or leaving out one the broker runs itself
+#[tokio::test]
+async fn the_capability_of_a_powershell_manager_names_only_the_opt_ins_the_broker_runs_itself() {
+    use now_policy_api::ManagerName;
+
+    let opt_ins = capability_opt_ins(vec![ManagerName::PowerShell, ManagerName::PowerShell7]).await;
+
+    let broker_run = vec!["KillBeforeOperation".to_owned(), "PrePostCommands".to_owned()];
+    assert_eq!(
+        opt_ins,
+        std::collections::BTreeMap::from([
+            ("PowerShell".to_owned(), broker_run.clone()),
+            ("PowerShell7".to_owned(), broker_run),
+        ])
+    );
+}
+
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
 #[tokio::test]
 async fn capabilities_refuse_a_client_the_broker_does_not_authenticate() {

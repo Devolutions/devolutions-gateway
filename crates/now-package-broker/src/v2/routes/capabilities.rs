@@ -26,21 +26,81 @@ pub(super) fn response(managers: Vec<v1::ManagerCapability>) -> Result<v2::Capab
 }
 
 fn manager_capability(capability: v1::ManagerCapability) -> v2::ManagerCapability {
-    // The broker runs the commands and stops the processes itself, whatever the manager.
-    let mut opt_ins = vec![v2::OptInName::PrePostCommands, v2::OptInName::KillBeforeOperation];
-    if capability.supports_custom_parameters {
-        opt_ins.push(v2::OptInName::CustomParameters);
-    }
-    if capability.supports_custom_install_location {
-        opt_ins.push(v2::OptInName::CustomInstallLocation);
-    }
+    let manager = manager(capability.manager);
 
     v2::ManagerCapability {
-        manager: manager(capability.manager),
+        manager,
         operations: capability.operations.into_iter().map(operation).collect(),
         scopes: capability.scopes.into_iter().map(scope).collect(),
         architectures: capability.architectures.into_iter().map(architecture).collect(),
-        opt_ins,
+        opt_ins: opt_ins(manager).to_vec(),
+    }
+}
+
+/// Returns the opt-ins that change what the broker runs for a request through `manager`, in the order of [§opt-ins].
+///
+/// An opt-in is left out where the reading of the manager makes a request that has its key unreadable ([§managers]).
+/// It is left out as well where the reading accepts the key and the command carries nothing for it, as the commands
+/// of `PowerShell` and `PowerShell7` do for `Interactive`, so that a client offers nothing that has no effect.
+/// A manager is listed with an opt-in that only some of its operations carry, as `Winget` is with `NoUpgrade`.
+///
+/// [§opt-ins]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#opt-ins
+/// [§managers]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#managers
+//
+// UNTESTED: An opt-in listed for a manager is one the command builder of that manager acts on, or one the broker runs
+// itself for it, and no other opt-in is.
+// The tests compare the list with the keys the reading of each manager accepts, not with what the builders do, so a
+// builder that starts or stops carrying an opt-in leaves them passing while a client is told the wrong thing.
+// When a command builder or the plan of an operation changes what it does with an opt-in, change this list with it.
+fn opt_ins(manager: v2::Manager) -> &'static [v2::OptInName] {
+    use v2::OptInName as OptIn;
+
+    // The broker runs the commands and stops the processes itself, for every manager whose builder lets it.
+    const BROKER_RUN: &[OptIn] = &[OptIn::PrePostCommands, OptIn::KillBeforeOperation];
+
+    match manager {
+        v2::Manager::Winget => &[
+            OptIn::Interactive,
+            OptIn::SkipHashCheck,
+            OptIn::CustomInstallLocation,
+            OptIn::CustomParameters,
+            OptIn::InstallerArguments,
+            OptIn::PrePostCommands,
+            OptIn::KillBeforeOperation,
+            OptIn::UninstallPrevious,
+            OptIn::NoUpgrade,
+        ],
+        v2::Manager::Chocolatey => &[
+            OptIn::Interactive,
+            OptIn::SkipHashCheck,
+            OptIn::PrePostCommands,
+            OptIn::KillBeforeOperation,
+        ],
+        v2::Manager::Scoop => &[
+            OptIn::SkipHashCheck,
+            OptIn::CustomParameters,
+            OptIn::PrePostCommands,
+            OptIn::KillBeforeOperation,
+        ],
+        v2::Manager::Cargo => &[OptIn::CustomInstallLocation],
+        v2::Manager::Dotnet => &[
+            OptIn::CustomInstallLocation,
+            OptIn::PrePostCommands,
+            OptIn::KillBeforeOperation,
+        ],
+        v2::Manager::PowerShell
+        | v2::Manager::PowerShell7
+        | v2::Manager::Bun
+        | v2::Manager::Npm
+        | v2::Manager::Pip
+        | v2::Manager::Vcpkg => BROKER_RUN,
+        // The broker builds no command for these managers.
+        v2::Manager::Apt
+        | v2::Manager::Dnf
+        | v2::Manager::Flatpak
+        | v2::Manager::Homebrew
+        | v2::Manager::Pacman
+        | v2::Manager::Snap => &[],
     }
 }
 
