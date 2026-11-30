@@ -1125,6 +1125,28 @@ async fn a_request_the_contract_refuses_whatever_the_policy_is_refused_in_audit_
     wildcard_image_name.assert_error(400, "BadRequest");
 }
 
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
+// `BadRequest` wins over every outcome of the section of an endpoint, so a request the broker read as well-formed and
+// the evaluator refuses all the same met a broker failure that no other code names.
+#[tokio::test]
+async fn a_request_the_evaluator_refuses_once_the_broker_read_it_is_internal_error() {
+    let connection = super::Connection {
+        state: Arc::new(state_with_policy(ALLOW_ALL, "")),
+        client: client(),
+    };
+    let body = serde_json::to_vec(&package_request(serde_json::json!({}))).expect("the request serializes");
+    let read = crate::v2::wire::read_evaluation_request(&body).expect("a well-formed package request");
+    let mut request = crate::v2::wire::evaluator_request(&read);
+    // No package request the broker reads has an empty package id.
+    request.package.id = String::new();
+
+    let Err(refused) = connection.decide_read(request) else {
+        panic!("the evaluator decides no request with an empty package id");
+    };
+
+    reply(*refused).await.assert_error(500, "InternalError");
+}
+
 /// What the executor of a test does next for the operation it runs.
 enum Step {
     /// Reports that the manager process was launched at the given time.

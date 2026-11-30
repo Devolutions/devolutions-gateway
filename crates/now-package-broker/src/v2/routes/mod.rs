@@ -261,6 +261,11 @@ impl Connection {
     /// [§evaluate]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#evaluate
     /// [§execute]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#execute
     fn decide(&self, request: &v2::PackageRequest) -> Result<Evaluated, Box<Response>> {
+        self.decide_read(wire::evaluator_request(request))
+    }
+
+    /// Evaluates a package request the broker read, given as the evaluator's input for it.
+    fn decide_read(&self, request: now_policy_eval::Request) -> Result<Evaluated, Box<Response>> {
         let Some(policy) = self.state.policy_store.accepted_policy() else {
             return Err(Box::new(error_response(
                 v2::ErrorCode::PolicyUnavailable,
@@ -269,18 +274,15 @@ impl Connection {
         };
 
         let evaluated_at = Utc::now();
-        let request = wire::evaluator_request(request);
         let decision = match policy.evaluate(&request, evaluated_at) {
             Ok(decision) => decision,
-            // The evaluator reads a package request as the wire contract defines it, so it refuses only a request
-            // the contract does not allow.
-            Err(EvaluationError::BadRequest) => {
-                return Err(Box::new(error_response(
-                    v2::ErrorCode::BadRequest,
-                    "the package request is not well-formed",
-                )));
+            // The broker read the request as well-formed, so the evaluator that refuses it reads the contract another
+            // way than the broker does.
+            // `BadRequest` wins over `PolicyUnavailable` and over a replayed response, both decided already, so it
+            // is no answer here.
+            Err(error @ (EvaluationError::BadRequest | EvaluationError::TimeOutOfRange)) => {
+                return Err(Box::new(internal_error(&error)));
             }
-            Err(error @ EvaluationError::TimeOutOfRange) => return Err(Box::new(internal_error(&error))),
         };
         let not_runnable = is_not_runnable(&request, &decision);
         let allowed = decision.outcome == now_policy_eval::Outcome::Allow;
