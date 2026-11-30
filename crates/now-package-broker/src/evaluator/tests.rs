@@ -908,9 +908,24 @@ fn an_uninstall_selects_the_agent_by_its_identifier_or_installed_product_code() 
     let installed = r"ARP\Machine\X64\{0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}";
     let selects = super::uninstall_selects_protected_package;
 
-    assert!(selects(api::ManagerName::Chocolatey, "Devo-Agent", None));
+    for (manager, package_id) in [
+        (api::ManagerName::Chocolatey, "Devo-Agent"),
+        (api::ManagerName::Winget, "devolutions.agent@1.2.3"),
+        (api::ManagerName::Winget, "Devolutions.Agent#main"),
+        (api::ManagerName::Winget, "DEVOLUTIONS.AGENT@1.2.3#main"),
+    ] {
+        assert!(selects(manager, package_id, None), "{manager} {package_id}");
+    }
     assert!(selects(api::ManagerName::Winget, installed, Some(product_code)));
 
+    for (manager, package_id) in [
+        (api::ManagerName::Winget, "Devolutions.Agent.Extra"),
+        (api::ManagerName::Winget, "Devolutions.Agen"),
+        (api::ManagerName::Winget, "devo-agent"),
+        (api::ManagerName::Chocolatey, "Devolutions.Agent"),
+    ] {
+        assert!(!selects(manager, package_id, None), "{manager} {package_id}");
+    }
     assert!(!selects(api::ManagerName::Winget, installed, None));
     assert!(!selects(api::ManagerName::Chocolatey, installed, Some(product_code)));
     assert!(!selects(

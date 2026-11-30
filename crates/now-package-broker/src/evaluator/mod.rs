@@ -219,9 +219,10 @@ pub(crate) fn uninstalls_protected_package(request: &PackageRequest, agent_produ
 /// Whether uninstalling `package_id` with `manager` removes a package the broker protects, such as the
 /// Devolutions Agent.
 ///
-/// This is the package selection [`uninstalls_protected_package`] applies, for a caller that holds an
-/// uninstall but no [`PackageRequest`], so both decide alike.
+/// The server applies the same selection to the package ID of a request that removes a package; this function
+/// gives it to a caller that holds an uninstall but no [`PackageRequest`].
 /// `agent_product_code` is the MSI product code of the installed Agent, when known.
+/// Two callers select the same package IDs only when they pass the same product code.
 pub fn uninstall_selects_protected_package(
     manager: now_policy_api::ManagerName,
     package_id: &str,

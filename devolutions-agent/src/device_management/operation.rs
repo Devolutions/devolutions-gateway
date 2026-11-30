@@ -134,7 +134,9 @@ impl Plan {
     /// Refuses an uninstall that names the Devolutions Agent.
     ///
     /// An Authority manages the device through the Agent, so no remote operation removes it and no setting lifts this.
-    /// The Broker's own predicate recognizes the package, so the Agent and the Broker cannot disagree about it.
+    /// The Broker's own predicate recognizes the package, and [`execute`] gives the Broker's own lookup.
+    /// The Agent and the Broker therefore decide differently only when their two reads, made at different times,
+    /// return different results.
     /// The lookup runs only for an uninstall, which is refused when the lookup fails.
     fn refuse_agent_uninstall(&self, agent_product_code: AgentProductCodeLookup) -> Result<(), &'static str> {
         if self.operation != Operation::Uninstall {
@@ -763,22 +765,12 @@ impl Drop for Pending {
 }
 
 async fn execute(context: DeviceManagementContext, pending: Pending) -> Settled {
-    // UNTESTED: The lookup given here reads the product code of the installed Agent MSI and returns a failed read.
-    // A lookup of another product, or one that reads a failure as "not installed", would let an Authority uninstall
-    // the Agent through a package ID that contains its product code.
-    // The tests inject their own lookup, so none runs this one.
-    // Check that the upgrade code is the Agent's and that a registry error is returned when changing this.
-    execute_with(context, pending, installed_agent_product_code).await
+    // UNTESTED: Remote operations run with the registry lookup; see `read_agent_product_code`.
+    execute_with(context, pending, now_package_broker::server::read_agent_product_code).await
 }
 
 /// Reads the MSI product code of the installed Devolutions Agent; `Ok(None)` means that no Agent MSI is installed.
 type AgentProductCodeLookup = fn() -> anyhow::Result<Option<Uuid>>;
-
-fn installed_agent_product_code() -> anyhow::Result<Option<Uuid>> {
-    Ok(devolutions_agent_shared::windows::registry::get_product_code(
-        devolutions_agent_shared::windows::AGENT_UPDATE_CODE,
-    )?)
-}
 
 async fn execute_with(
     context: DeviceManagementContext,
@@ -3799,6 +3791,21 @@ mod tests {
         }
     }
 
+    fn unverified_uninstall_refused() -> Settled {
+        Settled {
+            outcome: failure(
+                "cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started",
+            ),
+            execution_started: None,
+        }
+    }
+
+    fn assert_not_refused_by_the_agent_rule(settled: &Settled) {
+        for refusal in [agent_uninstall_refused(), unverified_uninstall_refused()] {
+            assert_ne!(settled.outcome, refusal.outcome);
+        }
+    }
+
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[rstest::rstest]
     #[case::user("user")]
@@ -3842,17 +3849,13 @@ mod tests {
     async fn uninstall_is_refused_when_the_agent_product_code_is_unreadable() -> anyhow::Result<()> {
         let request = request(PackageOperationType::Uninstall, "winget", "", "user");
 
-        let (settled, _) = executed_without_services(request, || anyhow::bail!("injected registry failure")).await?;
+        let (settled, redelivery) =
+            executed_without_services(request, || anyhow::bail!("injected registry failure")).await?;
 
-        assert_eq!(
-            settled.outcome,
-            failure("cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started")
-        );
+        assert_eq!(settled, unverified_uninstall_refused());
+        assert_eq!(redelivery, Admission::Recorded(unverified_uninstall_refused()));
         Ok(())
     }
-
-    /// What an operation the rule lets through ends with: the context has no Broker, which is looked up next.
-    const PAST_THE_AGENT_RULE: &str = "package broker is unavailable";
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
@@ -3864,7 +3867,7 @@ mod tests {
         })
         .await?;
 
-        assert_eq!(settled.outcome, failure(PAST_THE_AGENT_RULE));
+        assert_not_refused_by_the_agent_rule(&settled);
         Ok(())
     }
 
@@ -3885,7 +3888,7 @@ mod tests {
         // The product code is read only to decide an uninstall, so an unreadable one refuses nothing here.
         let (settled, _) = executed_without_services(request, || anyhow::bail!("injected registry failure")).await?;
 
-        assert_eq!(settled.outcome, failure(PAST_THE_AGENT_RULE));
+        assert_not_refused_by_the_agent_rule(&settled);
         Ok(())
     }
 

@@ -55,6 +55,7 @@ impl BrokerTask {
             skip_signature_validation: config.skip_signature_validation,
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
+            // UNTESTED: The broker runs with the registry lookup; see `read_agent_product_code`.
             agent_product_code: crate::server::read_agent_product_code,
         });
         Self {

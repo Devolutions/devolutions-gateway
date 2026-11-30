@@ -1047,4 +1047,35 @@ mod tests {
         );
         assert_unspent(&state, &client, &spec, &issued);
     }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn only_an_uninstall_that_names_the_agent_is_rejected_by_the_agent_rule() {
+        let mut state = state(true, 0);
+        Arc::get_mut(&mut state)
+            .expect("state is not shared")
+            .agent_product_code = || Ok(Some(uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")));
+        let client = client();
+        let agent_install = GrantSpec {
+            package_id: PackageIdentifier("Devolutions.Agent".to_owned()),
+            ..spec(&client)
+        };
+        let agent_update = GrantSpec {
+            operation: Operation::Update,
+            no_upgrade: false,
+            ..agent_install.clone()
+        };
+
+        for (case, spec) in [
+            ("uninstall of another package", uninstall_spec(&client, "Contoso.Tools")),
+            ("update of the Agent", agent_update),
+            ("install of the Agent", agent_install),
+        ] {
+            let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+
+            let (status, _) = execute(&state, &client, &spec, &issued).await;
+
+            assert_eq!(status, StatusCode::OK, "{case}");
+        }
+    }
 }

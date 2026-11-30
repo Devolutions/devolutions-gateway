@@ -195,13 +195,17 @@ pub struct BrokerState {
 }
 
 /// Reads the MSI product code of the installed Devolutions Agent from the registry.
-pub(crate) fn read_agent_product_code() -> anyhow::Result<Option<uuid::Uuid>> {
-    // UNTESTED: The broker task runs with this lookup, which reads the Agent's own upgrade code and returns a failed
-    // read.
-    // Another product's code, or a failure read as "not installed", would let a request uninstall the Agent through
-    // an identifier that contains its product code.
-    // The tests inject their own lookup, so none runs this one.
-    // Check both, and the lookup the task gives its state, when changing this.
+///
+/// `Ok(None)` means that no Agent MSI is installed.
+/// The broker and the Agent's remote package operations both decide with this lookup whether an uninstall names the
+/// installed Agent.
+pub fn read_agent_product_code() -> anyhow::Result<Option<uuid::Uuid>> {
+    // UNTESTED: This reads the Agent's own upgrade code and reports a failed read as an error.
+    // Another product's code, or a failure reported as "not installed", would let a request uninstall the Agent
+    // through an identifier that contains its product code.
+    // The tests inject their own lookup, so none runs this one or checks that its two callers are given it.
+    // Check both properties, and that the broker task's state and the Agent's remote operations still use this
+    // lookup, when changing this.
     Ok(devolutions_agent_shared::windows::registry::get_product_code(
         devolutions_agent_shared::windows::AGENT_UPDATE_CODE,
     )?)
