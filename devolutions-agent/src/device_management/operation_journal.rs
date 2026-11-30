@@ -50,7 +50,7 @@ use anyhow::{Context as _, bail, ensure};
 use arc_swap::ArcSwap;
 use camino::Utf8Path;
 use parking_lot::{Condvar, Mutex};
-use private_fs::{Access, Account, Dir, Existing, Fallback, FileOptions, Replace, Rule, Share};
+use private_fs::{Access, Account, Dir, Existing, Fallback, FileId, FileOptions, Replace, Rule, Share};
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -153,7 +153,7 @@ struct State {
     unavailable: bool,
     /// The identity of the index file this journal last read or wrote, so a replacement is detected even when its
     /// content is unchanged.
-    index_identity: Option<FileIdentity>,
+    index_identity: Option<FileId>,
 }
 
 #[derive(Clone, Debug)]
@@ -498,7 +498,7 @@ impl OperationJournal {
         Ok(())
     }
 
-    fn load_index(&self, was_missing: bool) -> anyhow::Result<(BTreeSet<String>, FileIdentity)> {
+    fn load_index(&self, was_missing: bool) -> anyhow::Result<(BTreeSet<String>, FileId)> {
         let Some(file) = self.open_index()? else {
             ensure!(was_missing, "package operation journal index is missing");
             ensure!(
@@ -513,11 +513,16 @@ impl OperationJournal {
             let file = self
                 .write(INDEX_NAME, &bytes, Replace::Refuse)
                 .context("persist package operation journal index")?;
-            return Ok((admitted, file_identity(&file)?));
+            return Ok((admitted, self.index_identity(&file, INDEX_NAME)?));
         };
 
-        let identity = file_identity(&file)?;
+        let identity = self.index_identity(&file, INDEX_NAME)?;
         Ok((read_index(file)?, identity))
+    }
+
+    fn index_identity(&self, file: &std::fs::File, name: &str) -> anyhow::Result<FileId> {
+        private_fs::file_id(file, &self.directory.path().join(name))
+            .context("read package operation index file identity")
     }
 
     /// Opens the index, restoring the previous index if installation was interrupted before the new index appeared.
@@ -574,7 +579,7 @@ impl OperationJournal {
             .context("open current package operation journal index")?
             .context("package operation journal index is missing")?;
         ensure!(
-            Some(file_identity(&current)?) == state.index_identity,
+            Some(self.index_identity(&current, INDEX_NAME)?) == state.index_identity,
             "package operation journal index was replaced while open"
         );
         Ok(current)
@@ -635,7 +640,7 @@ impl OperationJournal {
             .context("open previous package operation journal index")?
             .context("previous package operation journal index is missing")?;
         ensure!(
-            file_identity(&file)? == file_identity(current)?,
+            self.index_identity(&file, PREVIOUS_INDEX_NAME)? == self.index_identity(current, INDEX_NAME)?,
             "package operation journal index was replaced while open"
         );
         ensure!(
@@ -675,7 +680,7 @@ impl OperationJournal {
             .replace_index(current, &previous, &bytes)
             .context("persist package operation journal index");
         let installed = self.refuse_on_error(&mut state, written)?;
-        let identity = file_identity(&installed);
+        let identity = self.index_identity(&installed, INDEX_NAME);
         state.index_identity = Some(self.refuse_on_error(&mut state, identity)?);
 
         let record = Record {
@@ -997,35 +1002,6 @@ fn parse_record(file: std::fs::File, name: &str) -> anyhow::Result<Record> {
         "stored package operation request has another operation ID"
     );
     Ok(record)
-}
-
-#[cfg(unix)]
-type FileIdentity = (u64, u64);
-
-#[cfg(windows)]
-type FileIdentity = (u64, [u8; 16]);
-
-#[cfg(unix)]
-fn file_identity(file: &std::fs::File) -> anyhow::Result<FileIdentity> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let metadata = file.metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(windows)]
-fn file_identity(file: &std::fs::File) -> anyhow::Result<FileIdentity> {
-    use std::os::windows::io::AsRawHandle as _;
-
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
-
-    let mut info = FILE_ID_INFO::default();
-    let size = u32::try_from(size_of::<FILE_ID_INFO>()).expect("FILE_ID_INFO size fits in u32");
-    // SAFETY: The file handle is open, and the output buffer has the required size.
-    unsafe { GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size) }
-        .context("read package operation index file identity")?;
-    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 fn read_limited(file: std::fs::File, limit: u64) -> anyhow::Result<Vec<u8>> {
@@ -2165,6 +2141,9 @@ mod tests {
         Ok(())
     }
 
+    // UNTESTED: On Windows, replacing the records directory during admission must refuse new writes.
+    // NTFS prevents renaming it while admission holds the index open.
+    // When changing how admission holds the index, check whether replacement can occur and still refuses writes.
     #[cfg(unix)]
     #[test]
     fn records_directory_replaced_during_admission_refuses_it() -> anyhow::Result<()> {
@@ -2252,7 +2231,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn removed_live_records_directory_refuses_new_writes() -> anyhow::Result<()> {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -2262,7 +2240,7 @@ mod tests {
         journal.admit("authority", &existing)?;
         journal.complete("authority", &existing, Outcome::Succeeded)?;
         let records = journal_path(&data);
-        std::fs::rename(&records, data.join(DIRECTORY_NAME).join("moved-records"))?;
+        std::fs::rename(&records, data.join("moved-records"))?;
 
         assert!(journal.admit("authority", &request("new", "pkg")).is_err());
         assert!(!records.exists());
@@ -2273,7 +2251,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn replaced_live_records_directory_refuses_new_writes() -> anyhow::Result<()> {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -2284,7 +2261,7 @@ mod tests {
         journal.complete("authority", &existing, Outcome::Succeeded)?;
         let records = journal_path(&data);
         let saved_index = std::fs::read(records.join(INDEX_NAME))?;
-        std::fs::rename(&records, data.join(DIRECTORY_NAME).join("moved-records"))?;
+        std::fs::rename(&records, data.join("moved-records"))?;
         let replacement = journal
             ._lock
             .dir

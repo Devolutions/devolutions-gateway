@@ -304,6 +304,17 @@ impl Dir {
     }
 }
 
+/// Identifies a file for as long as it exists, across renames: its device or volume, and its number there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId(sys::FileId);
+
+/// Returns the identity of an open file, at `path`.
+pub fn file_id(file: &File, path: &Utf8Path) -> Result<FileId> {
+    sys::file_id(file)
+        .map(FileId)
+        .map_err(|error| Error::io(path, "read file ID", error))
+}
+
 /// Checks an open file, at `path`, against `rule`.
 pub fn check_file(file: &File, path: &Utf8Path, rule: &Rule) -> Result<()> {
     sys::check_file(file, path, rule)
