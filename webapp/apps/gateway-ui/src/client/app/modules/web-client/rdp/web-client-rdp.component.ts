@@ -2,7 +2,6 @@ import { Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
 import {
   Backend,
   type Credentials,
-  type CredentialsRequirement,
   credentialsCallback,
   displayControl,
   preConnectionBlob,
@@ -24,7 +23,7 @@ import { debounceTime, EMPTY, firstValueFrom, from, noop, Observable, of, Subscr
 import { catchError, map, switchMap, takeUntil, tap } from 'rxjs/operators';
 import '@devolutions/iron-remote-desktop/iron-remote-desktop.js';
 import { ActivatedRoute } from '@angular/router';
-import { SessionTerminationInfo } from '@devolutions/iron-remote-desktop';
+import { type CredentialsRequirement, SessionTerminationInfo } from '@devolutions/iron-remote-desktop';
 import { DVL_RDP_ICON, JET_RDP_URL } from '@gateway/app.constants';
 import { AnalyticService, ProtocolString } from '@gateway/shared/services/analytic.service';
 import { ComponentResizeObserverService } from '@shared/services/component-resize-observer.service';
