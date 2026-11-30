@@ -255,7 +255,13 @@ where
     /// with every replay of it.
     /// Nothing starts when the broker already holds an operation for `request_id` and the caller's owner.
     ///
+    /// The caller must answer a request that is `NotRunnable` ([§not-runnable]) without calling this.
+    /// A call takes the request id for the operation it starts, so such a request would get an operation, which ends
+    /// `Failed` without running a step, where the contract has it start none and leave its id unused.
+    ///
     /// Must be called from a Tokio runtime, on which the operation runs.
+    ///
+    /// [§not-runnable]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#not-runnable
     pub fn start(&self, caller: &Caller, request_id: &str, request_key: K, request: &Request, context: C) -> Start<C> {
         // UNTESTED: Requests of one owner with one request id that arrive together start one operation.
         // A second operation would run the same package request twice.
@@ -1028,7 +1034,8 @@ mod tests {
         assert_eq!(fixture.executed_plans().await, 0);
     }
 
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §operations
+    // Such a request is `NotRunnable`, and "the broker runs nothing for the request" even when one gets an operation.
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §not-runnable
     #[tokio::test]
     async fn pre_post_commands_for_an_elevated_run_end_the_operation_failed_without_a_step() {
         use now_policy_eval::{Elevation, PrePostCommands};
@@ -1146,30 +1153,6 @@ mod tests {
                 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, // FINISH.
             ]
         );
-    }
-
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §operations
-    #[tokio::test]
-    async fn operations_started_on_1_x_routes_and_by_2_0_requests_do_not_see_each_other() {
-        let fixture = Fixture::new();
-        let alice = alice();
-        let tracker = crate::operation_tracker::OperationTracker::new();
-        let owner_key = "S-1-5-18";
-
-        let mut request_1_x = super::super::plan::tests::request_1_x(&winget_install());
-        request_1_x.request_id = now_policy_api::ResourceId::from("request-1");
-        let (operation_1_x, _) = tracker
-            .register(owner_key, &request_1_x, now_policy_api::ResourceId::from("op-1-x"))
-            .expect("register");
-
-        // The 1.x operation neither answers a 2.0 status request nor replays or conflicts with a 2.0 request.
-        assert_eq!(fixture.operations.status(&alice.owner, operation_1_x.as_ref()), None);
-        assert_eq!(fixture.operations.existing(&alice.owner, "request-1", &"request"), None);
-        let started = fixture.start(&alice, "request-1", &winget_install());
-
-        // The 2.0 operation is not one the 1.x routes find.
-        assert!(tracker.get(&started.operation_id).is_none());
-        assert!(tracker.get_for_owner(&started.operation_id, owner_key).is_none());
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §operations

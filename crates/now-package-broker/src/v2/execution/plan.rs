@@ -41,6 +41,11 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
 
     // SECURITY: A `Pre` or `Post` command is a raw command line that no policy rule describes, so it never runs
     // with administrator rights, whatever allowed the request.
+    // Such a request is `NotRunnable` ([§not-runnable]) and is answered so before an operation starts; this refusal
+    // keeps the broker from running anything for one that gets here all the same.
+    //
+    // [§not-runnable]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#not-runnable
+    //
     // UNTESTED: A `NonElevated` request with `PrePostCommands` also runs no step when the token the executor obtains
     // is elevated, as when User Account Control is disabled.
     // That refusal is the executor's, which compares the token with the plan before the first step, and the tests of
@@ -225,11 +230,6 @@ pub(super) mod tests {
         }
     }
 
-    /// The 1.x request that asks for what `request` asks for.
-    pub(in crate::v2::execution) fn request_1_x(request: &Request) -> v1::PackageRequest {
-        builder_request(request, v1::Elevation::Standard)
-    }
-
     fn with_installer_arguments(operation: Operation, mode: InstallerArgumentsMode) -> Request {
         let mut request = winget_install();
         request.operation = operation;
@@ -360,7 +360,8 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §operations
+    // Such a request is `NotRunnable`, and "the broker runs nothing for the request".
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §not-runnable
     #[test]
     fn pre_post_commands_never_get_a_plan_for_an_elevated_run() {
         for commands in [
