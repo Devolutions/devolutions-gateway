@@ -35,8 +35,9 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
 /// Maximum number of concurrently served connections per client user.
 ///
-/// Keeps a single user from holding every connection slot.
-const MAX_CONCURRENT_CONNECTIONS_PER_USER: usize = 4;
+/// Keeps a single user from holding every connection slot. The Agent never runs more concurrent
+/// package operations than this, so its remote grants are not refused as busy by this limit.
+pub const MAX_CONCURRENT_CONNECTIONS_PER_USER: usize = 8;
 
 /// Maximum number of concurrent busy replies to clients over the connection limit.
 ///
@@ -206,12 +207,14 @@ enum Admission {
 /// after the handoff. A burst of more simultaneous clients than listening instances can
 /// still briefly see `ERROR_PIPE_BUSY`, which clients wait out with `WaitNamedPipeW`,
 /// as `NamedPipeClientStream.Connect` does.
-/// A client that cannot be handed off is disconnected so that its instance listens again.
+/// A client that cannot be handed off is disconnected, and its instance is replaced rather than
+/// listening again (see [`replace_instance`]).
 /// Clients over the connection limit are handed off for a busy reply while busy reply
 /// slots remain. Instance failures are retried with backoff instead of ending the loop.
-/// While a failed spare creation is backing off, the loop keeps listening and disconnects
-/// the clients that arrive in the meantime. Repeated connect failures and rejections are
-/// rate-limited in the log, and connect failures are slowed down with backoff.
+/// While neither a spare nor a replacement instance can be created, no instance listens, so
+/// clients see `ERROR_PIPE_BUSY` until creation succeeds, and the unserved instance keeps the pipe name.
+/// Repeated connect failures and rejections are rate-limited in the log, and connect failures
+/// are slowed down with backoff.
 async fn accept_loop(
     pipe_name: &str,
     shutdown: &CancellationToken,
@@ -285,8 +288,15 @@ async fn accept_loop(
                 ),
                 None => {}
             }
-            if !recycle_instance(pipe_name, &mut server, &mut spare, &mut retry, create_instance)
-                && !retry.wait(shutdown).await
+            if !replace_instance(
+                pipe_name,
+                &mut server,
+                &mut spare,
+                &mut retry,
+                create_instance,
+                shutdown,
+            )
+            .await
             {
                 return;
             }
@@ -324,8 +334,15 @@ async fn accept_loop(
                             "Rejected named pipe client: too many concurrent connections and busy replies"
                         );
                     }
-                    if !recycle_instance(pipe_name, &mut server, &mut spare, &mut retry, create_instance)
-                        && !retry.wait(shutdown).await
+                    if !replace_instance(
+                        pipe_name,
+                        &mut server,
+                        &mut spare,
+                        &mut retry,
+                        create_instance,
+                        shutdown,
+                    )
+                    .await
                     {
                         return;
                     }
@@ -348,8 +365,15 @@ async fn accept_loop(
                 );
             }
             drop(admission);
-            if !recycle_instance(pipe_name, &mut server, &mut spare, &mut retry, create_instance)
-                && !retry.wait(shutdown).await
+            if !replace_instance(
+                pipe_name,
+                &mut server,
+                &mut spare,
+                &mut retry,
+                create_instance,
+                shutdown,
+            )
+            .await
             {
                 return;
             }
@@ -625,39 +649,57 @@ impl UserAdmission {
     }
 }
 
-/// Make `server` listen again after a client that is not served.
+/// Replace `server`, whose client is not served, with a listening instance.
 ///
-/// Disconnects the client and reuses the instance. If that fails, the instance is replaced
-/// by a new one created before the old one closes, or else by the spare, whose replacement
-/// is then retried with backoff. Returns `false` when none of these worked.
-fn recycle_instance(
+/// A disconnected instance never listens again, because the read the pipe started for its
+/// previous client keeps that client's bytes or error, and the next client would read them as its own.
+/// The replacement is created before the old instance closes, so the pipe name stays held.
+/// When creation fails, the spare takes its place and is itself replaced with backoff.
+/// Without a spare, the client is disconnected and the old instance only holds the pipe name,
+/// without listening, until a replacement is created with backoff.
+/// Returns `false` when `shutdown` is cancelled first.
+async fn replace_instance(
     pipe_name: &str,
     server: &mut NamedPipeServer,
     spare: &mut SpareInstance,
     retry: &mut RetryDelay,
     create_instance: &(dyn Fn(&str, bool) -> anyhow::Result<NamedPipeServer> + Sync),
+    shutdown: &CancellationToken,
 ) -> bool {
-    let Err(error) = server.disconnect() else {
-        return true;
-    };
-
-    warn!(%error, "Failed to disconnect named pipe instance; replacing it");
-    match create_instance(pipe_name, false) {
+    let error = match create_instance(pipe_name, false) {
         Ok(next) => {
             *server = next;
-            true
+            return true;
         }
-        Err(error) => {
-            error!(
+        Err(error) => error,
+    };
+    error!(
+        error = format!("{error:#}"),
+        "Failed to create a replacement named pipe instance"
+    );
+
+    if let Some(next) = spare.instance.take() {
+        *server = next;
+        spare.retry_at = Some(tokio::time::Instant::now() + retry.advance());
+        return true;
+    }
+
+    if let Err(error) = server.disconnect() {
+        debug!(%error, "Failed to disconnect an unserved named pipe client");
+    }
+    loop {
+        if !retry.wait(shutdown).await {
+            return false;
+        }
+        match create_instance(pipe_name, false) {
+            Ok(next) => {
+                *server = next;
+                return true;
+            }
+            Err(error) => error!(
                 error = format!("{error:#}"),
-                "Failed to create a replacement named pipe instance"
-            );
-            let Some(next) = spare.instance.take() else {
-                return false;
-            };
-            *server = next;
-            spare.retry_at = Some(tokio::time::Instant::now() + retry.advance());
-            true
+                "Failed to create a replacement named pipe instance; retrying"
+            ),
         }
     }
 }
@@ -1000,6 +1042,7 @@ mod tests {
             .expect("the accept loop is running")
     }
 
+    // oracle: regression #2029
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accept_loop_keeps_a_listening_instance_while_connections_are_held() {
         use tokio::io::AsyncReadExt as _;
@@ -1044,6 +1087,7 @@ mod tests {
             .expect("the accept loop does not panic");
     }
 
+    // oracle: regression #2029
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accept_loop_keeps_a_spare_instance_for_clients_arriving_during_a_handoff() {
         use std::sync::atomic::AtomicUsize;
@@ -1090,58 +1134,163 @@ mod tests {
             .expect("the accept loop does not panic");
     }
 
+    /// Create instances like [`create_owned_test_instance`], failing the first `failures` non-first creations.
+    fn failing_spare_creations(
+        failures: usize,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl Fn(&str, bool) -> anyhow::Result<NamedPipeServer> + Send + Sync + 'static {
+        move |pipe_name, first_instance| {
+            if first_instance {
+                return create_owned_test_instance(pipe_name, true);
+            }
+            if attempts.fetch_add(1, Ordering::SeqCst) < failures {
+                anyhow::bail!("injected pipe instance failure");
+            }
+            create_owned_test_instance(pipe_name, false)
+        }
+    }
+
+    // oracle: mutant listening again on the unserved instance, or dropping it without a replacement, which releases the pipe name
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn accept_loop_keeps_listening_while_spare_instance_creation_backs_off() {
+    async fn accept_loop_holds_the_pipe_name_without_listening_while_instance_creation_fails() {
         use std::sync::atomic::AtomicUsize;
 
         use tokio::io::AsyncReadExt as _;
+        use windows::Win32::Foundation::ERROR_PIPE_BUSY;
 
         let pipe_name = unique_pipe_name("backoff");
-        let spare_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
         let (shutdown, mut dispatched, task) = spawn_accept_loop_with(
             &pipe_name,
             limits(4, 4),
-            {
-                let spare_attempts = Arc::clone(&spare_attempts);
-                move |pipe_name, first_instance| {
-                    if first_instance {
-                        create_owned_test_instance(pipe_name, true)
-                    } else {
-                        spare_attempts.fetch_add(1, Ordering::SeqCst);
-                        anyhow::bail!("injected spare instance failure")
-                    }
-                }
-            },
+            failing_spare_creations(usize::MAX, Arc::clone(&attempts)),
             // Long enough that every client below arrives during the backoff.
             RetryDelay::new(Duration::from_secs(60), Duration::from_secs(60)),
         );
 
-        for attempt in 0..3 {
-            // The instance must be listening again promptly, well before the retry delay ends.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut client = loop {
-                match open_client(&pipe_name) {
-                    Ok(client) => break client,
-                    Err(_) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(10)).await,
-                    Err(error) => panic!("no listening instance during backoff (attempt {attempt}): {error}"),
-                }
-            };
-            let mut buffer = [0u8; 1];
-            let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buffer))
-                .await
-                .expect("the client is disconnected promptly");
-            assert!(matches!(read, Ok(0) | Err(_)), "unexpected read: {read:?}");
-        }
+        // Without a spare, the client cannot be handed off, so it is disconnected promptly.
+        let mut client = open_client_when_listening(&pipe_name).await;
+        let mut buffer = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buffer))
+            .await
+            .expect("the client is disconnected promptly");
+        assert!(matches!(read, Ok(0) | Err(_)), "unexpected read: {read:?}");
 
+        // The disconnected instance does not listen again, but it keeps the pipe name.
+        for _ in 0..3 {
+            let error = open_client(&pipe_name).expect_err("no instance listens during the backoff");
+            assert_eq!(
+                error.raw_os_error(),
+                Some(ERROR_PIPE_BUSY.0.cast_signed()),
+                "the pipe name stays held: {error}"
+            );
+        }
         assert_eq!(
-            spare_attempts.load(Ordering::SeqCst),
-            1,
-            "spare instance creation is not retried before the delay elapses"
+            attempts.load(Ordering::SeqCst),
+            2,
+            "one spare and one replacement attempt are made before the delay elapses"
         );
+        assert!(dispatched.try_recv().is_err(), "no client is dispatched");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the accept loop stops on shutdown during the backoff")
+            .expect("the accept loop does not panic");
+    }
+
+    // oracle: mutant giving up on instance creation after a failure instead of retrying it with backoff
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accept_loop_recovers_after_transient_instance_creation_failures() {
+        use std::sync::atomic::AtomicUsize;
+
+        let pipe_name = unique_pipe_name("recover");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (shutdown, mut dispatched, task) = spawn_accept_loop_with(
+            &pipe_name,
+            limits(4, 0),
+            failing_spare_creations(3, Arc::clone(&attempts)),
+            RetryDelay::new(Duration::from_millis(10), Duration::from_millis(50)),
+        );
+
+        // Clients arriving during the failures are disconnected or wait; once creation succeeds,
+        // both instances listen and each new client is served.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        #[expect(
+            clippy::collection_is_never_read,
+            reason = "keeps each client connected until the end of the test"
+        )]
+        let mut clients = Vec::new();
+        let mut served = 0;
+        while served < 4 {
+            assert!(Instant::now() < deadline, "clients are served after the failures stop");
+            if let Ok(client) = open_client(&pipe_name) {
+                clients.push(client);
+            }
+            while let Ok((_server, admission)) = dispatched.try_recv() {
+                assert!(matches!(admission, Admission::Serve(_)));
+                served += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(
-            dispatched.try_recv().is_err(),
-            "no client is dispatched without a spare instance"
+            attempts.load(Ordering::SeqCst) > 3,
+            "creation is retried after each failure"
         );
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the accept loop stops on shutdown")
+            .expect("the accept loop does not panic");
+    }
+
+    // oracle: regression #2029
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rejected_client_bytes_never_reach_the_next_client() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const ROUNDS: usize = 30;
+
+        let pipe_name = unique_pipe_name("stale");
+        let (shutdown, mut dispatched, task) = spawn_accept_loop(&pipe_name, limits(1, 0));
+
+        let mut held_client = open_client_when_listening(&pipe_name).await;
+        let mut held = next_dispatched(&mut dispatched).await;
+        for round in 0..ROUNDS {
+            // Over both limits, each rejected client writes before the loop disconnects it.
+            for rejected in 0..2 {
+                let mut client = open_client_when_listening(&pipe_name).await;
+                let _ = client
+                    .write_all(format!("REJECTED-{round}-{rejected}").as_bytes())
+                    .await;
+                let mut buffer = [0u8; 1];
+                let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buffer))
+                    .await
+                    .expect("a rejected client is disconnected promptly");
+                assert!(matches!(read, Ok(0) | Err(_)), "unexpected read: {read:?}");
+            }
+            assert!(dispatched.try_recv().is_err(), "a rejected client is not dispatched");
+
+            drop(held);
+            drop(held_client);
+            let message = format!("SERVED-{round:04}");
+            held_client = open_client_when_listening(&pipe_name).await;
+            held_client.write_all(message.as_bytes()).await.expect("write request");
+            held = next_dispatched(&mut dispatched).await;
+            assert!(matches!(held.1, Admission::Serve(_)));
+
+            let mut received = vec![0u8; message.len()];
+            tokio::time::timeout(Duration::from_secs(10), held.0.read_exact(&mut received))
+                .await
+                .expect("the served client's bytes arrive")
+                .unwrap_or_else(|error| panic!("round {round}: first read failed: {error}"));
+            assert_eq!(
+                String::from_utf8_lossy(&received),
+                message,
+                "round {round}: the first read returns the served client's own bytes"
+            );
+        }
 
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), task)
@@ -1224,6 +1373,7 @@ mod tests {
         );
     }
 
+    // oracle: regression #2029
     #[test]
     fn user_connection_slots_are_capped_per_user() {
         let slots = Arc::new(UserConnectionSlots::new(2));
@@ -1241,6 +1391,58 @@ mod tests {
 
     fn same_user(user_sid: &Sid) -> &Sid {
         user_sid
+    }
+
+    fn capture_another_user(_server: &NamedPipeServer) -> anyhow::Result<Sid> {
+        Sid::from_well_known(Security::WinLocalSystemSid, None).context("SYSTEM SID")
+    }
+
+    // oracle: mutant serving a client whose captured identity belongs to another user than the one admitted
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn user_admission_rejects_a_client_whose_user_changed_during_capture() {
+        use tokio::io::AsyncReadExt as _;
+
+        let pipe_name = unique_pipe_name("user-change");
+        let connection_permits = Arc::new(Semaphore::new(1));
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)));
+        let server = create_owned_test_instance(&pipe_name, true).expect("create pipe instance");
+        let mut client = open_client(&pipe_name).expect("open client");
+        server.connect().await.expect("accept client");
+        let permit = Arc::clone(&connection_permits)
+            .try_acquire_owned()
+            .expect("connection slot");
+
+        let was_served = AtomicBool::new(false);
+        admission
+            .serve(
+                server,
+                permit,
+                capture_another_user,
+                same_user,
+                |_server, _user| async {
+                    was_served.store(true, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+        assert!(
+            !was_served.load(Ordering::SeqCst),
+            "a client whose user changed is not served"
+        );
+        let mut buffer = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buffer))
+            .await
+            .expect("the rejected client is disconnected");
+        assert!(matches!(read, Ok(0) | Err(_)), "unexpected read: {read:?}");
+        assert_eq!(
+            connection_permits.available_permits(),
+            1,
+            "the connection slot is released"
+        );
+        assert!(
+            admission.user_slots.try_acquire(&current_user_sid()).is_some(),
+            "the user slot is released"
+        );
     }
 
     /// Connect a client and admit it like the pipe server does, with the current user as the client user.
@@ -1280,6 +1482,7 @@ mod tests {
         (client, task)
     }
 
+    // oracle: regression #2029
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn user_admission_replies_busy_over_the_per_user_limit_and_reuses_released_slots() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1368,6 +1571,7 @@ mod tests {
         release.add_permits(MAX_PER_USER);
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn busy_reply_is_a_well_formed_service_unavailable_response() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1401,6 +1605,7 @@ mod tests {
         serving.await.expect("serving task");
     }
 
+    // oracle: regression #2029
     #[tokio::test]
     async fn connected_client_user_is_looked_up_from_the_pipe() {
         let pipe_name = unique_pipe_name("user");
@@ -1481,6 +1686,7 @@ mod tests {
         assert_eq!(retry.next, INSTANCE_RETRY_INITIAL_DELAY);
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn pipe_client_access_never_includes_pipe_instance_creation() {
         use windows::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_WRITE};
@@ -1490,6 +1696,7 @@ mod tests {
         assert_ne!(PIPE_CLIENT_ACCESS & FILE_GENERIC_WRITE.0, FILE_GENERIC_WRITE.0);
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
     async fn client_access_cannot_create_additional_pipe_instances() {
         let pipe_name = unique_pipe_name("instance");
@@ -1525,6 +1732,7 @@ mod tests {
         assert_eq!(&response, b"pong");
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
     async fn client_access_rejects_generic_write_clients() {
         use tokio::net::windows::named_pipe::ClientOptions;

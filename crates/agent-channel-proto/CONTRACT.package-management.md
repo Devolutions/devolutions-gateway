@@ -368,6 +368,7 @@ The installed list may omit an installation that the manager can act on, so the 
 The Agent mints an opaque, short-lived, single-use grant, also called a bypass token, held in the Broker's memory.
 The grant binds the target user SID, operation type, manager, source, package ID, version, scope, requested elevation and Broker request ID.
 UniGetUI sends `POST /v1/package-operations/execute-grant` over the Broker's named pipe while running unelevated as the target user.
+UniGetUI opens the execution pipe with `GENERIC_READ | FILE_WRITE_DATA` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, never `GENERIC_WRITE`, which includes `FILE_CREATE_PIPE_INSTANCE`; the Broker grants that right only to SYSTEM and Administrators, so an open requesting it fails for standard users.
 The request uses `Content-Type: application/json`, `Accept: application/json` and exactly one `X-Devolutions-Package-Grant` header.
 Before sending the grant, UniGetUI authenticates the pipe server as the live Broker service.
 It uses the server authentication in `CONTRACT.package-management.md §registration`.
@@ -588,7 +589,10 @@ Messages and details contain no grant value, captured output, command preview or
 | Conflicting request or operation identity | 409 | `Conflict` |
 | Grant route not implemented by a rebuilt Broker | 501 | `UnsupportedEndpoint` |
 | Grant route absent on an older Broker | 404 | No structured body is required. |
+| Broker over its connection limit, overall or for the caller's user | 503 | `BrokerPaused` |
 
+The Broker chooses the busy reply when it admits the connection, before routing the request, so a busy reply never consumes a grant.
+The Agent never runs more concurrent package operations than the Broker's per-user connection limit, so its own grants alone never exceed that limit for one target user.
 Each rejection starts no work for that request.
 It consumes no grant, except that a consumed grant may have been used by an earlier request.
 Another concurrent request may independently consume the same grant.
