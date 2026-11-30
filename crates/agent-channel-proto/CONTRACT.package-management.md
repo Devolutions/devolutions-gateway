@@ -618,7 +618,7 @@ The Broker classifies a connection over its connection limit from its request li
 A `POST /v1/package-operations/execute-grant` request with exactly one grant header naming a pending grant, one that is issued, unexpired, unconsumed and not revoked, is served instead of refused, unless 8 such connections are already being served or another one presents the same grant.
 A request over the limit that is not served this way gets the busy reply, which therefore never consumes a grant.
 The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its grants once, before it expires, and no other connection presents them, the Broker never answers the Agent's grant requests busy, whatever other connections it has.
-A busy reply to a grant request therefore means that one of these conditions did not hold, and like any other rejection it leaves the operation's outcome `UNKNOWN`.
+A busy reply to a grant request therefore means that one of these conditions did not hold; like any other rejection, it does not establish the operation's outcome.
 While the Broker is already reading or answering 16 connections over its limit, not counting those served in grant slots, it closes a further one without reading its request or responding, which also consumes no grant.
 Each rejection starts no work for that request.
 It consumes no grant, except that a consumed grant may have been used by an earlier request.

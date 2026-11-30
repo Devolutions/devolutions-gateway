@@ -51,8 +51,8 @@ const MAX_CONCURRENT_CONNECTIONS_PER_USER: usize = 8;
 
 /// Maximum number of connections served over the connection limits because their request presents a pending grant.
 ///
-/// Only the Agent issues grants, and it never runs more concurrent package operations than this,
-/// so connections presenting none of its pending grants never get the Agent's grants refused as busy.
+/// Only the Agent issues grants, and it never runs more concurrent package operations than this.
+/// Connections presenting none of its pending grants therefore never get the Agent's grants refused as busy.
 pub const MAX_CONCURRENT_GRANT_CONNECTIONS: usize = 8;
 
 /// Maximum number of clients over the connection limits whose request is being read or answered busy.
@@ -205,15 +205,17 @@ struct AcceptLimits {
 /// Answer a client over a connection limit, holding a busy reply slot.
 ///
 /// The client's request is classified before routing.
-/// A request presenting a pending grant is served in a grant slot, which replaces the busy reply slot, until the
-/// connection deadline, unless every grant slot is taken or another connection holds one for the same grant.
+/// A request presenting a pending grant is served in a grant slot, which replaces the busy reply slot, until the connection deadline.
+/// It gets a busy reply instead when every grant slot is taken or another connection holds one for the same grant.
 /// Any other request gets a busy reply, which never consumes a grant, since the grant route is never reached.
 async fn reply_over_limit(server: NamedPipeServer, busy_permit: OwnedSemaphorePermit, grants: Arc<GrantAdmission>) {
     reply_over_limit_within(server, busy_permit, grants, BUSY_REPLY_DEADLINE, CONNECTION_DEADLINE).await;
 }
 
-/// [`reply_over_limit`], closing the connection `busy_deadline` after accept unless it holds a grant slot, and
-/// `connection_deadline` after accept otherwise.
+/// Answer a client over a connection limit as [`reply_over_limit`] does, with the given deadlines.
+///
+/// The connection closes `busy_deadline` after accept unless it holds a grant slot, and `connection_deadline` after accept otherwise.
+/// A connection cut short is disconnected, so its client sees it end even while the capture of its identity still holds the pipe.
 async fn reply_over_limit_within(
     server: NamedPipeServer,
     busy_permit: OwnedSemaphorePermit,
@@ -223,6 +225,7 @@ async fn reply_over_limit_within(
 ) {
     let accepted_at = tokio::time::Instant::now();
     let pipe = Arc::new(server);
+    let mut cut_short = DisconnectOnDrop(Some(Arc::clone(&pipe)));
     let slot = Arc::new(parking_lot::Mutex::new(OverLimitSlot::Busy { _permit: busy_permit }));
     let router = axum::Router::new().fallback({
         let pipe = Arc::clone(&pipe);
@@ -233,7 +236,10 @@ async fn reply_over_limit_within(
     let serve = serve_connection(SharedPipe(pipe), router);
     tokio::pin!(serve);
     tokio::select! {
-        () = &mut serve => return,
+        () = &mut serve => {
+            cut_short.disarm();
+            return;
+        }
         () = tokio::time::sleep_until(accepted_at + busy_deadline) => {}
     }
     if matches!(*slot.lock(), OverLimitSlot::Busy { .. }) {
@@ -245,6 +251,29 @@ async fn reply_over_limit_within(
         .is_err()
     {
         warn!("Closed named pipe connection: deadline exceeded");
+    } else {
+        cut_short.disarm();
+    }
+}
+
+/// Disconnects a pipe when dropped, unless disarmed.
+///
+/// Disconnecting discards the data the client has not read yet, so only a connection cut short is disconnected.
+struct DisconnectOnDrop(Option<Arc<NamedPipeServer>>);
+
+impl DisconnectOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DisconnectOnDrop {
+    fn drop(&mut self) {
+        if let Some(pipe) = self.0.take()
+            && let Err(error) = pipe.disconnect()
+        {
+            debug!(%error, "Failed to disconnect a named pipe connection cut short");
+        }
     }
 }
 
@@ -265,8 +294,8 @@ async fn serve_over_limit(
     };
     debug!("Client presenting a pending grant connected to named pipe over the connection limit");
 
-    // The blocking capture holds the pipe, so its handle stays valid, and the grant slot, so the slot stays taken,
-    // even when the connection is dropped first.
+    // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
+    // It also holds the grant slot, so that the slot stays taken until the capture ends.
     let capture = {
         let grants = Arc::clone(&grants);
         tokio::task::spawn_blocking(move || {
@@ -319,8 +348,8 @@ type GrantRouterBuilder = Box<dyn Fn(&NamedPipeServer) -> anyhow::Result<axum::R
 
 /// Serves the clients over a connection limit whose request presents a pending grant.
 ///
-/// Only the Agent issues grants, so connections presenting none of them cannot take these slots, and each grant
-/// holds at most one of them at a time.
+/// Only the Agent issues grants, so connections presenting none of them cannot take these slots.
+/// Each grant holds at most one of them at a time.
 struct GrantAdmission {
     max_connections: usize,
     claimed: parking_lot::Mutex<HashSet<PendingGrant>>,
@@ -362,8 +391,9 @@ impl GrantAdmission {
         )
     }
 
-    /// Take a grant slot for the pending grant that `request` presents, unless that grant already holds one or
-    /// none is left.
+    /// Take a grant slot for the pending grant that `request` presents.
+    ///
+    /// Returns `None` when that grant already holds a slot or none is left.
     fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<GrantSlot> {
         let grant = (self.pending)(presented_grant(request)?)?;
         let mut claimed = self.claimed.lock();
@@ -2115,10 +2145,12 @@ mod tests {
                 .expect("write request");
             (client, task)
         };
+        // Each connection's task is joined before the next one opens, so that its busy reply slot is released.
         let busy = async |request: &str| {
-            let (mut client, _task) = connect().await;
+            let (mut client, task) = connect().await;
             let response = exchange(&mut client, request).await;
             assert!(response.starts_with("HTTP/1.1 503"), "{request}: {response}");
+            task.await.expect("the connection task does not panic");
         };
 
         let first = start_grant(&grants[0]).await;
@@ -2139,7 +2171,7 @@ mod tests {
         busy(&grant_request(&grants[2])).await;
 
         release_grant.add_permits(2);
-        for (mut client, _task) in [first, second] {
+        for (mut client, task) in [first, second] {
             let mut response = Vec::new();
             tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
                 .await
@@ -2148,6 +2180,7 @@ mod tests {
             let response = String::from_utf8(response).expect("UTF-8 response");
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
             assert!(response.ends_with("served"), "{response}");
+            task.await.expect("the connection task does not panic");
         }
 
         // The finished connections released their grant slots.
@@ -2316,6 +2349,57 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_cut_short_during_capture_is_disconnected_before_the_capture_ends() {
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grant = issue_grant(&store);
+        let (capturing_tx, mut capturing) = tokio::sync::mpsc::unbounded_channel();
+        let (finish_tx, finish) = mpsc::channel::<()>();
+        let finish = parking_lot::Mutex::new(finish);
+        let grants = Arc::new(GrantAdmission::new(
+            1,
+            move |grant| store.pending(grant),
+            move |_server| {
+                capturing_tx.send(()).expect("the test holds the receiver");
+                finish.lock().recv().expect("the test finishes the capture");
+                Ok(axum::Router::new())
+            },
+        ));
+        let pipe_name = unique_pipe_name("grant-cut-short");
+        let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
+        let mut client = open_client(&pipe_name).expect("open client");
+        server.connect().await.expect("accept client");
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("busy reply slot");
+        let serving = tokio::spawn(reply_over_limit_within(
+            server,
+            permit,
+            Arc::clone(&grants),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ));
+
+        write_request(&mut client, &grant_request(&grant)).await;
+        recv_within(&mut capturing, "the client's identity is being captured").await;
+        let mut response = Vec::new();
+        let read = {
+            use tokio::io::AsyncReadExt as _;
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+                .await
+                .expect("the client sees its connection end while the capture still runs")
+        };
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "unexpected read: {read:?} {}",
+            String::from_utf8_lossy(&response)
+        );
+        serving.await.expect("serving task");
+
+        finish_tx.send(()).expect("the capture is waiting");
     }
 
     // oracle: mutant closing an admitted grant connection at the busy deadline, or keeping a busy one past it

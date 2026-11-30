@@ -381,7 +381,7 @@ impl RemoteGrantStore {
             .lock()
             .grants
             .get(&key)
-            .is_some_and(|entry| entry.expires_at > now)
+            .is_some_and(|entry| now < entry.expires_at)
             .then_some(PendingGrant(key))
     }
 
