@@ -5234,8 +5234,7 @@ dependencies = [
 [[package]]
 name = "now-policy"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14bf619b405ffb47839ee24baebe1866009d1aea49b112afe0da1465fda7e700"
+source = "git+https://github.com/Devolutions/now-libraries?rev=77307f5106d9764d03a420d22fd8377c99432af5#77307f5106d9764d03a420d22fd8377c99432af5"
 dependencies = [
  "chrono",
  "schemars 0.9.0",
@@ -5249,8 +5248,7 @@ dependencies = [
 [[package]]
 name = "now-policy-api"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d72b70c897187df0bb789335d51b709113eb9f0784e0f69f05fc501d8919b05"
+source = "git+https://github.com/Devolutions/now-libraries?rev=77307f5106d9764d03a420d22fd8377c99432af5#77307f5106d9764d03a420d22fd8377c99432af5"
 dependencies = [
  "chrono",
  "derive_more",
@@ -5266,13 +5264,12 @@ dependencies = [
 [[package]]
 name = "now-policy-eval"
 version = "0.0.0"
-source = "git+https://github.com/Devolutions/now-libraries?rev=bd8760e4664835d3b420aa481ed00c753848a115#bd8760e4664835d3b420aa481ed00c753848a115"
+source = "git+https://github.com/Devolutions/now-libraries?rev=77307f5106d9764d03a420d22fd8377c99432af5#77307f5106d9764d03a420d22fd8377c99432af5"
 
 [[package]]
 name = "now-policy-server-template"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cb17df500bcc9d9a5909eee68e5bfd66c6b15dae56ca7b1473f2c6d6fd537a9"
+source = "git+https://github.com/Devolutions/now-libraries?rev=77307f5106d9764d03a420d22fd8377c99432af5#77307f5106d9764d03a420d22fd8377c99432af5"
 dependencies = [
  "aide 0.15.1",
  "async-trait",

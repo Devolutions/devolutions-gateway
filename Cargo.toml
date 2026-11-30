@@ -33,6 +33,11 @@ lto = true
 
 [patch.crates-io]
 tracing-appender = { git = "https://github.com/CBenoit/tracing.git", rev = "42097daf92e683cf18da7639ddccb056721a796c" }
+# TEMPORARY: the 2.0 package broker API types are not published yet.
+# These three patches must go, and the crates.io versions that carry the types must be required instead, before this change merges.
+now-policy = { git = "https://github.com/Devolutions/now-libraries", rev = "77307f5106d9764d03a420d22fd8377c99432af5" }
+now-policy-api = { git = "https://github.com/Devolutions/now-libraries", rev = "77307f5106d9764d03a420d22fd8377c99432af5" }
+now-policy-server-template = { git = "https://github.com/Devolutions/now-libraries", rev = "77307f5106d9764d03a420d22fd8377c99432af5" }
 
 [workspace.lints.rust]
 # Declare the custom cfgs.
