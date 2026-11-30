@@ -53,6 +53,7 @@ fn state() -> BrokerState {
         manager_probe_cache: Default::default(),
         remote_grants: RemoteGrantStore::new(),
         agent_product_code: || Ok(None),
+        operations: Default::default(),
     }
 }
 
@@ -1006,19 +1007,23 @@ async fn an_allowed_request_with_commands_for_an_elevated_run_is_not_runnable() 
             decision("Allow", "DefaultDeny", &["PrePostCommands"], true),
         ),
     ] {
-        let state = Arc::new(state_with_policy(rules, enforcement));
+        for (path, request) in [
+            (EVALUATE, package_request(elevated_with_a_command())),
+            (EXECUTE, execution_request("request-1", elevated_with_a_command())),
+        ] {
+            let broker = Broker::with_policy(rules, enforcement);
 
-        let request = package_request(elevated_with_a_command());
+            let reply = send(&broker.state, &client(), post_value(path, &request)).await;
 
-        let reply = send(&state, &client(), post_value(EVALUATE, &request)).await;
-
-        assert_eq!(
-            (reply.status, &reply.body["Code"]),
-            (422, &serde_json::json!("NotRunnable")),
-            "{reply:?}"
-        );
-        assert_eq!(reply.members(), ["Code", "Decision", "Message"], "{reply:?}");
-        assert_eq!(reply.body["Decision"], expected);
+            assert_eq!(
+                (reply.status, &reply.body["Code"]),
+                (422, &serde_json::json!("NotRunnable")),
+                "{reply:?}"
+            );
+            assert_eq!(reply.members(), ["Code", "Decision", "Message"], "{reply:?}");
+            assert_eq!(reply.body["Decision"], expected);
+            assert_eq!(broker.runs().await, 0);
+        }
     }
 }
 
@@ -1118,4 +1123,639 @@ async fn a_request_the_contract_refuses_whatever_the_policy_is_refused_in_audit_
     )
     .await;
     wildcard_image_name.assert_error(400, "BadRequest");
+}
+
+/// What the executor of a test does next for the operation it runs.
+enum Step {
+    /// Reports that the manager process was launched at the given time.
+    Launch(chrono::DateTime<chrono::Utc>),
+    /// The manager process exits on its own with the given code.
+    Exit(i32),
+    /// Runs until the operation is canceled.
+    RunUntilCanceled,
+}
+
+/// An executor that counts what it was asked to run and does what the test tells it.
+struct ScriptedExecutor {
+    runs: std::sync::atomic::AtomicUsize,
+    steps: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Step>>,
+}
+
+#[async_trait]
+impl CommandExecutor for ScriptedExecutor {
+    async fn execute(
+        &self,
+        context: &ExecutionContext,
+        process_started: Option<ProcessStartedCallback>,
+    ) -> anyhow::Result<ExecutionOutput> {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut steps = self.steps.lock().await;
+        loop {
+            match steps.recv().await.expect("the test dropped its steps") {
+                Step::Launch(at) => process_started.as_ref().expect("launch callback")(at),
+                Step::Exit(exit_code) => {
+                    return Ok(ExecutionOutput {
+                        exit_code,
+                        ..ExecutionOutput::default()
+                    });
+                }
+                Step::RunUntilCanceled => {
+                    context.cancel_token.cancelled().await;
+                    return Err(crate::executor::OperationCanceled.into());
+                }
+            }
+        }
+    }
+}
+
+/// A broker whose operations do what the test tells them.
+struct Broker {
+    state: Arc<BrokerState>,
+    executor: Arc<ScriptedExecutor>,
+    steps: tokio::sync::mpsc::UnboundedSender<Step>,
+}
+
+impl Broker {
+    /// A broker whose accepted policy has `rules`, and `enforcement` as extra top-level members.
+    fn with_policy(rules: &str, enforcement: &str) -> Self {
+        Self::from_state(state_with_policy(rules, enforcement))
+    }
+
+    /// The broker `state` describes, with the executor of the test in place of its own.
+    fn from_state(state: BrokerState) -> Self {
+        let (steps, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let executor = Arc::new(ScriptedExecutor {
+            runs: std::sync::atomic::AtomicUsize::new(0),
+            steps: tokio::sync::Mutex::new(receiver),
+        });
+        let state = Arc::new(BrokerState {
+            executor: Arc::clone(&executor) as Arc<dyn CommandExecutor>,
+            ..state
+        });
+
+        Self { state, executor, steps }
+    }
+
+    fn step(&self, step: Step) {
+        self.steps.send(step).expect("the executor is gone");
+    }
+
+    /// The number of operations the executor was asked to run, once every task that can run has run.
+    async fn runs(&self) -> usize {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        self.executor.runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sends an execution request for `request` that must start an operation, and returns the response.
+    async fn start(&self, request: &serde_json::Value) -> Reply {
+        let reply = send(&self.state, &client(), post_value(EXECUTE, request)).await;
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert!(reply.body["OperationId"].is_string(), "{reply:?}");
+        reply
+    }
+
+    /// Asks for the status of the operation until it is `status`, and returns that response.
+    async fn wait_for(&self, operation_id: &str, status: &str) -> Reply {
+        let reached = async {
+            loop {
+                let reply = send(&self.state, &client(), get(&status_path(operation_id))).await;
+                assert_eq!(reply.status, 200, "{reply:?}");
+                if reply.body["Status"] == status {
+                    return reply;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), reached)
+            .await
+            .unwrap_or_else(|_| panic!("the operation never became {status}"))
+    }
+}
+
+/// An execution request for [`package_request`] with `members` added or replaced.
+fn execution_request(request_id: &str, members: serde_json::Value) -> serde_json::Value {
+    let mut request = package_request(members);
+    request["RequestId"] = serde_json::json!(request_id);
+    request
+}
+
+fn operation_id(reply: &Reply) -> &str {
+    reply.body["OperationId"].as_str().expect("OperationId is a string")
+}
+
+fn status_path(operation_id: &str) -> String {
+    format!("/v2/operations/{operation_id}")
+}
+
+fn cancel_path(operation_id: &str) -> String {
+    format!("/v2/operations/{operation_id}/cancel")
+}
+
+/// The members of a response without `absent`, which the contract lets the broker leave out.
+fn members_without<'a>(reply: &'a Reply, absent: &str) -> Vec<&'a str> {
+    let mut members = reply.members();
+    members.retain(|member| *member != absent);
+    members
+}
+
+fn timestamp(reply: &Reply, member: &str) -> chrono::DateTime<chrono::Utc> {
+    let text = reply.body[member]
+        .as_str()
+        .unwrap_or_else(|| panic!("{member} is a string"));
+    assert!(text.ends_with('Z'), "{member} is written with the offset Z: {text}");
+    chrono::DateTime::parse_from_rfc3339(text)
+        .unwrap_or_else(|_| panic!("{member} is a timestamp"))
+        .to_utc()
+}
+
+fn at(seconds: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(1_800_000_000 + seconds, 0).expect("timestamp")
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §execute
+#[tokio::test]
+async fn an_allowed_execution_starts_an_operation_and_names_it() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let before = chrono::Utc::now();
+
+    let reply = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+
+    let after = chrono::Utc::now();
+    assert_eq!(reply.content_type.as_deref(), Some("application/json"), "{reply:?}");
+    assert_eq!(
+        members_without(&reply, "EventPipe"),
+        ["Decision", "EvaluatedAt", "OperationId", "Policy", "Status"],
+        "{reply:?}"
+    );
+    assert_eq!(
+        reply.body["Decision"],
+        serde_json::json!({
+            "Outcome": "Allow",
+            "Check": "AllowRules",
+            "Rules": [{ "Id": "allow-all", "Reason": "anything goes" }],
+            "OptIns": [],
+            "Audited": false,
+        })
+    );
+    assert_eq!(
+        reply.body["Policy"],
+        serde_json::json!({ "Id": "corp-baseline", "Revision": 3 })
+    );
+    assert!(
+        (before..=after).contains(&timestamp(&reply, "EvaluatedAt")),
+        "{reply:?}"
+    );
+    // The manager process has not been launched.
+    assert_eq!(reply.body["Status"], "Starting");
+    // An identifier is 1 to 128 ASCII letters, digits, `.`, `_`, `:` and `-`, and starts with a letter or digit.
+    let operation_id = operation_id(&reply);
+    assert!((1..=128).contains(&operation_id.len()), "{reply:?}");
+    assert!(
+        operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte)),
+        "{reply:?}"
+    );
+    assert!(operation_id.as_bytes()[0].is_ascii_alphanumeric(), "{reply:?}");
+    if let Some(event_pipe) = reply.body.get("EventPipe") {
+        let event_pipe = event_pipe.as_str().expect("EventPipe is a string");
+        assert!((1..=256).contains(&event_pipe.len()), "{reply:?}");
+        assert!(
+            event_pipe
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(broker.runs().await, 1);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §execute
+#[tokio::test]
+async fn a_denied_execution_starts_no_operation_and_leaves_its_request_id_unused() {
+    let broker = Broker::with_policy("[]", "");
+
+    let denied = send(
+        &broker.state,
+        &client(),
+        post_value(EXECUTE, &execution_request("request-1", serde_json::json!({}))),
+    )
+    .await;
+
+    assert_eq!(denied.status, 200, "{denied:?}");
+    assert_eq!(denied.members(), ["Decision", "EvaluatedAt", "Policy"], "{denied:?}");
+    assert_eq!(denied.body["Decision"], decision("Deny", "DefaultDeny", &[], false));
+
+    // The request id is unused, so another package request with it does not conflict.
+    let other = execution_request(
+        "request-1",
+        serde_json::json!({ "Package": { "Id": "Git.Git", "Version": "2.46.0" } }),
+    );
+    let reply = send(&broker.state, &client(), post_value(EXECUTE, &other)).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.members(), ["Decision", "EvaluatedAt", "Policy"], "{reply:?}");
+    assert_eq!(broker.runs().await, 0);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §execute
+#[tokio::test]
+async fn an_execution_without_an_accepted_policy_is_policy_unavailable() {
+    for policy_file in [None, Some(format_1_document("legacy", 3))] {
+        let broker = Broker::from_state(state_with_policy_file(policy_file.as_deref()));
+
+        let reply = send(
+            &broker.state,
+            &client(),
+            post_value(EXECUTE, &execution_request("request-1", serde_json::json!({}))),
+        )
+        .await;
+
+        reply.assert_error(503, "PolicyUnavailable");
+        assert_eq!(broker.runs().await, 0);
+    }
+}
+
+/// The broker of `broker` once it holds no accepted policy, with the operations it held.
+fn without_policy(broker: &Broker) -> Arc<BrokerState> {
+    Arc::new(BrokerState {
+        operations: broker.state.operations.clone(),
+        ..state()
+    })
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §execute
+#[tokio::test]
+async fn an_equal_execution_request_with_a_used_request_id_replays_the_response_with_the_current_status() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let first = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    broker.step(Step::Launch(at(0)));
+    broker.wait_for(operation_id(&first), "Running").await;
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §equal-requests
+    // The same members with equal values in another key order are an equal request.
+    let reordered = r#"{
+        "Elevation": "NonElevated",
+        "Package": { "Version": "2.45.1", "Id": "Git.Git" },
+        "RequestId": "request-1",
+        "Source": { "Name": "winget" },
+        "Manager": "Winget",
+        "Operation": "Install"
+    }"#;
+    let replay = send(&broker.state, &client(), post_json(EXECUTE, reordered)).await;
+
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.members(), first.members(), "{replay:?}");
+    for member in ["Decision", "Policy", "EvaluatedAt", "OperationId"] {
+        assert_eq!(replay.body[member], first.body[member], "{member}");
+    }
+    assert_eq!(replay.body.get("EventPipe"), first.body.get("EventPipe"));
+    assert_eq!(replay.body["Status"], "Running");
+    assert_eq!(broker.runs().await, 1);
+
+    // The replay comes before the outcome of a broker that holds no accepted policy.
+    let replay = send(&without_policy(&broker), &client(), post_json(EXECUTE, reordered)).await;
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.body["OperationId"], first.body["OperationId"]);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §execute
+#[tokio::test]
+async fn an_unequal_execution_request_with_a_used_request_id_is_request_id_conflict() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+
+    for unequal in [
+        serde_json::json!({ "Package": { "Id": "Git.Git", "Version": "2.46.0" } }),
+        // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §equal-requests
+        // A request with `OptIns` does not have the same members as one without it.
+        serde_json::json!({ "OptIns": {} }),
+    ] {
+        let request = execution_request("request-1", unequal);
+
+        let reply = send(&broker.state, &client(), post_value(EXECUTE, &request)).await;
+        reply.assert_error(409, "RequestIdConflict");
+
+        // The conflict comes before the outcome of a broker that holds no accepted policy.
+        let reply = send(&without_policy(&broker), &client(), post_value(EXECUTE, &request)).await;
+        reply.assert_error(409, "RequestIdConflict");
+    }
+    assert_eq!(broker.runs().await, 1);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §status
+#[tokio::test]
+async fn a_status_response_follows_an_operation_to_its_end() {
+    for (exit_code, terminal) in [(0, "Completed"), (3, "Failed")] {
+        let broker = Broker::with_policy(ALLOW_ALL, "");
+        let started = broker
+            .start(&execution_request("request-1", serde_json::json!({})))
+            .await;
+        let operation_id = operation_id(&started);
+
+        let starting = broker.wait_for(operation_id, "Starting").await;
+        assert_eq!(starting.content_type.as_deref(), Some("application/json"));
+        assert_eq!(members_without(&starting, "Message"), ["Status"], "{starting:?}");
+
+        broker.step(Step::Launch(at(5)));
+        let running = broker.wait_for(operation_id, "Running").await;
+        assert_eq!(
+            members_without(&running, "Message"),
+            ["StartedAt", "Status"],
+            "{running:?}"
+        );
+        assert_eq!(timestamp(&running, "StartedAt"), at(5));
+
+        let before = chrono::Utc::now();
+        broker.step(Step::Exit(exit_code));
+        let ended = broker.wait_for(operation_id, terminal).await;
+        let after = chrono::Utc::now();
+        assert_eq!(
+            members_without(&ended, "Message"),
+            ["CompletedAt", "ExitCode", "StartedAt", "Status"],
+            "{ended:?}"
+        );
+        assert_eq!(timestamp(&ended, "StartedAt"), at(5));
+        assert_eq!(ended.body["ExitCode"], exit_code);
+        assert!(
+            (before - chrono::TimeDelta::seconds(1)..=after).contains(&timestamp(&ended, "CompletedAt")),
+            "{ended:?}"
+        );
+    }
+}
+
+/// A client that runs as the user of the test process from another executable.
+struct OtherExecutable {
+    process: std::process::Child,
+    client: PipeClient,
+}
+
+impl OtherExecutable {
+    fn start() -> Self {
+        // The command interpreter waits for the input the test never writes.
+        let process = std::process::Command::new("cmd.exe")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start another process");
+        let client = PipeClient::from_process_id_for_identity(process.id()).expect("capture the other process");
+
+        Self { process, client }
+    }
+}
+
+impl Drop for OtherExecutable {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §operations
+#[tokio::test]
+async fn a_status_or_cancel_request_for_an_operation_the_broker_does_not_hold_for_its_owner_is_operation_not_found() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let started = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    let operation_id = operation_id(&started);
+    let other = OtherExecutable::start();
+    assert_ne!(other.client.executable_path(), client().executable_path());
+
+    // An operation of another owner.
+    for request in [get(&status_path(operation_id)), post(&cancel_path(operation_id))] {
+        let reply = send(&broker.state, &other.client, request).await;
+        reply.assert_error(404, "OperationNotFound");
+    }
+    // The cancel request of another owner left the operation as it was.
+    broker.wait_for(operation_id, "Starting").await;
+
+    // An operation the broker never started, and a path segment that is not an identifier.
+    for unknown in ["op-unknown", "-op"] {
+        for request in [get(&status_path(unknown)), post(&cancel_path(unknown))] {
+            let reply = send(&broker.state, &client(), request).await;
+            reply.assert_error(404, "OperationNotFound");
+        }
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §operations
+#[tokio::test]
+async fn a_request_id_belongs_to_its_owner() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let started = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    let other = OtherExecutable::start();
+
+    // Another package request with the same id from another owner neither conflicts nor replays.
+    let request = execution_request(
+        "request-1",
+        serde_json::json!({ "Package": { "Id": "Git.Git", "Version": "2.46.0" } }),
+    );
+    let reply = send(&broker.state, &other.client, post_value(EXECUTE, &request)).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert!(reply.body["OperationId"].is_string(), "{reply:?}");
+    assert_ne!(reply.body["OperationId"], started.body["OperationId"]);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §cancel
+#[tokio::test]
+async fn a_cancel_request_makes_an_operation_canceling_and_changes_nothing_once_it_ended() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let started = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    let operation_id = operation_id(&started);
+    broker.step(Step::Launch(at(0)));
+    broker.wait_for(operation_id, "Running").await;
+
+    let canceling = send(&broker.state, &client(), post(&cancel_path(operation_id))).await;
+
+    assert_eq!(canceling.status, 200, "{canceling:?}");
+    assert_eq!(canceling.content_type.as_deref(), Some("application/json"));
+    assert_eq!(canceling.body, serde_json::json!({ "Status": "Canceling" }));
+    assert_eq!(
+        send(&broker.state, &client(), get(&status_path(operation_id)))
+            .await
+            .body["Status"],
+        "Canceling"
+    );
+
+    // The broker ends the operation, which the manager process did not do on its own.
+    broker.step(Step::RunUntilCanceled);
+    let canceled = broker.wait_for(operation_id, "Canceled").await;
+    assert_eq!(
+        members_without(&canceled, "Message"),
+        ["CompletedAt", "StartedAt", "Status"],
+        "{canceled:?}"
+    );
+
+    let again = send(&broker.state, &client(), post(&cancel_path(operation_id))).await;
+    assert_eq!(again.status, 200, "{again:?}");
+    assert_eq!(again.body, serde_json::json!({ "Status": "Canceled" }));
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §cancel
+#[tokio::test]
+async fn a_cancel_request_for_an_ended_operation_answers_its_terminal_status() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let started = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    let operation_id = operation_id(&started);
+    broker.step(Step::Launch(at(0)));
+    broker.step(Step::Exit(0));
+    broker.wait_for(operation_id, "Completed").await;
+
+    let reply = send(&broker.state, &client(), post(&cancel_path(operation_id))).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.body, serde_json::json!({ "Status": "Completed" }));
+    broker.wait_for(operation_id, "Completed").await;
+}
+
+/// A 1.x request with the id `request_id`.
+fn request_1_x(request_id: &str) -> now_policy_api::PackageRequest {
+    use now_policy_api as api;
+
+    api::PackageRequest {
+        request_kind: api::PackageRequestKind,
+        request_version: api::API_VERSION_STR.into(),
+        request_id: api::ResourceId::from(request_id),
+        created_at: chrono::Utc::now(),
+        operation: api::Operation::Install,
+        manager: api::ManagerName::Winget,
+        source: api::RequestSource {
+            name: "winget".to_owned(),
+            url: None,
+        },
+        package: api::RequestPackage {
+            id: api::PackageIdentifier("Git.Git".to_owned()),
+            version: None,
+            architecture: None,
+            channel: None,
+        },
+        options: api::RequestOptions {
+            scope: None,
+            interactive: false,
+            skip_hash_check: false,
+            pre_release: false,
+            custom_install_location: None,
+            custom_parameters: Vec::new(),
+            pre_operation_command: None,
+            post_operation_command: None,
+            kill_before_operation: Vec::new(),
+            uninstall_previous: false,
+            no_upgrade: false,
+        },
+        client: api::ClientContext {
+            transport: api::Transport::HttpNamedPipe,
+            requested_elevation: api::Elevation::Standard,
+            effective_user: client().user_sid().to_string(),
+            client_executable_path: client().executable_path().display().to_string(),
+            client_version: "1.0.0".to_owned(),
+        },
+        include_command_preview: false,
+        capture_output: false,
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §operations
+#[tokio::test]
+async fn an_operation_of_the_1_x_routes_is_not_one_a_2_0_request_names_or_replays() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let request = request_1_x("request-1");
+    let owner_key = format!(
+        "{}|{}",
+        request.client.effective_user.to_lowercase(),
+        request.client.client_executable_path.to_lowercase()
+    );
+    let (operation_1_x, _) = broker
+        .state
+        .tracker
+        .register(&owner_key, &request, now_policy_api::ResourceId::from("op-1-x"))
+        .expect("register the 1.x operation");
+
+    for request in [
+        get(&status_path(operation_1_x.as_ref())),
+        post(&cancel_path(operation_1_x.as_ref())),
+    ] {
+        let reply = send(&broker.state, &client(), request).await;
+        reply.assert_error(404, "OperationNotFound");
+    }
+
+    // The id of the 1.x request neither conflicts with nor replays an execution request.
+    let started = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    assert_ne!(operation_id(&started), operation_1_x.as_ref());
+
+    // oracle: mutant holding the operations of both encodings in the tracker of the 1.x routes
+    assert!(broker.state.tracker.get(operation_id(&started)).is_none());
+    assert!(
+        broker
+            .state
+            .tracker
+            .get_for_owner(operation_id(&started), &owner_key)
+            .is_none()
+    );
+}
+
+/// An execution request to uninstall the package `id` through WinGet.
+fn uninstall(id: &str) -> serde_json::Value {
+    execution_request(
+        "request-1",
+        serde_json::json!({ "Operation": "Uninstall", "Package": { "Id": id } }),
+    )
+}
+
+/// Checks that the operation `started` names ended `Failed` without running a step.
+async fn assert_failed_without_a_step(broker: &Broker, started: &Reply) {
+    let failed = broker.wait_for(operation_id(started), "Failed").await;
+
+    assert_eq!(
+        members_without(&failed, "Message"),
+        ["CompletedAt", "Status"],
+        "{failed:?}"
+    );
+    assert_eq!(broker.runs().await, 0);
+}
+
+// oracle: mutant running an allowed uninstall of the Devolutions Agent, or any uninstall when the product code of the
+// installed Agent cannot be read
+#[tokio::test]
+async fn an_allowed_uninstall_of_the_devolutions_agent_ends_failed_without_a_step() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let started = broker.start(&uninstall("Devolutions.Agent")).await;
+    assert_eq!(started.body["Decision"]["Outcome"], "Allow");
+    assert_failed_without_a_step(&broker, &started).await;
+
+    let broker = Broker::from_state(BrokerState {
+        agent_product_code: || anyhow::bail!("the registry cannot be read"),
+        ..state_with_policy(ALLOW_ALL, "")
+    });
+    let started = broker.start(&uninstall("Git.Git")).await;
+    assert_failed_without_a_step(&broker, &started).await;
+}
+
+// oracle: mutant refusing every uninstall as one of the Devolutions Agent
+#[tokio::test]
+async fn an_allowed_uninstall_of_another_package_runs() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+
+    let started = broker.start(&uninstall("Git.Git")).await;
+
+    broker.step(Step::Launch(at(0)));
+    broker.wait_for(operation_id(&started), "Running").await;
+    assert_eq!(broker.runs().await, 1);
 }

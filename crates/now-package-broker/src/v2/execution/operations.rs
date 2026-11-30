@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::owner::Owner;
-use super::plan::plan;
+use super::plan::plan_protecting_agent;
 use crate::event_channel::{ChannelVersion, OperationEventSink, open_operation_channel_announcing};
 use crate::executor::{
     CommandExecutor, ExecutionContext, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
@@ -139,6 +139,8 @@ pub struct Operations<K, C> {
 
 struct Inner<K, C> {
     executor: Arc<dyn CommandExecutor>,
+    /// Reads the MSI product code of the installed Devolutions Agent.
+    agent_product_code: fn() -> anyhow::Result<Option<Uuid>>,
     state: Mutex<State<K, C>>,
 }
 
@@ -263,11 +265,25 @@ where
     K: PartialEq + Send + 'static,
     C: Clone + Send + 'static,
 {
-    /// Returns an empty registry whose operations run on `executor`.
+    /// Returns an empty registry whose operations run on `executor`, on a machine without Devolutions Agent.
+    #[cfg(test)]
     pub fn new(executor: Arc<dyn CommandExecutor>) -> Self {
+        Self::protecting_agent(executor, || Ok(None))
+    }
+
+    /// Returns an empty registry whose operations run on `executor` and never remove the Devolutions Agent.
+    ///
+    /// `agent_product_code` reads the MSI product code of the installed Agent, `Ok(None)` when none is installed.
+    /// An operation that removes a package runs no step and ends `Failed` when its request names the Agent, or when
+    /// the product code cannot be read.
+    pub fn protecting_agent(
+        executor: Arc<dyn CommandExecutor>,
+        agent_product_code: fn() -> anyhow::Result<Option<Uuid>>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 executor,
+                agent_product_code,
                 state: Mutex::new(State {
                     operations: HashMap::new(),
                     request_ids: HashMap::new(),
@@ -290,8 +306,8 @@ where
     ///
     /// [§not-runnable]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#not-runnable
     pub fn start(&self, caller: &Caller, request_id: &str, request_key: K, request: &Request, context: C) -> Start<C> {
-        // The plan depends on the request only, so no other request waits for it.
-        let planned = plan(request);
+        // The plan depends on the request and the installed Agent only, so no other request waits for it.
+        let planned = plan_protecting_agent(request, self.inner.agent_product_code);
 
         // UNTESTED: Requests of one owner with one request id that arrive together start one operation.
         // A second operation would run the same package request twice.

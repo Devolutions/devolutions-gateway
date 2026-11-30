@@ -192,6 +192,8 @@ pub struct BrokerState {
     /// `Ok(None)` means that no Agent MSI is installed.
     /// An error rejects every request that removes a package.
     pub agent_product_code: fn() -> anyhow::Result<Option<uuid::Uuid>>,
+    /// The operations started by the requests of the 2.0 encoding; `tracker` holds those of the 1.x routes.
+    pub operations: crate::v2::HeldOperations,
 }
 
 /// Reads the MSI product code of the installed Devolutions Agent from the registry.
@@ -1286,6 +1288,7 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            operations: Default::default(),
         }
     }
 
@@ -2185,6 +2188,7 @@ mod tests {
             manager_probe_cache,
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            operations: Default::default(),
         });
         (state, executor)
     }
@@ -2369,6 +2373,7 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            operations: Default::default(),
         }
     }
 

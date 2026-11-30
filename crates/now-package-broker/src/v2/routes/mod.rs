@@ -6,6 +6,8 @@
 //! [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
 
 mod capabilities;
+mod held;
+mod operations;
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -23,6 +25,7 @@ use now_policy_api::v2;
 use tower_service::Service as _;
 use tracing::{error, warn};
 
+pub use self::held::HeldOperations;
 use super::policy::{EvaluationError, is_not_runnable};
 use super::wire;
 use crate::audit::DenialReason;
@@ -253,6 +256,7 @@ impl Connection {
             Err(error @ EvaluationError::TimeOutOfRange) => return Err(Box::new(internal_error(&error))),
         };
         let not_runnable = is_not_runnable(&request, &decision);
+        let allowed = decision.outcome == now_policy_eval::Outcome::Allow;
         let decision = wire::decision(&decision).map_err(|error| Box::new(internal_error(&error)))?;
         let evaluated_at = wire::timestamp(evaluated_at).map_err(|error| Box::new(internal_error(&error)))?;
 
@@ -264,6 +268,8 @@ impl Connection {
         }
 
         Ok(Evaluated {
+            request,
+            allowed,
             decision,
             policy: policy.identity(),
             evaluated_at,
@@ -275,13 +281,15 @@ impl Connection {
         match route.endpoint {
             v2::Endpoint::Health => self.health(),
             v2::Endpoint::Capabilities => self.capabilities().await,
-            v2::Endpoint::Status | v2::Endpoint::Cancel | v2::Endpoint::Management => not_served(),
+            v2::Endpoint::Status => self.status(route),
+            v2::Endpoint::Cancel => self.cancel(route),
+            v2::Endpoint::Management => not_served(),
             v2::Endpoint::Evaluate => match wire::read_evaluation_request(body) {
                 Ok(request) => self.evaluate(&request),
                 Err(error) => bad_request(&error),
             },
             v2::Endpoint::Execute => match wire::read_execution_request(body) {
-                Ok(_request) => not_served(),
+                Ok(request) => self.execute(&request),
                 Err(error) => bad_request(&error),
             },
             v2::Endpoint::ExecuteBypass => match wire::read_bypass_request(body) {
@@ -302,6 +310,10 @@ impl Connection {
 
 /// A package request and the decision the accepted policy gave it.
 struct Evaluated {
+    /// The request as the evaluator read it, which is what an operation runs.
+    request: now_policy_eval::Request,
+    /// Whether the outcome of the decision is `Allow`.
+    allowed: bool,
     decision: v2::Decision,
     /// The identity of the policy that decided.
     policy: v2::PolicyIdentity,

@@ -326,6 +326,7 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            operations: Default::default(),
         })
     }
 

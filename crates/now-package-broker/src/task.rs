@@ -57,6 +57,7 @@ impl BrokerTask {
             remote_grants: RemoteGrantStore::new(),
             // UNTESTED: The broker runs with the registry lookup; see `read_agent_product_code`.
             agent_product_code: crate::server::read_agent_product_code,
+            operations: Default::default(),
         });
         Self {
             state,
@@ -89,6 +90,11 @@ impl Task for BrokerTask {
         // Bridge the agent's ShutdownSignal to the cancellation token used by subsystems.
         let shutdown = CancellationToken::new();
         state.tracker.clone().spawn_eviction_task(shutdown.clone());
+        // UNTESTED: The broker stops holding the operations of the 2.0 encoding once they ended long enough ago.
+        // Without this task every ended operation stays in memory, and its request id stays taken, until the broker
+        // restarts.
+        // No test runs the broker task, so check that this call remains when changing how the task starts.
+        state.operations.spawn_eviction_task(&state, shutdown.clone());
         let denial_summary_handle = crate::audit::spawn_denial_summary_task(shutdown.clone());
 
         // Spawn policy watcher task.
