@@ -10,8 +10,12 @@ import {
   Renderer2,
   ViewChild,
 } from '@angular/core';
-import { IronError, SessionTerminationInfo, UserInteraction } from '@devolutions/iron-remote-desktop';
-import type { CredentialsRequirement } from '@devolutions/iron-remote-desktop-vnc';
+import {
+  type CredentialsRequirement,
+  IronError,
+  SessionTerminationInfo,
+  UserInteraction,
+} from '@devolutions/iron-remote-desktop';
 import { DVL_WARNING_ICON } from '@gateway/app.constants';
 import {
   Credentials,
