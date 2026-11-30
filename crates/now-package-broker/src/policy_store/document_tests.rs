@@ -993,9 +993,14 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             writable,
         ),
         (
-            "file that gives format version 2.0.0 twice",
+            "document that gives format version 2.0.0 twice",
             document_with_format_versions("2.0.0", "2.0.0"),
-            writable,
+            unwritable,
+        ),
+        (
+            "document that repeats a key of another object, then gives format version 2.0.0 again",
+            ending_with_format_version(&repeating_its_publisher(&document("corp-baseline", 3)), "2.0.0"),
+            unwritable,
         ),
         (
             "file with another format version",
@@ -1039,6 +1044,10 @@ async fn format_1_write_never_replaces_a_format_2_file() {
         (
             "document that repeats a key of another object",
             repeating_its_publisher(&document("corp-baseline", 3)),
+        ),
+        (
+            "document that gives format version 2.0.0 twice",
+            document_with_format_versions("2.0.0", "2.0.0"),
         ),
     ];
     let operations = [

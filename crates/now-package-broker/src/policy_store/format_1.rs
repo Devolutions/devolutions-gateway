@@ -45,26 +45,23 @@ const FORMAT_VERSION_POINTER: &str = "/PolicyFormatVersion";
 ///
 /// - No error, or only errors the reader reports once it read that format version: the file is in format 2.x.
 /// - `UnsupportedFormatVersion`, or `MissingKey` for the format version: it is not.
-/// - `DuplicateKey` for the format version: it is not, whatever the values, so a file that gives its format version
-///   twice stays repairable.
-/// - `DuplicateKey` for another key: the reader stops there without reading the format version, so the top-level
+/// - `DuplicateKey`, whatever the key: the reader reports it without reading the format version, so the top-level
 ///   `PolicyFormatVersion` members decide.
 ///   The file is in format 2.x when there is at least one and each of them is the string `"2.0.0"`.
-///   A 1.x file that repeats a key therefore stays repairable.
+///   A file that gives that format version twice is therefore in format 2.x, a file that gives two different format
+///   versions is not, and a 1.x file that repeats a key stays repairable.
 /// - `MalformedDocument` or `DocumentTooLarge`: it is not, because nothing reads a format version from such a file.
 ///   A 2.x file damaged that way stays writable for the 1.x endpoints.
 pub(super) fn is_format_2(content: &[u8], errors: &[PolicyError]) -> bool {
-    let mut repeats_another_key = false;
+    let mut repeats_a_key = false;
 
     for error in errors {
         match error.code {
             PolicyErrorCode::DocumentTooLarge
             | PolicyErrorCode::MalformedDocument
             | PolicyErrorCode::UnsupportedFormatVersion => return false,
-            PolicyErrorCode::MissingKey | PolicyErrorCode::DuplicateKey if error.pointer == FORMAT_VERSION_POINTER => {
-                return false;
-            }
-            PolicyErrorCode::DuplicateKey => repeats_another_key = true,
+            PolicyErrorCode::MissingKey if error.pointer == FORMAT_VERSION_POINTER => return false,
+            PolicyErrorCode::DuplicateKey => repeats_a_key = true,
             PolicyErrorCode::MissingKey
             | PolicyErrorCode::UnknownKey
             | PolicyErrorCode::ConflictingKeys
@@ -74,7 +71,7 @@ pub(super) fn is_format_2(content: &[u8], errors: &[PolicyError]) -> bool {
         }
     }
 
-    !repeats_another_key || every_format_version_is_2(content)
+    !repeats_a_key || every_format_version_is_2(content)
 }
 
 /// Returns whether the document in `content` has `PolicyFormatVersion` members and each of them is the string
