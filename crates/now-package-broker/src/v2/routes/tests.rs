@@ -1138,6 +1138,8 @@ enum Step {
 /// An executor that counts what it was asked to run and does what the test tells it.
 struct ScriptedExecutor {
     runs: std::sync::atomic::AtomicUsize,
+    /// What it was asked to run, in the order it was asked.
+    ran: std::sync::Mutex<Vec<ExecutionContext>>,
     steps: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Step>>,
 }
 
@@ -1148,6 +1150,10 @@ impl CommandExecutor for ScriptedExecutor {
         context: &ExecutionContext,
         process_started: Option<ProcessStartedCallback>,
     ) -> anyhow::Result<ExecutionOutput> {
+        self.ran
+            .lock()
+            .expect("no test panics with the lock")
+            .push(context.clone());
         self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut steps = self.steps.lock().await;
         loop {
@@ -1186,6 +1192,7 @@ impl Broker {
         let (steps, receiver) = tokio::sync::mpsc::unbounded_channel();
         let executor = Arc::new(ScriptedExecutor {
             runs: std::sync::atomic::AtomicUsize::new(0),
+            ran: std::sync::Mutex::new(Vec::new()),
             steps: tokio::sync::Mutex::new(receiver),
         });
         let state = Arc::new(BrokerState {
@@ -2150,23 +2157,501 @@ async fn a_policy_replacement_leaves_its_attempt_and_its_result_under_its_own_re
     );
 }
 
-// oracle: mutant answering a bypass request the broker cannot serve with a body of the 1.x encoding, or running a
+const BYPASS_TOKEN_HEADER: &str = "x-devolutions-bypass-token";
+
+/// A bypass token that has each kind of character a token may have.
+const TOKEN: &str = "t0ken.A_b~c:d-e";
+
+/// A bypass request for [`package_request`] with `members` added or replaced.
+fn bypass_request(request_id: &str, members: serde_json::Value) -> serde_json::Value {
+    execution_request(request_id, members)
+}
+
+fn without_source(mut request: serde_json::Value) -> serde_json::Value {
+    request
+        .as_object_mut()
+        .expect("the request is an object")
+        .remove("Source");
+    request
+}
+
+/// A bypass request to uninstall the package `id` through `manager`.
+fn bypass_uninstall(manager: &str, id: &str) -> serde_json::Value {
+    without_source(bypass_request(
+        "request-1",
+        serde_json::json!({ "Operation": "Uninstall", "Manager": manager, "Package": { "Id": id } }),
+    ))
+}
+
+/// A bypass request with the body `body` and one bypass token header for each of `tokens`.
+fn post_bypass(tokens: &[&str], body: &serde_json::Value) -> Request<Body> {
+    let mut request = post_value(EXECUTE_BYPASS, body);
+    for token in tokens {
+        let token = axum::http::HeaderValue::from_str(token).expect("a field value");
+        request.headers_mut().append(BYPASS_TOKEN_HEADER, token);
+    }
+    request
+}
+
+/// Gives the broker `token` with the request it binds and the SID of the user it binds, as Devolutions Agent does.
+fn hold_for(state: &BrokerState, token: &str, request: &serde_json::Value, user_sid: Sid) {
+    let request = crate::v2::wire::read_bypass_request(request.to_string().as_bytes()).expect("a bypass request");
+    state
+        .operations
+        .of(state)
+        .bypass_tokens
+        .hold(token, request, user_sid)
+        .expect("the broker holds the token");
+}
+
+/// Gives the broker `token` bound to `request` and to the user of the test process.
+fn hold(state: &BrokerState, token: &str, request: &serde_json::Value) {
+    hold_for(state, token, request, client().user_sid().clone());
+}
+
+/// Sends the bypass request `request`, which `token` authorizes and which must start an operation, and returns the
+/// response.
+async fn start_bypass(broker: &Broker, token: &str, request: &serde_json::Value) -> Reply {
+    hold(&broker.state, token, request);
+    let reply = send(&broker.state, &client(), post_bypass(&[token], request)).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert!(reply.body["OperationId"].is_string(), "{reply:?}");
+    reply
+}
+
+/// What the executor of `broker` was asked to run, in the order it was asked.
+fn ran(broker: &Broker) -> Vec<ExecutionContext> {
+    broker
+        .executor
+        .ran
+        .lock()
+        .expect("no test panics with the lock")
+        .clone()
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_bypass_request_its_token_authorizes_starts_an_operation_without_any_policy() {
+    // The broker holds no accepted policy.
+    let broker = Broker::from_state(state());
+    let request = bypass_request("request-1", serde_json::json!({}));
+    hold(&broker.state, TOKEN, &request);
+
+    let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.content_type.as_deref(), Some("application/json"));
+    assert_eq!(
+        members_without(&reply, "EventPipe"),
+        ["OperationId", "Status"],
+        "{reply:?}"
+    );
+    assert_eq!(reply.body["Status"], "Starting");
+    assert!(!reply.body.to_string().contains(TOKEN), "{reply:?}");
+    assert_eq!(broker.runs().await, 1);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+// The field value of a header has no space or tab at either end (RFC 9110 §5.5).
+#[tokio::test]
+async fn the_token_of_a_bypass_request_is_the_field_value_of_its_header() {
+    let broker = Broker::from_state(state());
+    let request = bypass_request("request-1", serde_json::json!({}));
+    hold(&broker.state, TOKEN, &request);
+
+    let padded = format!(" \t{TOKEN}\t ");
+    let reply = send(&broker.state, &client(), post_bypass(&[&padded], &request)).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §operations
+#[tokio::test]
+async fn the_owner_of_a_bypass_operation_reads_its_status_and_cancels_it() {
+    let broker = Broker::from_state(state());
+    let started = start_bypass(&broker, TOKEN, &bypass_request("request-1", serde_json::json!({}))).await;
+    let operation_id = operation_id(&started);
+
+    broker.step(Step::Launch(at(5)));
+    let running = broker.wait_for(operation_id, "Running").await;
+    assert_eq!(timestamp(&running, "StartedAt"), at(5));
+
+    // The operation is not one of another owner.
+    let other = OtherExecutable::start();
+    for request in [get(&status_path(operation_id)), post(&cancel_path(operation_id))] {
+        let reply = send(&broker.state, &other.client, request).await;
+        reply.assert_error(404, "OperationNotFound");
+    }
+
+    let canceling = send(&broker.state, &client(), post(&cancel_path(operation_id))).await;
+    assert_eq!(canceling.status, 200, "{canceling:?}");
+    assert_eq!(canceling.body, serde_json::json!({ "Status": "Canceling" }));
+    broker.step(Step::RunUntilCanceled);
+    broker.wait_for(operation_id, "Canceled").await;
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn an_equal_bypass_request_with_the_token_of_a_held_operation_replays_the_response() {
+    let broker = Broker::from_state(state());
+    let first = start_bypass(&broker, TOKEN, &bypass_request("request-1", serde_json::json!({}))).await;
+    broker.step(Step::Launch(at(0)));
+    broker.wait_for(operation_id(&first), "Running").await;
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §equal-requests
+    // The same members with equal values in another key order are an equal request.
+    let reordered = serde_json::from_str(
+        r#"{
+            "Elevation": "NonElevated",
+            "Package": { "Version": "2.45.1", "Id": "Git.Git" },
+            "RequestId": "request-1",
+            "Source": { "Name": "winget" },
+            "Manager": "Winget",
+            "Operation": "Install"
+        }"#,
+    )
+    .expect("a JSON object");
+    let replay = send(&broker.state, &client(), post_bypass(&[TOKEN], &reordered)).await;
+
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.members(), first.members(), "{replay:?}");
+    assert_eq!(replay.body["OperationId"], first.body["OperationId"]);
+    assert_eq!(replay.body.get("EventPipe"), first.body.get("EventPipe"));
+    assert_eq!(replay.body["Status"], "Running");
+    assert!(!replay.body.to_string().contains(TOKEN), "{replay:?}");
+
+    // The request gets its operation after the operation failed as well.
+    broker.step(Step::Exit(3));
+    broker.wait_for(operation_id(&first), "Failed").await;
+    let replay = send(&broker.state, &client(), post_bypass(&[TOKEN], &reordered)).await;
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.body["OperationId"], first.body["OperationId"]);
+    assert_eq!(replay.body["Status"], "Failed");
+
+    assert_eq!(broker.runs().await, 1);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_bypass_request_no_held_token_authorizes_is_bypass_token_rejected_and_uses_up_no_token() {
+    let broker = Broker::from_state(state());
+    let bound = bypass_request("request-1", serde_json::json!({}));
+    hold(&broker.state, TOKEN, &bound);
+    // The same request bound to a user that no client is.
+    let everyone = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("a SID");
+    hold_for(&broker.state, "token-of-another-user", &bound, everyone);
+
+    let other_case = TOKEN.to_ascii_uppercase();
+    let other_request_id = bypass_request("request-2", serde_json::json!({}));
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §equal-requests
+    // A request with `OptIns` does not have the same members as one without it.
+    let other_body = bypass_request("request-1", serde_json::json!({ "OptIns": {} }));
+    let cases = [
+        ("no header", post_bypass(&[], &bound)),
+        ("two headers with the token", post_bypass(&[TOKEN, TOKEN], &bound)),
+        (
+            "a header with the token and one with another",
+            post_bypass(&[TOKEN, "another"], &bound),
+        ),
+        ("a token the broker does not hold", post_bypass(&["unknown"], &bound)),
+        ("the token in another case", post_bypass(&[&other_case], &bound)),
+        ("another RequestId", post_bypass(&[TOKEN], &other_request_id)),
+        ("another body", post_bypass(&[TOKEN], &other_body)),
+        (
+            "a token bound to another user",
+            post_bypass(&["token-of-another-user"], &bound),
+        ),
+    ];
+
+    for (case, request) in cases {
+        let reply = send(&broker.state, &client(), request).await;
+
+        assert_eq!(reply.body["Code"], "BypassTokenRejected", "{case}: {reply:?}");
+        reply.assert_error(403, "BypassTokenRejected");
+        assert!(!reply.body.to_string().contains(TOKEN), "{case}: {reply:?}");
+    }
+    assert_eq!(broker.runs().await, 0);
+
+    // None of these requests used up the token.
+    let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &bound)).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_used_up_token_authorizes_no_other_request() {
+    let broker = Broker::from_state(state());
+    let bound = bypass_request("request-1", serde_json::json!({}));
+    start_bypass(&broker, TOKEN, &bound).await;
+    // The same user, who is another owner from another executable.
+    let other = OtherExecutable::start();
+
+    let other_body = bypass_request("request-1", serde_json::json!({ "OptIns": {} }));
+    let unequal = send(&broker.state, &client(), post_bypass(&[TOKEN], &other_body)).await;
+    let from_another_owner = send(&broker.state, &other.client, post_bypass(&[TOKEN], &bound)).await;
+
+    unequal.assert_error(403, "BypassTokenRejected");
+    from_another_owner.assert_error(403, "BypassTokenRejected");
+    assert_eq!(broker.runs().await, 1);
+}
+
+/// How a broker of a test reads the product code of the installed Devolutions Agent.
+type AgentProductCode = fn() -> anyhow::Result<Option<uuid::Uuid>>;
+
+const AGENT_PRODUCT_CODE: AgentProductCode = || Ok(Some("0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b".parse()?));
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_bypass_request_to_uninstall_devolutions_agent_is_protected_package() {
+    let cases: [(&str, AgentProductCode, &str, &str); 4] = [
+        ("its WinGet id", || Ok(None), "Winget", "devolutions.AGENT"),
+        ("its Chocolatey id", || Ok(None), "Chocolatey", "Devo-Agent"),
+        (
+            "its product code",
+            AGENT_PRODUCT_CODE,
+            "Winget",
+            "{0F2A6B3C-4D5E-4F60-8A9B-0C1D2E3F4A5B}",
+        ),
+        (
+            "a product code the broker cannot read",
+            || anyhow::bail!("the registry cannot be read"),
+            "Npm",
+            "left-pad",
+        ),
+    ];
+
+    for (case, agent_product_code, manager, id) in cases {
+        let broker = Broker::from_state(BrokerState {
+            agent_product_code,
+            ..state()
+        });
+        let request = bypass_uninstall(manager, id);
+        hold(&broker.state, TOKEN, &request);
+
+        // The second request shows that the first one did not use up the token.
+        for _ in 0..2 {
+            let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+            assert_eq!(reply.body["Code"], "ProtectedPackage", "{case}: {reply:?}");
+            reply.assert_error(422, "ProtectedPackage");
+        }
+        assert_eq!(broker.runs().await, 0, "{case}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn only_an_uninstall_that_may_be_of_devolutions_agent_is_protected_package() {
+    // An uninstall of another package, when the broker can tell that it is another one.
+    let broker = Broker::from_state(BrokerState {
+        agent_product_code: AGENT_PRODUCT_CODE,
+        ..state()
+    });
+    start_bypass(&broker, TOKEN, &bypass_uninstall("Npm", "left-pad")).await;
+
+    // An install and an update of Devolutions Agent, even when the broker cannot read its product code.
+    for operation in ["Install", "Update"] {
+        let broker = Broker::from_state(BrokerState {
+            agent_product_code: || anyhow::bail!("the registry cannot be read"),
+            ..state()
+        });
+        let request = bypass_request(
+            "request-1",
+            serde_json::json!({ "Operation": operation, "Package": { "Id": "Devolutions.Agent" } }),
+        );
+        start_bypass(&broker, TOKEN, &request).await;
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass-reading
+#[tokio::test]
+async fn an_unreadable_bypass_request_is_bypass_request_unreadable() {
+    let cases = [
+        (
+            // CONTRACT.policy.md §manager-winget
+            "a WinGet source name that is not a plain source name",
+            bypass_request("request-1", serde_json::json!({ "Source": { "Name": "win/get" } })),
+        ),
+        (
+            "an elevated install without Source through a manager other than WinGet and Chocolatey",
+            without_source(bypass_request(
+                "request-1",
+                serde_json::json!({ "Manager": "Npm", "Package": { "Id": "left-pad" }, "Elevation": "Elevated" }),
+            )),
+        ),
+        (
+            // CONTRACT.policy.md §manager-npm: a case that tests no `Source.Name` applies without `Source` too.
+            "an Npm id that is neither a registry name nor an alias, without Source",
+            without_source(bypass_request(
+                "request-1",
+                serde_json::json!({ "Manager": "Npm", "Package": { "Id": "-left-pad" } }),
+            )),
+        ),
+    ];
+
+    for (case, request) in cases {
+        let broker = Broker::from_state(state());
+        hold(&broker.state, TOKEN, &request);
+
+        // The second request shows that the first one did not use up the token.
+        for _ in 0..2 {
+            let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+            assert_eq!(reply.body["Code"], "BypassRequestUnreadable", "{case}: {reply:?}");
+            reply.assert_error(422, "BypassRequestUnreadable");
+        }
+        assert_eq!(broker.runs().await, 0, "{case}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn the_outcomes_of_a_bypass_request_come_in_their_order() {
+    let broker = Broker::from_state(state());
+    // An uninstall of Devolutions Agent that is unreadable as well: the broker builds no Chocolatey command for the
+    // scope `User` (CONTRACT.policy.md §manager-chocolatey).
+    let mut request = bypass_uninstall("Chocolatey", "devo-agent");
+    request["Scope"] = serde_json::json!("User");
+
+    let without_a_held_token = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+    hold(&broker.state, TOKEN, &request);
+    let with_its_token = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+    without_a_held_token.assert_error(403, "BypassTokenRejected");
+    with_its_token.assert_error(422, "ProtectedPackage");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass-reading
+#[tokio::test]
+async fn a_bypass_request_without_source_runs_the_command_for_the_only_source_name_of_its_manager() {
+    let broker = Broker::from_state(state());
+    // The only source name of Npm is `npm` (CONTRACT.policy.md §manager-npm).
+    let named = bypass_request(
+        "request-1",
+        serde_json::json!({ "Manager": "Npm", "Source": { "Name": "npm" }, "Package": { "Id": "left-pad" } }),
+    );
+    let unnamed = without_source(named.clone());
+
+    for (token, request) in [("token-1", &named), ("token-2", &unnamed)] {
+        let started = start_bypass(&broker, token, request).await;
+        broker.step(Step::Launch(at(0)));
+        broker.step(Step::Exit(0));
+        broker.wait_for(operation_id(&started), "Completed").await;
+    }
+
+    let ran = ran(&broker);
+    let [named, unnamed] = ran.as_slice() else {
+        panic!("the broker ran {} operations", ran.len());
+    };
+    assert!(
+        named.command.iter().any(|argument| argument.contains("left-pad")),
+        "{:?}",
+        named.command
+    );
+    assert_eq!(unnamed.command, named.command);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_bypass_operation_runs_as_the_bound_user_with_the_elevation_of_the_request() {
+    for (elevation, expected) in [
+        ("NonElevated", now_policy_api::Elevation::Standard),
+        ("Elevated", now_policy_api::Elevation::Elevated),
+    ] {
+        let broker = Broker::from_state(state());
+        let request = bypass_request("request-1", serde_json::json!({ "Elevation": elevation }));
+
+        let started = start_bypass(&broker, TOKEN, &request).await;
+        broker.step(Step::Launch(at(0)));
+        broker.step(Step::Exit(0));
+        broker.wait_for(operation_id(&started), "Completed").await;
+
+        let ran = ran(&broker);
+        let [run] = ran.as_slice() else {
+            panic!("the broker ran {} operations", ran.len());
+        };
+        assert_eq!(&run.user_sid, client().user_sid(), "{elevation}");
+        assert_eq!(run.elevation, expected);
+        // The executor runs nothing with a token whose elevation is not the one the request names.
+        assert_eq!(
+            run.token_elevation_check,
+            crate::executor::TokenElevationCheck::Exact,
+            "{elevation}"
+        );
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn the_request_id_of_a_bypass_request_and_that_of_an_execution_request_are_apart() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let same = serde_json::json!({});
+    let other = serde_json::json!({ "Package": { "Id": "Git.Git", "Version": "2.46.0" } });
+    let mut operation_ids = std::collections::HashSet::new();
+
+    // An execution request, then a bypass request with its `RequestId` and an equal or an unequal body.
+    for (request_id, token, members) in [("request-1", "token-1", &same), ("request-2", "token-2", &other)] {
+        let execution = broker
+            .start(&execution_request(request_id, serde_json::json!({})))
+            .await;
+        let bypass = start_bypass(&broker, token, &bypass_request(request_id, members.clone())).await;
+
+        assert!(bypass.body.get("Decision").is_none(), "{bypass:?}");
+        operation_ids.insert(operation_id(&execution).to_owned());
+        operation_ids.insert(operation_id(&bypass).to_owned());
+    }
+
+    // A bypass request, then an execution request with its `RequestId` and an equal or an unequal body.
+    for (request_id, token, members) in [("request-3", "token-3", &same), ("request-4", "token-4", &other)] {
+        let bypass = start_bypass(&broker, token, &bypass_request(request_id, serde_json::json!({}))).await;
+        let execution = broker.start(&execution_request(request_id, members.clone())).await;
+
+        assert!(execution.body.get("Decision").is_some(), "{execution:?}");
+        operation_ids.insert(operation_id(&bypass).to_owned());
+        operation_ids.insert(operation_id(&execution).to_owned());
+    }
+
+    // Each request started an operation of its own.
+    assert_eq!(operation_ids.len(), 8, "{operation_ids:?}");
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bypass_requests_with_one_token_that_arrive_together_start_one_operation() {
+    let broker = Broker::from_state(state());
+    let request = bypass_request("request-1", serde_json::json!({}));
+    hold(&broker.state, TOKEN, &request);
+
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let state = Arc::clone(&broker.state);
+        let request = post_bypass(&[TOKEN], &request);
+        requests.spawn(async move { send(&state, &client(), request).await });
+    }
+    let replies = requests.join_all().await;
+
+    let started = operation_id(&replies[0]).to_owned();
+    for reply in &replies {
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert_eq!(operation_id(reply), started);
+    }
+    broker.step(Step::Launch(at(0)));
+    broker.wait_for(&started, "Running").await;
+    assert_eq!(broker.runs().await, 1);
+}
+
+// oracle: mutant using up the token of a request without a source name that the broker does not read, or running a
 // command for it
 #[tokio::test]
-async fn a_bypass_request_is_internal_error_and_runs_nothing() {
-    let broker = Broker::with_policy(ALLOW_ALL, "");
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(EXECUTE_BYPASS)
-        .header("content-type", "application/json")
-        .header("x-devolutions-bypass-token", "0123456789abcdef")
-        .body(Body::from(
-            execution_request("request-1", serde_json::json!({})).to_string(),
-        ))
-        .expect("a valid test request");
+async fn a_bypass_request_the_broker_does_not_read_is_internal_error_and_keeps_its_token() {
+    let broker = Broker::from_state(state());
+    let request = without_source(bypass_request("request-1", serde_json::json!({})));
+    hold(&broker.state, TOKEN, &request);
 
-    let reply = send(&broker.state, &client(), request).await;
-
-    reply.assert_error(500, "InternalError");
+    // The second request is answered as the first one, so the first one did not use up the token.
+    for _ in 0..2 {
+        let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+        reply.assert_error(500, "InternalError");
+    }
     assert_eq!(broker.runs().await, 0);
 }

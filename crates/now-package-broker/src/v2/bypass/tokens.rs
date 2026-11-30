@@ -1,0 +1,351 @@
+//! The bypass tokens the broker holds ([§bypass]).
+//!
+//! [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use now_policy_api::v2;
+use parking_lot::{Mutex, MutexGuard};
+use sha2::{Digest as _, Sha256};
+use win_api_wrappers::identity::sid::Sid;
+
+/// How long the broker holds a token that no request used up, after which it discards it.
+///
+/// A token authorizes one request that the Agent expects at once, so a short life bounds how long a token that
+/// reached another process stays useful.
+const TOKEN_LIFETIME: Duration = Duration::from_secs(60);
+
+/// The most tokens the broker holds at once, so that the tokens it is given never grow its memory without bound.
+const MAX_HELD_TOKENS: usize = 256;
+
+/// The SHA-256 digest of a bypass token.
+///
+/// The broker keeps and compares digests, never tokens: two digests are equal exactly when their tokens have the
+/// same characters, and a digest that leaves the broker, such as in a memory dump, authorizes nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TokenDigest([u8; 32]);
+
+impl TokenDigest {
+    /// Returns the digest of the token whose characters are `token`.
+    ///
+    /// `token` may be any bytes, such as the field value of a request header: bytes that are no token have the
+    /// digest of no token the broker holds.
+    pub(crate) fn of(token: &[u8]) -> Self {
+        Self(Sha256::digest(token).into())
+    }
+
+    /// Returns the digest as text, which names the token where a name is needed and gives nothing of the token away.
+    pub(crate) fn to_hex(self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+/// Why the broker does not hold a token it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoldError {
+    /// The text is not a bypass token.
+    NotAToken,
+    /// The broker already holds this token.
+    AlreadyHeld,
+    /// The broker holds [`MAX_HELD_TOKENS`] tokens.
+    TooManyTokens,
+}
+
+impl core::fmt::Display for HoldError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::NotAToken => "the text is not a bypass token",
+            Self::AlreadyHeld => "the broker already holds this bypass token",
+            Self::TooManyTokens => "the broker holds as many bypass tokens as it allows",
+        })
+    }
+}
+
+impl core::error::Error for HoldError {}
+
+/// What a token binds.
+struct Bound {
+    /// The bypass request, `RequestId` included.
+    request: v2::BypassRequest,
+    /// The SID of the Windows user.
+    user_sid: Sid,
+    /// When the broker discards the token.
+    expires_at: Instant,
+}
+
+/// The bypass tokens the broker holds, which a restart of the broker discards.
+#[derive(Default)]
+pub(crate) struct BypassTokens {
+    held: Mutex<HashMap<TokenDigest, Bound>>,
+}
+
+impl BypassTokens {
+    /// Holds `token`, which then authorizes the bypass request `request` of the user `user_sid` once, within
+    /// [`TOKEN_LIFETIME`].
+    ///
+    /// This is how Devolutions Agent gives the broker a token.
+    /// The Agent gives each token once: the broker does not remember a token it no longer holds, so a token given
+    /// again after it was used up is held as a new one.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Devolutions Agent does not give the broker a token of the 2.0 encoding yet"
+        )
+    )]
+    pub(crate) fn hold(&self, token: &str, request: v2::BypassRequest, user_sid: Sid) -> Result<(), HoldError> {
+        self.hold_at(Instant::now(), token, request, user_sid)
+    }
+
+    fn hold_at(&self, now: Instant, token: &str, request: v2::BypassRequest, user_sid: Sid) -> Result<(), HoldError> {
+        let token = v2::BypassToken::parse(token).map_err(|_| HoldError::NotAToken)?;
+        let digest = TokenDigest::of(token.as_str().as_bytes());
+
+        let mut held = self.lock_at(now).held;
+        if held.contains_key(&digest) {
+            return Err(HoldError::AlreadyHeld);
+        }
+        if !(held.len() < MAX_HELD_TOKENS) {
+            return Err(HoldError::TooManyTokens);
+        }
+        held.insert(
+            digest,
+            Bound {
+                request,
+                user_sid,
+                expires_at: now + TOKEN_LIFETIME,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Locks the tokens the broker holds now.
+    ///
+    /// No other request finds a token held or used up while the returned value lives.
+    /// A request keeps it from the moment it looks for the operation of its token until it has started one, so that
+    /// requests with one token that arrive together start one operation, and each of them finds either the token
+    /// held or the operation it started ([§bypass]).
+    ///
+    /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+    pub(crate) fn lock(&self) -> HeldTokens<'_> {
+        self.lock_at(Instant::now())
+    }
+
+    fn lock_at(&self, now: Instant) -> HeldTokens<'_> {
+        let mut held = self.held.lock();
+        held.retain(|_, bound| now < bound.expires_at);
+
+        HeldTokens { held }
+    }
+}
+
+/// The tokens the broker holds, locked ([`BypassTokens::lock`]).
+pub(crate) struct HeldTokens<'a> {
+    held: MutexGuard<'a, HashMap<TokenDigest, Bound>>,
+}
+
+impl HeldTokens<'_> {
+    /// Tells whether the token `token` authorizes the bypass request `request` from an owner whose user is
+    /// `owner_sid` ([§bypass]).
+    ///
+    /// The broker holds the token after this, whatever the answer.
+    ///
+    /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+    pub(crate) fn authorizes(&self, token: &TokenDigest, owner_sid: &Sid, request: &v2::BypassRequest) -> bool {
+        self.held
+            .get(token)
+            .is_some_and(|bound| bound.user_sid == *owner_sid && bound.request == *request)
+    }
+
+    /// Uses up the token `token`, which never authorizes a request again.
+    pub(crate) fn use_up(&mut self, token: &TokenDigest) {
+        self.held.remove(token);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef";
+
+    fn request(body: &serde_json::Value) -> v2::BypassRequest {
+        crate::v2::wire::read_bypass_request(body.to_string().as_bytes()).expect("a bypass request")
+    }
+
+    fn install() -> serde_json::Value {
+        serde_json::json!({
+            "RequestId": "request-1",
+            "Operation": "Install",
+            "Manager": "Winget",
+            "Source": { "Name": "winget" },
+            "Package": { "Id": "Git.Git" },
+            "Elevation": "NonElevated",
+        })
+    }
+
+    fn with(mut body: serde_json::Value, member: &str, value: serde_json::Value) -> serde_json::Value {
+        body[member] = value;
+        body
+    }
+
+    fn user() -> Sid {
+        Sid::from_well_known(windows::Win32::Security::WinLocalSystemSid, None).expect("a SID")
+    }
+
+    fn other_user() -> Sid {
+        Sid::from_well_known(windows::Win32::Security::WinLocalServiceSid, None).expect("a SID")
+    }
+
+    fn digest(token: &str) -> TokenDigest {
+        TokenDigest::of(token.as_bytes())
+    }
+
+    /// Tokens that hold [`TOKEN`] for [`install`] and [`user`].
+    fn holding() -> BypassTokens {
+        let tokens = BypassTokens::default();
+        tokens.hold(TOKEN, request(&install()), user()).expect("hold the token");
+        tokens
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+    #[test]
+    fn a_token_is_1_to_2048_characters_of_its_set_that_start_with_a_letter_or_digit() {
+        let longest = "a".repeat(2048);
+        let accepted = ["a", "Z", "0", "aZ09._~:-", longest.as_str()];
+        let too_long = "a".repeat(2049);
+        let refused = [
+            "",
+            too_long.as_str(),
+            ".a",
+            "_a",
+            "~a",
+            ":a",
+            "-a",
+            "a b",
+            "a,b",
+            "a/b",
+            "a+b",
+            "a=b",
+            "a\u{e9}",
+            " a",
+            "a\t",
+        ];
+
+        for token in accepted {
+            let held = BypassTokens::default().hold(token, request(&install()), user());
+            assert_eq!(held, Ok(()), "{} characters", token.len());
+        }
+        for token in refused {
+            let held = BypassTokens::default().hold(token, request(&install()), user());
+            assert_eq!(held, Err(HoldError::NotAToken), "{token:?}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+    #[test]
+    fn a_held_token_authorizes_the_request_it_binds_from_the_user_it_binds() {
+        let tokens = holding();
+        // Two objects are equal whatever the order of their keys.
+        let reordered: serde_json::Value = serde_json::from_str(
+            r#"{ "Elevation": "NonElevated", "Package": { "Id": "Git.Git" }, "Source": { "Name": "winget" },
+                 "Manager": "Winget", "Operation": "Install", "RequestId": "request-1" }"#,
+        )
+        .expect("JSON");
+
+        assert!(tokens.lock().authorizes(&digest(TOKEN), &user(), &request(&install())));
+        assert!(tokens.lock().authorizes(&digest(TOKEN), &user(), &request(&reordered)));
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+    #[test]
+    fn a_token_authorizes_no_request_that_differs_from_what_it_binds() {
+        let tokens = holding();
+        let held = tokens.lock();
+        let bound = request(&install());
+
+        // Another token, and the token with other characters.
+        assert!(!held.authorizes(&digest("0123456789abcdee"), &user(), &bound));
+        assert!(!held.authorizes(&digest("0123456789ABCDEF"), &user(), &bound));
+        assert!(!held.authorizes(&digest("0123456789abcdef "), &user(), &bound));
+        // Another user.
+        assert!(!held.authorizes(&digest(TOKEN), &other_user(), &bound));
+        // Another `RequestId`.
+        let other_id = request(&with(install(), "RequestId", serde_json::json!("request-2")));
+        assert!(!held.authorizes(&digest(TOKEN), &user(), &other_id));
+        // Another body: a member with another value, a member more, and a member less.
+        let other_package = request(&with(install(), "Package", serde_json::json!({ "Id": "Git.Git2" })));
+        assert!(!held.authorizes(&digest(TOKEN), &user(), &other_package));
+        let with_opt_ins = request(&with(install(), "OptIns", serde_json::json!({})));
+        assert!(!held.authorizes(&digest(TOKEN), &user(), &with_opt_ins));
+        let mut without_source = install();
+        without_source.as_object_mut().expect("an object").remove("Source");
+        assert!(!held.authorizes(&digest(TOKEN), &user(), &request(&without_source)));
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+    #[test]
+    fn a_token_is_held_until_it_is_used_up_and_never_authorizes_again() {
+        let tokens = holding();
+        let bound = request(&install());
+
+        // Asking whether the token authorizes a request does not use it up.
+        assert!(tokens.lock().authorizes(&digest(TOKEN), &user(), &bound));
+        assert!(!tokens.lock().authorizes(&digest(TOKEN), &other_user(), &bound));
+        assert!(tokens.lock().authorizes(&digest(TOKEN), &user(), &bound));
+
+        tokens.lock().use_up(&digest(TOKEN));
+
+        assert!(!tokens.lock().authorizes(&digest(TOKEN), &user(), &bound));
+    }
+
+    // oracle: mutant holding a token past its lifetime, or discarding it before
+    #[test]
+    fn a_token_is_discarded_when_its_lifetime_ends() {
+        let tokens = BypassTokens::default();
+        let given = Instant::now();
+        tokens
+            .hold_at(given, TOKEN, request(&install()), user())
+            .expect("hold the token");
+        let bound = request(&install());
+
+        let just_before = given + TOKEN_LIFETIME - Duration::from_millis(1);
+        assert!(tokens.lock_at(just_before).authorizes(&digest(TOKEN), &user(), &bound));
+        assert!(
+            !tokens
+                .lock_at(given + TOKEN_LIFETIME)
+                .authorizes(&digest(TOKEN), &user(), &bound)
+        );
+    }
+
+    // oracle: mutant holding a token twice, or more tokens than the bound, or counting discarded tokens in the bound
+    #[test]
+    fn the_broker_holds_each_token_once_and_a_bounded_number_of_them() {
+        let tokens = BypassTokens::default();
+        let given = Instant::now();
+        for index in 0..MAX_HELD_TOKENS {
+            tokens
+                .hold_at(given, &format!("token-{index}"), request(&install()), user())
+                .expect("hold the token");
+        }
+
+        let again = tokens.hold_at(given, "token-0", request(&install()), other_user());
+        let one_more = tokens.hold_at(given, "one-more", request(&install()), user());
+        // The first binding of a token stands.
+        let rebound = tokens
+            .lock_at(given)
+            .authorizes(&digest("token-0"), &other_user(), &request(&install()));
+        let still_bound = tokens
+            .lock_at(given)
+            .authorizes(&digest("token-0"), &user(), &request(&install()));
+        let after_they_expired = tokens.hold_at(given + TOKEN_LIFETIME, "one-more", request(&install()), user());
+
+        assert_eq!(again, Err(HoldError::AlreadyHeld));
+        assert_eq!(one_more, Err(HoldError::TooManyTokens));
+        assert!(!rebound);
+        assert!(still_bound);
+        assert_eq!(after_they_expired, Ok(()));
+    }
+}

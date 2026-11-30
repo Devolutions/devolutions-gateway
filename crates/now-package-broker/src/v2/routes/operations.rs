@@ -67,12 +67,12 @@ impl Connection {
     ///
     /// [§status]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#status
     pub(super) fn status(&self, route: &wire::Route) -> Response {
+        let registries = self.state.operations.of(&self.state);
         let Some(state) = self.held_operation(route, |owner, operation_id| {
-            self.state
-                .operations
-                .of(&self.state)
+            registries
                 .executions
                 .status(owner, operation_id)
+                .or_else(|| registries.bypasses.status(owner, operation_id))
         }) else {
             return operation_not_found();
         };
@@ -87,12 +87,12 @@ impl Connection {
     ///
     /// [§cancel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#cancel
     pub(super) fn cancel(&self, route: &wire::Route) -> Response {
+        let registries = self.state.operations.of(&self.state);
         let Some(status) = self.held_operation(route, |owner, operation_id| {
-            self.state
-                .operations
-                .of(&self.state)
+            registries
                 .executions
                 .cancel(owner, operation_id)
+                .or_else(|| registries.bypasses.cancel(owner, operation_id))
         }) else {
             return operation_not_found();
         };
@@ -107,6 +107,7 @@ impl Connection {
 
     /// Looks up the operation that the path of `route` names among those the broker holds for the client.
     ///
+    /// An operation is one that an execution request or a bypass request started, and no two of them share an id.
     /// A path whose operation id is not an identifier names no operation.
     fn held_operation<T>(&self, route: &wire::Route, lookup: impl FnOnce(&Owner, &str) -> Option<T>) -> Option<T> {
         let operation_id = route.operation.as_ref()?.as_ref().ok()?;

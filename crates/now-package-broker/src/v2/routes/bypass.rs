@@ -1,0 +1,145 @@
+//! The endpoint that runs the package request a bypass token authorizes ([§bypass]).
+//!
+//! [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use now_policy_api::v2;
+use tracing::warn;
+
+use super::operations::operation_status;
+use super::{Connection, error_response, internal_error, json};
+use crate::v2::bypass::{Reading, TokenDigest, read, uninstall_names_agent};
+use crate::v2::execution::{Existing, Start, StartedOperation};
+
+impl Connection {
+    /// Starts the operation of the bypass request `request`, when the token in `headers` authorizes it and nothing
+    /// refuses it, unless the broker holds the operation that request started ([§bypass]).
+    ///
+    /// No policy is evaluated, so this answers the same whether or not the broker holds an accepted policy.
+    ///
+    /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+    pub(super) fn execute_bypass(&self, headers: &HeaderMap, request: &v2::BypassRequest) -> Response {
+        // No token authorizes a request that has no such header, or several.
+        let Some(token) = token_of(headers) else {
+            return token_rejected();
+        };
+        let registries = self.state.operations.of(&self.state);
+        let caller = self.caller();
+        // A token starts one operation at most, so its digest names that operation among those of its owner.
+        let token_name = token.to_hex();
+
+        // UNTESTED: A request never finds a token used up before the operation it started is held.
+        // Otherwise, of two equal requests that arrive together, the second could be answered `BypassTokenRejected`
+        // while the first starts the operation, where the contract has it get that operation.
+        // Everything from the lookup of the operation to its start happens while the tokens are locked, and a test
+        // that sends requests together passes most of the time without that; when changing this function, keep the
+        // lock from the lookup until the operation is held.
+        let mut tokens = registries.bypass_tokens.lock();
+
+        match registries.bypasses.existing(&caller.owner, &token_name, request) {
+            Some(Existing::Replayed(started)) => return bypass_response(started),
+            // The token was used up for another request, and never authorizes a request again, even when the broker
+            // was given it once more.
+            Some(Existing::Conflict) => return token_rejected(),
+            None => {}
+        }
+
+        if !tokens.authorizes(&token, caller.owner.user_sid(), request) {
+            return token_rejected();
+        }
+
+        if request.operation == v2::Operation::Uninstall {
+            let names_agent = match (self.state.agent_product_code)() {
+                Ok(product_code) => uninstall_names_agent(request.manager, request.package.id.as_str(), product_code),
+                Err(error) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "Failed to read the product code of the installed Devolutions Agent"
+                    );
+                    // The broker cannot verify that the request does not uninstall the Agent.
+                    true
+                }
+            };
+            if names_agent {
+                return error_response(
+                    v2::ErrorCode::ProtectedPackage,
+                    "the broker does not uninstall Devolutions Agent",
+                );
+            }
+        }
+
+        let package_request = match read(request) {
+            Reading::Readable(package_request) => package_request,
+            Reading::Unreadable => {
+                return error_response(
+                    v2::ErrorCode::BypassRequestUnreadable,
+                    "the bypass request is unreadable",
+                );
+            }
+            // Nothing starts, so the token is not used up.
+            Reading::NotRead(reason) => return internal_error(&reason),
+        };
+
+        tokens.use_up(&token);
+        match registries
+            .bypasses
+            .start(&caller, &token_name, request.clone(), &package_request, ())
+        {
+            Start::Started(started) | Start::Existing(Existing::Replayed(started)) => bypass_response(started),
+            // Not reached while every operation of this registry starts with the tokens locked, as above.
+            Start::Existing(Existing::Conflict) => token_rejected(),
+        }
+    }
+}
+
+/// Returns the digest of the bypass token of a request, when the request has exactly one header that carries one
+/// ([§bypass]).
+///
+/// The token is the field value of the header, which has no space or tab at either end ([RFC 9110 §5.5]).
+///
+/// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+/// [RFC 9110 §5.5]: https://www.rfc-editor.org/rfc/rfc9110#section-5.5
+fn token_of(headers: &HeaderMap) -> Option<TokenDigest> {
+    let mut values = headers.get_all(v2::BYPASS_TOKEN_HEADER).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+
+    let mut value = value.as_bytes();
+    while let [b' ' | b'\t', rest @ ..] = value {
+        value = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+
+    Some(TokenDigest::of(value))
+}
+
+/// The response to a request the broker holds `started` for, with the status the operation has now.
+fn bypass_response(started: StartedOperation<()>) -> Response {
+    let response = (|| {
+        Ok::<_, v2::ValueError>(v2::BypassResponse {
+            operation_id: v2::Identifier::parse(&started.operation_id)?,
+            status: operation_status(started.status),
+            event_pipe: started.event_pipe.as_deref().map(v2::EventPipe::parse).transpose()?,
+        })
+    })();
+
+    match response {
+        Ok(response) => json(StatusCode::OK, &response),
+        Err(error) => internal_error(&error),
+    }
+}
+
+/// The response to a request that no bypass token authorizes.
+///
+/// It is the same whatever the reason, so it tells nothing about any token.
+fn token_rejected() -> Response {
+    error_response(
+        v2::ErrorCode::BypassTokenRejected,
+        "no bypass token authorizes the request",
+    )
+}

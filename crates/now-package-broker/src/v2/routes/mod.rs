@@ -5,6 +5,7 @@
 //! [§endpoints]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#endpoints
 //! [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
 
+mod bypass;
 mod capabilities;
 mod held;
 mod operations;
@@ -135,7 +136,7 @@ impl Connection {
             }
         };
 
-        self.serve(&route, &body).await
+        self.serve(&route, &parts.headers, &body).await
     }
 
     /// Returns the response to a client that `endpoint` does not answer ([§authentication]).
@@ -278,7 +279,7 @@ impl Connection {
     }
 
     /// Answers a request that passed every check made before its body is read.
-    async fn serve(&self, route: &wire::Route, body: &[u8]) -> Response {
+    async fn serve(&self, route: &wire::Route, headers: &HeaderMap, body: &[u8]) -> Response {
         match route.endpoint {
             v2::Endpoint::Health => self.health(),
             v2::Endpoint::Capabilities => self.capabilities().await,
@@ -294,7 +295,7 @@ impl Connection {
                 Err(error) => bad_request(&error),
             },
             v2::Endpoint::ExecuteBypass => match wire::read_bypass_request(body) {
-                Ok(_request) => not_served(),
+                Ok(request) => self.execute_bypass(headers, &request),
                 Err(error) => bad_request(&error),
             },
             v2::Endpoint::Validate => match wire::read_validation_request(body) {
@@ -380,18 +381,6 @@ fn bad_request(error: &wire::BadRequest) -> Response {
 fn internal_error(error: &dyn std::fmt::Display) -> Response {
     error!(%error, "Failed to answer a package broker request");
     error_response(v2::ErrorCode::InternalError, "the broker failed to answer the request")
-}
-
-/// The response to a bypass request ([§bypass]), whose outcome `InternalError` replaces ([§errors]).
-///
-/// The broker binds a bypass token to a 1.x request and uses the token up when it checks it.
-/// It can therefore neither compare a 2.0 request with the bound one, nor refuse one without using up its token.
-/// A client treats the outcome of such a request as unknown, and no command runs for it.
-///
-/// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
-/// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
-fn not_served() -> Response {
-    error_response(v2::ErrorCode::InternalError, "the broker does not serve this endpoint")
 }
 
 /// Returns the error response for a code whose response has no member besides `Code` and `Message`.
