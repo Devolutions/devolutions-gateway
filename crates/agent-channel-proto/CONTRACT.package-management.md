@@ -373,7 +373,8 @@ UniGetUI opens the execution pipe with `GENERIC_READ | FILE_WRITE_DATA` and `SEC
 The request uses `Content-Type: application/json`, `Accept: application/json` and exactly one `X-Devolutions-Package-Grant` header.
 The 1.x wire names keep the spelling they shipped with: the `execute-grant` route, the `X-Devolutions-Package-Grant` header, the `GrantExecutionResponse` and `RemoteGrant` values, and the `grant` argument of `ExecutePackageOperation`.
 The 2.0 bypass route, `POST /v2/package-requests/execute-bypass`, and its request, response and errors are specified in [`policies/CONTRACT.wire.md` §bypass][Broker wire contract bypass] of now-libraries, not here.
-This contract specifies only how the Agent issues a bypass token, what the token binds, and the Agent's side of the operation.
+For the 2.0 route, this contract specifies only how the Agent issues a bypass token, what the token binds, and the Agent's side of the operation.
+The 1.x route's request, response and errors remain specified in this contract.
 Before sending the bypass token, UniGetUI authenticates the pipe server as the live Broker service.
 It uses the server authentication in `CONTRACT.package-management.md §registration`.
 The Broker accepts `application/json` content types with parameters, including `charset=utf-8`; the JSON body is UTF-8.
