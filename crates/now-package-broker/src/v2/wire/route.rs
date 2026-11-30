@@ -96,8 +96,11 @@ mod tests {
         body_limit: usize,
         client: v2::ClientRequirement,
         endpoint: Endpoint,
+        /// The characters of `path` at `{OperationId}`, for a row whose path has one.
+        operation_id: Option<&'static str>,
     }
 
+    /// A row whose path has no `{OperationId}`.
     const fn row(
         method: &'static str,
         path: &'static str,
@@ -111,6 +114,7 @@ mod tests {
             body_limit,
             client,
             endpoint,
+            operation_id: None,
         }
     }
 
@@ -139,8 +143,14 @@ mod tests {
             Authenticated,
             Endpoint::ExecuteBypass,
         ),
-        row("GET", "/v2/operations/op-1", 0, Authenticated, Endpoint::Status),
-        row("POST", "/v2/operations/op-1/cancel", 0, Authenticated, Endpoint::Cancel),
+        Row {
+            operation_id: Some("op-1"),
+            ..row("GET", "/v2/operations/op-1", 0, Authenticated, Endpoint::Status)
+        },
+        Row {
+            operation_id: Some("op-1"),
+            ..row("POST", "/v2/operations/op-1/cancel", 0, Authenticated, Endpoint::Cancel)
+        },
         row("GET", "/v2/policy/management", 0, Authenticated, Endpoint::Management),
         row(
             "POST",
@@ -173,11 +183,12 @@ mod tests {
     }
 
     fn expected(row: &Row) -> Result<Route, UnknownEndpoint> {
-        if row.path.contains("op-1") {
-            named(row.endpoint, "op-1")
-        } else {
-            plain(row.endpoint)
-        }
+        Ok(Route {
+            endpoint: row.endpoint,
+            operation: row
+                .operation_id
+                .map(|id| Ok(v2::Identifier::parse(id).expect("identifier"))),
+        })
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §endpoints

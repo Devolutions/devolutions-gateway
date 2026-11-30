@@ -305,11 +305,31 @@ pub(super) mod tests {
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn winget_install_and_update_pass_installer_arguments_before_custom_parameters() {
-        for (operation, mode, option) in [
-            (Operation::Install, InstallerArgumentsMode::Append, "--custom"),
-            (Operation::Install, InstallerArgumentsMode::Replace, "--override"),
-            (Operation::Update, InstallerArgumentsMode::Append, "--custom"),
-            (Operation::Update, InstallerArgumentsMode::Replace, "--override"),
+        for (operation, mode, option, other_option) in [
+            (
+                Operation::Install,
+                InstallerArgumentsMode::Append,
+                "--custom",
+                "--override",
+            ),
+            (
+                Operation::Install,
+                InstallerArgumentsMode::Replace,
+                "--override",
+                "--custom",
+            ),
+            (
+                Operation::Update,
+                InstallerArgumentsMode::Append,
+                "--custom",
+                "--override",
+            ),
+            (
+                Operation::Update,
+                InstallerArgumentsMode::Replace,
+                "--override",
+                "--custom",
+            ),
         ] {
             let case = format!("{} {}", operation.as_str(), mode.as_str());
             let command = plan(&with_installer_arguments(operation, mode)).expect(&case).command;
@@ -325,7 +345,6 @@ pub(super) mod tests {
                 "{case}: {command:?}"
             );
 
-            let other_option = if option == "--custom" { "--override" } else { "--custom" };
             assert!(
                 !command.iter().any(|element| element == other_option),
                 "{case}: {command:?}"
