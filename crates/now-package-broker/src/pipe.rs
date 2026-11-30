@@ -21,6 +21,7 @@ use tracing::{debug, error, info, warn};
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::security::acl::{Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee};
 use win_api_wrappers::security::attributes::SecurityAttributesInit;
+use win_api_wrappers::thread::Thread;
 use windows::Win32::Foundation::GENERIC_ALL;
 use windows::Win32::Security;
 use windows::Win32::Security::Authorization::SET_ACCESS;
@@ -287,6 +288,11 @@ async fn serve_over_limit(
     let Some(grant_slot) = grants.try_claim(&request) else {
         return busy_response();
     };
+    let capture_deadline = grant_slot
+        .grant
+        .expires_at()
+        .checked_sub(GRANT_CAPTURE_MARGIN)
+        .unwrap_or_else(std::time::Instant::now);
     *slot.lock() = OverLimitSlot::Grant {
         _slot: grant_slot,
         // Serving the grant route can record policy audit events, as any served connection can.
@@ -298,7 +304,7 @@ async fn serve_over_limit(
     // It also holds the grant slot, so that the slot stays taken until the capture ends.
     let capture = {
         let grants = Arc::clone(&grants);
-        tokio::task::spawn_blocking(move || {
+        spawn_interruptible_capture(capture_deadline, move || {
             let _slot = slot;
             (grants.router)(&pipe)
         })
@@ -327,6 +333,86 @@ async fn serve_over_limit(
         Ok(response) => response,
         Err(infallible) => match infallible {},
     }
+}
+
+/// How long before its grant expires the identity capture of a client presenting that grant is interrupted.
+///
+/// The Agent dispatches an operation after issuing its grant, and waits for its start until 60 seconds after dispatch.
+/// A grant lives 60 seconds, so a capture interrupted before its grant expires frees its grant slot before the Agent gives up on the operation.
+const GRANT_CAPTURE_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often the synchronous I/O of a capture past its deadline is cancelled again.
+const CAPTURE_CANCEL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The thread of a capture, as seen by the task that interrupts it.
+enum CaptureThread {
+    NotStarted,
+    Running(Thread),
+    Finished,
+}
+
+/// Marks a capture finished when dropped, including when it panics.
+struct CaptureFinished(Arc<parking_lot::Mutex<CaptureThread>>);
+
+impl Drop for CaptureFinished {
+    fn drop(&mut self) {
+        *self.0.lock() = CaptureThread::Finished;
+    }
+}
+
+/// Run blocking `capture` work that ends by `deadline`.
+///
+/// From the deadline on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
+/// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
+///
+/// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this interrupts.
+/// A capture that also waited on something else, such as an event or a lock, would not end at its deadline and would keep its grant slot.
+/// Check the waits of `PipeClient::from_connected_pipe` when changing it.
+fn spawn_interruptible_capture<T>(
+    deadline: std::time::Instant,
+    capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> JoinHandle<anyhow::Result<T>>
+where
+    T: Send + 'static,
+{
+    use windows::Win32::System::IO::CancelSynchronousIo;
+    use windows::Win32::System::Threading::{GetCurrentThreadId, THREAD_TERMINATE};
+
+    let state = Arc::new(parking_lot::Mutex::new(CaptureThread::NotStarted));
+
+    let watched = Arc::clone(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        loop {
+            {
+                let state = watched.lock();
+                match &*state {
+                    CaptureThread::Finished => return,
+                    CaptureThread::NotStarted => {}
+                    // The lock keeps the capture from finishing, so the thread is still running it.
+                    CaptureThread::Running(thread) => {
+                        // Fails with `ERROR_NOT_FOUND` while the thread is not waiting on I/O, which the next round retries.
+                        // SAFETY: The handle is open with `THREAD_TERMINATE`, which `CancelSynchronousIo` requires.
+                        let _ = unsafe { CancelSynchronousIo(thread.handle.raw()) };
+                    }
+                }
+            }
+            tokio::time::sleep(CAPTURE_CANCEL_INTERVAL).await;
+        }
+    });
+
+    tokio::task::spawn_blocking(move || {
+        let _finished = CaptureFinished(Arc::clone(&state));
+        if deadline <= std::time::Instant::now() {
+            anyhow::bail!("identity capture deadline exceeded before it started");
+        }
+        // SAFETY: No preconditions.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let thread = Thread::get_by_id(thread_id, THREAD_TERMINATE).context("failed to open the capture thread")?;
+        *state.lock() = CaptureThread::Running(thread);
+
+        capture()
+    })
 }
 
 /// What a client over a connection limit holds while it is answered.
@@ -2349,6 +2435,35 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps its grant slot after the Agent gives up on the operation
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
+        use std::io::Read as _;
+        use std::os::windows::io::FromRawHandle as _;
+
+        let mut read = windows::Win32::Foundation::HANDLE::default();
+        let mut write = windows::Win32::Foundation::HANDLE::default();
+        // SAFETY: Both output pointers are valid, and no security attributes are passed.
+        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
+            .expect("create an anonymous pipe");
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let capture = spawn_interruptible_capture(deadline, move || {
+            let mut byte = [0u8; 1];
+            reader.read(&mut byte).context("read the pipe")
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), capture)
+            .await
+            .expect("the blocked capture ends at its deadline")
+            .expect("the capture does not panic");
+
+        assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
+        assert!(deadline <= Instant::now());
     }
 
     // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends

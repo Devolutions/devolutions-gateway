@@ -77,7 +77,17 @@ pub struct IssuedGrant {
 
 /// A grant that was pending when it was looked up, identified without its secret.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PendingGrant([u8; 32]);
+pub(crate) struct PendingGrant {
+    key: [u8; 32],
+    expires_at: Instant,
+}
+
+impl PendingGrant {
+    /// When the grant expires; it cannot be consumed from then on.
+    pub(crate) fn expires_at(&self) -> Instant {
+        self.expires_at
+    }
+}
 
 /// The pipe caller, after the handler has authenticated it.
 ///
@@ -381,8 +391,11 @@ impl RemoteGrantStore {
             .lock()
             .grants
             .get(&key)
-            .is_some_and(|entry| now < entry.expires_at)
-            .then_some(PendingGrant(key))
+            .filter(|entry| now < entry.expires_at)
+            .map(|entry| PendingGrant {
+                key,
+                expires_at: entry.expires_at,
+            })
     }
 
     fn consume_at(
