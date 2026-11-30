@@ -414,6 +414,18 @@ It also rejects `Interactive`, `SkipHashCheck`, `PreRelease` and `UninstallPrevi
 When the manager's Broker builder supports `NoUpgrade`, the Agent binds it as true and the Broker requires it for an install.
 Any future execution-affecting request field must be explicitly authorized or rejected.
 
+No remote operation uninstalls the Devolutions Agent, and no local policy, setting or grant lifts this rule.
+An uninstall names the Devolutions Agent when its manager and package ID are WinGet `Devolutions.Agent` or Chocolatey `devo-agent`, compared ignoring ASCII case after removing a `#<reference>` suffix and then an `@<version>` suffix from the package ID.
+A WinGet uninstall also names it when its package ID contains the product code of the installed Devolutions Agent MSI in hyphenated form, compared ignoring ASCII case.
+The Agent refuses an uninstall that names the Devolutions Agent with the known failure `the Devolutions Agent cannot be uninstalled remotely: nothing was started`.
+When the Agent cannot read the installed product code, it refuses every uninstall with the known failure `cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started`.
+The Agent decides both refusals before it mints a grant, and either one is the reported failure even when the Broker, the target user or every UniGetUI instance is unavailable.
+Unlike the capacity failures, the Agent records both, so a repeated delivery of the operation ID returns the recorded failure.
+The Broker applies the same rule on the grant route without consulting local policy.
+Before consuming a grant, it rejects an `Uninstall` request that names the Devolutions Agent with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker does not uninstall the Devolutions Agent`.
+When the Broker cannot read the installed product code, it rejects every `Uninstall` grant request with the same status and code and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
+A remote install or update of the Devolutions Agent is not refused by this rule.
+
 The Broker requires `RequestKind` to be `PackageRequest` and `RequestVersion` to be `1.0`.
 The request is a JSON `PackageRequest`; unknown or duplicate fields at any object level are rejected.
 The Agent generates a Broker request ID as a lowercase, hyphenated UUID and binds it to the grant.
