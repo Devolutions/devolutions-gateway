@@ -581,7 +581,8 @@ mod windows_channel {
 
     /// Create the event channel for an operation, whose `Hello` frame announces `version`.
     ///
-    /// It is otherwise [`open_operation_channel`].
+    /// It is otherwise [`open_operation_channel`], except that SYSTEM and Administrators open the pipe of a channel
+    /// announcing 2.0 for reading only, as the client user does.
     pub fn open_operation_channel_announcing(
         version: ChannelVersion,
         operation_id: &str,
@@ -591,7 +592,7 @@ mod windows_channel {
         let pipe_name = operation_pipe_name(operation_id);
         let pipe_path = format!(r"\\.\pipe\{pipe_name}");
 
-        let security_attributes = build_channel_security_attributes(client_sid)
+        let security_attributes = build_channel_security_attributes(version, client_sid)
             .context("failed to build event channel security attributes")?;
 
         // SAFETY: `create_with_security_attributes_raw` requires a pointer to a valid
@@ -714,27 +715,44 @@ mod windows_channel {
         Ok(())
     }
 
-    /// Security descriptor for a per-operation event pipe:
-    /// - SYSTEM: full control
-    /// - Administrators: full control
+    /// The access the event pipe of an operation grants, when its channel announces `version`:
+    /// - SYSTEM and Administrators: read on a channel that announces 2.0 ([§event-channel]), and full control on
+    ///   one that announces 1.0, which 1.x clients may depend on
     /// - requesting client user: read (the channel is one-way, server to client)
-    fn build_channel_security_attributes(
+    ///
+    /// The broker's own end is the handle that created the pipe, whose access these entries do not decide.
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    pub(super) fn channel_access_entries(
+        version: ChannelVersion,
         client_sid: &Sid,
-    ) -> anyhow::Result<win_api_wrappers::security::attributes::SecurityAttributes> {
+    ) -> anyhow::Result<[ExplicitAccess; 3]> {
         let system_sid =
             Sid::from_well_known(Security::WinLocalSystemSid, None).context("failed to create SYSTEM SID")?;
         let admins_sid = Sid::from_well_known(Security::WinBuiltinAdministratorsSid, None)
             .context("failed to create Administrators SID")?;
 
-        let entries = [
+        // UNTESTED: A process of the local system or of an elevated member of the Administrators group opens the pipe
+        // of a 2.0 operation for reading, and cannot open it for writing.
+        // Full control would let them write to the channel and change who can open the pipe.
+        // The tests read these entries and open the pipe as the user that runs them only; when changing the entries
+        // or how the descriptor is built from them, open such a pipe for reading and for writing from a process of
+        // each of the two principals.
+        let privileged_access = if version == ChannelVersion::V2_0 {
+            FILE_GENERIC_READ.0
+        } else {
+            GENERIC_ALL.0
+        };
+
+        Ok([
             ExplicitAccess {
-                access_permissions: GENERIC_ALL.0,
+                access_permissions: privileged_access,
                 access_mode: SET_ACCESS,
                 inheritance: Security::ACE_FLAGS(0),
                 trustee: Trustee::Sid(system_sid),
             },
             ExplicitAccess {
-                access_permissions: GENERIC_ALL.0,
+                access_permissions: privileged_access,
                 access_mode: SET_ACCESS,
                 inheritance: Security::ACE_FLAGS(0),
                 trustee: Trustee::Sid(admins_sid),
@@ -745,7 +763,16 @@ mod windows_channel {
                 inheritance: Security::ACE_FLAGS(0),
                 trustee: Trustee::Sid(client_sid.clone()),
             },
-        ];
+        ])
+    }
+
+    /// Security descriptor for a per-operation event pipe, whose DACL is protected and has the entries of
+    /// [`channel_access_entries`] only.
+    fn build_channel_security_attributes(
+        version: ChannelVersion,
+        client_sid: &Sid,
+    ) -> anyhow::Result<win_api_wrappers::security::attributes::SecurityAttributes> {
+        let entries = channel_access_entries(version, client_sid)?;
 
         let empty_acl = Acl::new().context("failed to create empty ACL")?;
         let dacl = empty_acl.set_entries(&entries).context("failed to set ACL entries")?;
@@ -1187,6 +1214,89 @@ mod pipe_tests {
                 0x00, 0x00, // Minor version.
             ]
         );
+    }
+
+    /// Checks that the pipe of a channel announcing `version` grants the local system and Administrators the access
+    /// `privileged_access`, the client user read access, and nobody else anything.
+    fn assert_channel_access(version: ChannelVersion, privileged_access: u32) {
+        use win_api_wrappers::security::acl::Trustee;
+        use windows::Win32::Security::Authorization::SET_ACCESS;
+        use windows::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+        use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+        let client = current_user_sid();
+
+        let entries = windows_channel::channel_access_entries(version, &client).expect("entries");
+
+        assert!(
+            entries.iter().all(|entry| entry.access_mode == SET_ACCESS),
+            "{entries:?}"
+        );
+        let granted: Vec<(Sid, u32)> = entries
+            .into_iter()
+            .map(|entry| {
+                let Trustee::Sid(sid) = entry.trustee;
+                (sid, entry.access_permissions)
+            })
+            .collect();
+        let expected = [
+            (
+                Sid::from_well_known(WinLocalSystemSid, None).expect("local system"),
+                privileged_access,
+            ),
+            (
+                Sid::from_well_known(WinBuiltinAdministratorsSid, None).expect("Administrators"),
+                privileged_access,
+            ),
+            (client, FILE_GENERIC_READ.0),
+        ];
+        assert_eq!(granted.len(), expected.len(), "{granted:?}");
+        for principal in &expected {
+            assert!(granted.contains(principal), "{principal:?} is not in {granted:?}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[test]
+    fn the_pipe_of_a_2_0_operation_grants_its_three_principals_read_access_and_no_other() {
+        assert_channel_access(
+            ChannelVersion::V2_0,
+            windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0,
+        );
+    }
+
+    // oracle: mutant narrowing the access to the pipe of a 1.x operation, which 1.x clients may depend on
+    #[test]
+    fn the_pipe_of_a_1_x_operation_grants_the_local_system_and_administrators_full_control() {
+        assert_channel_access(ChannelVersion::V1_0, windows::Win32::Foundation::GENERIC_ALL.0);
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn the_user_of_a_2_0_operation_opens_its_pipe_for_reading_and_never_for_writing() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let operation_id = test_operation_id("read-only-2-0");
+        let (sink, descriptor) =
+            open_operation_channel_announcing(ChannelVersion::V2_0, &operation_id, &current_user_sid())
+                .expect("open channel");
+        let path = format!(r"\\.\pipe\{}", descriptor.path);
+
+        for (read, write) in [(true, true), (false, true)] {
+            let error = ClientOptions::new()
+                .read(read)
+                .write(write)
+                .open(&path)
+                .expect_err("the pipe opened for writing");
+
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "read {read}, write {write}: {error}"
+            );
+        }
+        ClientOptions::new().write(false).open(&path).expect("open for reading");
+        sink.finish();
     }
 
     // oracle: reference now-policy-api 0.7.1 EVENT_CHANNEL_VERSION_MAJOR and EVENT_CHANNEL_VERSION_MINOR
