@@ -51,6 +51,11 @@ impl DocumentObservation {
             DiskFailureReason::WatcherUnavailable => FileContent::Unusable(InvalidReason::MonitoringUnavailable),
             // The 1.x reader gives these reasons for content it read, and content is classified where it is read.
             // A storage failure that carries one anyway has no content to report errors for.
+            //
+            // UNTESTED: the storage never fails with these reasons before it read the content, so no test decides what
+            // this arm reports, and the wire contract has no `InvalidReason` for it.
+            // A state from this arm would tell a client the file is an invalid document without having read it.
+            // When the storage starts failing with one of these reasons, give it its own arm and a contract value.
             DiskFailureReason::MalformedContent | DiskFailureReason::FailedSemanticValidation => {
                 FileContent::Invalid(vec![PolicyError {
                     code: PolicyErrorCode::MalformedDocument,
@@ -71,10 +76,12 @@ pub(super) fn read_only_reason(reason: Option<PolicyReadOnlyReason>) -> Option<R
     Some(match reason? {
         // The storage gives this reason only once it stopped watching the file.
         PolicyReadOnlyReason::ManagementDisabled => ReadOnlyReason::MonitoringUnavailable,
-        // The storage never gives `PathNotConfigured`, because the broker always reads a path.
-        PolicyReadOnlyReason::PathNotConfigured | PolicyReadOnlyReason::UnsupportedFormat => {
-            ReadOnlyReason::UnsupportedPath
-        }
+        PolicyReadOnlyReason::UnsupportedFormat => ReadOnlyReason::UnsupportedPath,
+        // UNTESTED: the storage never gives `PathNotConfigured`, because the broker always reads a path, so no test
+        // decides what this arm reports, and the wire contract has no `ReadOnlyReason` for a broker without a path.
+        // A state from this arm would name a reason that is not why the file cannot be written.
+        // When the storage starts giving this reason, decide its contract value before relying on this arm.
+        PolicyReadOnlyReason::PathNotConfigured => ReadOnlyReason::UnsupportedPath,
         PolicyReadOnlyReason::UnsafePath => ReadOnlyReason::UnsafePath,
         PolicyReadOnlyReason::InsufficientPermissions => ReadOnlyReason::InsufficientPermissions,
         PolicyReadOnlyReason::UnsupportedFileSystem => ReadOnlyReason::UnsupportedFileSystem,
@@ -184,8 +191,17 @@ impl DocumentView {
 /// Converts a 1.x policy and reads the result as the text of a 2.x policy file.
 ///
 /// A conversion whose document is not valid is no exact conversion, so it is refused like any other.
+/// A refusal is reported here, where the store builds the view of a file it observed anew, so it is logged once for
+/// each change of the file and never when the state is only read.
 fn converted(policy: &PolicyDocument, convert: Converter) -> Option<AcceptedPolicy> {
-    let Conversion { document, differences } = convert(policy).ok()?;
+    let Ok(Conversion { document, differences }) = convert(policy) else {
+        tracing::warn!(
+            policy_id = %policy.metadata.id.0,
+            revision = policy.metadata.revision,
+            "Refused the 1.x policy file for the 2.0 endpoints, because it has no exact conversion"
+        );
+        return None;
+    };
 
     let accepted = match AcceptedPolicy::from_bytes(document.as_bytes()) {
         Ok(accepted) => accepted,

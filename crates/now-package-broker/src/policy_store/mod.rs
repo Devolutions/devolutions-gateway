@@ -59,6 +59,7 @@ trait PolicyStorage: Send + Sync {
     /// `observation` saw it, and returns the observation of what the file then holds.
     fn write_document(
         &self,
+        source: PolicyConfigurationSource,
         configured_path: &Path,
         observation: &mut Observation,
         bytes: &[u8],
@@ -133,6 +134,7 @@ impl PolicyStorage for FilePolicyStorage {
     // When changing it, check the three against how `create` and `replace` write a 1.x policy.
     fn write_document(
         &self,
+        source: PolicyConfigurationSource,
         configured_path: &Path,
         observation: &mut Observation,
         bytes: &[u8],
@@ -158,11 +160,7 @@ impl PolicyStorage for FilePolicyStorage {
                 bytes,
             )?;
         }
-        Ok(windows::observe(
-            PolicyConfigurationSource::ConfiguredPath,
-            configured_path,
-            &self.probe_cache,
-        ))
+        Ok(windows::observe(source, configured_path, &self.probe_cache))
     }
 }
 
@@ -251,6 +249,8 @@ pub struct PolicyStore {
     watched: std::sync::atomic::AtomicBool,
     storage: Arc<dyn PolicyStorage>,
     receipt_key: receipt::ReceiptKey,
+    /// The path of the policy file as a policy management state carries it, or why no state can carry it.
+    document_path: Result<v2::PolicyPath, v2::ValueError>,
     /// Converts the policy of a 1.x policy file for the 2.0 endpoints.
     converter: format_1::Converter,
 }
@@ -288,6 +288,7 @@ impl PolicyStore {
         let observation = storage.observe(source, &configured_path);
         let snapshot = Arc::new(snapshot_from_observation(observation, random_store_token(), converter));
         Arc::new(Self {
+            document_path: v2::PolicyPath::parse(&configured_path.display().to_string()),
             configured_path,
             source,
             snapshot: RwLock::new(snapshot),
@@ -323,17 +324,19 @@ impl PolicyStore {
     /// Fails when the path of the policy file is empty or longer than the wire contract lets a path be, because no
     /// policy management state can carry it.
     pub fn policy_management(&self) -> Result<v2::PolicyManagement, v2::ValueError> {
-        self.management_of(&self.snapshot())
+        Ok(self.management_of(&self.snapshot(), self.document_path.clone()?))
     }
 
-    fn management_of(&self, snapshot: &Snapshot) -> Result<v2::PolicyManagement, v2::ValueError> {
-        let path = v2::PolicyPath::parse(&snapshot.configured_path.display().to_string())?;
-        let store_token = v2::StoreToken::parse(snapshot.store_token.as_ref())?;
-        Ok(snapshot.document.management(
+    fn management_of(&self, snapshot: &Snapshot, path: v2::PolicyPath) -> v2::PolicyManagement {
+        // The store mints every store token as a hyphenated UUID: 36 ASCII hexadecimal digits and hyphens, the first
+        // of them a digit.
+        let store_token =
+            v2::StoreToken::parse(snapshot.store_token.as_ref()).expect("a hyphenated UUID is a store token");
+        snapshot.document.management(
             path,
             store_token,
             self.watched.load(std::sync::atomic::Ordering::Acquire),
-        ))
+        )
     }
 
     fn observe_storage(&self, retain_for_write: bool) -> (PathBuf, Observation) {
@@ -664,7 +667,10 @@ impl PolicyStore {
     /// Replaces the policy file with `document`, the text of a 2.x policy document, when `expected_store_token` is the
     /// current store token.
     ///
-    /// Fails when the outcome carries a policy management state and [`Self::policy_management`] fails.
+    /// `begin_audit` records the attempt and returns the audit that the outcome is recorded in.
+    ///
+    /// Fails when [`Self::policy_management`] does, before it calls `begin_audit` and before it reads or writes the
+    /// policy file, because most outcomes carry a policy management state.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no endpoint of the 2.0 encoding replaces the policy yet")
@@ -673,16 +679,20 @@ impl PolicyStore {
         &self,
         expected_store_token: &v2::StoreToken,
         document: &str,
-        audit: crate::audit::WriteAudit,
+        begin_audit: impl FnOnce() -> crate::audit::WriteAudit,
     ) -> Result<DocumentReplacement, v2::ValueError> {
         use crate::audit::{DocumentWrite, FailureReason};
+
+        let document_path = self.document_path.clone()?;
+        let management_of = |snapshot: &Snapshot| self.management_of(snapshot, document_path.clone());
+        let audit = begin_audit();
 
         let monitoring = self.writer.lock().await;
         let previous = self.snapshot();
 
         if *monitoring != Monitoring::Available {
             // The store does not rely on a file it does not watch, so the published state is the current one.
-            let management = self.management_of(&previous)?;
+            let management = management_of(&previous);
             let write = if matches!(previous.document.state, DocumentState::Missing) {
                 DocumentWrite::Create
             } else {
@@ -707,13 +717,13 @@ impl PolicyStore {
         if token_for(&previous, &observation.fingerprint).as_ref() != expected_store_token.as_str() {
             self.publish_external_observation(observation);
             audit.document_failed_at(&path, write, FailureReason::StaleStoreToken);
-            return Ok(DocumentReplacement::StaleStoreToken(self.policy_management()?));
+            return Ok(DocumentReplacement::StaleStoreToken(management_of(&self.snapshot())));
         }
 
         if observation.document.read_only_reason.is_some() {
             self.publish_observation(observation);
             audit.document_failed_at(&path, write, FailureReason::PathNotWritable);
-            return Ok(DocumentReplacement::PolicyNotWritable(self.policy_management()?));
+            return Ok(DocumentReplacement::PolicyNotWritable(management_of(&self.snapshot())));
         }
 
         let candidate = match AcceptedPolicy::from_bytes(document.as_bytes()) {
@@ -729,12 +739,15 @@ impl PolicyStore {
         let held = previous.document.accepted();
         if held.is_some_and(|held| held.refuses_revision_of(&candidate)) {
             audit.document_failed_at(&path, write, FailureReason::RevisionConflict);
-            return Ok(DocumentReplacement::RevisionNotHigher(self.management_of(&previous)?));
+            return Ok(DocumentReplacement::RevisionNotHigher(management_of(&previous)));
         }
 
-        let written = self
-            .storage
-            .write_document(&write_configured_path, &mut observation, document.as_bytes());
+        let written = self.storage.write_document(
+            self.source,
+            &write_configured_path,
+            &mut observation,
+            document.as_bytes(),
+        );
         let reobserved = match written {
             Ok(reobserved) => reobserved,
             Err(failure @ (WriteFailure::PrePublication(_) | WriteFailure::ConcurrentChange(_))) => {
@@ -752,7 +765,7 @@ impl PolicyStore {
                     let path = current.canonical_path.clone();
                     self.publish_external_observation(current);
                     audit.document_failed_at(&path, write, FailureReason::StaleStoreToken);
-                    return Ok(DocumentReplacement::StaleStoreToken(self.policy_management()?));
+                    return Ok(DocumentReplacement::StaleStoreToken(management_of(&self.snapshot())));
                 }
                 audit.document_failed_at(&path, write, unchanged_reason);
                 return Ok(DocumentReplacement::PersistenceFailed);
@@ -777,7 +790,7 @@ impl PolicyStore {
             // holds instead is published as any other change of the file.
             self.publish_external_observation(reobserved);
             audit.document_failed_at(&path, write, FailureReason::ActivationFailed);
-            return Ok(DocumentReplacement::ActivationFailed(self.policy_management()?));
+            return Ok(DocumentReplacement::ActivationFailed(management_of(&self.snapshot())));
         }
 
         // The file changed, so its store token does, even when a storage gives the new file the fingerprint of the old.
@@ -788,15 +801,16 @@ impl PolicyStore {
         ));
         *self.snapshot.write().expect("policy store snapshot lock poisoned") = snapshot;
 
-        audit.document_succeeded_at(
-            &path,
-            held.map(|held| (held.id(), held.revision().get())),
-            candidate.id(),
-            candidate.revision().get(),
-            write,
-        );
+        // A file the 1.x reader accepted held a policy the 1.x endpoints enforced, even when the 2.0 endpoints held none.
+        let replaced = held.map(|held| (held.id(), held.revision().get())).or_else(|| {
+            previous
+                .policy
+                .as_deref()
+                .map(|policy| (policy.metadata.id.0.as_str(), policy.metadata.revision))
+        });
+        audit.document_succeeded_at(&path, replaced, candidate.id(), candidate.revision().get(), write);
 
-        Ok(DocumentReplacement::Replaced(self.policy_management()?))
+        Ok(DocumentReplacement::Replaced(management_of(&self.snapshot())))
     }
 
     /// Builds the 2.0 view of a 1.x policy the store holds, from the bytes of its file.
@@ -1140,6 +1154,7 @@ impl PolicyStorage for TestStorage {
 
     fn write_document(
         &self,
+        _source: PolicyConfigurationSource,
         _configured_path: &Path,
         _observation: &mut Observation,
         _bytes: &[u8],

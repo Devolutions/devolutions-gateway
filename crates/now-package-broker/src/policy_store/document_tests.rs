@@ -7,6 +7,7 @@ use now_policy_api::v2::{InvalidReason, PolicyError, PolicyErrorCode, PolicyMana
 use now_policy_api::{PolicyConflictHandling, PolicyReplacementRequestKind};
 use win_api_wrappers::identity::sid::Sid;
 
+use super::validation::DiskFailureReason;
 use super::*;
 use crate::v2::policy::tests::document;
 
@@ -34,26 +35,42 @@ struct FakeFile {
 struct FileDouble {
     file: parking_lot::Mutex<FakeFile>,
     read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+    /// Why the storage fails on the file before it reads any content, when it does.
+    failure: Option<DiskFailureReason>,
     fault: parking_lot::Mutex<Option<Fault>>,
     writes: AtomicUsize,
 }
 
 impl FileDouble {
     fn holding(content: Option<&str>) -> Arc<Self> {
-        Self::new(content, None)
+        Self::new(content, None, None)
     }
 
     fn read_only(content: &str, capability: PolicyWriteCapability, reason: PolicyReadOnlyReason) -> Arc<Self> {
-        Self::new(Some(content), Some((capability, reason)))
+        Self::new(Some(content), Some((capability, reason)), None)
     }
 
-    fn new(content: Option<&str>, read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>) -> Arc<Self> {
+    /// A storage that fails on its file for `failure` and gives `reason` for not writing it.
+    fn failing(
+        failure: DiskFailureReason,
+        capability: PolicyWriteCapability,
+        reason: PolicyReadOnlyReason,
+    ) -> Arc<Self> {
+        Self::new(None, Some((capability, reason)), Some(failure))
+    }
+
+    fn new(
+        content: Option<&str>,
+        read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+        failure: Option<DiskFailureReason>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             file: parking_lot::Mutex::new(FakeFile {
                 content: content.map(|content| content.as_bytes().to_vec()),
                 generation: 1,
             }),
             read_only,
+            failure,
             fault: parking_lot::Mutex::new(None),
             writes: AtomicUsize::new(0),
         })
@@ -85,6 +102,9 @@ impl FileDouble {
     }
 
     fn observation(&self) -> Observation {
+        if let Some(failure) = self.failure {
+            return windows::test_failed_observation(failure, self.read_only);
+        }
         let file = self.file.lock();
         match &file.content {
             Some(content) => windows::test_file_observation(content, file.generation, self.read_only),
@@ -143,6 +163,7 @@ impl PolicyStorage for FileDouble {
 
     fn write_document(
         &self,
+        _source: PolicyConfigurationSource,
         _configured_path: &Path,
         observation: &mut Observation,
         bytes: &[u8],
@@ -201,7 +222,7 @@ fn management(store: &PolicyStore) -> PolicyManagement {
 
 async fn replace(store: &PolicyStore, expected: &v2::StoreToken, document: &str) -> DocumentReplacement {
     store
-        .replace_document(expected, document, crate::audit::tests::noop())
+        .replace_document(expected, document, crate::audit::tests::noop)
         .await
         .expect("the policy path is one a state carries")
 }
@@ -283,6 +304,20 @@ fn format_1_request(store: &PolicyStore, operation: PolicyReplacementOperation) 
     }
 }
 
+/// The text of a document in format 2.x whose `Revision` is a number larger than any a JSON library need represent.
+fn document_with_huge_revision() -> String {
+    document("corp-baseline", 3).replacen(r#""Revision": 3"#, r#""Revision": 1e999"#, 1)
+}
+
+/// The text of a file that repeats `PolicyFormatVersion`, first as format 1.x and then as format 2.x.
+fn document_with_two_format_versions() -> String {
+    document("corp-baseline", 3).replacen(
+        r#""PolicyFormatVersion""#,
+        "\"PolicyFormatVersion\": \"1.0.0\",\n  \"PolicyFormatVersion\"",
+        1,
+    )
+}
+
 /// Converts a 1.x policy to a 2.x document that keeps its identity, and reports one difference.
 fn convert_keeping_identity(policy: &PolicyDocument) -> Result<format_1::Conversion, format_1::Refused> {
     Ok(format_1::Conversion {
@@ -297,6 +332,47 @@ fn convert_to_invalid_document(_policy: &PolicyDocument) -> Result<format_1::Con
         document: "{".to_owned(),
         differences: Vec::new(),
     })
+}
+
+/// Counts the warnings logged by the code that builds the 2.0 view of the policy file.
+struct ViewWarnings(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for ViewWarnings {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let metadata = event.metadata();
+        if *metadata.level() == tracing::Level::WARN && metadata.target().ends_with("policy_store::document") {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Counts, until the returned guard drops, the warnings the current thread logs while it builds the 2.0 view.
+///
+/// While the process has a single subscriber, `tracing` asks only the thread that first reaches a log statement
+/// whether its subscriber listens to it, and keeps the answer for every thread.
+/// Tests on other threads reach the same statements without a subscriber, so the guard holds a second one: with more
+/// than one, `tracing` asks each of them.
+fn count_view_warnings() -> (Arc<AtomicUsize>, impl Sized) {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let counting = tracing::subscriber::set_default(ViewWarnings(Arc::clone(&warnings)));
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    (warnings, (counting, second))
 }
 
 fn recording_audit() -> (crate::audit::WriteAudit, Arc<crate::audit::tests::Recorder>) {
@@ -373,6 +449,128 @@ fn missing_file_is_missing() {
     assert_eq!(management.invalid_reason, None);
     assert_eq!(management.errors, None);
     assert_eq!(held(&store), None);
+}
+
+#[tokio::test]
+async fn refused_format_1_policy_is_reported_when_the_file_is_read_and_when_it_changes() {
+    let (warnings, _counting) = count_view_warnings();
+    let storage = FileDouble::holding(Some(&format_1_text("legacy", 2)));
+
+    let store = store(&storage);
+    // oracle: intent Devolutions/now-libraries@77307f5106d9:policies/INTENT.legacy.md §format-1
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+
+    management(&store);
+    store.accepted_policy();
+    store.reload_from_disk(ReloadCause::ExternalChange).await;
+    // oracle: mutant the refusal is reported again each time the state is read or the unchanged file is observed
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+
+    storage.set_content(format_1_text("legacy", 3).as_bytes());
+    store.reload_from_disk(ReloadCause::ExternalChange).await;
+    // oracle: intent Devolutions/now-libraries@77307f5106d9:policies/INTENT.legacy.md §format-1
+    assert_eq!(warnings.load(Ordering::SeqCst), 2);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn file_the_storage_fails_on_is_invalid_for_the_reason_of_the_failure() {
+    let cases = [
+        (
+            "file that cannot be opened or read",
+            DiskFailureReason::Unreadable,
+            (PolicyWriteCapability::ReadOnly, PolicyReadOnlyReason::UnsafePath),
+            InvalidReason::ReadFailed,
+        ),
+        (
+            "location that fails the storage security checks",
+            DiskFailureReason::InsecureStorage,
+            (PolicyWriteCapability::ReadOnly, PolicyReadOnlyReason::UnsafePath),
+            InvalidReason::InsecureStorage,
+        ),
+        (
+            "path with an extension the broker does not read",
+            DiskFailureReason::UnsupportedFormat,
+            (
+                PolicyWriteCapability::Unsupported,
+                PolicyReadOnlyReason::UnsupportedFormat,
+            ),
+            InvalidReason::UnsupportedPath,
+        ),
+    ];
+
+    for (name, failure, (capability, read_only_reason), expected) in cases {
+        let store = store(&FileDouble::failing(failure, capability, read_only_reason));
+
+        let management = management(&store);
+
+        assert_eq!(management.state, PolicyState::Invalid, "{name}");
+        assert_eq!(management.invalid_reason, Some(expected), "{name}");
+        assert_eq!(management.errors, None, "{name}");
+        assert_eq!(management.document, None, "{name}");
+        assert_eq!(held(&store), None, "{name}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+#[test]
+fn file_the_storage_does_not_write_is_read_only_for_the_reason_of_the_storage() {
+    let cases = [
+        (
+            "path with an extension the broker does not write",
+            (
+                PolicyWriteCapability::Unsupported,
+                PolicyReadOnlyReason::UnsupportedFormat,
+            ),
+            ReadOnlyReason::UnsupportedPath,
+        ),
+        (
+            "location that fails the storage security checks",
+            (PolicyWriteCapability::ReadOnly, PolicyReadOnlyReason::UnsafePath),
+            ReadOnlyReason::UnsafePath,
+        ),
+        (
+            "directory the broker lacks the permissions to write",
+            (
+                PolicyWriteCapability::ReadOnly,
+                PolicyReadOnlyReason::InsufficientPermissions,
+            ),
+            ReadOnlyReason::InsufficientPermissions,
+        ),
+        (
+            "file system that cannot replace a file atomically",
+            (
+                PolicyWriteCapability::Unsupported,
+                PolicyReadOnlyReason::UnsupportedFileSystem,
+            ),
+            ReadOnlyReason::UnsupportedFileSystem,
+        ),
+    ];
+
+    for (name, (capability, read_only_reason), expected) in cases {
+        let text = document("corp-baseline", 3);
+        let store = store(&FileDouble::read_only(&text, capability, read_only_reason));
+
+        let management = management(&store);
+
+        assert_eq!(management.read_only_reason, Some(expected), "{name}");
+        assert_eq!(management.state, PolicyState::Active, "{name}");
+    }
+}
+
+// oracle: mutant a storage that stopped managing the file gives the 2.0 endpoints no reason, or another one
+#[test]
+fn file_the_storage_stopped_managing_is_read_only_as_unwatched() {
+    let store = store(&FileDouble::read_only(
+        &document("corp-baseline", 3),
+        PolicyWriteCapability::ReadOnly,
+        PolicyReadOnlyReason::ManagementDisabled,
+    ));
+
+    assert_eq!(
+        management(&store).read_only_reason,
+        Some(ReadOnlyReason::MonitoringUnavailable)
+    );
 }
 
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
@@ -503,7 +701,7 @@ async fn read_only_policy_is_not_writable_whatever_the_document() {
 
     assert_eq!(code(&outcome), "PolicyNotWritable");
     let after = state_after(outcome).expect("an unwritable replacement carries the state after the request");
-    assert!(after.read_only_reason.is_some());
+    assert_eq!(after.read_only_reason, Some(ReadOnlyReason::UnsafePath));
     assert_eq!(after.document.as_deref(), Some(text.as_str()));
     assert_eq!(storage.writes(), 0);
 }
@@ -704,12 +902,75 @@ async fn only_one_of_two_replacements_with_the_same_store_token_succeeds() {
     assert_eq!(storage.writes(), 1);
 }
 
+// oracle: mutant the earlier endpoints may write a file in format 2.x, or lose a file whose format cannot be told
+#[test]
+fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
+    let unwritable = (
+        PolicyWriteCapability::Unsupported,
+        Some(PolicyReadOnlyReason::UnsupportedFormat),
+    );
+    let writable = (PolicyWriteCapability::Writable, None);
+    let cases = [
+        ("valid document", document("corp-baseline", 3), unwritable),
+        (
+            "valid document after a byte order mark",
+            format!("\u{FEFF}{}", document("corp-baseline", 3)),
+            unwritable,
+        ),
+        (
+            "document with an unknown key",
+            document_with_unknown_key("corp-baseline", 3),
+            unwritable,
+        ),
+        (
+            "document with a number of any magnitude",
+            document_with_huge_revision(),
+            unwritable,
+        ),
+        (
+            "file that repeats its format version",
+            document_with_two_format_versions(),
+            writable,
+        ),
+        (
+            "file with another format version",
+            document("corp-baseline", 3).replace("2.0.0", "1.0.0"),
+            writable,
+        ),
+        (
+            "file with a format version that is no string",
+            document("corp-baseline", 3).replace(r#""2.0.0""#, "2"),
+            writable,
+        ),
+        (
+            "file without a format version",
+            r#"{ "Metadata": {} }"#.to_owned(),
+            writable,
+        ),
+        ("file that is not JSON", "{".to_owned(), writable),
+        ("file that is no object", r#"["2.0.0"]"#.to_owned(), writable),
+    ];
+
+    for (name, text, expected) in cases {
+        let store = store(&FileDouble::holding(Some(&text)));
+
+        let management = store.management_snapshot();
+
+        assert_eq!(
+            (management.write_capability, management.read_only_reason),
+            expected,
+            "{name}"
+        );
+    }
+}
+
 // oracle: mutant a 1.x management write replaces a policy file in format 2.x
 #[tokio::test]
 async fn format_1_write_never_replaces_a_format_2_file() {
     let files = [
         ("valid document", document("corp-baseline", 3)),
         ("invalid document", document_with_unknown_key("corp-baseline", 3)),
+        ("document with a number of any magnitude", document_with_huge_revision()),
     ];
     let operations = [
         PolicyReplacementOperation::Repair,
@@ -744,12 +1005,12 @@ async fn replacement_outcome_is_audited_once() {
 
     let (refused_audit, refused) = recording_audit();
     store
-        .replace_document(&expected, &document("corp-baseline", 3), refused_audit)
+        .replace_document(&expected, &document("corp-baseline", 3), || refused_audit)
         .await
         .expect("the policy path is one a state carries");
     let (accepted_audit, accepted) = recording_audit();
     store
-        .replace_document(&expected, &document("corp-baseline", 4), accepted_audit)
+        .replace_document(&expected, &document("corp-baseline", 4), || accepted_audit)
         .await
         .expect("the policy path is one a state carries");
 
@@ -774,6 +1035,61 @@ async fn replacement_outcome_is_audited_once() {
             Some(agent_sysevent_codes::POLICY_CHANGE_SUCCEEDED)
         ]
     );
+}
+
+#[tokio::test]
+async fn replacement_for_a_path_no_state_carries_fails_before_it_is_audited() {
+    let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
+    let store = PolicyStore::load_with_storage(
+        Some(PathBuf::new()),
+        Arc::clone(&storage) as Arc<dyn PolicyStorage>,
+        Monitoring::Available,
+    );
+    let expected = v2::StoreToken::parse("any-token").expect("valid store token");
+    let audited = std::cell::Cell::new(false);
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+    assert!(store.policy_management().is_err());
+
+    let outcome = store
+        .replace_document(&expected, &document("corp-baseline", 4), || {
+            audited.set(true);
+            crate::audit::tests::noop()
+        })
+        .await;
+
+    // oracle: mutant a replacement no response can report the outcome of is audited as attempted, or writes the file
+    assert!(outcome.is_err());
+    assert!(!audited.get());
+    assert_eq!(storage.writes(), 0);
+}
+
+// oracle: mutant a replacement of a policy the earlier endpoints enforce records no replaced policy
+#[tokio::test]
+async fn replacement_of_a_format_1_policy_is_audited_with_the_identity_it_replaced() {
+    let storage = FileDouble::holding(Some(&format_1_text("legacy", 2)));
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+
+    let (audit, recorder) = recording_audit();
+    let outcome = store
+        .replace_document(&expected, &document("corp-baseline", 1), || audit)
+        .await
+        .expect("the policy path is one a state carries");
+
+    assert_eq!(code(&outcome), "Replaced");
+    let events = recorder.events();
+    let field = |name: &str| {
+        events[1]
+            .fields
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(field("old_id"), Some("legacy"));
+    assert_eq!(field("old_revision"), Some("2"));
+    assert_eq!(field("new_id"), Some("corp-baseline"));
+    assert_eq!(field("new_revision"), Some("1"));
 }
 
 // oracle: mutant a 2.x policy an administrator wrote and the broker accepted is audited as a rejected change

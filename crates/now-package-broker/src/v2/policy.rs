@@ -9,9 +9,6 @@ use now_policy_eval::{Decision, Elevation, Outcome, Policy, Request};
 /// The UTF-8 byte order mark, one of which a reader ignores at the start of a document.
 const BYTE_ORDER_MARK: char = '\u{FEFF}';
 
-/// The `PolicyFormatVersion` of a document in format 2.x.
-const FORMAT_2_VERSION: &str = "2.0.0";
-
 /// A valid 2.x policy document, as the broker holds it once it accepted it.
 ///
 /// The policy keeps the text it was read from, so the broker can evaluate requests against the document and report its identity without reading it again.
@@ -120,21 +117,6 @@ pub fn validate(bytes: &[u8]) -> Vec<PolicyError> {
         Ok(_) => Vec::new(),
         Err(errors) => errors,
     }
-}
-
-/// Returns whether `bytes` hold a document in format 2.x, valid or not.
-///
-/// A document is in format 2.x when its `PolicyFormatVersion` is `"2.0.0"`, so bytes that are not a JSON object with
-/// that member are not, whatever else they hold.
-pub fn is_format_2(bytes: &[u8]) -> bool {
-    let json = bytes
-        .strip_prefix(BYTE_ORDER_MARK.encode_utf8(&mut [0; 4]).as_bytes())
-        .unwrap_or(bytes);
-
-    serde_json::from_slice::<serde_json::Value>(json)
-        .ok()
-        .and_then(|value| Some(value.get("PolicyFormatVersion")?.as_str()? == FORMAT_2_VERSION))
-        .unwrap_or(false)
 }
 
 /// Returns whether the broker refuses to run `request` although `decision`, its decision, allows it.
@@ -276,44 +258,6 @@ pub(crate) mod tests {
         assert_eq!(policy.document(), text);
         assert_eq!(policy.id(), "corp-baseline");
         assert_eq!(policy.revision().get(), 2);
-    }
-
-    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §format-version
-    #[test]
-    fn document_is_in_format_2_exactly_when_its_format_version_says_so() {
-        let cases = [
-            ("valid document", document("corp-baseline", 1), true),
-            (
-                "document with a defect elsewhere",
-                document_with("corp-baseline", 1, "[]", r#""Extra": 1,"#),
-                true,
-            ),
-            (
-                "document after a byte order mark",
-                format!("\u{FEFF}{}", document("corp-baseline", 1)),
-                true,
-            ),
-            (
-                "earlier format version",
-                document("corp-baseline", 1).replace("2.0.0", "1.0.0"),
-                false,
-            ),
-            (
-                "format version that is not a string",
-                document("corp-baseline", 1).replace(r#""2.0.0""#, "2"),
-                false,
-            ),
-            (
-                "no format version",
-                r#"{ "Metadata": { "Id": "corp-baseline" } }"#.to_owned(),
-                false,
-            ),
-            ("not JSON", "{".to_owned(), false),
-        ];
-
-        for (name, text, expected) in cases {
-            assert_eq!(is_format_2(text.as_bytes()), expected, "{name}");
-        }
     }
 
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §validation

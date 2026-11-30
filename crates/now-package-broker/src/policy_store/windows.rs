@@ -45,7 +45,7 @@ use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW
 
 use crate::policy_security::{self, FileIdentity};
 use crate::policy_store::document::{self, DocumentObservation, FileContent};
-use crate::policy_store::validation;
+use crate::policy_store::{format_1, validation};
 use crate::v2::policy::{self as policy_2, AcceptedPolicy};
 
 /// Base file name for the policy file (a fixed name inside its dedicated directory).
@@ -1111,6 +1111,25 @@ pub(super) fn test_missing_file_observation(
     }
 }
 
+/// Observes a fake storage that fails on its policy file for `reason`, before it reads any content.
+#[cfg(test)]
+pub(super) fn test_failed_observation(
+    reason: validation::DiskFailureReason,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    invalid_observation(
+        Path::new(r"C:\policy.json"),
+        reason,
+        InvalidContext::default(),
+        write_capability,
+        read_only_reason,
+    )
+}
+
 #[cfg(test)]
 fn test_hosting_directory() -> VerifiedHostingDirectory {
     VerifiedHostingDirectory::for_fake_storage(PathBuf::from(r"C:\"), test_identity(1), test_security_digest(1))
@@ -1873,7 +1892,10 @@ fn observation_from_parts(
     let document_read_only_reason = document::read_only_reason(read_only_reason);
     let (accepted, is_format_2) = match AcceptedPolicy::from_bytes(content) {
         Ok(policy) => (FileContent::Accepted(std::sync::Arc::new(policy)), true),
-        Err(errors) => (FileContent::Invalid(errors), policy_2::is_format_2(content)),
+        Err(errors) => {
+            let is_format_2 = format_1::is_format_2(&errors);
+            (FileContent::Invalid(errors), is_format_2)
+        }
     };
     // What the 2.0 endpoints read from a file the 1.x reader does not accept.
     let unread_by_format_1 = DocumentObservation {
@@ -3122,23 +3144,27 @@ fn verify_recovery_final(
         marker.new_security_digest,
     )
     .context("transaction final policy is not the prepared replacement")?;
-    let content = read_file_from_start(file)?;
-    // UNTESTED: a replacement that is a valid 2.x document is recovered like one that is a valid 1.x policy.
+    verify_replacement_content(&read_file_from_start(file)?)?;
+    Ok(RecoveryFinalState::PublishedReplacement)
+}
+
+/// Checks that `content`, the bytes of a published replacement, is what a transaction publishes: a valid 2.x document
+/// or a valid 1.x policy.
+fn verify_replacement_content(content: &[u8]) -> anyhow::Result<()> {
+    // A replacement that is a valid 2.x document is recovered like one that is a valid 1.x policy.
     // Otherwise an interruption between publishing a 2.x document and deleting the transaction marker leaves remnants
     // that fail every later observation.
-    // No test runs it, because preparing the transaction needs a directory secured for the broker.
-    // When changing it, check that both formats still end the recovery as a published replacement.
-    if policy_2::validate(&content).is_empty() {
-        return Ok(RecoveryFinalState::PublishedReplacement);
+    if policy_2::validate(content).is_empty() {
+        return Ok(());
     }
-    let policy = serde_json::from_slice::<PolicyDocument>(&content)
+    let policy = serde_json::from_slice::<PolicyDocument>(content)
         .context("transaction final replacement is not a policy document")?;
     let validation = validation::validate_committed_policy(&policy);
     ensure!(
         validation.is_valid,
         "transaction final replacement failed committed-policy validation"
     );
-    Ok(RecoveryFinalState::PublishedReplacement)
+    Ok(())
 }
 
 fn open_optional_final_policy(path: &Path) -> anyhow::Result<Option<File>> {
@@ -4235,6 +4261,73 @@ mod tests {
             Err(_) => return,
         };
         let bytes = valid_committed_policy_bytes();
+        prepared.write_all(&bytes).unwrap();
+        prepared.sync_all().unwrap();
+        let marker = TransactionMarker {
+            id: uuid::Uuid::new_v4(),
+            final_leaf: "policy.json".to_owned(),
+            old_identity: test_identity(1),
+            old_content_digest: sha256_digest(b"verified-old"),
+            old_security_digest: test_security_digest(1),
+            new_identity: policy_security::file_identity(&prepared).unwrap(),
+            new_content_digest: sha256_digest(&bytes),
+            new_security_digest: policy_security::security_state_digest(&prepared).unwrap(),
+        };
+        rename_file_handle(&prepared, &dir_file, final_path.file_name().unwrap()).unwrap();
+        drop(prepared);
+        let marker_file = open_deletable_test_file(&marker_path, b"marker");
+        let old_file = open_deletable_test_file(&old_path, b"verified-old");
+
+        recover_verified_transaction_with_evidence(
+            &dir_file,
+            dir.path(),
+            final_path.file_name().unwrap(),
+            &marker,
+            marker_file,
+            Some(old_file),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&final_path).unwrap(), bytes);
+        assert!(!old_path.exists());
+        assert!(!marker_path.exists());
+    }
+
+    // oracle: mutant recovery refuses a published replacement in one of the two formats, or accepts one that is no policy
+    #[test]
+    fn published_replacement_is_a_valid_policy_of_either_format() {
+        let cases = [
+            (
+                "2.x document",
+                crate::v2::policy::tests::document("corp-baseline", 3).into_bytes(),
+                true,
+            ),
+            ("1.x policy", valid_committed_policy_bytes(), true),
+            ("JSON object that is no policy", b"{}".to_vec(), false),
+        ];
+
+        for (name, content, expected) in cases {
+            assert_eq!(verify_replacement_content(&content).is_ok(), expected, "{name}");
+        }
+    }
+
+    // oracle: mutant recovery refuses a published replacement that is a valid 2.x document, and keeps its remnants
+    #[test]
+    fn recovery_accepts_the_exact_prepared_document_after_genuine_rename() {
+        use std::io::Write as _;
+
+        let dir = temp_dir();
+        let dir_file = open_directory_no_reparse(dir.path()).unwrap();
+        let final_path = dir.path().join("policy.json");
+        let prepared_path = dir.path().join("prepared");
+        let marker_path = dir.path().join("marker");
+        let old_path = dir.path().join("old");
+        let mut prepared = match create_secure_transaction_file(&prepared_path) {
+            Ok(file) => file,
+            Err(_) => return,
+        };
+        let bytes = crate::v2::policy::tests::document("corp-baseline", 3).into_bytes();
         prepared.write_all(&bytes).unwrap();
         prepared.sync_all().unwrap();
         let marker = TransactionMarker {
