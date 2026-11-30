@@ -108,8 +108,11 @@ pub(super) mod tests {
     #[test]
     fn owners_whose_paths_differ_beyond_simple_uppercase_mappings_are_different() {
         // U+00DF has no simple uppercase mapping in `UnicodeData.txt`, and no other normalization applies.
+        // The paths of the second row have as many code points as each other, and U+006F and U+0069 have the
+        // mappings U+004F and U+0049.
         for (left, right) in [
             (r"C:\Tool\tool.exe", r"C:\Tool\other.exe"),
+            (r"C:\Tool\tool.exe", r"C:\Tool\toil.exe"),
             (r"C:\Tool\straße.exe", r"C:\Tool\STRASSE.exe"),
             ("C:\\Tool\\caf\u{e9}.exe", "C:\\Tool\\cafe\u{301}.exe"),
         ] {
