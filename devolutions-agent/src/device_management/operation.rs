@@ -3327,6 +3327,78 @@ mod tests {
         Ok(())
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn a_queued_operation_is_unknown_when_the_journal_is_refused_and_full() -> anyhow::Result<()> {
+        let root = test_tempdir()?;
+        let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
+        let mut journal = OperationJournal::open(data)?;
+        journal.limit_index_room_for_test(1);
+        let journal = Arc::new(journal);
+        let coordinator = Arc::new(Coordinator::default());
+        let stalled = Arc::clone(&coordinator.admission)
+            .try_acquire_many_owned(u32::try_from(coordinator.admission.available_permits())?)?;
+        let (reply, result) = response();
+        coordinator.submit(
+            Arc::clone(&journal),
+            "authority".to_owned(),
+            request_with_id(&numbered_id(0)),
+            reply,
+            |_| async { panic!("a refused journal must not dispatch an operation") },
+        );
+
+        journal.admit("authority", &request_with_id(&numbered_id(1)))?;
+        std::fs::remove_file(data.join("package-operations").join("records").join("journal.json"))?;
+        assert!(journal.admit("authority", &request_with_id(&numbered_id(2))).is_err());
+        drop(stalled);
+
+        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
+        Ok(())
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn in_flight_redelivery_receives_the_original_result_during_refusal() -> anyhow::Result<()> {
+        let root = test_tempdir()?;
+        let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
+        let journal = Arc::new(OperationJournal::open(data)?);
+        let coordinator = Arc::new(Coordinator::default());
+        let request = request(PackageOperationType::Install, "Winget", "winget", "user");
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (first_reply, _first_result) = response();
+        coordinator.submit(
+            Arc::clone(&journal),
+            "authority".to_owned(),
+            request.clone(),
+            first_reply,
+            move |pending| async move {
+                started.send(()).expect("start receiver is alive");
+                released.await.expect("release sender is alive");
+                pending.finish(Outcome::Succeeded, false).await
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(10), running).await??;
+        std::fs::remove_file(data.join("package-operations").join("records").join("journal.json"))?;
+        assert!(journal.admit("authority", &request_with_id(&numbered_id(0))).is_err());
+
+        let (reply, result) = response();
+        coordinator.submit(
+            Arc::clone(&journal),
+            "authority".to_owned(),
+            request,
+            reply,
+            |_| async { panic!("a redelivery must not execute again") },
+        );
+        release.send(()).expect("operation is waiting");
+
+        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        assert!(result.success);
+        assert_eq!(result.status, i32::from(PackageOperationStatus::Unspecified));
+        Ok(())
+    }
+
     // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]

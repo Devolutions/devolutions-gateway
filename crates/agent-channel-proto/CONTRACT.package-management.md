@@ -526,7 +526,7 @@ After detecting a missing index, the Agent does not recreate it during that proc
 When an index write fails, the Agent also refuses new remote package writes.
 During refusal, a repeated delivery with the same payload and an intact, valid record returns its recorded status without dispatch.
 A delivery without a record, or with a missing or corrupt record, reports `UNKNOWN` without dispatch.
-An intact record without a recorded outcome reports `UNKNOWN` during refusal.
+An intact record without a recorded outcome reports `UNKNOWN` during refusal, unless this Agent process still has that operation in flight; a delivery with the same payload then attaches to it and receives its result without another dispatch.
 The refusal lasts for the life of the Agent process; a later Agent start that finds the index intact and listing every record accepts writes again.
 Discovery and inventory remain available when their own dependencies are healthy.
 Already active operations are not assumed to have stopped.
