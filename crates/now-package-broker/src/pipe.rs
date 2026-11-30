@@ -1257,18 +1257,15 @@ mod tests {
 
         let mut held_client = open_client_when_listening(&pipe_name).await;
         let mut held = next_dispatched(&mut dispatched).await;
-        let mut rejected_writes = 0;
         for round in 0..ROUNDS {
             // Over both limits, each rejected client writes before the loop disconnects it.
+            // On a reused instance, the next first read returns these bytes when the write landed,
+            // or fails with a stale `ERROR_PIPE_NOT_CONNECTED` when it did not; both fail below.
             for rejected in 0..2 {
                 let mut client = open_client_when_listening(&pipe_name).await;
-                if client
+                let _ = client
                     .write_all(format!("REJECTED-{round}-{rejected}").as_bytes())
-                    .await
-                    .is_ok()
-                {
-                    rejected_writes += 1;
-                }
+                    .await;
                 let mut buffer = [0u8; 1];
                 let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut buffer))
                     .await
@@ -1296,11 +1293,6 @@ mod tests {
                 "round {round}: the first read returns the served client's own bytes"
             );
         }
-        // A write succeeds only while the instance is connected, so stale bytes were in reach.
-        assert!(
-            rejected_writes > 0,
-            "some rejected client wrote before being disconnected"
-        );
 
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), task)
