@@ -2954,6 +2954,7 @@ mod tests {
         );
     }
 
+    // oracle: mutant rejecting a configuration file only administrators can write, or returning a folder other than the file's own
     #[test]
     fn protected_system32_file_is_accepted_as_configuration() {
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
