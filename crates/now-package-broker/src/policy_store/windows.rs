@@ -4951,6 +4951,13 @@ mod tests {
         assert!(error.to_string().contains("'..'"), "{error}");
     }
 
+    // oracle: mutant a path that names no file is accepted, or refused by the rule for another form
+    #[test]
+    fn path_that_names_no_file_is_rejected() {
+        let error = validate_configured_path_shape(Path::new(r"\\server\share")).unwrap_err();
+        assert!(error.to_string().contains("name a file"), "{error}");
+    }
+
     #[test]
     fn yaml_extension_is_rejected() {
         let error = validate_configured_path_shape(Path::new(r"C:\ProgramData\Devolutions\policy.yaml")).unwrap_err();
@@ -5031,20 +5038,27 @@ mod tests {
         assert_unsupported_format_is_reported_invalid_end_to_end("policy.txt");
     }
 
+    /// Paths of a form the broker does not read, one for each rule that refuses a form.
+    const PATHS_OF_UNSUPPORTED_FORM: [(&str, &str); 5] = [
+        ("relative path", r"relative\policy.json"),
+        ("path ending with a separator", r"C:\ProgramData\Devolutions\"),
+        ("path with a `.` component", r"C:\ProgramData\.\policy.json"),
+        ("path with a `..` component", r"C:\ProgramData\..\policy.json"),
+        ("path that names no file", r"\\server\share"),
+    ];
+
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
     #[test]
     fn path_of_a_form_or_extension_the_broker_does_not_read_is_an_unsupported_path_for_the_2_0_endpoints() {
-        let paths = [
-            ("relative path", r"relative\policy.json"),
-            ("path ending with a separator", r"C:\ProgramData\Devolutions\"),
-            ("path with a `.` component", r"C:\ProgramData\.\policy.json"),
-            ("path with a `..` component", r"C:\ProgramData\..\policy.json"),
-            ("path that names no file", r"C:\"),
+        let paths_of_unsupported_extension = [
             ("path with another extension", r"C:\ProgramData\Devolutions\policy.yaml"),
             ("path without an extension", r"C:\ProgramData\Devolutions\policy"),
         ];
 
-        for (case, path) in paths {
+        for (case, path) in PATHS_OF_UNSUPPORTED_FORM
+            .into_iter()
+            .chain(paths_of_unsupported_extension)
+        {
             let observation = observe(
                 PolicyConfigurationSource::ConfiguredPath,
                 Path::new(path),
@@ -5061,6 +5075,32 @@ mod tests {
             assert_eq!(
                 observation.document.read_only_reason,
                 Some(ReadOnlyReason::UnsupportedPath),
+                "{case}"
+            );
+        }
+    }
+
+    // oracle: mutant the 1.x endpoints report a path of unsupported form with another state, capability or reason
+    #[test]
+    fn path_of_a_form_the_broker_does_not_read_is_an_unsafe_path_for_the_1_x_endpoints() {
+        for (case, path) in PATHS_OF_UNSUPPORTED_FORM {
+            let observation = observe(
+                PolicyConfigurationSource::ConfiguredPath,
+                Path::new(path),
+                &AtomicityProbeCache::new(),
+            );
+
+            assert_eq!(
+                (
+                    observation.state,
+                    observation.write_capability,
+                    observation.read_only_reason
+                ),
+                (
+                    PolicyManagementState::Invalid,
+                    PolicyWriteCapability::Unsupported,
+                    Some(PolicyReadOnlyReason::UnsafePath)
+                ),
                 "{case}"
             );
         }
