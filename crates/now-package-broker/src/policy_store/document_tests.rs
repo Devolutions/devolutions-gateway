@@ -309,13 +309,28 @@ fn document_with_huge_revision() -> String {
     document("corp-baseline", 3).replacen(r#""Revision": 3"#, r#""Revision": 1e999"#, 1)
 }
 
-/// The text of a file that repeats `PolicyFormatVersion`, first as format 1.x and then as format 2.x.
-fn document_with_two_format_versions() -> String {
+/// The text of a file that gives `first` and then `second` as its `PolicyFormatVersion`.
+fn document_with_format_versions(first: &str, second: &str) -> String {
     document("corp-baseline", 3).replacen(
-        r#""PolicyFormatVersion""#,
-        "\"PolicyFormatVersion\": \"1.0.0\",\n  \"PolicyFormatVersion\"",
+        r#""PolicyFormatVersion": "2.0.0""#,
+        &format!(r#""PolicyFormatVersion": "{first}", "PolicyFormatVersion": "{second}""#),
         1,
     )
+}
+
+/// `text` with the `Publisher` of its `Metadata` written twice, so an object other than the document repeats a key.
+fn repeating_its_publisher(text: &str) -> String {
+    text.replacen(
+        r#""Publisher": "Test""#,
+        r#""Publisher": "Test", "Publisher": "Test""#,
+        1,
+    )
+}
+
+/// `text` with one more `PolicyFormatVersion`, of value `version`, as the last member of the document.
+fn ending_with_format_version(text: &str, version: &str) -> String {
+    let end = text.rfind('}').expect("text of an object");
+    format!(r#"{}, "PolicyFormatVersion": "{version}" }}"#, text[..end].trim_end())
 }
 
 /// Converts a 1.x policy to a 2.x document that keeps its identity, and reports one difference.
@@ -928,8 +943,58 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             unwritable,
         ),
         (
-            "file that repeats its format version",
-            document_with_two_format_versions(),
+            "document that repeats a key of another object",
+            repeating_its_publisher(&document("corp-baseline", 3)),
+            unwritable,
+        ),
+        (
+            "document that repeats a key of another object, after a byte order mark",
+            format!("\u{FEFF}{}", repeating_its_publisher(&document("corp-baseline", 3))),
+            unwritable,
+        ),
+        (
+            "document that repeats a key of another object and holds a number of any magnitude",
+            repeating_its_publisher(&document_with_huge_revision()),
+            unwritable,
+        ),
+        (
+            "1.x file that repeats a key of another object",
+            repeating_its_publisher(&format_1_text("legacy", 2)),
+            writable,
+        ),
+        (
+            "file that repeats a key of another object, with a format version that is no string",
+            repeating_its_publisher(&document("corp-baseline", 3).replace(r#""2.0.0""#, "2")),
+            writable,
+        ),
+        (
+            "file that repeats a key of another object, without a format version",
+            r#"{ "Metadata": { "Publisher": "Test", "Publisher": "Test" } }"#.to_owned(),
+            writable,
+        ),
+        (
+            "file that repeats a key of another object, then gives an earlier format version",
+            ending_with_format_version(&repeating_its_publisher(&document("corp-baseline", 3)), "1.0.0"),
+            writable,
+        ),
+        (
+            "file that gives an earlier format version, then repeats a key of another object",
+            ending_with_format_version(&repeating_its_publisher(&format_1_text("legacy", 2)), "2.0.0"),
+            writable,
+        ),
+        (
+            "file that gives format version 1.0.0 and then 2.0.0",
+            document_with_format_versions("1.0.0", "2.0.0"),
+            writable,
+        ),
+        (
+            "file that gives format version 2.0.0 and then 1.0.0",
+            document_with_format_versions("2.0.0", "1.0.0"),
+            writable,
+        ),
+        (
+            "file that gives format version 2.0.0 twice",
+            document_with_format_versions("2.0.0", "2.0.0"),
             writable,
         ),
         (
@@ -971,6 +1036,10 @@ async fn format_1_write_never_replaces_a_format_2_file() {
         ("valid document", document("corp-baseline", 3)),
         ("invalid document", document_with_unknown_key("corp-baseline", 3)),
         ("document with a number of any magnitude", document_with_huge_revision()),
+        (
+            "document that repeats a key of another object",
+            repeating_its_publisher(&document("corp-baseline", 3)),
+        ),
     ];
     let operations = [
         PolicyReplacementOperation::Repair,

@@ -1893,7 +1893,7 @@ fn observation_from_parts(
     let (accepted, is_format_2) = match AcceptedPolicy::from_bytes(content) {
         Ok(policy) => (FileContent::Accepted(std::sync::Arc::new(policy)), true),
         Err(errors) => {
-            let is_format_2 = format_1::is_format_2(&errors);
+            let is_format_2 = format_1::is_format_2(content, &errors);
             (FileContent::Invalid(errors), is_format_2)
         }
     };
