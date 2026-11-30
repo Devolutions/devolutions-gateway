@@ -628,7 +628,7 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §version-scheme
+    // oracle: mutant telling PowerShellGet or PSResourceGet to include pre-releases for a version that has none
     #[test]
     fn a_powershell_command_pinned_to_a_version_that_is_no_pre_release_asks_for_none() {
         for (manager, option) in [
@@ -636,6 +636,7 @@ pub(super) mod tests {
             (Manager::PowerShell7, "-Prerelease"),
         ] {
             // The build metadata of the second version has a `-`, and the version has no pre-release.
+            // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §version-scheme
             for version in ["2.0.0", "2.0.0+build-1"] {
                 let words = script_words(&gallery_module(Operation::Install, manager, version));
 
@@ -680,7 +681,8 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: mutant asking for pre-releases under every manager, whose builders refuse a request that asks for them
+    // No case in which "the broker builds no Npm command" is a version that has a pre-release.
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-npm
     #[test]
     fn a_version_with_a_pre_release_gets_a_plan_under_a_manager_that_is_told_nothing_about_it() {
         let mut request = winget_install();

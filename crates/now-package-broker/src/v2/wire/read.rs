@@ -751,6 +751,7 @@ mod tests {
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §json
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §validation
     #[test]
     fn well_formed_body_is_read() {
         assert_eq!(
@@ -820,8 +821,10 @@ mod tests {
         );
     }
 
+    // A body is JSON as RFC 8259 defines it, which gives each escape its character.
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §json
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §validation
+    // oracle: spec RFC 8259 §7
     #[test]
     fn escapes_of_a_string_are_decoded() {
         assert_eq!(
@@ -832,6 +835,8 @@ mod tests {
         );
     }
 
+    // The keys of a request are read as the keys of a policy document are.
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §json
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §json
     #[test]
     fn key_is_matched_after_its_escapes_are_decoded() {
@@ -843,6 +848,8 @@ mod tests {
         );
     }
 
+    // A key with other characters is a member the table does not list, and leaves the required member absent.
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §json
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §json
     #[test]
     fn key_with_other_characters_is_bad_request() {
@@ -952,6 +959,7 @@ mod tests {
         assert!(replacement_is_bad(store_token_twice.as_bytes()));
     }
 
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §json
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §json
     #[test]
     fn key_order_and_whitespace_carry_no_meaning() {

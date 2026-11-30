@@ -1096,7 +1096,9 @@ mod tests {
     }
 
     // Such a request is `NotRunnable`, and "the broker runs nothing for the request" even when one gets an operation.
+    // An operation with `PrePostCommands` whose token would be elevated "runs no step and ends `Failed`".
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §not-runnable
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §operations
     #[tokio::test]
     async fn pre_post_commands_for_an_elevated_run_end_the_operation_failed_without_a_step() {
         use now_policy_eval::{Elevation, PrePostCommands};
