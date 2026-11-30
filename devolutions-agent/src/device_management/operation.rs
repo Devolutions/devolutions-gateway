@@ -3379,7 +3379,7 @@ mod tests {
         let request = request(PackageOperationType::Install, "Winget", "winget", "user");
         let (started, running) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        let (first_reply, _first_result) = response();
+        let (first_reply, first_result) = response();
         coordinator.submit(
             Arc::clone(&journal),
             "authority".to_owned(),
@@ -3394,6 +3394,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), running).await??;
         std::fs::remove_file(data.join("package-operations").join("records").join("journal.json"))?;
         assert!(journal.admit("authority", &request_with_id(&numbered_id(0))).is_err());
+        assert!(journal.is_unavailable());
 
         let (reply, mut result) = response();
         let redeliveries = Arc::new(AtomicUsize::new(0));
@@ -3404,7 +3405,12 @@ mod tests {
                 pending.finish(Outcome::Succeeded, false).await
             }
         });
-        tokio::task::yield_now().await;
+        // The redelivery replaces the original reply, so its sender drops before the operation is released.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), first_result)
+                .await?
+                .is_err()
+        );
         assert!(matches!(
             result.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
