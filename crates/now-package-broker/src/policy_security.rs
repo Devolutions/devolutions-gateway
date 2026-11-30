@@ -118,10 +118,10 @@ enum TrustedWriters {
     /// executables would open a privilege-escalation path.
     AdminOrTrustedInstaller,
     /// SYSTEM, the built-in Administrators group, and `NT SERVICE\TrustedInstaller`, for an
-    /// elevated custom install location.
+    /// elevated custom install location or another folder an elevated process writes into.
     ///
     /// Inheritable ACEs are checked too, since they grant their rights on the folders and files
-    /// the installer creates; `CREATOR OWNER` is accepted on inherit-only ACEs because the
+    /// the elevated process creates; `CREATOR OWNER` is accepted on inherit-only ACEs because the
     /// administrator token creates those objects.
     InstallLocation,
 }
@@ -818,6 +818,52 @@ pub(crate) fn verify_elevated_executable_security(
         _file: file,
         path: final_path,
     }))
+}
+
+/// Verify that only administrators can change the folder at `path` or what an elevated process creates in it,
+/// and that other principals can't rename or retarget it or its ancestors.
+///
+/// The folder must be on a local disk volume and must not be a reparse point.
+/// Its owner and DACL, including inheritable ACEs, must not let principals other than SYSTEM, Administrators and
+/// TrustedInstaller write it.
+/// Its ancestors may let other principals add entries, as `ProgramData` does, but not rename or delete them.
+pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow::Result<()> {
+    let handle = install_location_pin_options()
+        .open(path)
+        .with_context(|| format!("failed to open {subject} '{}'", path.display()))?;
+    let subject = format!("{subject} '{}'", path.display());
+
+    verify_local_volume_file(&handle).with_context(|| format!("failed to verify {subject}"))?;
+    if is_reparse_point(&handle).with_context(|| format!("failed to inspect {subject}"))? {
+        bail!("{subject} is a reparse point");
+    }
+    if !handle
+        .metadata()
+        .with_context(|| format!("failed to inspect {subject}"))?
+        .is_dir()
+    {
+        bail!("{subject} is not a directory");
+    }
+    let resolved = final_path_from_handle(&handle).with_context(|| format!("failed to resolve {subject}"))?;
+    if !windows_paths_equal(&resolved, path) {
+        bail!("{subject} resolved to an unexpected location '{}'", resolved.display());
+    }
+
+    verify_handle_security(
+        &handle,
+        &subject,
+        TrustedWriters::InstallLocation,
+        INSTALL_LOCATION_TAMPER_MASK,
+    )
+    .with_context(|| format!("{subject} is writable by non-administrators"))?;
+    retain_ancestor_directories(
+        path.parent(),
+        TrustedWriters::AdminOrTrustedInstaller,
+        DIRECTORY_TAMPER_MASK,
+        &subject,
+    )?;
+
+    Ok(())
 }
 
 /// Pin an executable the broker launches directly, verifying it when it runs elevated.
@@ -2752,6 +2798,15 @@ mod tests {
         let name = U16CString::from_os_str(path.as_os_str()).expect("no interior NUL in temp path");
 
         set_named_security_info(&name, SE_FILE_OBJECT, owner, None, Some(&dacl), None)
+    }
+
+    // oracle: mutant rejecting a folder that only administrators and TrustedInstaller can change
+    #[test]
+    fn protected_system_folder_is_accepted_as_an_elevated_cache_folder() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+
+        verify_elevated_cache_folder(&Path::new(&system_root).join("System32"), "test cache folder")
+            .expect("System32 only administrators and TrustedInstaller can change");
     }
 
     #[test]
