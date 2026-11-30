@@ -131,6 +131,35 @@ impl Plan {
         })
     }
 
+    /// Refuses an uninstall that names the Devolutions Agent.
+    ///
+    /// An Authority manages the device through the Agent, so no remote operation removes it and no setting lifts this.
+    /// The Broker's own predicate recognizes the package, so the Agent and the Broker cannot disagree about it.
+    /// The lookup runs only for an uninstall, which is refused when the lookup fails.
+    fn refuse_agent_uninstall(&self, agent_product_code: AgentProductCodeLookup) -> Result<(), &'static str> {
+        if self.operation != Operation::Uninstall {
+            return Ok(());
+        }
+
+        let agent_product_code = agent_product_code().map_err(|error| {
+            warn!(
+                error = format!("{error:#}"),
+                "Cannot read the installed Devolutions Agent product code"
+            );
+            UNVERIFIED_UNINSTALL_ERROR
+        })?;
+        if now_package_broker::evaluator::uninstall_selects_protected_package(
+            self.manager,
+            &self.package_id.0,
+            agent_product_code,
+        ) {
+            warn!("Refused a remote uninstall of the Devolutions Agent");
+            return Err(AGENT_UNINSTALL_ERROR);
+        }
+
+        Ok(())
+    }
+
     fn grant_spec(&self, target_sid: Sid) -> GrantSpec {
         GrantSpec {
             operation: self.operation,
@@ -184,6 +213,9 @@ fn parse_manager(name: &str) -> Option<ManagerName> {
 type Reply = Box<dyn FnOnce(PackageOperationResult) + Send>;
 
 pub(super) const JOURNAL_FULL_ERROR: &str = "agent journal full: nothing was started";
+const AGENT_UNINSTALL_ERROR: &str = "the Devolutions Agent cannot be uninstalled remotely: nothing was started";
+const UNVERIFIED_UNINSTALL_ERROR: &str =
+    "cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started";
 
 struct Delivery {
     authority_id: String,
@@ -731,6 +763,28 @@ impl Drop for Pending {
 }
 
 async fn execute(context: DeviceManagementContext, pending: Pending) -> Settled {
+    // UNTESTED: The lookup given here reads the product code of the installed Agent MSI and returns a failed read.
+    // A lookup of another product, or one that reads a failure as "not installed", would let an Authority uninstall
+    // the Agent through a package ID that contains its product code.
+    // The tests inject their own lookup, so none runs this one.
+    // Check that the upgrade code is the Agent's and that a registry error is returned when changing this.
+    execute_with(context, pending, installed_agent_product_code).await
+}
+
+/// Reads the MSI product code of the installed Devolutions Agent; `Ok(None)` means that no Agent MSI is installed.
+type AgentProductCodeLookup = fn() -> anyhow::Result<Option<Uuid>>;
+
+fn installed_agent_product_code() -> anyhow::Result<Option<Uuid>> {
+    Ok(devolutions_agent_shared::windows::registry::get_product_code(
+        devolutions_agent_shared::windows::AGENT_UPDATE_CODE,
+    )?)
+}
+
+async fn execute_with(
+    context: DeviceManagementContext,
+    pending: Pending,
+    agent_product_code: AgentProductCodeLookup,
+) -> Settled {
     // Nothing is delivered before the grant request below, so earlier failures are definite.
     if !context.remote_writes_enabled() {
         return pending
@@ -741,6 +795,10 @@ async fn execute(context: DeviceManagementContext, pending: Pending) -> Settled 
         Ok(plan) => plan,
         Err(reason) => return pending.finish(failure(reason), false).await,
     };
+    // Decided before the Broker, the target and the grant, so that none of them can let the uninstall through.
+    if let Err(reason) = plan.refuse_agent_uninstall(agent_product_code) {
+        return pending.finish(failure(reason), false).await;
+    }
     let Some(broker) = context.broker().cloned() else {
         return pending.finish(failure("package broker is unavailable"), false).await;
     };
@@ -3709,6 +3767,126 @@ mod tests {
         for case in cases {
             assert!(Plan::parse(&case).is_err(), "{case:?}");
         }
+    }
+
+    /// The result of `request` and what a repeated delivery of it receives, with no Broker, user registry or
+    /// UniGetUI instance in the context.
+    async fn executed_without_services(
+        request: PackageOperationRequest,
+        agent_product_code: AgentProductCodeLookup,
+    ) -> anyhow::Result<(Settled, Admission)> {
+        let root = test_tempdir()?;
+        let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
+        let journal = Arc::new(OperationJournal::open(data)?);
+        assert_eq!(journal.admit("authority", &request)?, Admission::Admitted);
+        let pending = Pending {
+            journal: Arc::clone(&journal),
+            authority_id: "authority".to_owned(),
+            request: request.clone(),
+            armed: true,
+            worker: WorkerSlot::default(),
+        };
+
+        let settled = execute_with(DeviceManagementContext::default(), pending, agent_product_code).await;
+
+        Ok((settled, journal.admit("authority", &request)?))
+    }
+
+    fn agent_uninstall_refused() -> Settled {
+        Settled {
+            outcome: failure("the Devolutions Agent cannot be uninstalled remotely: nothing was started"),
+            execution_started: None,
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[rstest::rstest]
+    #[case::user("user")]
+    #[case::machine("machine")]
+    #[tokio::test]
+    async fn agent_uninstall_is_refused_before_any_grant_can_be_issued(#[case] scope: &str) -> anyhow::Result<()> {
+        let request = PackageOperationRequest {
+            package_id: "Devolutions.Agent".to_owned(),
+            ..request(PackageOperationType::Uninstall, "winget", "", scope)
+        };
+
+        // Only a Broker issues grants, and the context has none.
+        let (settled, redelivery) = executed_without_services(request, || Ok(None)).await?;
+
+        assert_eq!(settled, agent_uninstall_refused());
+        assert_eq!(redelivery, Admission::Recorded(agent_uninstall_refused()));
+        Ok(())
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn agent_uninstall_by_installed_product_code_is_refused() -> anyhow::Result<()> {
+        // A request cannot carry the `ARP\...` spelling, whose backslashes its package ID rejects, so the product
+        // code alone stands for an ID that contains it.
+        let request = PackageOperationRequest {
+            package_id: "{0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}".to_owned(),
+            ..request(PackageOperationType::Uninstall, "winget", "", "machine")
+        };
+
+        let (settled, _) = executed_without_services(request, || {
+            Ok(Some(uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")))
+        })
+        .await?;
+
+        assert_eq!(settled, agent_uninstall_refused());
+        Ok(())
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn uninstall_is_refused_when_the_agent_product_code_is_unreadable() -> anyhow::Result<()> {
+        let request = request(PackageOperationType::Uninstall, "winget", "", "user");
+
+        let (settled, _) = executed_without_services(request, || anyhow::bail!("injected registry failure")).await?;
+
+        assert_eq!(
+            settled.outcome,
+            failure("cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started")
+        );
+        Ok(())
+    }
+
+    /// What an operation the rule lets through ends with: the context has no Broker, which is looked up next.
+    const PAST_THE_AGENT_RULE: &str = "package broker is unavailable";
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn uninstall_of_another_package_is_not_refused_as_an_agent_uninstall() -> anyhow::Result<()> {
+        let request = request(PackageOperationType::Uninstall, "winget", "", "machine");
+
+        let (settled, _) = executed_without_services(request, || {
+            Ok(Some(uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")))
+        })
+        .await?;
+
+        assert_eq!(settled.outcome, failure(PAST_THE_AGENT_RULE));
+        Ok(())
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[rstest::rstest]
+    #[case::install(PackageOperationType::Install, "winget")]
+    #[case::update(PackageOperationType::Update, "")]
+    #[tokio::test]
+    async fn only_an_uninstall_of_the_agent_is_refused(
+        #[case] operation: PackageOperationType,
+        #[case] source: &str,
+    ) -> anyhow::Result<()> {
+        let request = PackageOperationRequest {
+            package_id: "Devolutions.Agent".to_owned(),
+            ..request(operation, "winget", source, "machine")
+        };
+
+        // The product code is read only to decide an uninstall, so an unreadable one refuses nothing here.
+        let (settled, _) = executed_without_services(request, || anyhow::bail!("injected registry failure")).await?;
+
+        assert_eq!(settled.outcome, failure(PAST_THE_AGENT_RULE));
+        Ok(())
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations

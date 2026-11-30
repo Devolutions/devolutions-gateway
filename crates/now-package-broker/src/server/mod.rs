@@ -187,6 +187,24 @@ pub struct BrokerState {
     pub manager_probe_cache: ManagerProbeCache,
     /// Grants the Agent issues and the grant route consumes; the Agent also reads each grant's outcome here.
     pub remote_grants: RemoteGrantStore,
+    /// Reads the MSI product code of the installed Devolutions Agent, which no route uninstalls.
+    ///
+    /// `Ok(None)` means that no Agent MSI is installed.
+    /// An error rejects every request that removes a package.
+    pub agent_product_code: fn() -> anyhow::Result<Option<uuid::Uuid>>,
+}
+
+/// Reads the MSI product code of the installed Devolutions Agent from the registry.
+pub(crate) fn read_agent_product_code() -> anyhow::Result<Option<uuid::Uuid>> {
+    // UNTESTED: The broker task runs with this lookup, which reads the Agent's own upgrade code and returns a failed
+    // read.
+    // Another product's code, or a failure read as "not installed", would let a request uninstall the Agent through
+    // an identifier that contains its product code.
+    // The tests inject their own lookup, so none runs this one.
+    // Check both, and the lookup the task gives its state, when changing this.
+    Ok(devolutions_agent_shared::windows::registry::get_product_code(
+        devolutions_agent_shared::windows::AGENT_UPDATE_CODE,
+    )?)
 }
 
 struct EvaluatedRequest {
@@ -932,17 +950,7 @@ impl BrokerState {
 
         // SECURITY: The broker never removes the Devolutions Agent, which hosts it. Like the
         // gates below, this is not bypassable by policy rules, `defaultDecision`, or audit mode.
-        if evaluator::uninstalls_protected_package(request, installed_agent_product_code(request)?) {
-            warn!(
-                request_id = %request.request_id,
-                package_id = %request.package.id,
-                "Rejecting request: the package is protected from uninstallation"
-            );
-            return Err(Box::new(error_response(
-                ErrorCode::ValidationFailed,
-                "the package broker does not uninstall the Devolutions Agent",
-            )));
-        }
+        self.reject_agent_uninstall(request)?;
 
         // SECURITY: Pre/post operation commands are raw command strings executed via
         // cmd.exe with the execution token, and the policy schema cannot restrict
@@ -1057,6 +1065,51 @@ impl BrokerState {
             command,
         })
     }
+
+    /// Rejects a request that uninstalls the Devolutions Agent, which hosts the broker.
+    ///
+    /// Every route that executes a request applies this before it starts or spends anything, so no policy and no
+    /// remote grant can lift it.
+    fn reject_agent_uninstall(&self, request: &PackageRequest) -> Result<(), Box<ErrorResponse>> {
+        if evaluator::uninstalls_protected_package(request, self.installed_agent_product_code(request)?) {
+            warn!(
+                request_id = %request.request_id,
+                package_id = %request.package.id,
+                "Rejecting request: the package is protected from uninstallation"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "the package broker does not uninstall the Devolutions Agent",
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// MSI product code of the installed Devolutions Agent, for requests that remove a package.
+    ///
+    /// Fails closed: a request that removes a package is rejected when the product code cannot be read.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the shared API contract requires ErrorResponse values"
+    )]
+    fn installed_agent_product_code(&self, request: &PackageRequest) -> Result<Option<uuid::Uuid>, ErrorResponse> {
+        if !evaluator::removes_package(request) {
+            return Ok(None);
+        }
+
+        (self.agent_product_code)().map_err(|error| {
+            warn!(
+                request_id = %request.request_id,
+                error = format!("{error:#}"),
+                "Rejecting request: failed to read the installed Devolutions Agent product code"
+            );
+            error_response(
+                ErrorCode::ValidationFailed,
+                "the package broker cannot verify that the request does not uninstall the Devolutions Agent",
+            )
+        })
+    }
 }
 
 trait ClientOwnerKey {
@@ -1081,32 +1134,6 @@ impl PackageRequestClientOwner for PackageRequest {
     fn client_owner_key(&self) -> String {
         self.client.owner_key()
     }
-}
-
-/// MSI product code of the installed Devolutions Agent, for requests that remove a package.
-///
-/// Fails closed: a request that removes a package is rejected when the product code cannot be read.
-#[expect(
-    clippy::result_large_err,
-    reason = "the shared API contract requires ErrorResponse values"
-)]
-fn installed_agent_product_code(request: &PackageRequest) -> Result<Option<uuid::Uuid>, ErrorResponse> {
-    if !evaluator::removes_package(request) {
-        return Ok(None);
-    }
-
-    devolutions_agent_shared::windows::registry::get_product_code(devolutions_agent_shared::windows::AGENT_UPDATE_CODE)
-        .map_err(|error| {
-            warn!(
-                request_id = %request.request_id,
-                error = format!("{error:#}"),
-                "Rejecting request: failed to read the installed Devolutions Agent product code"
-            );
-            error_response(
-                ErrorCode::ValidationFailed,
-                "the package broker cannot verify that the request does not uninstall the Devolutions Agent",
-            )
-        })
 }
 
 /// Normalize equivalent request spellings before policy evaluation and command building.
@@ -1214,6 +1241,7 @@ mod tests {
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
         }
     }
 
@@ -2025,6 +2053,7 @@ mod tests {
             skip_signature_validation: true,
             manager_probe_cache,
             remote_grants: RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
         });
         (state, executor)
     }
@@ -2208,6 +2237,7 @@ mod tests {
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
         }
     }
 

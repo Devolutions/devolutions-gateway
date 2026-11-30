@@ -65,6 +65,7 @@
 //!   `--custom`), but a location selected only inside those arguments is not.
 //! - The broker never uninstalls the Devolutions Agent, which hosts it, whether it is selected by its
 //!   package identifier or, for WinGet, by the `ARP\...` identifier of its installed MSI product.
+//!   A remote grant, which bypasses the policy, does not lift this either.
 //!   Add Deny rules to protect other critical software, including its `ARP\...` identifiers.
 //! - None of these restrictions depend on the policy, so audit mode cannot override them.
 //!   Audit mode allows every other request, including elevated ones the rules deny, and the policy
@@ -213,6 +214,21 @@ pub(crate) fn uninstalls_protected_package(request: &PackageRequest, agent_produ
     let flags = RequestFlags::from_request(request);
     builtin_rules::uninstalls_protected_package(request, &flags)
         || agent_product_code.is_some_and(|code| builtin_rules::uninstalls_product_code(request, &flags, code))
+}
+
+/// Whether uninstalling `package_id` with `manager` removes a package the broker protects, such as the
+/// Devolutions Agent.
+///
+/// This is the package selection [`uninstalls_protected_package`] applies, for a caller that holds an
+/// uninstall but no [`PackageRequest`], so both decide alike.
+/// `agent_product_code` is the MSI product code of the installed Agent, when known.
+pub fn uninstall_selects_protected_package(
+    manager: now_policy_api::ManagerName,
+    package_id: &str,
+    agent_product_code: Option<uuid::Uuid>,
+) -> bool {
+    builtin_rules::selects_protected_package(manager, package_id)
+        || agent_product_code.is_some_and(|code| builtin_rules::references_product_code(manager, package_id, code))
 }
 
 /// Whether the request removes an installed package, directly or as the previous version replaced

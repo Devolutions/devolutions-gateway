@@ -26,10 +26,14 @@ const PROTECTED_PACKAGES: &[(ManagerName, &str)] = &[
 /// Whether the request uninstalls a [`PROTECTED_PACKAGES`] entry, directly or as the previous
 /// version replaced by an install or update.
 pub(super) fn uninstalls_protected_package(request: &PackageRequest, flags: &RequestFlags) -> bool {
-    flags.removes_package(request)
-        && PROTECTED_PACKAGES.iter().any(|(manager, identifier)| {
-            *manager == request.manager && selects_identifier(request.manager, &request.package.id.0, identifier)
-        })
+    flags.removes_package(request) && selects_protected_package(request.manager, &request.package.id.0)
+}
+
+/// Whether `package_id` selects a [`PROTECTED_PACKAGES`] entry of `manager`.
+pub(super) fn selects_protected_package(manager: ManagerName, package_id: &str) -> bool {
+    PROTECTED_PACKAGES
+        .iter()
+        .any(|(protected, identifier)| *protected == manager && selects_identifier(manager, package_id, identifier))
 }
 
 /// Whether a WinGet request that removes a package references the MSI `product_code`, in its
@@ -39,17 +43,21 @@ pub(super) fn uninstalls_protected_package(request: &PackageRequest, flags: &Req
 /// and the product code of an MSI changes with each version, so the caller resolves it from the
 /// installed product.
 pub(super) fn uninstalls_product_code(request: &PackageRequest, flags: &RequestFlags, product_code: Uuid) -> bool {
-    let product_code = product_code.hyphenated().to_string();
-    let references_product_code = |value: &str| value.to_ascii_lowercase().contains(&product_code);
-
-    request.manager == ManagerName::Winget
-        && flags.removes_package(request)
-        && (references_product_code(&request.package.id.0)
+    flags.removes_package(request)
+        && (references_product_code(request.manager, &request.package.id.0, product_code)
             || request
                 .options
                 .custom_parameters
                 .iter()
-                .any(|parameter| references_product_code(&parameter.0)))
+                .any(|parameter| references_product_code(request.manager, &parameter.0, product_code)))
+}
+
+/// Whether `value`, a WinGet package identifier or custom parameter, references the MSI `product_code`.
+pub(super) fn references_product_code(manager: ManagerName, value: &str, product_code: Uuid) -> bool {
+    manager == ManagerName::Winget
+        && value
+            .to_ascii_lowercase()
+            .contains(&product_code.hyphenated().to_string())
 }
 
 /// Kill-before-operation entry as passed to `taskkill /IM`: `.exe` is appended to a name without

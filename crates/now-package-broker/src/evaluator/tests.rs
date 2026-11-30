@@ -900,3 +900,23 @@ fn agent_uninstall_by_installed_product_code_is_detected() {
     );
     assert!(!protects(&request));
 }
+
+// oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+#[test]
+fn an_uninstall_selects_the_agent_by_its_identifier_or_installed_product_code() {
+    let product_code = uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d");
+    let installed = r"ARP\Machine\X64\{0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}";
+    let selects = super::uninstall_selects_protected_package;
+
+    assert!(selects(api::ManagerName::Chocolatey, "Devo-Agent", None));
+    assert!(selects(api::ManagerName::Winget, installed, Some(product_code)));
+
+    assert!(!selects(api::ManagerName::Winget, installed, None));
+    assert!(!selects(api::ManagerName::Chocolatey, installed, Some(product_code)));
+    assert!(!selects(
+        api::ManagerName::Winget,
+        r"ARP\Machine\X64\{FFFFFFFF-4E5F-4A6B-8C7D-9E0F1A2B3C4D}",
+        Some(product_code)
+    ));
+    assert!(!selects(api::ManagerName::Winget, "Contoso.Tool", Some(product_code)));
+}
