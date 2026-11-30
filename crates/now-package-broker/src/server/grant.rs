@@ -31,6 +31,20 @@ use crate::executor::{ExecutionContext, TokenElevationCheck};
 use crate::remote_grant::VerifiedCaller;
 
 pub(super) const GRANT_ROUTE: &str = "/v1/package-operations/execute-grant";
+
+/// The grant a request presents to the grant route: exactly one grant header on `POST` to that route.
+///
+/// This only classifies the request; the route validates the grant and everything else before consuming it.
+pub(crate) fn presented_grant<B>(request: &axum::http::Request<B>) -> Option<&str> {
+    if request.method() != Method::POST || request.uri().path() != GRANT_ROUTE {
+        return None;
+    }
+    let mut values = request.headers().get_all(api::PACKAGE_GRANT_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    }
+}
 const WINDOWS_MANAGERS: [ManagerName; 11] = [
     ManagerName::Winget,
     ManagerName::PowerShell,
