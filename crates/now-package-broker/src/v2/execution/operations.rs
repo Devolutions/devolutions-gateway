@@ -385,14 +385,17 @@ where
             warn!(
                 %operation_id,
                 %user_sid,
-                // The name is the request's, and may hold line breaks and other control characters.
+                // UNTESTED: The log holds the name with its control characters escaped.
+                // The name is the request's and may hold line breaks, which would otherwise forge a log record.
+                // When changing this field, keep the `?` form or escape the name another way.
                 ?process,
                 "Left a process to stop out of the operation, because its name is not one image name"
             );
         }
         match &failure {
             Some(reason) => {
-                warn!(%operation_id, %user_sid, error = %reason, "Operation failed before its first step");
+                // The reason may quote a member of the request, so it is logged escaped like the names above.
+                warn!(%operation_id, %user_sid, error = ?reason, "Operation failed before its first step");
             }
             None => info!(
                 %operation_id,
@@ -454,7 +457,7 @@ where
             }
             Err(error) => {
                 let reason = format!("{error:#}");
-                warn!(%operation_id, error = %reason, "Operation failed");
+                warn!(%operation_id, error = ?reason, "Operation failed");
                 (Status::Failed, None, Some(reason))
             }
         };

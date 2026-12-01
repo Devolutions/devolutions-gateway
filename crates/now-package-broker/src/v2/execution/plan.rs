@@ -681,8 +681,10 @@ pub(super) mod tests {
         }
     }
 
-    // No case in which "the broker builds no Npm command" is a version that has a pre-release.
+    // No case in which "the broker builds no Npm command" is a version that has a pre-release, and no other case of
+    // an unreadable request is one.
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-npm
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §reading
     #[test]
     fn a_version_with_a_pre_release_gets_a_plan_under_a_manager_that_is_told_nothing_about_it() {
         let mut request = winget_install();
