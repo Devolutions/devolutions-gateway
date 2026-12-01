@@ -418,6 +418,25 @@ Describe 'Pinned references to other repositories' {
 
         $Calls["repos/Org/specs/contents/docs/CONTRACT.specs.md?ref=$PinA"] | Should -Be 1
     }
+
+    It 'Calls GitHub with the token, keeps it across redirects, and returns error statuses' { # oracle: regression #2234
+        Set-RepoFile $Repo 'src/lib.rs' "fn f() {} // oracle: contract Org/specs@43958682a1b2:docs/CONTRACT.specs.md §6`n"
+        Invoke-Git $Repo add -A
+        Mock Invoke-WebRequest {
+            [pscustomobject]@{ StatusCode = 404; RawContentStream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes('{"message":"Not Found"}')) }
+        }
+        $SavedToken = $Env:GH_TOKEN
+        $Env:GH_TOKEN = 'token'
+        try {
+            & $Script -Root $Repo 6>$null | Out-Null
+        } finally {
+            $Env:GH_TOKEN = $SavedToken
+        }
+
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+            $Uri -eq 'https://api.github.com/repos/Org/specs' -and $Headers.Authorization -eq 'Bearer token' -and $PreserveAuthorizationOnRedirect -and $SkipHttpErrorCheck
+        }
+    }
 }
 
 Describe 'Drift report' {

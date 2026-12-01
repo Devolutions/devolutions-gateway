@@ -18,10 +18,9 @@ param(
     [switch] $DriftReport,
 
     # Calls the GitHub REST API: takes an endpoint and an Accept header, returns its status and body.
-    # UNTESTED: the tests replace this block, so nothing checks that it sends the token, keeps it across the
-    # redirect GitHub answers for a renamed repository, and returns an error status instead of throwing; after
-    # changing it, run a pinned marker against a public repository with a valid token, an invalid one, and none,
-    # and against a renamed one such as Devolutions/now-proto with a valid token.
+    # UNTESTED: a test mocks Invoke-WebRequest, so nothing checks that GitHub accepts these headers or that the
+    # switches behave as named; after changing it, run a pinned marker against a public repository with a valid
+    # token, an invalid one, and none, and against a renamed one such as Devolutions/now-proto with a valid token.
     [scriptblock] $GitHubApi = {
         param([string] $Endpoint, [string] $Accept)
         $Headers = @{ Accept = $Accept; 'X-GitHub-Api-Version' = '2022-11-28' }
