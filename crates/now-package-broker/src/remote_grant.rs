@@ -873,11 +873,17 @@ mod tests {
 
         // Holding the store lock delays the consumption past the grant's expiry.
         let state = store.state.lock();
+        let (consuming_tx, consuming) = std::sync::mpsc::channel();
         let consumption = std::thread::spawn({
             let store = store.clone();
             let grant = issued.grant.expose_secret().to_owned();
-            move || try_consume(&store, &grant, &caller(), &request)
+            move || {
+                consuming_tx.send(()).expect("the test is waiting");
+                try_consume(&store, &grant, &caller(), &request)
+            }
         });
+        // The consumption starts before the grant expires, so a clock read before the lock would see it pending.
+        consuming.recv().expect("the consumption starts");
         std::thread::sleep(expires_at.saturating_duration_since(Instant::now()));
         drop(state);
 
