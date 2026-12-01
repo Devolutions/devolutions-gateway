@@ -30,7 +30,8 @@ impl Connection {
         let token_name = token.to_hex();
 
         // UNTESTED: Another request finds either the token held and no operation started with it, or the token used
-        // up and the operation it started held, and never anything in between.
+        // up and the operation it started held, and nothing in between unless the start panics once its registry
+        // took the operation.
         // Were the token used up before the operation is held, of two equal requests that arrive together, the second
         // could be answered `BypassTokenRejected` while the first starts the operation, where the contract has it get
         // that operation.

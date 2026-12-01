@@ -811,13 +811,15 @@ mod windows_channel {
         refusal_pause: Duration,
         operation_id: &str,
     ) -> anyhow::Result<Option<NamedPipeServer>> {
-        // UNTESTED: The wait for the end of the channel is one wait for the whole loop: it starts when the status
-        // becomes terminal, lasts 60 seconds, and no refused connection starts it again.
+        // UNTESTED: The wait for the end of the channel is one wait for the whole loop: its 60 seconds start the first
+        // time the loop looks at the wait once the status is terminal, and no refused connection starts them again.
         // A wait that started again with each refused connection would let a process that connects in a loop keep the
         // pipe and the queued output for as long as it likes.
-        // The loop looks at the wait only where it pauses and where it listens, so a channel whose wait ends while a
-        // client is being identified closes later, by what is left of that identification and of closing the
-        // connection it refuses.
+        // The loop looks at the wait only where it pauses and where it listens.
+        // A status that becomes terminal while the channel identifies a client it then refuses, or closes the
+        // connection of that client, therefore starts the 60 seconds once that is over, and a wait that ends at such
+        // a time closes the channel once that is over.
+        // The start is late once at most, and the end is late once at most, whatever the clients do.
         // No test waits 60 seconds; when changing this function, keep one wait for the whole loop, and let it win over
         // the pause and over the listening.
         let linger = async {
@@ -847,22 +849,27 @@ mod windows_channel {
                 connected = server.connect() => connected,
             };
             // UNTESTED: A channel that fails to listen, to close a connection it refused, or to see the read of that
-            // connection end, serves nobody and gives its pipe up: each of the three returns its error at once, which
-            // drops the pipe, and the caller closes the queue.
+            // connection end with nothing read, serves nobody and gives its pipe up: each of these exits returns its
+            // error at once, which drops the pipe, and the caller closes the queue.
             // After any of them the channel no longer knows who its pipe is connected to, and the frames it would
             // write next could reach a client it refused.
-            // No test makes a pipe fail in these ways; when changing this function, check that none of the three
-            // exits listens again or returns the pipe.
+            // No test makes a pipe fail in these ways; when changing this function, check that none of these exits
+            // listens again or returns the pipe.
             connected.context("failed to listen on the event pipe")?;
             if listens_from.is_some() {
-                // The pipe still holds what its read for the refused connection ended with.
+                // The pipe still holds the result of a read it started while no client was connected.
                 // Taking it makes the pipe read for this connection, which the wait for the served client to close
                 // its end relies on.
                 let _ = server.try_read(&mut [0u8; 1]);
             }
 
-            // The client is identified now: the process that connected may exit, and its id go to another process,
-            // in any time left between its connection and its identification.
+            // UNTESTED: The channel hands a client to its identification as soon as the client is connected: this
+            // function awaits nothing between the two, and the identification starts when a thread of the blocking
+            // pool takes it.
+            // In any time left between them, the process that connected may exit and its id go to another process,
+            // which the channel would then identify in its place.
+            // No test bounds that time; when changing this function, keep every wait, the pause after a refusal
+            // included, out of the lines between the connection and this call.
             let admission = tokio::task::spawn_blocking({
                 let admit = Arc::clone(admit);
                 move || {
