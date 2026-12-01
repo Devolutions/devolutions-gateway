@@ -25,6 +25,7 @@ fastrand = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
+test-utils.path = "../crates/test-utils"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process"] }
 tokio-util = "0.7"
 typed-builder = "0.21"
@@ -64,7 +65,6 @@ serde_json = "1"
 sysevent.path = "../crates/sysevent"
 sysevent-codes.path = "../crates/sysevent-codes"
 tempfile = "3"
-test-utils.path = "../crates/test-utils"
 time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
 tokio-rustls = { version = "0.26", features = ["ring"] }
 uuid = { version = "1", features = ["v4"] }

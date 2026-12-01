@@ -5,7 +5,7 @@ use expect_test::expect;
 use rstest::rstest;
 use test_utils::find_unused_ports;
 use testsuite::cli::{
-    assert_stderr_eq, jetsocat_assert_cmd, jetsocat_tokio_cmd, wait_for_port_bound, wait_for_tcp_port,
+    assert_stderr_eq, jetsocat_assert_cmd, jetsocat_tokio_cmd, spawn_and_wait_for_port_bound, wait_for_tcp_port,
 };
 
 #[cfg(windows)]
@@ -128,16 +128,17 @@ async fn forward_hello_world() {
     let port = find_unused_ports(1)[0];
 
     // Start jetsocat listener in background using JETSOCAT_ARGS.
-    let mut listener = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("forward tcp-listen://127.0.0.1:{port} 'cmd://echo hello world' --no-proxy"),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start jetsocat listener");
-
-    wait_for_port_bound(port).await.expect("listener ready");
+    let mut listener = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!("forward tcp-listen://127.0.0.1:{port} 'cmd://echo hello world' --no-proxy"),
+            )
+            .kill_on_drop(true),
+        port,
+    )
+    .await
+    .expect("listener ready");
 
     // Connect to the listener and read the output using assert_cmd.
     let client_output = jetsocat_assert_cmd()
@@ -165,45 +166,46 @@ async fn jmux_proxy_read_hello_world() {
     let proxy_listen_port = ports[2];
 
     // Start echo server first.
-    let mut echo_server = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("forward tcp-listen://127.0.0.1:{echo_server_port} 'cmd://echo hello world' --no-proxy"),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start echo server");
-
-    wait_for_port_bound(echo_server_port).await.expect("echo server ready");
+    let mut echo_server = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!("forward tcp-listen://127.0.0.1:{echo_server_port} 'cmd://echo hello world' --no-proxy"),
+            )
+            .kill_on_drop(true),
+        echo_server_port,
+    )
+    .await
+    .expect("echo server ready");
 
     // Start JMUX server that will accept JMUX connections.
-    let mut jmux_server = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("jmux-proxy tcp-listen://127.0.0.1:{jmux_server_port} --allow-all --no-proxy"),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start JMUX server");
-
-    wait_for_port_bound(jmux_server_port).await.expect("JMUX server ready");
+    let mut jmux_server = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!("jmux-proxy tcp-listen://127.0.0.1:{jmux_server_port} --allow-all --no-proxy"),
+            )
+            .kill_on_drop(true),
+        jmux_server_port,
+    )
+    .await
+    .expect("JMUX server ready");
 
     // Start JMUX client proxy that connects to the JMUX server and provides a local TCP listener.
     // This creates a tunnel: client -> proxy_listen_port -> jmux_server_port -> echo_server_port
-    let mut jmux_client = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!(
-                "jmux-proxy tcp://127.0.0.1:{jmux_server_port} tcp-listen://127.0.0.1:{proxy_listen_port}/127.0.0.1:{echo_server_port} --no-proxy",
-            ),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start JMUX client");
-
-    wait_for_port_bound(proxy_listen_port)
-        .await
-        .expect("JMUX client proxy ready");
+    let mut jmux_client = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!(
+                    "jmux-proxy tcp://127.0.0.1:{jmux_server_port} tcp-listen://127.0.0.1:{proxy_listen_port}/127.0.0.1:{echo_server_port} --no-proxy",
+                ),
+            )
+            .kill_on_drop(true),
+        proxy_listen_port,
+    )
+    .await
+    .expect("JMUX client proxy ready");
 
     // Connect to the JMUX client's local listener.
     let client_output = jetsocat_assert_cmd()
@@ -240,46 +242,47 @@ async fn jmux_proxy_write_hello_world() {
     let proxy_listen_port = ports[2];
 
     // Start read server first.
-    let mut read_server = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("forward tcp-listen://127.0.0.1:{read_server_port} stdio --no-proxy"),
-        )
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start read server");
-
-    wait_for_port_bound(read_server_port).await.expect("read server ready");
+    let mut read_server = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!("forward tcp-listen://127.0.0.1:{read_server_port} stdio --no-proxy"),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true),
+        read_server_port,
+    )
+    .await
+    .expect("read server ready");
 
     // Start JMUX server that will accept JMUX connections.
-    let mut jmux_server = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("jmux-proxy tcp-listen://127.0.0.1:{jmux_server_port} --allow-all --no-proxy"),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start JMUX server");
-
-    wait_for_port_bound(jmux_server_port).await.expect("JMUX server ready");
+    let mut jmux_server = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!("jmux-proxy tcp-listen://127.0.0.1:{jmux_server_port} --allow-all --no-proxy"),
+            )
+            .kill_on_drop(true),
+        jmux_server_port,
+    )
+    .await
+    .expect("JMUX server ready");
 
     // Start JMUX client proxy that connects to the JMUX server and provides a local TCP listener.
-    let mut jmux_client = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!(
-                "jmux-proxy tcp://127.0.0.1:{jmux_server_port} tcp-listen://127.0.0.1:{proxy_listen_port}/127.0.0.1:{read_server_port} --no-proxy",
-            ),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start JMUX client");
-
-    wait_for_port_bound(proxy_listen_port)
-        .await
-        .expect("JMUX client proxy ready");
+    let mut jmux_client = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!(
+                    "jmux-proxy tcp://127.0.0.1:{jmux_server_port} tcp-listen://127.0.0.1:{proxy_listen_port}/127.0.0.1:{read_server_port} --no-proxy",
+                ),
+            )
+            .kill_on_drop(true),
+        proxy_listen_port,
+    )
+    .await
+    .expect("JMUX client proxy ready");
 
     // Connect to the JMUX client's local listener.
     jetsocat_assert_cmd()
@@ -1440,19 +1443,17 @@ async fn socks5_to_jmux(#[values(false, true)] use_websocket: bool) {
     } else {
         format!("tcp-listen://127.0.0.1:{jmux_server_port}")
     };
-    let _jmux_server = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("jmux-proxy {jmux_pipe} --allow-all --no-proxy"),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start JMUX server");
-
-    // NOTE: Cannot use wait_for_tcp_port here — TcpListen/WebSocketListen accept exactly one
-    // connection, so connecting would consume the slot before the real JMUX client arrives.
-    // Instead, probe by attempting to bind the same port: AddrInUse means the server owns it.
-    wait_for_port_bound(jmux_server_port).await.expect("JMUX server ready");
+    let _jmux_server = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!("jmux-proxy {jmux_pipe} --allow-all --no-proxy"),
+            )
+            .kill_on_drop(true),
+        jmux_server_port,
+    )
+    .await
+    .expect("JMUX server ready");
 
     // Start JMUX client subprocess exposing a SOCKS5 listener.
     let peer_pipe = if use_websocket {
@@ -1460,7 +1461,7 @@ async fn socks5_to_jmux(#[values(false, true)] use_websocket: bool) {
     } else {
         format!("tcp://127.0.0.1:{jmux_server_port}")
     };
-    let _jmux_client = jetsocat_tokio_cmd()
+    let mut jmux_client = jetsocat_tokio_cmd()
         .env(
             "JETSOCAT_ARGS",
             format!("jmux-proxy {peer_pipe} socks5-listen://127.0.0.1:{socks5_port} --no-proxy"),
@@ -1469,7 +1470,9 @@ async fn socks5_to_jmux(#[values(false, true)] use_websocket: bool) {
         .spawn()
         .expect("failed to start JMUX client with SOCKS5 listener");
 
-    wait_for_tcp_port(socks5_port).await.expect("SOCKS5 proxy ready");
+    wait_for_tcp_port(&mut jmux_client, socks5_port)
+        .await
+        .expect("SOCKS5 proxy ready");
 
     // Connect via SOCKS5 through the JMUX tunnel to the echo server and verify round-trip.
     // Bound by a timeout so that a broken shutdown path doesn't hang CI indefinitely.

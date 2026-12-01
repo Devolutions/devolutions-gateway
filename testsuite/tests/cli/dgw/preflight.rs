@@ -50,7 +50,7 @@ async fn start_gateway_with_logs(
         lines
     });
 
-    wait_for_tcp_port(config_handle.http_port()).await?;
+    wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
 
     Ok((process, stdout_handle))
 }
