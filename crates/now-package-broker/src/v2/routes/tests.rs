@@ -3487,32 +3487,86 @@ async fn bypass_requests_with_one_token_that_arrive_together_start_one_operation
     assert_eq!(broker.runs().await, 1);
 }
 
+/// Sends the bypass request without `Source` that `members` make, whose operation must run and end `Completed`, and
+/// returns what the broker ran for it.
+async fn run_of_a_bypass_request_without_source(case: &str, members: serde_json::Value) -> ExecutionContext {
+    let broker = Broker::from_state(state());
+    let request = without_source(bypass_request("request-1", members));
+    hold(&broker.state, TOKEN, &request);
+
+    let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+    assert_eq!(reply.status, 200, "{case}: {reply:?}");
+    broker.step(Step::Launch(at(0)));
+    broker.step(Step::Exit(0));
+    let ended = async {
+        loop {
+            let reply = send(&broker.state, &client(), get(&status_path(operation_id(&reply)))).await;
+            if reply.body["Status"] == "Completed" || reply.body["Status"] == "Failed" {
+                return reply;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), ended)
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the operation never ended"));
+    // An operation whose command the broker cannot build ends `Failed` without a run.
+    assert_eq!(ended.body["Status"], "Completed", "{case}: {ended:?}");
+    let [run] = <[ExecutionContext; 1]>::try_from(ran(&broker))
+        .unwrap_or_else(|ran| panic!("{case}: the broker ran {} operations", ran.len()));
+
+    run
+}
+
 // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
 #[tokio::test]
-async fn a_readable_bypass_request_without_source_runs_its_command_without_a_source() {
-    // Each case names the option its manager takes a source with, when the command of its operation has one.
-    // Scoop and Vcpkg take a source inside the package they are given, which the tests of the plan read.
+async fn a_readable_bypass_request_without_source_runs_its_command_without_the_source_option_of_its_manager() {
+    // Each case names the option its manager takes a source with for the operation of the case.
     let cases = [
         (
             "an install through WinGet",
             serde_json::json!({ "Manager": "Winget", "Package": { "Id": "Git.Git" } }),
-            Some("--source"),
+            "--source",
         ),
         (
             "an elevated update through WinGet",
             serde_json::json!({ "Operation": "Update", "Manager": "Winget", "Elevation": "Elevated" }),
-            Some("--source"),
+            "--source",
         ),
         (
             "an elevated install through Chocolatey",
             serde_json::json!({ "Manager": "Chocolatey", "Package": { "Id": "git" }, "Elevation": "Elevated" }),
-            Some("--source"),
+            "--source",
         ),
         (
             "an install through PowerShell",
             serde_json::json!({ "Manager": "PowerShell", "Package": { "Id": "Pester" } }),
-            Some("-Repository"),
+            "-Repository",
         ),
+    ];
+
+    for (case, members, source_option) in cases {
+        let run = run_of_a_bypass_request_without_source(case, members).await;
+
+        // A PowerShell manager gets its options inside one argument, after a space.
+        let inside = format!(" {source_option} ");
+        assert!(
+            !run.command
+                .iter()
+                .any(|argument| argument == source_option || argument.contains(&inside)),
+            "{case}: {:?}",
+            run.command
+        );
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+// The commands of these cases have no option for a source: Scoop and Vcpkg take one inside the package they are given,
+// which the tests of `v2::execution::plan` read, and the two uninstalls take none.
+#[tokio::test]
+async fn a_readable_bypass_request_without_source_whose_command_has_no_source_option_runs() {
+    let cases = [
         (
             "an elevated uninstall through PowerShell7",
             serde_json::json!({
@@ -3521,53 +3575,23 @@ async fn a_readable_bypass_request_without_source_runs_its_command_without_a_sou
                 "Package": { "Id": "Pester" },
                 "Elevation": "Elevated",
             }),
-            None,
         ),
         (
             "an install through Scoop of an id that names one app",
             serde_json::json!({ "Manager": "Scoop", "Package": { "Id": "git" } }),
-            None,
         ),
         (
             "an install through Vcpkg of a port with a triplet",
             serde_json::json!({ "Manager": "Vcpkg", "Package": { "Id": "zlib:x64-windows" } }),
-            None,
         ),
         (
             "an uninstall through Dotnet",
             serde_json::json!({ "Operation": "Uninstall", "Manager": "Dotnet", "Package": { "Id": "dotnet-ef" } }),
-            None,
         ),
     ];
 
-    for (case, members, source_option) in cases {
-        let broker = Broker::from_state(state());
-        let request = without_source(bypass_request("request-1", members));
-        hold(&broker.state, TOKEN, &request);
-
-        let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
-
-        assert_eq!(reply.status, 200, "{case}: {reply:?}");
-        // An operation whose command the broker cannot build ends `Failed` without a run.
-        broker.step(Step::Launch(at(0)));
-        tokio::time::timeout(Duration::from_secs(5), broker.wait_for(operation_id(&reply), "Running"))
-            .await
-            .unwrap_or_else(|_| panic!("{case}: the operation never ran"));
-        let ran = ran(&broker);
-        let [run] = ran.as_slice() else {
-            panic!("{case}: the broker ran {} operations", ran.len());
-        };
-        if let Some(source_option) = source_option {
-            // A PowerShell manager gets its options inside one argument, after a space.
-            let inside = format!(" {source_option} ");
-            assert!(
-                !run.command
-                    .iter()
-                    .any(|argument| argument == source_option || argument.contains(&inside)),
-                "{case}: {:?}",
-                run.command
-            );
-        }
+    for (case, members) in cases {
+        run_of_a_bypass_request_without_source(case, members).await;
     }
 }
 // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
