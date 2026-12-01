@@ -477,8 +477,8 @@ impl GrantAdmission {
     /// Returns `None` when that grant already holds a slot or none is left.
     fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<GrantSlot> {
         let grant = (self.pending)(presented_grant(request)?)?;
-        let now = std::time::Instant::now();
         let mut claimed = self.claimed.lock();
+        let now = std::time::Instant::now();
         claimed.retain(|claim| now < claim.expires_at());
         if self.max_connections <= claimed.len() || !claimed.insert(grant) {
             return None;
@@ -2392,13 +2392,7 @@ mod tests {
 
         let mut responses = Vec::new();
         for request in [valid_request, grant_request(&"00".repeat(32))] {
-            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
-            let mut client = open_client(&pipe_name).expect("open client");
-            server.connect().await.expect("accept client");
-            let permit = Arc::new(Semaphore::new(1))
-                .try_acquire_owned()
-                .expect("busy reply slot");
-            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants)));
+            let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
             responses.push(exchange(&mut client, &request).await);
             serving.await.expect("serving task");
         }
@@ -2431,26 +2425,14 @@ mod tests {
             },
         ));
         let pipe_name = unique_pipe_name("grant-cancel");
-        let over_limit = async || {
-            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
-            let client = open_client(&pipe_name).expect("open client");
-            server.connect().await.expect("accept client");
-            let permit = Arc::new(Semaphore::new(1))
-                .try_acquire_owned()
-                .expect("busy reply slot");
-            (
-                client,
-                tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants))),
-            )
-        };
 
-        let (mut cancelled_client, cancelled) = over_limit().await;
+        let (mut cancelled_client, cancelled) = connect_over_limit(&pipe_name, &grants).await;
         write_request(&mut cancelled_client, &grant_request(&grant)).await;
         recv_within(&mut capturing, "the client's identity is being captured").await;
         cancelled.abort();
         assert!(cancelled.await.expect_err("the connection is cancelled").is_cancelled());
 
-        let (mut client, serving) = over_limit().await;
+        let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
         let response = exchange(&mut client, &grant_request(&grant)).await;
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         serving.await.expect("serving task");
@@ -2472,12 +2454,14 @@ mod tests {
         let store = crate::remote_grant::RemoteGrantStore::new();
         let pipe_client = PipeClient::from_current_process().expect("capture the test process");
         let spec = install_spec(pipe_client.user_sid());
+        // The account name is resolved before the expiring grant's clock starts.
+        let mut expiring_request = granted_request(&spec, &uuid::Uuid::nil(), &pipe_client);
         let expiring = store
             .issue_expiring_in(Duration::from_secs(2), spec.clone())
             .expect("issue the expiring grant");
+        expiring_request.request_id = now_policy_api::ResourceId::from(expiring.request_id.to_string().as_str());
         let expiring_grant = expiring.grant.expose_secret().to_owned();
         let expires_at = store.pending(&expiring_grant).expect("pending grant").expires_at();
-        let expiring_request = granted_request(&spec, &expiring.request_id, &pipe_client);
         let other = store.issue(spec.clone()).expect("issue another grant");
         let (authenticating_tx, mut authenticating) = tokio::sync::mpsc::unbounded_channel();
         let (finish_tx, finish) = mpsc::channel::<()>();
@@ -2550,12 +2534,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_grant_presented_shortly_before_it_expires_is_served() {
         let store = crate::remote_grant::RemoteGrantStore::new();
-        let issued = store
-            .issue_expiring_in(Duration::from_millis(500), install_spec(&current_user_sid()))
-            .expect("issue grant");
         let grants = Arc::new(GrantAdmission::new(
             1,
-            move |grant| store.pending(grant),
+            {
+                let store = store.clone();
+                move |grant| store.pending(grant)
+            },
             |_server| {
                 Ok(axum::Router::new().route(
                     "/v1/package-operations/execute-grant",
@@ -2563,8 +2547,11 @@ mod tests {
                 ))
             },
         ));
-
         let (mut client, serving) = connect_over_limit(&unique_pipe_name("grant-last-second"), &grants).await;
+
+        let issued = store
+            .issue_expiring_in(Duration::from_millis(500), install_spec(&current_user_sid()))
+            .expect("issue grant");
         let response = exchange(&mut client, &grant_request(issued.grant.expose_secret())).await;
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
