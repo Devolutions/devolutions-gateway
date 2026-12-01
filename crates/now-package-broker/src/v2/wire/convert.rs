@@ -13,9 +13,9 @@ pub fn evaluator_request(request: &v2::PackageRequest) -> eval::Request {
     eval::Request {
         operation: operation(request.operation),
         manager: manager(request.manager),
-        source: eval::Source {
+        source: Some(eval::Source {
             name: request.source.name.as_str().to_owned(),
-        },
+        }),
         package: eval::Package {
             id: request.package.id.as_str().to_owned(),
             version: request
@@ -539,9 +539,9 @@ mod tests {
         eval::Request {
             operation: eval::Operation::Update,
             manager: eval::Manager::Chocolatey,
-            source: eval::Source {
+            source: Some(eval::Source {
                 name: "community".to_owned(),
-            },
+            }),
             package: eval::Package {
                 id: "git.install".to_owned(),
                 version: Some("2.45.1".to_owned()),
@@ -616,9 +616,9 @@ mod tests {
         let expected = eval::Request {
             operation: eval::Operation::Install,
             manager: eval::Manager::Winget,
-            source: eval::Source {
+            source: Some(eval::Source {
                 name: "winget".to_owned(),
-            },
+            }),
             package: eval::Package {
                 id: "Git.Git".to_owned(),
                 version: None,
@@ -996,7 +996,6 @@ mod tests {
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §timestamps
     #[test]
-    #[ignore = "now-policy-api writes the leap second that chrono holds with the seconds 60"]
     fn timestamp_of_a_leap_second_has_seconds_up_to_59() {
         // `chrono` holds a leap second as the second 59 with a nanosecond of 1_000_000_000 or more.
         let leap_second = instant(2016, 12, 31, 23, 59, 59, 1_500_000_000);

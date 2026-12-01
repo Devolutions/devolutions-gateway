@@ -177,7 +177,9 @@ mod tests {
     /// The `Source.Name` of the package request that `request` is read as.
     fn read_source_name(request: &v2::BypassRequest) -> String {
         match read(request) {
-            Reading::Readable(package_request) => package_request.source.name,
+            Reading::Readable(package_request) => {
+                package_request.source.map(|source| source.name).expect("a source name")
+            }
             other => panic!("the request is not readable: {other:?}"),
         }
     }
@@ -200,7 +202,7 @@ mod tests {
 
         assert_eq!(read.operation, eval::Operation::Update);
         assert_eq!(read.manager, eval::Manager::Chocolatey);
-        assert_eq!(read.source.name, "chocolatey");
+        assert_eq!(read.source.map(|source| source.name).as_deref(), Some("chocolatey"));
         assert_eq!(read.package.id, "git");
         assert_eq!(read.package.version.as_deref(), Some("2.45.1"));
         assert_eq!(read.package.architecture, None);

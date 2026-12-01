@@ -1092,7 +1092,6 @@ mod tests {
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §json
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §values
     #[test]
-    #[ignore = "now-policy-api reads a closed-set value written as an object, such as {\"Install\": null}"]
     fn closed_set_value_written_as_an_object_is_bad_request() {
         let cases = Cases::new(with(&package_request(), "/OptIns", opt_ins()))
             .set("Operation", "/Operation", json!({ "Install": null }))
