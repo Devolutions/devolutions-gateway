@@ -955,4 +955,30 @@ pub(super) mod tests {
             );
         }
     }
+
+    // Under Vcpkg, "the broker passes `Package.Id` as it is", where it passes `<port>:<triplet>` for a source.
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §managers
+    #[test]
+    fn a_vcpkg_command_without_a_source_passes_the_package_id_as_it_is() {
+        for operation in OPERATIONS {
+            let named = command_of(&from_source(
+                without_source(operation, Manager::Vcpkg, "zlib"),
+                "x64-windows",
+            ));
+            let spec_at = position(&named, "zlib:x64-windows");
+
+            for id in ["zlib", "zlib:x64-windows", "curl[ssl]", "curl[ssl,http2]:arm64-windows"] {
+                let mut expected = named.clone();
+                expected[spec_at] = id.to_owned();
+
+                assert_eq!(
+                    command_of(&without_source(operation, Manager::Vcpkg, id)),
+                    expected,
+                    "{} {id}",
+                    operation.as_str()
+                );
+            }
+        }
+    }
 }
