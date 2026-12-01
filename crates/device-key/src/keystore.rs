@@ -956,7 +956,7 @@ mod tests {
 
         assert!(open(&name)?.is_none());
         delete(&name)?;
-        // oracle: issue DGW-484
+        // oracle: regression DGW-484
         assert!(generate(&name).is_err());
 
         let kept = provider

@@ -1273,7 +1273,7 @@ mod tests {
 
         assert!(open(&backend, name)?.is_none());
         delete(&backend, name)?;
-        // oracle: issue DGW-484
+        // oracle: regression DGW-484
         assert!(generate(&backend, name).is_err());
 
         assert_eq!(fs::read(&alias)?, pkcs8.as_bytes());
