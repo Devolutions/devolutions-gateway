@@ -135,7 +135,8 @@ impl FileOptions {
     /// differs in case alone, which a file system that ignores case, such as NTFS or APFS, resolves the name to.
     ///
     /// On Windows, the name is compared on the open handle.
-    /// On Linux and macOS, the directory is listed after the open, and the file must still be the entry of that name.
+    /// On Linux and macOS, the directory is listed after the open, and the file must still be the entry of that name;
+    /// another process that renames the directory's entries meanwhile can defeat that comparison.
     #[must_use]
     pub fn exact_name(mut self, exact_name: bool) -> Self {
         self.exact_name = exact_name;
@@ -286,7 +287,7 @@ impl Dir {
     ///
     /// On Windows, the name is compared on a handle that shares no deletion, through which the entry is then renamed,
     /// so no other process can rename the entry in between.
-    /// On Linux and macOS, the directory is listed before the rename.
+    /// On Linux and macOS, the directory is listed before the rename, which leaves that window open.
     pub fn rename_exact(&self, from: &str, to: &str, replace: Replace) -> Result<bool> {
         let path = self.child(from)?;
         self.child(to)?;

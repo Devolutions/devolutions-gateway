@@ -372,10 +372,12 @@ pub(crate) fn discard(parent: &Dir, path: &Utf8Path, file: &File, name: &str) ->
     discard_entry(parent, path, &c_name(path, name)?, file, 0)
 }
 
-// UNTESTED: on a file system that ignores case, such as APFS, an entry renamed to a case variant of `name` after the
-// listing is still renamed or removed.
-// A test can't schedule another process's rename between two calls, and neither call can be made through a handle.
-// Only an account that can rename entries of the directory can do that, and it can remove them as well.
+// UNTESTED: on a file system that ignores case, such as APFS, an entry renamed to a case variant of `name` between the
+// listing and the action is still renamed, removed or, by an exact-name open, accepted.
+// A test can't schedule another process's renames between two calls, and Linux and macOS can neither rename nor remove
+// through a handle.
+// Only an account that can rename entries of the directory can do that, and it can remove or replace them as well.
+// When changing these functions, keep the exact-name listing before each action.
 pub(crate) fn rename_exact(parent: &Dir, path: &Utf8Path, from: &str, to: &str, replace: Replace) -> Result<bool> {
     if !is_listed(parent, path, from)? {
         return Ok(false);
@@ -401,7 +403,7 @@ fn is_listed(parent: &Dir, path: &Utf8Path, name: &str) -> Result<bool> {
 /// Reports whether `file` is the entry of `parent` named exactly `name`.
 ///
 /// A file system that ignores case lists no case variant of `name` beside an entry named exactly `name`, so `name` then
-/// resolves to that entry.
+/// resolves to that entry unless the directory changes between the listing and the lookup.
 fn is_entry_named_exactly(parent: &Dir, path: &Utf8Path, name: &str, file: &File) -> Result<bool> {
     if !is_listed(parent, path, name)? {
         return Ok(false);
