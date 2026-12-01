@@ -3307,6 +3307,26 @@ async fn an_unreadable_bypass_request_is_bypass_request_unreadable() {
             )),
         ),
         (
+            // The builders of these two managers build an elevated command, so only the reading refuses the request.
+            "an elevated install without Source through PowerShell",
+            without_source(bypass_request(
+                "request-1",
+                serde_json::json!({ "Manager": "PowerShell", "Package": { "Id": "Pester" }, "Elevation": "Elevated" }),
+            )),
+        ),
+        (
+            "an elevated update without Source through Dotnet",
+            without_source(bypass_request(
+                "request-1",
+                serde_json::json!({
+                    "Operation": "Update",
+                    "Manager": "Dotnet",
+                    "Package": { "Id": "dotnet-ef" },
+                    "Elevation": "Elevated",
+                }),
+            )),
+        ),
+        (
             // CONTRACT.policy.md §manager-npm: a case that tests no `Source.Name` applies without `Source` too.
             "an Npm id that is neither a registry name nor an alias, without Source",
             without_source(bypass_request(
@@ -3469,7 +3489,7 @@ async fn bypass_requests_with_one_token_that_arrive_together_start_one_operation
 
 // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
 #[tokio::test]
-async fn a_readable_bypass_request_without_source_starts_an_operation() {
+async fn a_readable_bypass_request_without_source_runs_its_command_without_a_source() {
     let cases = [
         (
             "an install through WinGet",
@@ -3518,7 +3538,22 @@ async fn a_readable_bypass_request_without_source_starts_an_operation() {
         let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
 
         assert_eq!(reply.status, 200, "{case}: {reply:?}");
-        assert!(reply.body["OperationId"].is_string(), "{case}: {reply:?}");
+        // An operation whose command the broker cannot build ends `Failed` without a run.
+        broker.step(Step::Launch(at(0)));
+        broker.step(Step::Exit(0));
+        broker.wait_for(operation_id(&reply), "Completed").await;
+        let ran = ran(&broker);
+        let [run] = ran.as_slice() else {
+            panic!("{case}: the broker ran {} operations", ran.len());
+        };
+        // WinGet, Chocolatey and .NET tool take a source as `--source`, and the PowerShell managers as `-Repository`.
+        assert!(
+            !run.command
+                .iter()
+                .any(|argument| argument == "--source" || argument.contains("-Repository")),
+            "{case}: {:?}",
+            run.command
+        );
     }
 }
 
