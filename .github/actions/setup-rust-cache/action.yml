@@ -60,4 +60,6 @@ runs:
           Write-Output "::warning title=sccache unavailable::Building without sccache: $_"
           # An empty RUSTC_WRAPPER makes Cargo run rustc directly.
           Write-Output 'RUSTC_WRAPPER=' | Out-File -FilePath $Env:GITHUB_ENV -Encoding utf8 -Append
+          # The step ends with `exit $LASTEXITCODE`, which would otherwise fail it with sccache's exit code.
+          $global:LASTEXITCODE = 0
         }
