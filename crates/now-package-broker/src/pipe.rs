@@ -1707,6 +1707,7 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: crate::remote_grant::RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
             operations: Default::default(),
         })
     }

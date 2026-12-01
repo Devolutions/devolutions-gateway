@@ -7,14 +7,18 @@ use now_policy_api::v2;
 
 use crate::operation_tracker::OperationTracker;
 
-/// Returns the capabilities response for a user who has `managers`.
+/// Returns the capabilities response of a broker hosted by an Agent of version `agent_version`, for a user who has
+/// `managers`.
 ///
 /// The timeout is the one the executor stops a process after.
-pub(super) fn response(managers: Vec<v1::ManagerCapability>) -> Result<v2::CapabilitiesResponse, v2::ValueError> {
+pub(super) fn response(
+    agent_version: &v2::ServerVersion,
+    managers: Vec<v1::ManagerCapability>,
+) -> Result<v2::CapabilitiesResponse, v2::ValueError> {
     let timeout = u32::try_from(OperationTracker::operation_timeout().as_secs()).unwrap_or(u32::MAX);
 
     Ok(v2::CapabilitiesResponse {
-        server_version: v2::ServerVersion::parse(env!("CARGO_PKG_VERSION"))?,
+        server_version: agent_version.clone(),
         operation_timeout_seconds: v2::OperationTimeoutSeconds::new(timeout)?,
         managers: managers
             .into_iter()

@@ -193,6 +193,12 @@ pub struct BrokerState {
     /// `Ok(None)` means that no Agent MSI is installed.
     /// An error rejects every request that removes a package.
     pub agent_product_code: fn() -> anyhow::Result<Option<uuid::Uuid>>,
+    /// The version of the Devolutions Agent that hosts the broker, which the 2.0 capabilities name ([§capabilities]).
+    ///
+    /// The 1.x routes report the version of this crate.
+    ///
+    /// [§capabilities]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#capabilities
+    pub agent_version: now_policy_api::v2::ServerVersion,
     /// The operations started by the requests of the 2.0 encoding; `tracker` holds those of the 1.x routes.
     pub operations: crate::v2::HeldOperations,
 }
@@ -1289,6 +1295,7 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
             operations: Default::default(),
         }
     }
@@ -2189,6 +2196,7 @@ mod tests {
             manager_probe_cache,
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
             operations: Default::default(),
         });
         (state, executor)
@@ -2374,6 +2382,7 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
             operations: Default::default(),
         }
     }

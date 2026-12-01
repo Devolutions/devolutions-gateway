@@ -239,8 +239,14 @@ async fn spawn_tasks(conf_handle: ConfHandle) -> anyhow::Result<TasksCtx> {
                     .unwrap_or_else(|| DEFAULT_PIPE_NAME.to_owned()),
                 policy_path: conf.package_broker.policy_path.clone(),
                 skip_signature_validation: conf.debug.skip_broker_signature_validation,
+                // UNTESTED: The broker is given the version of this Agent, which hosts it.
+                // A client reads that version in the capabilities of the broker, and would read another one as the
+                // version of the Agent it talks to.
+                // No test starts the tasks of the service; when changing how the broker is configured, check that
+                // this member is still the package version of the Agent.
+                agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             };
-            let broker = BrokerTask::new(broker_config);
+            let broker = BrokerTask::new(broker_config).context("failed to create the package broker task")?;
             identity = identity.map(|task| task.with_package_broker(broker.registration(), broker.state()));
             tasks.register(broker);
         }

@@ -55,6 +55,7 @@ fn state() -> BrokerState {
         manager_probe_cache: Default::default(),
         remote_grants: RemoteGrantStore::new(),
         agent_product_code: || Ok(None),
+        agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
         operations: Default::default(),
     }
 }
@@ -992,6 +993,25 @@ async fn capabilities_name_the_version_the_timeout_and_each_manager_once() {
     assert_eq!(names, ["Npm", "Winget"], "{reply:?}");
 }
 
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §capabilities
+#[tokio::test]
+async fn capabilities_name_the_version_of_the_agent_that_hosts_the_broker() {
+    let longest = "9".repeat(128);
+
+    for version in ["2026.3.1", "1", longest.as_str()] {
+        let state = Arc::new(BrokerState {
+            executor: Arc::new(ProbingExecutor(Vec::new())),
+            agent_version: now_policy_api::v2::ServerVersion::parse(version).expect("a server version"),
+            ..state()
+        });
+
+        let reply = send(&state, &client(), get("/v2/capabilities")).await;
+
+        assert_eq!(reply.status, 200, "{version}: {reply:?}");
+        assert_eq!(reply.body["ServerVersion"], version, "{reply:?}");
+    }
+}
+
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §capabilities
 #[test]
 fn every_manager_capability_names_at_least_one_operation() {
@@ -1010,10 +1030,13 @@ fn every_manager_capability_names_at_least_one_operation() {
     };
 
     // No manager the broker drives is without an operation today, so no request reaches this case.
-    let response = super::capabilities::response(vec![
-        capability(v1::ManagerName::Npm, vec![v1::Operation::Install]),
-        capability(v1::ManagerName::Bun, Vec::new()),
-    ])
+    let response = super::capabilities::response(
+        &state().agent_version,
+        vec![
+            capability(v1::ManagerName::Npm, vec![v1::Operation::Install]),
+            capability(v1::ManagerName::Bun, Vec::new()),
+        ],
+    )
     .expect("a capabilities response");
 
     let body = serde_json::to_value(&response).expect("a JSON response");

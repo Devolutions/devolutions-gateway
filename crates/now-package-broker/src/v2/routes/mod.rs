@@ -220,7 +220,7 @@ impl Connection {
     async fn capabilities(&self) -> Response {
         let managers = self.state.probed_manager_capabilities(self.client.user_sid()).await;
 
-        match capabilities::response(managers) {
+        match capabilities::response(&self.state.agent_version, managers) {
             Ok(response) => json(StatusCode::OK, &response),
             Err(error) => internal_error(&error),
         }
