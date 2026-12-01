@@ -3098,18 +3098,131 @@ async fn bypass_requests_with_one_token_that_arrive_together_start_one_operation
     assert_eq!(broker.runs().await, 1);
 }
 
-// oracle: mutant using up the token of a request without a source name that the broker does not read, or running a
-// command for it
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
 #[tokio::test]
-async fn a_bypass_request_the_broker_does_not_read_is_internal_error_and_keeps_its_token() {
+async fn a_readable_bypass_request_without_source_starts_an_operation() {
+    let cases = [
+        (
+            "an install through WinGet",
+            serde_json::json!({ "Manager": "Winget", "Package": { "Id": "Git.Git" } }),
+        ),
+        (
+            "an elevated update through WinGet",
+            serde_json::json!({ "Operation": "Update", "Manager": "Winget", "Elevation": "Elevated" }),
+        ),
+        (
+            "an elevated install through Chocolatey",
+            serde_json::json!({ "Manager": "Chocolatey", "Package": { "Id": "git" }, "Elevation": "Elevated" }),
+        ),
+        (
+            "an install through PowerShell",
+            serde_json::json!({ "Manager": "PowerShell", "Package": { "Id": "Pester" } }),
+        ),
+        (
+            "an elevated uninstall through PowerShell7",
+            serde_json::json!({
+                "Operation": "Uninstall",
+                "Manager": "PowerShell7",
+                "Package": { "Id": "Pester" },
+                "Elevation": "Elevated",
+            }),
+        ),
+        (
+            "an install through Scoop of an id that names one app",
+            serde_json::json!({ "Manager": "Scoop", "Package": { "Id": "git" } }),
+        ),
+        (
+            "an install through Vcpkg of a port with a triplet",
+            serde_json::json!({ "Manager": "Vcpkg", "Package": { "Id": "zlib:x64-windows" } }),
+        ),
+        (
+            "an uninstall through Dotnet",
+            serde_json::json!({ "Operation": "Uninstall", "Manager": "Dotnet", "Package": { "Id": "dotnet-ef" } }),
+        ),
+    ];
+
+    for (case, members) in cases {
+        let broker = Broker::from_state(state());
+        let request = without_source(bypass_request("request-1", members));
+        hold(&broker.state, TOKEN, &request);
+
+        let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+        assert_eq!(reply.status, 200, "{case}: {reply:?}");
+        assert!(reply.body["OperationId"].is_string(), "{case}: {reply:?}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+#[tokio::test]
+async fn a_bypass_request_without_source_that_its_other_members_make_unreadable_is_bypass_request_unreadable() {
+    let cases = [
+        (
+            "a Scoop id that ends with .json",
+            serde_json::json!({ "Manager": "Scoop", "Package": { "Id": "app.json" } }),
+        ),
+        (
+            "a Scoop id with a bucket",
+            serde_json::json!({ "Manager": "Scoop", "Package": { "Id": "main/git" } }),
+        ),
+        (
+            // CONTRACT.policy.md §manager-vcpkg joins this test to one of `Source.Name` with "or".
+            "a Vcpkg id that is not a port spec",
+            serde_json::json!({ "Manager": "Vcpkg", "Package": { "Id": "Zlib" } }),
+        ),
+        (
+            // CONTRACT.policy.md §manager-powershell joins this test to one of `Source.Name` with "or".
+            "a PowerShell id with a bracket",
+            serde_json::json!({ "Manager": "PowerShell", "Package": { "Id": "Pester[1]" } }),
+        ),
+    ];
+
+    for (case, members) in cases {
+        let broker = Broker::from_state(state());
+        let request = without_source(bypass_request("request-1", members));
+        hold(&broker.state, TOKEN, &request);
+
+        // The second request shows that the first one did not use up the token.
+        for _ in 0..2 {
+            let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+            assert_eq!(reply.body["Code"], "BypassRequestUnreadable", "{case}: {reply:?}");
+            reply.assert_error(422, "BypassRequestUnreadable");
+        }
+        assert_eq!(broker.runs().await, 0, "{case}");
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §errors
+// `BadRequest` wins over every outcome of the section of an endpoint, so a request the broker read as well-formed and
+// the evaluator refuses to read all the same met a broker failure that no other code names.
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass
+// A bypass request that starts no operation does not use up its token.
+#[tokio::test]
+async fn a_bypass_request_the_evaluator_refuses_once_the_broker_read_it_is_internal_error_and_keeps_its_token() {
     let broker = Broker::from_state(state());
-    let request = without_source(bypass_request("request-1", serde_json::json!({})));
-    hold(&broker.state, TOKEN, &request);
+    let connection = super::Connection {
+        state: Arc::clone(&broker.state),
+        client: client(),
+    };
+    let body = bypass_request("request-1", serde_json::json!({}));
+    let mut request = crate::v2::wire::read_bypass_request(body.to_string().as_bytes()).expect("a bypass request");
+    // No body the broker reads as a bypass request has the scope `Machine` for a run that is not elevated.
+    request.scope = Some(now_policy_api::v2::Scope::Machine);
+    let held = broker.state.operations.of(&broker.state).bypass_tokens.hold(
+        TOKEN,
+        request.clone(),
+        client().user_sid().clone(),
+    );
+    assert!(held.is_ok(), "the broker holds the token");
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(BYPASS_TOKEN_HEADER, axum::http::HeaderValue::from_static(TOKEN));
 
     // The second request is answered as the first one, so the first one did not use up the token.
     for _ in 0..2 {
-        let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
-        reply.assert_error(500, "InternalError");
+        let refused = connection.execute_bypass(&headers, &request);
+
+        reply(refused).await.assert_error(500, "InternalError");
     }
     assert_eq!(broker.runs().await, 0);
 }

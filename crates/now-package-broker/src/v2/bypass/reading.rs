@@ -3,8 +3,6 @@
 //! [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
 //! [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
 
-use std::sync::LazyLock;
-
 use now_policy_api::v2;
 use now_policy_eval as eval;
 use uuid::Uuid;
@@ -16,110 +14,32 @@ use crate::v2::wire;
 /// [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reading {
-    /// The request is readable, and its operation runs the command of this package request.
+    /// The request is readable, and its operation runs for this request.
+    ///
+    /// It has the members of the bypass request and the `Source.Name` the reading gives it, which is none where the
+    /// request leaves the choice of source to its manager.
     Readable(Box<eval::Request>),
     /// The request is unreadable.
     Unreadable,
-    /// The broker cannot tell whether the request is readable, for the reason given, and runs nothing for it.
-    NotRead(&'static str),
 }
 
 /// Reads a bypass request ([§bypass-reading]).
 ///
-/// A request with a `Source.Name`, its own or the only one of its manager, is read as the package request with the
-/// same members.
-/// A request without one is not read, apart from the elevated ones that are unreadable whatever their other members:
-/// the reading the broker has takes a package request, which always has a `Source.Name`, and reading such a request
-/// under a name it does not have would apply the cases that test `Source.Name` to it.
+/// Fails for a request that is not a well-formed bypass request ([§bypass]), which no body the broker reads as a
+/// bypass request is.
 ///
+/// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
 /// [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
-pub(crate) fn read(request: &v2::BypassRequest) -> Reading {
-    let listed_source = if request.source.is_none() {
-        // A run as administrator uses only sources from machine-wide configuration, and only an administrator can
-        // change the sources these two managers are configured with.
-        if request.operation != v2::Operation::Uninstall
-            && request.elevation == v2::Elevation::Elevated
-            && !matches!(request.manager, v2::Manager::Winget | v2::Manager::Chocolatey)
-        {
-            return Reading::Unreadable;
+pub(crate) fn read(request: &v2::BypassRequest) -> Result<Reading, eval::BadRequest> {
+    let mut read_as = wire::evaluator_bypass_request(request);
+
+    match eval::read_bypass(&read_as)? {
+        eval::BypassReading::Readable { source } => {
+            read_as.source = source;
+            Ok(Reading::Readable(Box::new(read_as)))
         }
-
-        match only_source_name(request.manager, request.operation).map(v2::SourceName::parse) {
-            Some(Ok(name)) => Some(name),
-            Some(Err(_)) => return Reading::NotRead("the only source name of the manager is not a source name"),
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    let Some(package_request) = wire::bypass_package_request(request, listed_source.as_ref()) else {
-        return Reading::NotRead("the broker does not read a request that has no source name");
-    };
-    let package_request = wire::evaluator_request(&package_request);
-
-    match is_unreadable(&package_request) {
-        Some(true) => Reading::Unreadable,
-        Some(false) => Reading::Readable(Box::new(package_request)),
-        None => Reading::NotRead("the evaluator did not read the package request"),
+        eval::BypassReading::Unreadable => Ok(Reading::Unreadable),
     }
-}
-
-/// Returns the only source name the reading of `manager` names for `operation`, if it names one ([§managers]).
-///
-/// [§managers]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#managers
-fn only_source_name(manager: v2::Manager, operation: v2::Operation) -> Option<&'static str> {
-    match manager {
-        v2::Manager::Npm => Some("npm"),
-        v2::Manager::Bun => Some("Bun"),
-        v2::Manager::Cargo => Some("crates.io"),
-        v2::Manager::Pip => Some("pip"),
-        // An Uninstall through Dotnet has no only source name.
-        v2::Manager::Dotnet => (operation != v2::Operation::Uninstall).then_some("nuget.org"),
-        v2::Manager::Winget
-        | v2::Manager::PowerShell
-        | v2::Manager::PowerShell7
-        | v2::Manager::Apt
-        | v2::Manager::Chocolatey
-        | v2::Manager::Dnf
-        | v2::Manager::Flatpak
-        | v2::Manager::Homebrew
-        | v2::Manager::Pacman
-        | v2::Manager::Scoop
-        | v2::Manager::Snap
-        | v2::Manager::Vcpkg => None,
-    }
-}
-
-/// A valid policy, which plays no part in what [`is_unreadable`] returns.
-const ANY_POLICY: &str = r#"{
-  "PolicyFormatVersion": "2.0.0",
-  "Metadata": { "Id": "bypass-reading", "Publisher": "Devolutions", "Revision": 1, "PublishedAt": "2026-01-01T00:00:00Z" },
-  "TrustedSources": [],
-  "Rules": []
-}"#;
-
-/// A time at which [`ANY_POLICY`] is evaluated, which plays no part in what [`is_unreadable`] returns either.
-const ANY_TIME: &str = "2026-01-01T00:00:00Z";
-
-/// Tells whether `request` is unreadable ([CONTRACT.policy.md §reading]), or `None` when the evaluator does not say.
-///
-/// This stands in for a reading function, which the evaluator does not export: the only way to ask it whether a
-/// request is unreadable is to evaluate the request and look at the check of the decision.
-/// A bypass request is not evaluated against any policy, and this does not make it so: `UnreadableRequest` is the
-/// first check of every evaluation ([§precedence]), decided from the request alone, so the policy and the time given
-/// here change nothing of the answer, and nothing else of the decision is looked at.
-///
-/// [CONTRACT.policy.md §reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#reading
-/// [§precedence]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#precedence
-fn is_unreadable(request: &eval::Request) -> Option<bool> {
-    static POLICY: LazyLock<Option<(eval::Policy, eval::Timestamp)>> =
-        LazyLock::new(|| Some((eval::parse_policy(ANY_POLICY.as_bytes()).ok()?, ANY_TIME.parse().ok()?)));
-
-    let (policy, time) = POLICY.as_ref()?;
-    let decision = eval::evaluate(policy, request, *time).ok()?;
-
-    Some(decision.check == eval::Check::UnreadableRequest)
 }
 
 /// Tells whether an Uninstall through `manager` of `package_id` names Devolutions Agent ([§bypass]).
@@ -174,14 +94,17 @@ mod tests {
         wire::read_bypass_request(body.to_string().as_bytes()).expect("a bypass request")
     }
 
-    /// The `Source.Name` of the package request that `request` is read as.
-    fn read_source_name(request: &v2::BypassRequest) -> String {
+    /// The request the operation of `request` runs for.
+    fn readable(request: &v2::BypassRequest) -> eval::Request {
         match read(request) {
-            Reading::Readable(package_request) => {
-                package_request.source.map(|source| source.name).expect("a source name")
-            }
+            Ok(Reading::Readable(read)) => *read,
             other => panic!("the request is not readable: {other:?}"),
         }
+    }
+
+    /// The `Source.Name` the reading of `request` gives it, if it gives one.
+    fn read_source_name(request: &v2::BypassRequest) -> Option<String> {
+        readable(request).source.map(|source| source.name)
     }
 
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass-reading
@@ -196,9 +119,7 @@ mod tests {
             "Elevation": "Elevated",
         }));
 
-        let Reading::Readable(read) = read(&request) else {
-            panic!("the request is not readable");
-        };
+        let read = readable(&request);
 
         assert_eq!(read.operation, eval::Operation::Update);
         assert_eq!(read.manager, eval::Manager::Chocolatey);
@@ -238,7 +159,7 @@ mod tests {
         ];
 
         for (case, members) in cases {
-            assert_eq!(read(&request(members)), Reading::Unreadable, "{case}");
+            assert_eq!(read(&request(members)), Ok(Reading::Unreadable), "{case}");
         }
     }
 
@@ -267,7 +188,123 @@ mod tests {
                 "Package": { "Id": package_id },
             }));
 
-            assert_eq!(read_source_name(&request), source_name, "{manager} {operation}");
+            assert_eq!(
+                read_source_name(&request).as_deref(),
+                Some(source_name),
+                "{manager} {operation}"
+            );
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // An Uninstall through Dotnet has no only source name (CONTRACT.policy.md §manager-dotnet).
+    #[test]
+    fn a_request_without_source_whose_manager_names_no_only_source_name_is_read_without_one() {
+        let cases = [
+            ("Winget", "Install", "Git.Git", "NonElevated"),
+            ("Winget", "Update", "Git.Git", "Elevated"),
+            ("Winget", "Uninstall", "Git.Git", "NonElevated"),
+            ("Chocolatey", "Install", "git", "Elevated"),
+            ("Chocolatey", "Uninstall", "git", "Elevated"),
+            ("PowerShell", "Install", "Pester", "NonElevated"),
+            ("PowerShell", "Uninstall", "Pester", "Elevated"),
+            ("PowerShell7", "Update", "Pester", "NonElevated"),
+            ("Dotnet", "Uninstall", "dotnet-ef", "NonElevated"),
+            ("Scoop", "Install", "git", "NonElevated"),
+            ("Scoop", "Uninstall", "git", "NonElevated"),
+            ("Vcpkg", "Install", "zlib", "NonElevated"),
+            ("Vcpkg", "Uninstall", "zlib:x64-windows", "NonElevated"),
+        ];
+
+        for (manager, operation, package_id, elevation) in cases {
+            let request = request(serde_json::json!({
+                "Manager": manager,
+                "Operation": operation,
+                "Package": { "Id": package_id },
+                "Elevation": elevation,
+            }));
+
+            assert_eq!(read_source_name(&request), None, "{manager} {operation}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_request_without_source_runs_for_its_own_members() {
+        let request = request(serde_json::json!({
+            "Operation": "Update",
+            "Manager": "Winget",
+            "Package": { "Id": "Git.Git", "Version": "2.45.1" },
+            "Scope": "Machine",
+            "Elevation": "Elevated",
+            "OptIns": { "NoUpgrade": {} },
+        }));
+
+        assert_eq!(
+            readable(&request),
+            eval::Request {
+                operation: eval::Operation::Update,
+                manager: eval::Manager::Winget,
+                source: None,
+                package: eval::Package {
+                    id: "Git.Git".to_owned(),
+                    version: Some("2.45.1".to_owned()),
+                    architecture: None,
+                },
+                scope: Some(eval::Scope::Machine),
+                elevation: eval::Elevation::Elevated,
+                opt_ins: eval::OptIns {
+                    no_upgrade: true,
+                    ..eval::OptIns::default()
+                },
+            }
+        );
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_scoop_request_without_source_whose_id_names_one_app_is_readable() {
+        // Two `.` in a row are not three, and `.jsonl` is not `.json`.
+        for package_id in ["git", "7zip", "My_App-2", "a.b", "a..b", "app.jsonl"] {
+            let request = request(serde_json::json!({ "Manager": "Scoop", "Package": { "Id": package_id } }));
+
+            assert_eq!(read_source_name(&request), None, "{package_id}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_scoop_request_without_source_whose_id_may_name_anything_else_is_unreadable() {
+        let cases = [
+            ("Install", "main/git"),
+            ("Install", "git@2.45.1"),
+            ("Install", "a...b"),
+            ("Install", "git."),
+            ("Install", "app.json"),
+            ("Install", "App.JSON"),
+            ("Update", "main/git"),
+            ("Uninstall", "app.json"),
+        ];
+
+        for (operation, package_id) in cases {
+            let request = request(serde_json::json!({
+                "Manager": "Scoop",
+                "Operation": operation,
+                "Package": { "Id": package_id },
+            }));
+
+            assert_eq!(read(&request), Ok(Reading::Unreadable), "{operation} {package_id}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // A port spec is that of CONTRACT.policy.md §manager-vcpkg.
+    #[test]
+    fn a_vcpkg_request_without_source_is_read_by_its_port_spec_alone() {
+        for package_id in ["zlib", "zlib:x64-windows", "zlib[core,tools]:arm64-windows"] {
+            let request = request(serde_json::json!({ "Manager": "Vcpkg", "Package": { "Id": package_id } }));
+
+            assert_eq!(read_source_name(&request), None, "{package_id}");
         }
     }
 
@@ -277,7 +314,27 @@ mod tests {
         // The identifier is neither a registry name nor an alias.
         let request = request(serde_json::json!({ "Manager": "Npm", "Package": { "Id": "-left-pad" } }));
 
-        assert_eq!(read(&request), Reading::Unreadable);
+        assert_eq!(read(&request), Ok(Reading::Unreadable));
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // Each case of a reading named here joins a test of `Source.Name` and a test of `Package.Id` with "or".
+    #[test]
+    fn a_request_without_source_is_unreadable_by_the_other_members_of_a_case_that_also_tests_the_source_name() {
+        let cases = [
+            // CONTRACT.policy.md §manager-vcpkg: the id is not a port spec, or its triplet differs from `Source.Name`.
+            ("Vcpkg", "Zlib"),
+            ("Vcpkg", "zlib:"),
+            // CONTRACT.policy.md §manager-powershell: the source name is not plain, or the id contains `[` or `]`.
+            ("PowerShell", "Pester[1]"),
+            ("PowerShell7", "Pester]"),
+        ];
+
+        for (manager, package_id) in cases {
+            let request = request(serde_json::json!({ "Manager": manager, "Package": { "Id": package_id } }));
+
+            assert_eq!(read(&request), Ok(Reading::Unreadable), "{manager} {package_id}");
+        }
     }
 
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass-reading
@@ -310,7 +367,7 @@ mod tests {
                     "Elevation": "Elevated",
                 }));
 
-                assert_eq!(read(&request), Reading::Unreadable, "{manager} {operation}");
+                assert_eq!(read(&request), Ok(Reading::Unreadable), "{manager} {operation}");
             }
         }
     }
@@ -327,45 +384,19 @@ mod tests {
                     "Elevation": "Elevated",
                 }));
 
-                assert_ne!(read(&request), Reading::Unreadable, "{manager} {operation}");
+                assert_ne!(read(&request), Ok(Reading::Unreadable), "{manager} {operation}");
             }
         }
     }
 
-    // oracle: mutant reading a request that has no source name under a name it does not have, or as unreadable
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass
     #[test]
-    fn a_request_that_has_no_source_name_is_not_read() {
-        let cases = [
-            ("Winget", "Install", "NonElevated"),
-            ("Winget", "Update", "Elevated"),
-            ("Winget", "Uninstall", "NonElevated"),
-            ("Chocolatey", "Install", "Elevated"),
-            ("Chocolatey", "Uninstall", "Elevated"),
-            ("PowerShell", "Install", "NonElevated"),
-            ("PowerShell", "Uninstall", "Elevated"),
-            ("PowerShell7", "Update", "NonElevated"),
-            ("Dotnet", "Uninstall", "NonElevated"),
-            ("Scoop", "Install", "NonElevated"),
-            ("Scoop", "Uninstall", "NonElevated"),
-            ("Vcpkg", "Install", "NonElevated"),
-            ("Vcpkg", "Uninstall", "NonElevated"),
-        ];
+    fn a_request_that_is_not_a_well_formed_bypass_request_is_not_read() {
+        // No body is read as an Uninstall with `Source`.
+        let mut uninstall_with_source = request(serde_json::json!({ "Source": { "Name": "winget" } }));
+        uninstall_with_source.operation = v2::Operation::Uninstall;
 
-        for (manager, operation, elevation) in cases {
-            let request = request(serde_json::json!({
-                "Manager": manager,
-                "Operation": operation,
-                "Package": { "Id": "package" },
-                "Elevation": elevation,
-            }));
-
-            let reading = read(&request);
-
-            assert!(
-                matches!(reading, Reading::NotRead(_)),
-                "{manager} {operation}: {reading:?}"
-            );
-        }
+        assert_eq!(read(&uninstall_with_source), Err(eval::BadRequest));
     }
 
     const PRODUCT_CODE: &str = "0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b";

@@ -78,15 +78,18 @@ impl Connection {
         }
 
         let package_request = match read(request) {
-            Reading::Readable(package_request) => package_request,
-            Reading::Unreadable => {
+            Ok(Reading::Readable(package_request)) => package_request,
+            Ok(Reading::Unreadable) => {
                 return error_response(
                     v2::ErrorCode::BypassRequestUnreadable,
                     "the bypass request is unreadable",
                 );
             }
+            // The broker read the request as well-formed, so the evaluator that refuses it reads the contract another
+            // way than the broker does.
+            // `BadRequest` wins over every outcome decided above, so it is no answer here.
             // Nothing starts, so the token is not used up.
-            Reading::NotRead(reason) => return internal_error(&reason),
+            Err(error) => return internal_error(&error),
         };
 
         let start = registries

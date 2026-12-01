@@ -8,7 +8,7 @@ mod error;
 mod read;
 mod route;
 
-pub use convert::{bypass_package_request, decision, evaluator_request, policy_error, timestamp};
+pub use convert::{decision, evaluator_bypass_request, evaluator_request, policy_error, timestamp};
 pub use error::{error_response, invalid_policy, message, not_runnable, policy_state_error};
 pub use read::{
     BadRequest, read_bypass_request, read_evaluation_request, read_execution_request, read_replacement_request,

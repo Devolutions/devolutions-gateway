@@ -80,44 +80,37 @@ fn evaluator_opt_ins(opt_ins: &v2::OptIns) -> eval::OptIns {
     }
 }
 
-/// Returns the package request a bypass request is read as ([§bypass-reading]), or `None` when the request has no `Source.Name`.
+/// Returns the body of a bypass request without its `RequestId`, as the evaluator reads it ([§bypass-reading]).
 ///
-/// `listed_source` is the `Source.Name` that the list of that section gives a request without `Source`, when it gives one.
+/// The request the evaluator reads has a source exactly when the bypass request has `Source`.
 ///
 /// [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
-pub fn bypass_package_request(
-    request: &v2::BypassRequest,
-    listed_source: Option<&v2::SourceName>,
-) -> Option<v2::PackageRequest> {
-    let source = match (&request.source, listed_source) {
-        (Some(source), _) => source.clone(),
-        (None, Some(name)) => v2::Source { name: name.clone() },
-        (None, None) => return None,
-    };
-
-    Some(v2::PackageRequest {
-        operation: request.operation,
-        manager: request.manager,
-        source,
-        package: v2::Package {
-            id: request.package.id.clone(),
-            version: request.package.version.clone(),
+pub fn evaluator_bypass_request(request: &v2::BypassRequest) -> eval::Request {
+    eval::Request {
+        operation: operation(request.operation),
+        manager: manager(request.manager),
+        source: request.source.as_ref().map(|source| eval::Source {
+            name: source.name.as_str().to_owned(),
+        }),
+        package: eval::Package {
+            id: request.package.id.as_str().to_owned(),
+            version: request
+                .package
+                .version
+                .as_ref()
+                .map(|version| version.as_str().to_owned()),
             architecture: None,
         },
-        scope: request.scope,
-        elevation: request.elevation,
-        opt_ins: request.opt_ins.as_ref().map(|opt_ins| v2::OptIns {
-            interactive: None,
-            skip_hash_check: None,
-            custom_install_location: None,
-            custom_parameters: None,
-            installer_arguments: None,
-            pre_post_commands: None,
-            kill_before_operation: None,
-            uninstall_previous: None,
-            no_upgrade: opt_ins.no_upgrade.clone(),
-        }),
-    })
+        scope: request.scope.map(scope),
+        elevation: elevation(request.elevation),
+        opt_ins: eval::OptIns {
+            no_upgrade: request
+                .opt_ins
+                .as_ref()
+                .is_some_and(|opt_ins| opt_ins.no_upgrade.is_some()),
+            ..eval::OptIns::default()
+        },
+    }
 }
 
 /// Returns the decision as a response carries it ([§decision]).
@@ -777,53 +770,75 @@ mod tests {
         })
     }
 
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §bypass-reading
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
     #[test]
-    fn bypass_request_with_source_is_read_as_the_package_request_with_its_members() {
+    fn evaluator_bypass_request_of_a_request_with_source_is_that_of_the_package_request_with_the_same_members() {
         let body = full_bypass_request();
-        let listed = v2::SourceName::parse("listed").expect("source name");
 
-        let read = bypass_package_request(&bypass_request(&body), Some(&listed));
+        let read = evaluator_bypass_request(&bypass_request(&body));
 
-        assert_eq!(read, Some(evaluation_request(&without(body, "", "RequestId"))));
+        assert_eq!(
+            read,
+            evaluator_request(&evaluation_request(&without(body, "", "RequestId")))
+        );
+        assert_eq!(read.source.map(|source| source.name).as_deref(), Some("community"));
     }
 
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §bypass-reading
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
     #[test]
-    fn bypass_request_with_only_required_members_is_read_as_the_package_request_with_its_members() {
+    fn evaluator_bypass_request_of_a_request_without_source_has_no_source() {
+        let body = without(full_bypass_request(), "", "Source");
+        let expected = eval::Request {
+            operation: eval::Operation::Update,
+            manager: eval::Manager::Chocolatey,
+            source: None,
+            package: eval::Package {
+                id: "git.install".to_owned(),
+                version: Some("2.45.1".to_owned()),
+                architecture: None,
+            },
+            scope: Some(eval::Scope::Machine),
+            elevation: eval::Elevation::Elevated,
+            opt_ins: eval::OptIns {
+                no_upgrade: true,
+                ..eval::OptIns::default()
+            },
+        };
+
+        assert_eq!(evaluator_bypass_request(&bypass_request(&body)), expected);
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass
+    #[test]
+    fn evaluator_bypass_request_lacks_what_the_bypass_request_lacks() {
         let body = json!({
             "RequestId": "request-1",
-            "Operation": "Install",
+            "Operation": "Uninstall",
             "Manager": "Winget",
-            "Source": { "Name": "winget" },
             "Package": { "Id": "Git.Git" },
             "Elevation": "NonElevated",
         });
+        let expected = eval::Request {
+            operation: eval::Operation::Uninstall,
+            manager: eval::Manager::Winget,
+            source: None,
+            package: eval::Package {
+                id: "Git.Git".to_owned(),
+                version: None,
+                architecture: None,
+            },
+            scope: None,
+            elevation: eval::Elevation::NonElevated,
+            opt_ins: eval::OptIns::default(),
+        };
+        let with_empty_opt_ins = with(full_bypass_request(), "/OptIns", json!({}));
 
-        let read = bypass_package_request(&bypass_request(&body), None);
-
-        assert_eq!(read, Some(evaluation_request(&without(body, "", "RequestId"))));
-    }
-
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §bypass-reading
-    #[test]
-    fn bypass_request_without_source_is_read_with_the_source_name_its_list_gives() {
-        let body = without(full_bypass_request(), "", "Source");
-        let listed = v2::SourceName::parse("listed").expect("source name");
-        let mut expected = without(full_bypass_request(), "", "RequestId");
-        expected["Source"] = json!({ "Name": "listed" });
-
-        let read = bypass_package_request(&bypass_request(&body), Some(&listed));
-
-        assert_eq!(read, Some(evaluation_request(&expected)));
-    }
-
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §bypass-reading
-    #[test]
-    fn bypass_request_without_any_source_name_is_no_package_request() {
-        let body = without(full_bypass_request(), "", "Source");
-
-        assert_eq!(bypass_package_request(&bypass_request(&body), None), None);
+        assert_eq!(evaluator_bypass_request(&bypass_request(&body)), expected);
+        assert_eq!(
+            evaluator_bypass_request(&bypass_request(&with_empty_opt_ins)).opt_ins,
+            eval::OptIns::default(),
+            "OptIns set to {{}} asks for no opt-in"
+        );
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §decision
