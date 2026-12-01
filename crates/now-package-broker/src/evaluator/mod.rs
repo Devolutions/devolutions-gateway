@@ -84,6 +84,7 @@ mod version;
 mod wildcard;
 
 pub(crate) use builtin_rules::{is_acceptable_kill_process_name, normalize_kill_process_name};
+pub(crate) use matching::effective_scope;
 pub(crate) use wildcard::has_powershell_wildcard_syntax;
 
 #[cfg(test)]
@@ -350,7 +351,7 @@ pub(crate) fn effective_execution_elevation(request: &PackageRequest) -> Elevati
     let scope = request
         .options
         .scope
-        .or_else(|| matching::effective_scope(request).filter(|scope| *scope == Scope::User));
+        .or_else(|| effective_scope(request).filter(|scope| *scope == Scope::User));
     effective_elevation(request.client.requested_elevation, scope)
 }
 

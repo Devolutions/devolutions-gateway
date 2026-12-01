@@ -18,7 +18,7 @@
 //! location, winget's no-upgrade / uninstall-previous) are intentionally omitted.
 
 use anyhow::bail;
-use now_policy_api::{ManagerName, Operation, PackageRequest, Scope};
+use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest, Scope};
 
 use super::{quote_powershell_literal, uses_default_source, validate_package_version, validate_source_name};
 
@@ -51,7 +51,23 @@ pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec
             &mut script,
             "; AllVersions = $true; ErrorAction = 'Stop' }; if ((Get-Command Get-InstalledModule).Parameters.ContainsKey('AllowPrerelease')) { $installedModuleQuery.AllowPrerelease = $true };",
         );
-        append_installed_repository_check(&mut script, "Get-InstalledModule @installedModuleQuery", request)?;
+        if is_all_users_powershell_update(request) {
+            append_raw(
+                &mut script,
+                "$allUsersModulesRoot = [System.IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'WindowsPowerShell\\Modules')).TrimEnd('\\') + '\\';",
+            );
+            append_raw(
+                &mut script,
+                "$installedModules = @(Get-InstalledModule @installedModuleQuery);",
+            );
+            append_raw(
+                &mut script,
+                "if (@($installedModules | Where-Object { -not [string]::IsNullOrEmpty($_.InstalledLocation) -and [System.IO.Path]::GetFullPath($_.InstalledLocation).StartsWith($allUsersModulesRoot, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) { throw 'The requested module is not installed in the AllUsers scope.' };",
+            );
+            append_installed_repository_check(&mut script, "$installedModules", request)?;
+        } else {
+            append_installed_repository_check(&mut script, "Get-InstalledModule @installedModuleQuery", request)?;
+        }
     }
 
     let verb = match request.operation {
@@ -119,7 +135,24 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
-    if request.operation == Operation::Uninstall {
+    if request.operation == Operation::Update {
+        let all_users = is_all_users_powershell_update(request);
+        let scope_flag = if all_users { " -Scope AllUsers" } else { "" };
+        let lookup = format!(
+            "Get-InstalledPSResource -Name {}{scope_flag} -ErrorAction Stop",
+            quote_powershell_literal(&request.package.id.0)
+        );
+        append_raw(&mut script, &format!("$installedResources = @({lookup});"));
+        append_raw(
+            &mut script,
+            if all_users {
+                "if ($installedResources.Count -eq 0) { throw 'The requested resource is not installed in the AllUsers scope.' };"
+            } else {
+                "if ($installedResources.Count -eq 0) { throw 'The requested resource is not installed.' };"
+            },
+        );
+        append_installed_repository_check(&mut script, "$installedResources", request)?;
+    } else if request.operation == Operation::Uninstall {
         let lookup = format!(
             "Get-InstalledPSResource -Name {} -ErrorAction Stop",
             quote_powershell_literal(&request.package.id.0)
@@ -183,6 +216,12 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
         "-Command".to_owned(),
         script,
     ])
+}
+
+fn is_all_users_powershell_update(request: &PackageRequest) -> bool {
+    request.operation == Operation::Update
+        && (request.options.scope == Some(Scope::Machine)
+            || crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated)
 }
 
 fn validate_powershell_request(request: &PackageRequest, allow_default_update_source: bool) -> anyhow::Result<()> {
@@ -529,13 +568,94 @@ mod tests {
         for (manager, operation) in [
             (ManagerName::PowerShell, Operation::Install),
             (ManagerName::PowerShell7, Operation::Install),
-            (ManagerName::PowerShell7, Operation::Update),
         ] {
             let mut request = make_request(manager);
             request.operation = operation;
             let cmd = crate::command_builder::build_command(&request).expect("build command");
             assert!(!script_of(&cmd).contains("Get-Installed"), "{manager:?} {operation:?}");
         }
+
+        // PowerShell 7 update also checks that the resource is installed and matches the requested repository.
+        let mut request = make_request(ManagerName::PowerShell7);
+        request.operation = Operation::Update;
+        let cmd = crate::command_builder::build_command(&request).expect("build command");
+        let (check, _) = split_at_call(script_of(&cmd), "Update-PSResource");
+        assert!(
+            check.contains("Get-InstalledPSResource -Name 'Pester' -ErrorAction Stop"),
+            "{check}"
+        );
+        assert!(
+            check.contains("if (@($installedResources | Where-Object { $_.Repository -ne 'PSGallery' }).Count -ne 0)"),
+            "{check}"
+        );
+    }
+
+    #[test]
+    fn powershell5_elevated_update_checks_allusers_path_and_repository() {
+        // oracle: mutant Omitting the AllUsers path check on elevated PowerShell 5 updates, letting a CurrentUser-only module elevate to AllUsers.
+        let mut request = make_request(ManagerName::PowerShell);
+        request.operation = Operation::Update;
+        request.options.scope = Some(Scope::Machine);
+        request.client.requested_elevation = Elevation::Elevated;
+
+        let cmd = build_powershell5_command(&request).expect("build command");
+        let (check, update) = split_at_call(script_of(&cmd), "Update-Module");
+        assert!(check.contains("Get-InstalledModule @installedModuleQuery"), "{check}");
+        assert!(
+            check.contains("Join-Path $env:ProgramFiles 'WindowsPowerShell\\Modules'"),
+            "{check}"
+        );
+        assert!(check.contains("InstalledLocation"), "{check}");
+        assert!(check.contains("not installed in the AllUsers scope"), "{check}");
+        assert!(
+            check.contains("if (@($installedModules | Where-Object { $_.Repository -ne 'PSGallery' }).Count -ne 0)"),
+            "{check}"
+        );
+        assert!(update.contains("-Scope AllUsers"), "{update}");
+
+        // Empty-source machine-scope update still requires an AllUsers installation while skipping the repository check.
+        request.source.name = String::new();
+        let cmd = build_powershell5_command(&request).expect("build empty-source machine update");
+        let (check, _) = split_at_call(script_of(&cmd), "Update-Module");
+        assert!(check.contains("not installed in the AllUsers scope"), "{check}");
+        assert!(!check.contains("$_.Repository -ne"), "{check}");
+    }
+
+    #[test]
+    fn powershell7_elevated_update_checks_allusers_installed_resource_and_repository() {
+        // oracle: mutant Omitting `-Scope AllUsers` on elevated PowerShell 7 update pre-checks, letting a CurrentUser-only resource elevate to AllUsers.
+        let mut request = make_request(ManagerName::PowerShell7);
+        request.operation = Operation::Update;
+        request.options.scope = Some(Scope::Machine);
+        request.client.requested_elevation = Elevation::Elevated;
+
+        let cmd = build_powershell7_command(&request).expect("build command");
+        let (check, update) = split_at_call(script_of(&cmd), "Update-PSResource");
+        assert!(
+            check.contains("Get-InstalledPSResource -Name 'Pester' -Scope AllUsers -ErrorAction Stop"),
+            "{check}"
+        );
+        assert!(
+            check.contains("if ($installedResources.Count -eq 0) { throw 'The requested resource is not installed in the AllUsers scope.' }"),
+            "{check}"
+        );
+        assert!(
+            check.contains("if (@($installedResources | Where-Object { $_.Repository -ne 'PSGallery' }).Count -ne 0)"),
+            "{check}"
+        );
+        assert!(update.contains("-Scope AllUsers"), "{update}");
+
+        // Remote grant with empty source and machine scope still checks `-Scope AllUsers` installed presence without `-Repository`.
+        request.source.name = String::new();
+        let cmd = build_powershell7_remote_grant_command(&request).expect("build remote grant update");
+        let (check, update) = split_at_call(script_of(&cmd), "Update-PSResource");
+        assert!(
+            check.contains("Get-InstalledPSResource -Name 'Pester' -Scope AllUsers -ErrorAction Stop"),
+            "{check}"
+        );
+        assert!(check.contains("not installed in the AllUsers scope"), "{check}");
+        assert!(!check.contains("$_.Repository -ne"), "{check}");
+        assert!(!update.contains("-Repository"), "{update}");
     }
 
     #[test]
@@ -760,6 +880,22 @@ mod tests {
                 );
             }
         }
+
+        // Elevated/AllUsers update must also fail closed when the module is missing.
+        for source in ["PSGallery", ""] {
+            let mut request = make_request(ManagerName::PowerShell);
+            request.operation = Operation::Update;
+            request.options.scope = Some(Scope::Machine);
+            request.source.name = source.to_owned();
+            request.package.id = PackageIdentifier::from("Devolutions-NoSuchModule-7f3c".to_owned());
+            let mut cmd = build_powershell5_command(&request).expect("build command");
+            cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), "Restricted".to_owned()]);
+            assert_ne!(
+                crate::executor::run_prepared_for_test(&cmd, None),
+                Some(0),
+                "machine-scope update from {source:?}"
+            );
+        }
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -778,6 +914,32 @@ mod tests {
                 run_for_missing_module(ManagerName::PowerShell7, Operation::Uninstall, source),
                 Some(0),
                 "uninstall from {source:?}"
+            );
+        }
+
+        // Update must also fail closed for a missing resource, both in machine and user scope and on remote grants.
+        for (scope, source, remote_grant) in [
+            (Some(Scope::Machine), "PSGallery", false),
+            (Some(Scope::User), "PSGallery", false),
+            (Some(Scope::Machine), "", true),
+            (Some(Scope::User), "", true),
+        ] {
+            let mut request = make_request(ManagerName::PowerShell7);
+            request.operation = Operation::Update;
+            request.options.scope = scope;
+            request.source.name = source.to_owned();
+            request.package.id = PackageIdentifier::from("Devolutions-NoSuchModule-7f3c".to_owned());
+            let mut cmd = if remote_grant {
+                build_powershell7_remote_grant_command(&request)
+            } else {
+                build_powershell7_command(&request)
+            }
+            .expect("build command");
+            cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), "Restricted".to_owned()]);
+            assert_ne!(
+                crate::executor::run_prepared_for_test(&cmd, None),
+                Some(0),
+                "update scope={scope:?} source={source:?} remote_grant={remote_grant}"
             );
         }
     }

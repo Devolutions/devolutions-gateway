@@ -889,6 +889,22 @@ pub(crate) fn verify_elevated_install_location(
     opener: &dyn PathOpener,
     location: &Path,
 ) -> anyhow::Result<VerifiedInstallLocation> {
+    verify_elevated_install_location_inner(opener, location, false)
+}
+
+/// Like [`verify_elevated_install_location`], but requires `location` itself to already exist.
+pub(crate) fn verify_existing_elevated_install_location(
+    opener: &dyn PathOpener,
+    location: &Path,
+) -> anyhow::Result<VerifiedInstallLocation> {
+    verify_elevated_install_location_inner(opener, location, true)
+}
+
+fn verify_elevated_install_location_inner(
+    opener: &dyn PathOpener,
+    location: &Path,
+    must_exist: bool,
+) -> anyhow::Result<VerifiedInstallLocation> {
     let options = install_location_pin_options();
 
     let mut folder = location;
@@ -897,6 +913,9 @@ pub(crate) fn verify_elevated_install_location(
         match opener.open(&options, folder) {
             Ok(handle) => break handle,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if must_exist {
+                    bail!("install location folder '{}' does not exist", location.display());
+                }
                 location_exists = false;
                 folder = folder.parent().with_context(|| {
                     format!(
@@ -1322,6 +1341,17 @@ fn retain_ancestor_directories(
     Ok(handles)
 }
 
+/// Verify that an existing directory and its ancestors are not writable or redirectable
+/// by untrusted principals.
+pub(crate) fn verify_elevated_directory_security(dir: &Path, subject: &str) -> anyhow::Result<()> {
+    verify_directory_chain(
+        Some(dir),
+        subject,
+        TrustedWriters::AdminOrTrustedInstaller,
+        TrustedWriters::AdminOrTrustedInstaller,
+    )
+}
+
 fn verify_directory_chain(
     mut current: Option<&Path>,
     subject: &str,
@@ -1353,7 +1383,7 @@ fn verify_directory_chain(
     Ok(())
 }
 
-fn is_reparse_point(file: &File) -> anyhow::Result<bool> {
+pub(crate) fn is_reparse_point(file: &File) -> anyhow::Result<bool> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     let size = u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).expect("attribute info size fits u32");
     // SAFETY: The file handle and correctly sized output buffer are valid for the call.

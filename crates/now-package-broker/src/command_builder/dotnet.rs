@@ -33,13 +33,15 @@ pub fn build_dotnet_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
         request.package.id.0.clone(),
     ];
 
-    set_if_specified(
-        &mut command,
-        "--tool-path",
-        request.options.custom_install_location.as_deref(),
-    );
+    let custom_tool_path = request
+        .options
+        .custom_install_location
+        .as_deref()
+        .filter(|path| !path.trim().is_empty());
 
-    if request.options.custom_install_location.is_none() {
+    set_if_specified(&mut command, "--tool-path", custom_tool_path);
+
+    if custom_tool_path.is_none() {
         command.push("--global".to_owned());
     }
 
@@ -64,10 +66,20 @@ pub fn build_dotnet_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
 }
 
 fn validate_dotnet_request(request: &PackageRequest) -> anyhow::Result<()> {
-    if crate::evaluator::effective_execution_elevation(request) == now_policy_api::Elevation::Elevated
-        && !trusted_dotnet_executable_is_program_files_path()
-    {
+    let is_elevated = crate::evaluator::effective_execution_elevation(request) == now_policy_api::Elevation::Elevated;
+    if is_elevated && !trusted_dotnet_executable_is_program_files_path() {
         bail!("elevated .NET tool operations require the trusted Program Files dotnet.exe path");
+    }
+
+    if request.operation == Operation::Update
+        && (is_elevated || request.client.requested_elevation == now_policy_api::Elevation::Elevated)
+        && request
+            .options
+            .custom_install_location
+            .as_deref()
+            .is_none_or(|path| path.trim().is_empty())
+    {
+        bail!("elevated .NET tool updates cannot use --global; specify an administrator-protected --tool-path");
     }
 
     if request.options.interactive {
@@ -195,7 +207,7 @@ mod tests {
             },
             client: ClientContext {
                 transport: Transport::HttpNamedPipe,
-                requested_elevation: Elevation::Elevated,
+                requested_elevation: Elevation::Standard,
                 effective_user: "DOMAIN\\user".to_owned(),
                 client_executable_path: "C:\\Program Files\\Devolutions\\Package Broker\\PackageBrokerClient.exe"
                     .to_owned(),
@@ -396,6 +408,37 @@ mod tests {
         let error = build_dotnet_command(&request).expect_err("untrusted source URL should fail");
 
         assert!(error.to_string().contains("canonical URL"));
+    }
+
+    #[test]
+    fn elevated_update_rejects_global_and_accepts_tool_path() {
+        // oracle: mutant Allowing an elevated .NET tool update to target user-writable `--global`.
+        for (scope, custom_location) in [(None, None), (Some(Scope::User), None), (None, Some("   ".to_owned()))] {
+            let mut request = make_request();
+            request.operation = Operation::Update;
+            request.options.scope = scope;
+            request.options.custom_install_location = custom_location;
+            request.client.requested_elevation = Elevation::Elevated;
+
+            let error = build_dotnet_command(&request).expect_err("elevated --global update must fail");
+            assert!(error.to_string().contains("--global"), "{error:#}");
+        }
+
+        let mut with_tool_path = make_request();
+        with_tool_path.operation = Operation::Update;
+        with_tool_path.options.scope = None;
+        with_tool_path.options.custom_install_location = Some(r"C:\Program Files\DotnetTools".to_owned());
+        with_tool_path.client.requested_elevation = Elevation::Elevated;
+        assert_eq!(
+            crate::evaluator::effective_execution_elevation(&with_tool_path),
+            Elevation::Elevated
+        );
+
+        let cmd = build_dotnet_command(&with_tool_path).expect("elevated update with --tool-path should build");
+        assert_eq!(cmd[2], "update");
+        assert!(cmd.contains(&"--tool-path".to_owned()));
+        assert!(cmd.contains(&r"C:\Program Files\DotnetTools".to_owned()));
+        assert!(!cmd.contains(&"--global".to_owned()));
     }
 
     #[test]

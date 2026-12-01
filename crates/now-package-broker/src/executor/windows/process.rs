@@ -87,6 +87,37 @@ pub(super) fn create_process(
     process_started: Option<ProcessStartedCallback>,
     cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<ExecutionOutput> {
+    create_process_with_timeout(
+        token,
+        command,
+        session_id,
+        capture,
+        requires_elevation,
+        process_started,
+        cancel,
+        OperationTracker::operation_timeout(),
+    )
+}
+
+/// Like [`create_process`], but enforces `timeout` instead of the default operation timeout.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "Windows process exit codes are reported as i32 to match standard broker conventions"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper extending create_process with an explicit timeout for bounded pre-checks"
+)]
+pub(super) fn create_process_with_timeout(
+    token: &Token,
+    command: &[String],
+    session_id: u32,
+    capture: OutputCapture<'_>,
+    requires_elevation: bool,
+    process_started: Option<ProcessStartedCallback>,
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> anyhow::Result<ExecutionOutput> {
     // Reject an already-canceled token before any setup or spawn so a cancellation arriving between plan stages never launches the next command.
     // A cancellation arriving after this check is caught by the check just before the spawn, or else by the wait loop below.
     if let Some(cancel) = cancel
@@ -276,7 +307,7 @@ pub(super) fn create_process(
         )
     });
 
-    let deadline = Instant::now() + OperationTracker::operation_timeout();
+    let deadline = Instant::now() + timeout;
     // Whenever the loop breaks, the process has exited (or was terminated). Readers then
     // reach EOF unless a descendant retains a write end; strict sinks bound that wait below.
     let outcome = loop {
@@ -332,10 +363,7 @@ pub(super) fn create_process(
 
     match outcome {
         WaitOutcome::Canceled => Err(anyhow::Error::new(OperationCanceled)),
-        WaitOutcome::TimedOut => bail!(
-            "operation timed out after {} seconds",
-            OperationTracker::operation_timeout().as_secs()
-        ),
+        WaitOutcome::TimedOut => bail!("operation timed out after {} seconds", timeout.as_secs()),
         WaitOutcome::Exited => {
             let exit_code = process_info
                 .process

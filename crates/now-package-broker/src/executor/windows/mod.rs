@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
@@ -31,7 +32,7 @@ mod token;
 mod user_env;
 
 use privileges::SharedPrivileges;
-use process::{OutputCapture, create_process};
+use process::{OutputCapture, create_process, create_process_with_timeout};
 use token::{detect_running_as_system, find_user_session, get_elevated_token, user_session_token};
 use user_env::UserEnv;
 
@@ -460,6 +461,19 @@ fn run_plan(
     let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
         .context("failed to load user environment block")?;
     let main_env = UserEnv::for_user(&main_vars, token)?;
+    verify_winget_machine_installed_with(&ctx.command, requires_elevation, |check_command| {
+        let prepared = prepare_winget_script(check_command, None, Some(&main_env), requires_elevation)?;
+        create_process_with_timeout(
+            token,
+            prepared.args(),
+            session_id,
+            OutputCapture::new(true, None),
+            requires_elevation,
+            None,
+            Some(&ctx.cancel_token),
+            WINGET_MACHINE_INSTALLED_CHECK_TIMEOUT,
+        )
+    })?;
     let command = prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?;
     let output = create_process(
         token,
@@ -570,6 +584,10 @@ fn prepare_main_command_in(
         return prepare_bun_command(command, temp_dir, user_env, requires_elevation);
     }
 
+    if executable_is(command, "dotnet.exe") {
+        return prepare_dotnet_command(command, user_env, requires_elevation);
+    }
+
     Ok(PreparedCommand::raw(command))
 }
 
@@ -678,6 +696,167 @@ fn powershell_inline_command(script: &str) -> String {
     format!("{POWERSHELL_UTF8_ENCODING_PREAMBLE}\r\n$global:LASTEXITCODE = 1\r\n{script}\r\nexit $LASTEXITCODE")
 }
 
+/// Maximum duration for the pre-execution WinGet machine-scope installed check.
+const WINGET_MACHINE_INSTALLED_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// WinGet `APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND` (`0x8A150014`).
+const WINGET_NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014u32.cast_signed();
+
+#[derive(Debug, PartialEq, Eq)]
+struct WingetUpgradeTarget<'a> {
+    id: &'a str,
+    source: Option<&'a str>,
+}
+
+/// Extract the target package identifier and optional source from a `winget.exe upgrade` command.
+///
+/// Returns `Ok(None)` when `command` is not a WinGet upgrade.
+/// Fails closed if an elevated upgrade targets user scope or lacks an exact package ID selector.
+fn parse_winget_upgrade_target(command: &[String]) -> anyhow::Result<Option<WingetUpgradeTarget<'_>>> {
+    if !executable_is(command, "winget.exe") {
+        return Ok(None);
+    }
+    if !command.get(1).is_some_and(|op| op.eq_ignore_ascii_case("upgrade")) {
+        return Ok(None);
+    }
+
+    let mut id: Option<&str> = None;
+    let mut source: Option<&str> = None;
+    let mut exact = false;
+
+    let mut args = command[2..].iter();
+    while let Some(arg) = args.next() {
+        if arg.eq_ignore_ascii_case("--exact") || arg == "-e" {
+            exact = true;
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("--id") {
+            let value = args
+                .next()
+                .map(String::as_str)
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .context("elevated WinGet upgrade command is missing a valid --id value")?;
+            if id.replace(value).is_some() {
+                bail!("elevated WinGet upgrade command specifies --id more than once");
+            }
+            continue;
+        }
+        if let Some(value) = strip_ascii_prefix_ignore_case(arg, "--id=") {
+            if value.is_empty() || value.starts_with('-') {
+                bail!("elevated WinGet upgrade command is missing a valid --id value");
+            }
+            if id.replace(value).is_some() {
+                bail!("elevated WinGet upgrade command specifies --id more than once");
+            }
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("--source") || arg == "-s" {
+            let value = args
+                .next()
+                .map(String::as_str)
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .context("elevated WinGet upgrade command is missing a valid --source value")?;
+            if source.replace(value).is_some() {
+                bail!("elevated WinGet upgrade command specifies --source more than once");
+            }
+            continue;
+        }
+        if let Some(value) = strip_ascii_prefix_ignore_case(arg, "--source=") {
+            if value.is_empty() || value.starts_with('-') {
+                bail!("elevated WinGet upgrade command is missing a valid --source value");
+            }
+            if source.replace(value).is_some() {
+                bail!("elevated WinGet upgrade command specifies --source more than once");
+            }
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("--scope") {
+            if args.next().is_some_and(|scope| scope.eq_ignore_ascii_case("user")) {
+                bail!("elevated WinGet updates cannot target user scope");
+            }
+            continue;
+        }
+        if let Some(scope) = strip_ascii_prefix_ignore_case(arg, "--scope=")
+            && scope.eq_ignore_ascii_case("user")
+        {
+            bail!("elevated WinGet updates cannot target user scope");
+        }
+    }
+
+    if !exact {
+        bail!("elevated WinGet upgrade requires --exact package matching");
+    }
+    let id = id.context("elevated WinGet upgrade requires an exact --id selector")?;
+
+    Ok(Some(WingetUpgradeTarget { id, source }))
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &value[prefix.len()..])
+}
+
+fn build_winget_machine_installed_check_command(target: &WingetUpgradeTarget<'_>) -> Vec<String> {
+    let mut command = vec![
+        "winget.exe".to_owned(),
+        "list".to_owned(),
+        "--id".to_owned(),
+        target.id.to_owned(),
+        "--exact".to_owned(),
+    ];
+    if let Some(source) = target.source {
+        command.push("--source".to_owned());
+        command.push(source.to_owned());
+    }
+    command.extend([
+        "--scope".to_owned(),
+        "machine".to_owned(),
+        "--accept-source-agreements".to_owned(),
+        "--disable-interactivity".to_owned(),
+    ]);
+    command
+}
+
+/// Verify before an elevated `winget.exe upgrade` that the package is already installed in machine scope.
+///
+/// Prevents a standard user from installing an unapproved package in `User` scope without UAC
+/// and then escalating it via an elevated `winget upgrade`.
+fn verify_winget_machine_installed_with<F>(
+    command: &[String],
+    requires_elevation: bool,
+    run_check: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(&[String]) -> anyhow::Result<ExecutionOutput>,
+{
+    if !requires_elevation {
+        return Ok(());
+    }
+    let Some(target) = parse_winget_upgrade_target(command)? else {
+        return Ok(());
+    };
+
+    let check_command = build_winget_machine_installed_check_command(&target);
+    let output = run_check(&check_command).with_context(|| {
+        format!(
+            "failed to verify machine-scope installation for WinGet package '{}'",
+            target.id
+        )
+    })?;
+
+    if output.exit_code == 0 {
+        return Ok(());
+    }
+    if output.exit_code == WINGET_NO_APPLICATIONS_FOUND {
+        bail!("WinGet package '{}' is not installed in machine scope", target.id);
+    }
+    bail!(
+        "failed to verify machine-scope installation for WinGet package '{}' (winget list exited with code {})",
+        target.id,
+        output.exit_code
+    );
+}
+
 fn prepare_winget_script(
     command: &[String],
     temp_dir: Option<&Path>,
@@ -763,6 +942,12 @@ fn prepare_chocolatey_script_in_with_default_install_root(
     let (_executable, args) = command.split_first().context("empty Chocolatey command")?;
     let (executable, install_root, exe_guard) =
         resolve_trusted_chocolatey_executable(user_env, default_install_root, requires_elevation)?;
+    if args.first().is_some_and(|op| op.eq_ignore_ascii_case("upgrade")) {
+        let package_id = args
+            .get(1)
+            .context("Chocolatey upgrade command is missing a package identifier")?;
+        verify_chocolatey_package_installed(&install_root, package_id, requires_elevation)?;
+    }
     append_batch_set_value(&mut script, "ChocolateyInstall", &install_root.display().to_string())?;
     script.push_str("\r\n");
     append_batch_executable(&mut script, &executable.display().to_string())?;
@@ -1317,6 +1502,112 @@ fn is_trusted_chocolatey_install_dir(install_root: &Path, default_install_root: 
     paths_eq_ignore_ascii_case(install_root, default_install_root)
 }
 
+/// Verify that `package_id` is already installed under `<install_root>\lib`.
+///
+/// `choco.exe upgrade` installs packages that are not yet present, so the broker
+/// fails closed unless a matching package directory containing a `.nupkg` or
+/// `.nuspec` file already exists under the trusted Chocolatey `lib` folder.
+fn verify_chocolatey_package_installed(
+    install_root: &Path,
+    package_id: &str,
+    requires_elevation: bool,
+) -> anyhow::Result<()> {
+    if package_id.is_empty()
+        || package_id.starts_with('-')
+        || matches!(package_id, "." | "..")
+        || package_id.contains(['\\', '/', ':', '\0'])
+    {
+        bail!("invalid Chocolatey package identifier '{package_id}'");
+    }
+
+    let lib_dir = install_root.join("lib");
+    open_directory_no_reparse(&lib_dir, "Chocolatey lib directory")
+        .map_err(|error| anyhow::anyhow!("Chocolatey package '{package_id}' is not installed: {error:#}"))?;
+    if requires_elevation {
+        policy_security::verify_elevated_directory_security(&lib_dir, "Chocolatey lib directory")?;
+    }
+
+    let entries = std::fs::read_dir(&lib_dir)
+        .with_context(|| format!("failed to read Chocolatey lib directory '{}'", lib_dir.display()))?;
+    let mut matched_dir = None;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read entry in '{}'", lib_dir.display()))?;
+        if policy_security::os_strings_match_case_insensitive(&entry.file_name(), std::ffi::OsStr::new(package_id)) {
+            matched_dir = Some(entry.path());
+            break;
+        }
+    }
+
+    let Some(package_dir) = matched_dir else {
+        bail!("Chocolatey package '{package_id}' is not installed");
+    };
+
+    open_directory_no_reparse(&package_dir, "Chocolatey package directory")
+        .map_err(|error| anyhow::anyhow!("Chocolatey package '{package_id}' is not installed: {error:#}"))?;
+    if requires_elevation {
+        policy_security::verify_elevated_directory_security(&package_dir, "Chocolatey package directory")?;
+    }
+
+    let package_entries = std::fs::read_dir(&package_dir).with_context(|| {
+        format!(
+            "failed to read Chocolatey package directory '{}'",
+            package_dir.display()
+        )
+    })?;
+    let mut has_package_metadata = false;
+    for entry in package_entries {
+        let entry = entry.with_context(|| format!("failed to read entry in '{}'", package_dir.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("failed to inspect entry '{}'", entry.path().display()))?;
+        if file_type.is_file()
+            && entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("nupkg") || ext.eq_ignore_ascii_case("nuspec"))
+        {
+            has_package_metadata = true;
+            break;
+        }
+    }
+
+    if !has_package_metadata {
+        bail!("Chocolatey package '{package_id}' is not installed (missing .nupkg or .nuspec metadata)");
+    }
+
+    Ok(())
+}
+
+fn open_directory_no_reparse(path: &Path, subject: &str) -> anyhow::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    };
+
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .with_context(|| format!("failed to open {subject} '{}'", path.display()))?;
+
+    if policy_security::is_reparse_point(&handle).with_context(|| format!("failed to inspect {subject}"))? {
+        bail!("{subject} '{}' is a reparse point", path.display());
+    }
+    if !handle
+        .metadata()
+        .with_context(|| format!("failed to inspect {subject}"))?
+        .is_dir()
+    {
+        bail!("{subject} '{}' is not a directory", path.display());
+    }
+
+    Ok(handle)
+}
+
 fn paths_eq_ignore_ascii_case(lhs: &Path, rhs: &Path) -> bool {
     lhs.as_os_str()
         .to_string_lossy()
@@ -1454,12 +1745,76 @@ fn append_batch_set_value(script: &mut String, name: &str, value: &str) -> anyho
     Ok(())
 }
 
+/// Enforce tool-path isolation for elevated `dotnet tool update` commands.
+///
+/// Rejects `--global` (user-writable `%USERPROFILE%\.dotnet\tools`) and requires
+/// `--tool-path` to point to an existing administrator-protected directory verified
+/// with `policy_security` trusted-writer checks.
+fn prepare_dotnet_command(
+    command: &[String],
+    user_env: Option<&UserEnv<'_>>,
+    requires_elevation: bool,
+) -> anyhow::Result<PreparedCommand> {
+    let is_tool_update = command.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("tool"))
+        && command.get(2).is_some_and(|arg| arg.eq_ignore_ascii_case("update"));
+    if !requires_elevation || !is_tool_update {
+        return Ok(PreparedCommand::raw(command));
+    }
+
+    let tool_path = extract_elevated_dotnet_tool_path(command)?;
+    if !policy_security::is_plain_local_drive_path(tool_path) {
+        bail!("elevated .NET --tool-path must be a plain local drive path");
+    }
+
+    let opener: &dyn policy_security::PathOpener = match user_env {
+        Some(env) => env,
+        None => &policy_security::ServiceOpener,
+    };
+    let guard = policy_security::verify_existing_elevated_install_location(opener, Path::new(tool_path))?;
+
+    Ok(PreparedCommand::raw(command).with_install_location_guard(Some(guard)))
+}
+
+fn extract_elevated_dotnet_tool_path(command: &[String]) -> anyhow::Result<&str> {
+    let mut tool_path: Option<&str> = None;
+    let mut args = command[3..].iter();
+    while let Some(arg) = args.next() {
+        if arg.eq_ignore_ascii_case("--global") || arg == "-g" {
+            bail!("elevated .NET tool updates cannot use --global");
+        }
+        if arg.eq_ignore_ascii_case("--tool-path") {
+            let value = args
+                .next()
+                .map(String::as_str)
+                .filter(|v| !v.trim().is_empty())
+                .context("elevated .NET tool update is missing a --tool-path value")?;
+            if tool_path.replace(value).is_some() {
+                bail!("elevated .NET tool update specifies --tool-path more than once");
+            }
+            continue;
+        }
+        if let Some(value) = strip_ascii_prefix_ignore_case(arg, "--tool-path=") {
+            if value.trim().is_empty() {
+                bail!("elevated .NET tool update is missing a --tool-path value");
+            }
+            if tool_path.replace(value).is_some() {
+                bail!("elevated .NET tool update specifies --tool-path more than once");
+            }
+        }
+    }
+
+    tool_path.context("elevated .NET tool updates require an administrator-protected --tool-path")
+}
+
 struct PreparedCommand {
     command: Vec<String>,
     _script: Option<TmpFileGuard>,
     /// Keeps a verified elevated executable embedded in the generated script locked
     /// against modification and replacement until the command has finished running.
     _exe_guard: Option<policy_security::VerifiedExecutable>,
+    /// Keeps a verified elevated target directory (such as `.NET --tool-path`) pinned
+    /// against rename until the command has finished running.
+    _install_location_guard: Option<policy_security::VerifiedInstallLocation>,
 }
 
 impl PreparedCommand {
@@ -1468,6 +1823,7 @@ impl PreparedCommand {
             command: command.to_vec(),
             _script: None,
             _exe_guard: None,
+            _install_location_guard: None,
         }
     }
 
@@ -1476,11 +1832,20 @@ impl PreparedCommand {
             command,
             _script: Some(script),
             _exe_guard: None,
+            _install_location_guard: None,
         }
     }
 
     fn with_exe_guard(mut self, exe_guard: Option<policy_security::VerifiedExecutable>) -> Self {
         self._exe_guard = exe_guard;
+        self
+    }
+
+    fn with_install_location_guard(
+        mut self,
+        install_location_guard: Option<policy_security::VerifiedInstallLocation>,
+    ) -> Self {
+        self._install_location_guard = install_location_guard;
         self
     }
 
@@ -2902,5 +3267,375 @@ mod tests {
         assert_eq!(command.args()[4], "install");
         assert_eq!(command.args()[5], "requests==2.31.0");
         assert_eq!(command.args()[6], "--no-input");
+    }
+
+    #[test]
+    fn chocolatey_upgrade_requires_installed_package_under_lib() {
+        // oracle: mutant Allowing `choco.exe upgrade` to install a package that is not already present under `<install_root>\lib`.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let install_root = temp_dir.path().join("chocolatey");
+        let choco_bin = install_root.join("bin");
+        std::fs::create_dir_all(&choco_bin).expect("create fake Chocolatey bin");
+        std::fs::write(choco_bin.join("choco.exe"), "").expect("create fake choco");
+
+        let upgrade_cmd = vec![
+            "choco.exe".to_owned(),
+            "upgrade".to_owned(),
+            "git".to_owned(),
+            "-y".to_owned(),
+        ];
+
+        // Missing `lib` directory fails closed.
+        let error = match prepare_chocolatey_script_in_with_default_install_root(
+            &upgrade_cmd,
+            Some(temp_dir.path()),
+            None,
+            &install_root,
+            false,
+        ) {
+            Ok(_) => panic!("missing Chocolatey lib directory must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("not installed"), "{error:#}");
+
+        // Existing `lib` with only a prefix-matching sibling (`git.install`) fails closed.
+        let lib_dir = install_root.join("lib");
+        let sibling_dir = lib_dir.join("git.install");
+        std::fs::create_dir_all(&sibling_dir).expect("create sibling package dir");
+        std::fs::write(sibling_dir.join("git.install.nupkg"), b"").expect("write sibling nupkg");
+        assert!(
+            prepare_chocolatey_script_in_with_default_install_root(
+                &upgrade_cmd,
+                Some(temp_dir.path()),
+                None,
+                &install_root,
+                false,
+            )
+            .is_err(),
+            "prefix-only match must not satisfy exact package ID check"
+        );
+
+        // Exact package directory without `.nupkg` or `.nuspec` fails closed.
+        let pkg_dir = lib_dir.join("Git");
+        std::fs::create_dir_all(&pkg_dir).expect("create package dir");
+        std::fs::write(pkg_dir.join("README.txt"), b"not metadata").expect("write decoy file");
+        let error = match prepare_chocolatey_script_in_with_default_install_root(
+            &upgrade_cmd,
+            Some(temp_dir.path()),
+            None,
+            &install_root,
+            false,
+        ) {
+            Ok(_) => panic!("package directory without .nupkg or .nuspec must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("nupkg"), "{error:#}");
+
+        // Case-insensitive exact match with `.nuspec` succeeds.
+        let nuspec = pkg_dir.join("git.nuspec");
+        std::fs::write(&nuspec, b"<package/>").expect("write nuspec");
+        prepare_chocolatey_script_in_with_default_install_root(
+            &upgrade_cmd,
+            Some(temp_dir.path()),
+            None,
+            &install_root,
+            false,
+        )
+        .expect("installed package with .nuspec should pass");
+
+        // Replacing `.nuspec` with `.nupkg` also succeeds.
+        std::fs::remove_file(&nuspec).expect("remove nuspec");
+        std::fs::write(pkg_dir.join("git.nupkg"), b"zip").expect("write nupkg");
+        prepare_chocolatey_script_in_with_default_install_root(
+            &upgrade_cmd,
+            Some(temp_dir.path()),
+            None,
+            &install_root,
+            false,
+        )
+        .expect("installed package with .nupkg should pass");
+    }
+
+    #[test]
+    fn chocolatey_upgrade_rejects_junction_package_dir_and_insecure_elevated_lib() {
+        // oracle: mutant Accepting a junction in Chocolatey `lib` or an everyone-writable `lib` directory on elevated upgrade.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let install_root = temp_dir.path().join("chocolatey");
+        let choco_bin = install_root.join("bin");
+        let lib_dir = install_root.join("lib");
+        let decoy_target = temp_dir.path().join("decoy-pkg");
+        std::fs::create_dir_all(&choco_bin).expect("create fake Chocolatey bin");
+        std::fs::create_dir_all(&lib_dir).expect("create fake Chocolatey lib");
+        std::fs::create_dir_all(&decoy_target).expect("create decoy target");
+        std::fs::write(choco_bin.join("choco.exe"), "").expect("create fake choco");
+        std::fs::write(decoy_target.join("git.nupkg"), b"").expect("write decoy nupkg");
+
+        let junction = lib_dir.join("git");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&decoy_target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success(), "create junction");
+
+        let error = super::verify_chocolatey_package_installed(&install_root, "git", false)
+            .expect_err("junction standing in for Chocolatey package directory must be rejected");
+        assert!(error.to_string().contains("reparse point"), "{error:#}");
+        std::fs::remove_dir(&junction).expect("remove junction");
+
+        // Elevated check must reject an everyone-writable `lib` directory even when package metadata exists.
+        let pkg_dir = lib_dir.join("git");
+        std::fs::create_dir_all(&pkg_dir).expect("create package dir");
+        std::fs::write(pkg_dir.join("git.nupkg"), b"").expect("write nupkg");
+        make_everyone_writable(&lib_dir);
+        super::verify_chocolatey_package_installed(&install_root, "git", true)
+            .expect_err("elevated upgrade must reject an everyone-writable Chocolatey lib directory");
+    }
+
+    #[test]
+    fn winget_elevated_upgrade_precheck_passes_for_machine_installed_and_fails_closed_otherwise() {
+        // oracle: mutant Skipping or mis-evaluating the machine-scope pre-check for elevated WinGet upgrades.
+        let upgrade_no_scope = vec![
+            "winget.exe".to_owned(),
+            "upgrade".to_owned(),
+            "--id".to_owned(),
+            "Mozilla.Firefox".to_owned(),
+            "--source".to_owned(),
+            "winget".to_owned(),
+            "--exact".to_owned(),
+            "--accept-source-agreements".to_owned(),
+        ];
+
+        // Pass path (exit code 0), including when `options.scope` was omitted (`None`).
+        let mut observed_check = Vec::new();
+        super::verify_winget_machine_installed_with(&upgrade_no_scope, true, |cmd| {
+            observed_check = cmd.to_vec();
+            Ok(crate::executor::ExecutionOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                started_at: None,
+            })
+        })
+        .expect("machine-installed package should pass pre-check");
+        assert_eq!(
+            observed_check,
+            [
+                "winget.exe",
+                "list",
+                "--id",
+                "Mozilla.Firefox",
+                "--exact",
+                "--source",
+                "winget",
+                "--scope",
+                "machine",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ]
+        );
+
+        // User-only or not-installed package (`APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND`).
+        let error = super::verify_winget_machine_installed_with(&upgrade_no_scope, true, |_| {
+            Ok(crate::executor::ExecutionOutput {
+                exit_code: super::WINGET_NO_APPLICATIONS_FOUND,
+                stdout: String::new(),
+                started_at: None,
+            })
+        })
+        .expect_err("user-only or missing package must fail closed");
+        assert!(
+            error.to_string().contains("not installed in machine scope"),
+            "{error:#}"
+        );
+
+        // Unexpected non-zero exit code fails closed.
+        let error = super::verify_winget_machine_installed_with(&upgrade_no_scope, true, |_| {
+            Ok(crate::executor::ExecutionOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                started_at: None,
+            })
+        })
+        .expect_err("non-zero winget list exit must fail closed");
+        assert!(error.to_string().contains("exited with code 1"), "{error:#}");
+
+        // Runner error (such as timeout or cancellation) fails closed.
+        let error = super::verify_winget_machine_installed_with(&upgrade_no_scope, true, |_| {
+            anyhow::bail!("operation timed out after 60 seconds")
+        })
+        .expect_err("pre-check timeout must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to verify machine-scope installation"),
+            "{error:#}"
+        );
+
+        // Remote-grant style upgrade without `--source` omits `--source` from `winget list`.
+        let upgrade_no_source = vec![
+            "winget.exe".to_owned(),
+            "upgrade".to_owned(),
+            "--id".to_owned(),
+            "7zip.7zip".to_owned(),
+            "--exact".to_owned(),
+            "--scope".to_owned(),
+            "machine".to_owned(),
+        ];
+        let mut observed_no_source = Vec::new();
+        super::verify_winget_machine_installed_with(&upgrade_no_source, true, |cmd| {
+            observed_no_source = cmd.to_vec();
+            Ok(crate::executor::ExecutionOutput::default())
+        })
+        .expect("machine-installed package without source should pass");
+        assert!(!observed_no_source.contains(&"--source".to_owned()));
+        assert!(observed_no_source.contains(&"--scope".to_owned()));
+        assert!(observed_no_source.contains(&"machine".to_owned()));
+
+        // User-scope elevated upgrade, missing `--exact`, and missing `--id` fail closed before running `winget list`.
+        for invalid in [
+            vec![
+                "winget.exe".to_owned(),
+                "upgrade".to_owned(),
+                "--id".to_owned(),
+                "Mozilla.Firefox".to_owned(),
+                "--exact".to_owned(),
+                "--scope".to_owned(),
+                "user".to_owned(),
+            ],
+            vec![
+                "winget.exe".to_owned(),
+                "upgrade".to_owned(),
+                "--id".to_owned(),
+                "Mozilla.Firefox".to_owned(),
+                "--exact".to_owned(),
+                "--scope=user".to_owned(),
+            ],
+            vec![
+                "winget.exe".to_owned(),
+                "upgrade".to_owned(),
+                "--id".to_owned(),
+                "Mozilla.Firefox".to_owned(),
+            ],
+            vec!["winget.exe".to_owned(), "upgrade".to_owned(), "--exact".to_owned()],
+        ] {
+            super::verify_winget_machine_installed_with(&invalid, true, |_| {
+                panic!("invalid elevated upgrade must fail before spawning winget list")
+            })
+            .expect_err(&format!("invalid elevated upgrade must fail: {invalid:?}"));
+        }
+
+        // Non-elevated upgrades and elevated installs skip the machine-installed pre-check.
+        super::verify_winget_machine_installed_with(&upgrade_no_scope, false, |_| {
+            panic!("non-elevated upgrade must not run machine-installed pre-check")
+        })
+        .expect("non-elevated upgrade skips pre-check");
+
+        let install_cmd = vec![
+            "winget.exe".to_owned(),
+            "install".to_owned(),
+            "--id".to_owned(),
+            "Mozilla.Firefox".to_owned(),
+            "--exact".to_owned(),
+        ];
+        super::verify_winget_machine_installed_with(&install_cmd, true, |_| {
+            panic!("install must not run machine-installed pre-check")
+        })
+        .expect("install skips pre-check");
+    }
+
+    #[test]
+    fn dotnet_elevated_update_rejects_global_and_user_writable_tool_path_and_accepts_admin_path() {
+        // oracle: mutant Allowing an elevated `dotnet tool update` to run against `--global` or a user-writable `--tool-path`.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let user_tool_path = temp_dir.path().join("tools");
+        std::fs::create_dir(&user_tool_path).expect("create user tool dir");
+        make_everyone_writable(&user_tool_path);
+
+        let dotnet = crate::command_builder::dotnet::trusted_dotnet_executable();
+
+        // Elevated `--global` is rejected.
+        let global_cmd = vec![
+            dotnet.clone(),
+            "tool".to_owned(),
+            "update".to_owned(),
+            "dotnetsay".to_owned(),
+            "--global".to_owned(),
+        ];
+        let error = match prepare_main_command_in(&global_cmd, None, None, true) {
+            Ok(_) => panic!("elevated dotnet --global update must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("--global"), "{error:#}");
+
+        // Elevated `-g` is rejected.
+        let short_global_cmd = vec![
+            dotnet.clone(),
+            "tool".to_owned(),
+            "update".to_owned(),
+            "dotnetsay".to_owned(),
+            "-g".to_owned(),
+        ];
+        assert!(prepare_main_command_in(&short_global_cmd, None, None, true).is_err());
+
+        // Elevated update without `--tool-path` is rejected.
+        let missing_path_cmd = vec![
+            dotnet.clone(),
+            "tool".to_owned(),
+            "update".to_owned(),
+            "dotnetsay".to_owned(),
+        ];
+        assert!(prepare_main_command_in(&missing_path_cmd, None, None, true).is_err());
+
+        // Elevated update with a user-writable `--tool-path` is rejected.
+        let user_path_cmd = vec![
+            dotnet.clone(),
+            "tool".to_owned(),
+            "update".to_owned(),
+            "dotnetsay".to_owned(),
+            "--tool-path".to_owned(),
+            user_tool_path.display().to_string(),
+        ];
+        assert!(
+            prepare_main_command_in(&user_path_cmd, None, None, true).is_err(),
+            "user-writable --tool-path must be rejected for elevated dotnet tool update"
+        );
+
+        // Elevated update with a non-existent `--tool-path` under Program Files is rejected.
+        let program_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+        let missing_admin_dir =
+            Path::new(&program_files).join(format!("now-package-broker-missing-{}", uuid::Uuid::new_v4()));
+        let missing_admin_cmd = vec![
+            dotnet.clone(),
+            "tool".to_owned(),
+            "update".to_owned(),
+            "dotnetsay".to_owned(),
+            "--tool-path".to_owned(),
+            missing_admin_dir.display().to_string(),
+        ];
+        assert!(
+            prepare_main_command_in(&missing_admin_cmd, None, None, true).is_err(),
+            "non-existent --tool-path must be rejected for elevated dotnet tool update"
+        );
+
+        // Elevated update with an existing admin-protected `--tool-path` (`C:\Program Files\Common Files`) is accepted.
+        let admin_dir = Path::new(&program_files).join("Common Files");
+        assert!(admin_dir.is_dir(), "expected {} to exist", admin_dir.display());
+        let admin_path_cmd = vec![
+            dotnet,
+            "tool".to_owned(),
+            "update".to_owned(),
+            "dotnetsay".to_owned(),
+            "--tool-path".to_owned(),
+            admin_dir.display().to_string(),
+        ];
+        let prepared = prepare_main_command_in(&admin_path_cmd, None, None, true)
+            .expect("existing admin-protected --tool-path should be accepted");
+        assert_eq!(prepared.args(), admin_path_cmd.as_slice());
+
+        // Non-elevated `--global` and user-writable `--tool-path` updates remain allowed.
+        prepare_main_command_in(&global_cmd, None, None, false).expect("standard --global update should pass");
+        prepare_main_command_in(&user_path_cmd, None, None, false).expect("standard user-path update should pass");
     }
 }
