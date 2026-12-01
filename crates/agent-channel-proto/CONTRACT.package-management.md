@@ -127,7 +127,7 @@ The service name is fixed in UniGetUI and never taken from the server.
 UniGetUI does not open the server process, because a standard user cannot obtain the process access needed to pin a SYSTEM service process.
 On any failure, UniGetUI closes the connection without sending data and retries under the reconnect rules.
 UniGetUI applies the same check to every Broker execution pipe connection before writing to it.
-On the execution pipe, a failed check is a transport failure that is never retried on another route; after the request was sent, the outcome is `UNKNOWN`.
+On the execution pipe, a failed check is a transport failure that is never retried on another route; after the request was sent, UniGetUI does not know the outcome, and the Agent learns it only as `CONTRACT.package-management.md §operations` specifies.
 The issuing Broker keeps grants in memory, and a grant becomes invalid when that Broker instance stops.
 The grant client applies the same server check to the event connection and requires its server PID to match the execution connection; an event authentication failure after submission is `UNKNOWN`.
 Same-user code can duplicate UniGetUI's pipe handles, so these checks do not guarantee process-exclusive output confidentiality.
@@ -377,7 +377,7 @@ A remote install or update of the Devolutions Agent is not refused by this rule.
 ### Bypass route
 
 On the bypass route, the Agent writes a bypass request, gives the Broker a bypass token bound to it, and has UniGetUI send the request unchanged to the Broker's `POST /v2/package-requests/execute-bypass`, as [`CONTRACT.wire.md §bypass`][wire bypass] specifies.
-The Broker runs the request without consulting local policy, and its reading of the request ([`CONTRACT.wire.md §bypass-reading`][wire bypass reading]) decides what runs, so besides the rules of `CONTRACT.package-management.md §operations`, the Agent checks only what it needs to write the request.
+The Broker runs the request without consulting local policy, and its reading of the request ([`CONTRACT.wire.md §bypass-reading`][wire bypass reading]) decides what runs, so the only checks that the Agent makes on this route alone are those it needs to write the request.
 
 The bypass request is a JSON object with exactly the members of this table, which the Agent takes from the Authority request.
 
@@ -397,11 +397,11 @@ The scope is the only elevation choice that the Authority request makes, so a ma
 When the Broker cannot run a machine-scope operation with that token, the operation launches no manager process and ends `Failed`, as [`CONTRACT.wire.md §bypass`][wire bypass] specifies.
 An uninstall's request has no `Source` and no `Package.Version`, whatever source and requested version the Authority sent, and [`CONTRACT.wire.md §bypass`][wire bypass] forbids `Source` on an uninstall.
 An install or update without a source has no `Source`, which leaves the choice of source to the manager.
-No member carries `reported_scope`, and UniGetUI does not check the selected row, so an update or uninstall acts on what the manager finds for `Package.Id` in `Scope`, which may be another installation than the selected row.
+No member carries `reported_scope`, and UniGetUI does not check the selected row, so an update or uninstall acts on what the manager finds for `Package.Id` in `Scope`, which may be an installation other than the selected row.
 `NoUpgrade` keeps a WinGet install from replacing an existing installation, as on the grant route.
 The Agent rejects an operation whose package ID, or whose source or requested version when the request carries it, is outside the domain that [`CONTRACT.wire.md §package-request`][wire package request] gives the member it fills, so that it never sends a request that the Broker answers `BadRequest`.
 It does not check whether the Broker can read the request, such as an elevated install or update without `Source` ([`CONTRACT.wire.md §bypass-reading`][wire bypass reading]), and the outcome table below covers the Broker's answer.
-Elevated installs and updates rely on the Broker's reading for which sources they use, and the Agent does not verify the effective feed.
+Elevated installs and updates use only sources from machine-wide configuration ([`CONTRACT.wire.md §bypass-reading`][wire bypass reading]), and the Agent does not verify the effective feed.
 
 The Agent generates each bypass token from a cryptographically secure random source, with at least 128 random bits, in the form that [`CONTRACT.wire.md §bypass`][wire bypass] gives a bypass token, so that no process can guess a token it was not given.
 It gives the Broker the token in process, bound to the bypass request, `RequestId` included, and to the SID of the target user, as [`CONTRACT.wire.md §bypass`][wire bypass] expects.
@@ -432,7 +432,7 @@ Neither `Hello` nor `Welcome` says which commands an instance supports, so the A
 While its operation journal retains the operation ID, the Agent sends `ExecuteBypassRequest` for it at most once and only to the resolved instance.
 
 The Agent learns the outcome from the Broker in process, never from UniGetUI's answer or the operation's event channel.
-Until the Agent's wait for the token ends, however long the Broker holds or remembers the token on the bypass route, the Broker shows the Agent whether a request used the token and, once one did, the operation it started: its `OperationId`, its status ([`CONTRACT.wire.md §operations`][wire operations]), whether its manager process was launched, and that process's exit code once it exited on its own, as the `StartedAt` and `ExitCode` members of [`CONTRACT.wire.md §status`][wire status] state them.
+Until the Agent's wait ends, however long the Broker holds or remembers the token on the bypass route, the Broker shows the Agent whether a request used the token and, once one did, the operation it started: its `OperationId`, its status ([`CONTRACT.wire.md §operations`][wire operations]), whether its manager process was launched, and that process's exit code once it exited on its own, as the `StartedAt` and `ExitCode` members of [`CONTRACT.wire.md §status`][wire status] state them.
 The Agent waits until the operation's status is terminal, the Broker does not hold the token and no request used it, the Agent stops, or 30 minutes have passed since it gave the Broker the token, whichever comes first.
 When the Agent proves that it did not write `ExecuteBypassRequest` to the connection, it withdraws the token and the wait ends.
 When the wait ends while no request has used the token, the Agent withdraws the token first, so that no request uses it afterwards.
@@ -445,7 +445,7 @@ Unless it falls back to the grant route, it reports the result of the first row 
 | a request used the token, and the Broker no longer holds the operation it started | `UNKNOWN` | true when the Agent recorded start evidence, absent otherwise |
 | a terminal status, and no launched manager process | the known failure of the first row | absent |
 | `Completed` | known success | true |
-| `Failed`, and an exit code | known failure in the exit-code format of `CONTRACT.package-management.md §grant-route`, whose `<manager>` is the Authority request's `manager` string | true |
+| `Failed`, and an exit code | known failure in the exit-code format of `CONTRACT.package-management.md §grant-route` | true |
 | `Failed` or `Canceled`, and a launched manager process without an exit code | `UNKNOWN` | true |
 | a status that is not terminal | `UNKNOWN` | true when the manager process was launched, absent otherwise |
 
@@ -560,7 +560,7 @@ Otherwise the Agent reports `UNKNOWN`.
 A nonzero code from such a wrapper may mean that the manager could not start, such as 9009 from `cmd.exe`, and is a known failure in the format below.
 Exit code 0 is a known success.
 Any other exit code is a known failure whose error is exactly `<manager> exited with code <N>`.
-`<manager>` is the request's `manager` string, unchanged.
+`<manager>` is the Authority request's `manager` string, unchanged.
 `<N>` is the exit code as an unsigned 32-bit integer in plain decimal.
 For example, a `Winget` request whose process exits with `0x8A150010` fails with `Winget exited with code 2316632080`, not `-1978335216`.
 An exit code does not prove the package's state: exit code 0 can mean that nothing changed, and a nonzero code can be a success that needs a restart.
