@@ -18,9 +18,10 @@ param(
     [switch] $DriftReport,
 
     # Calls the GitHub REST API: takes an endpoint and an Accept header, returns its status and body.
-    # UNTESTED: the tests replace this block, so nothing checks that it sends the token and returns
-    # an error status instead of throwing; after changing it, run a pinned marker against a public repository
-    # with a valid token, an invalid one, and none.
+    # UNTESTED: the tests replace this block, so nothing checks that it sends the token, keeps it across the
+    # redirect GitHub answers for a renamed repository, and returns an error status instead of throwing; after
+    # changing it, run a pinned marker against a public repository with a valid token, an invalid one, and none,
+    # and against a renamed one such as Devolutions/now-proto with a valid token.
     [scriptblock] $GitHubApi = {
         param([string] $Endpoint, [string] $Accept)
         $Headers = @{ Accept = $Accept; 'X-GitHub-Api-Version' = '2022-11-28' }
@@ -28,7 +29,9 @@ param(
         if ($Token) {
             $Headers.Authorization = "Bearer $Token"
         }
-        $Response = Invoke-WebRequest -Uri "https://api.github.com/$Endpoint" -Headers $Headers -SkipHttpErrorCheck
+        # A redirect stays on api.github.com, and without the token it would count against the runner's shared
+        # unauthenticated rate limit and could not read a private repository.
+        $Response = Invoke-WebRequest -Uri "https://api.github.com/$Endpoint" -Headers $Headers -SkipHttpErrorCheck -PreserveAuthorizationOnRedirect
         [pscustomobject]@{
             Status = [int] $Response.StatusCode
             Body = [System.Text.Encoding]::UTF8.GetString($Response.RawContentStream.ToArray())
