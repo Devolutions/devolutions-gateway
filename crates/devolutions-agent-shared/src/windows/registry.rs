@@ -50,8 +50,15 @@ pub fn get_product_code(update_code: Uuid) -> Result<Option<Uuid>, RegistryError
         let product_code = reversed_hex_to_uuid(&product_code)?;
         let uninstall_key = format!("{REG_CURRENT_VERSION}\\Uninstall\\{}", product_code.braced());
 
-        if windows_registry::LOCAL_MACHINE.open(&uninstall_key).is_ok() {
-            return Ok(Some(product_code));
+        match windows_registry::LOCAL_MACHINE.open(&uninstall_key) {
+            Ok(_) => return Ok(Some(product_code)),
+            Err(error) if error.code() == HRESULT_ERROR_FILE_NOT_FOUND => {}
+            Err(source) => {
+                return Err(RegistryError::OpenKey {
+                    key: uninstall_key,
+                    source,
+                });
+            }
         }
     }
 
