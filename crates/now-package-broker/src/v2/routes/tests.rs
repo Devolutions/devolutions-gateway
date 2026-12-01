@@ -3485,6 +3485,9 @@ async fn bypass_requests_with_one_token_that_arrive_together_start_one_operation
     broker.step(Step::Launch(at(0)));
     broker.wait_for(&started, "Running").await;
     assert_eq!(broker.runs().await, 1);
+    // The operation ends before the test does, so its executor waits for no step the test never sends.
+    broker.step(Step::Exit(0));
+    broker.wait_for(&started, "Completed").await;
 }
 
 /// Sends the bypass request without `Source` that `members` make, whose operation must run and end `Completed`, and
@@ -3502,6 +3505,7 @@ async fn run_of_a_bypass_request_without_source(case: &str, members: serde_json:
     let ended = async {
         loop {
             let reply = send(&broker.state, &client(), get(&status_path(operation_id(&reply)))).await;
+            assert_eq!(reply.status, 200, "{case}: {reply:?}");
             if reply.body["Status"] == "Completed" || reply.body["Status"] == "Failed" {
                 return reply;
             }

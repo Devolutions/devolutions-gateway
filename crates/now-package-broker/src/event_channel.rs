@@ -2134,7 +2134,9 @@ pub(crate) mod pipe_tests {
             let (asked, answered, ended) = &*waits;
             pipe.with(|_pipe| {
                 let _ = asked.send(());
-                let _ = answered.recv();
+                // A channel that waited for this query would wait on the thread that lets the pipe answer, so the query
+                // ends on its own, well after the deadline.
+                let _ = answered.recv_timeout(Duration::from_secs(20));
             });
             // The identification runs until the test ends, so the channel never sees it complete.
             let _ = ended.recv();
