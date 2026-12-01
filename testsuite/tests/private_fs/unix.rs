@@ -839,6 +839,38 @@ fn remove_file_reports_whether_the_file_existed() {
     assert!(!base.remove_file("key").unwrap());
 }
 
+// oracle: mutant an exact-name operation that acts on nothing
+#[test]
+fn exact_name_operations_act_on_an_entry_named_exactly() {
+    let scratch = Scratch::new();
+    let base = scratch.base();
+    drop(base.create_file("key", &rule(), FileOptions::new()).unwrap());
+
+    let exact = FileOptions::new().read(true).exact_name(true);
+    assert!(base.open_file("key", &rule(), exact).unwrap().is_some());
+    assert!(base.rename_exact("key", "moved", Replace::Refuse).unwrap());
+    assert!(base.remove_file_exact("moved").unwrap());
+    assert!(base.entries().unwrap().is_empty());
+}
+
+// APFS, the file system of the macOS temporary directory, ignores case by default.
+// oracle: mutant an exact-name operation that compares names ignoring case, as APFS resolves them
+#[cfg(target_os = "macos")]
+#[test]
+fn exact_name_operations_leave_an_entry_whose_name_differs_in_case() {
+    let scratch = Scratch::new();
+    let base = scratch.base();
+    drop(base.create_file("KEY", &rule(), FileOptions::new()).unwrap());
+
+    let exact = FileOptions::new().read(true).exact_name(true);
+    assert!(base.open_file("key", &rule(), exact).unwrap().is_none());
+    assert!(!base.rename_exact("key", "moved", Replace::Refuse).unwrap());
+    assert!(!base.remove_file_exact("key").unwrap());
+
+    let names: Vec<_> = base.entries().unwrap().into_iter().map(|entry| entry.name).collect();
+    assert_eq!(names, ["KEY"]);
+}
+
 // A discard that removed by name alone would remove whatever was installed under the name since.
 // oracle: mutant a discard that removes the name although it now holds another file
 #[test]

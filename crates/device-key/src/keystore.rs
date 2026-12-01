@@ -17,10 +17,10 @@ use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToS
 use windows::Win32::Security::Cryptography::{
     BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, CERT_KEY_SPEC,
     MS_KEY_STORAGE_PROVIDER, NCRYPT_ALGORITHM_PROPERTY, NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_FLAGS, NCRYPT_HANDLE,
-    NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PROV_HANDLE, NCRYPT_SECURITY_DESCR_PROPERTY,
-    NCryptCreatePersistedKey, NCryptDeleteKey, NCryptEnumKeys, NCryptExportKey, NCryptFinalizeKey, NCryptFreeBuffer,
-    NCryptFreeObject, NCryptGetProperty, NCryptKeyName, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty,
-    NCryptSignHash,
+    NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_MAX_KEY_NAME_LENGTH, NCRYPT_NAME_PROPERTY, NCRYPT_PROV_HANDLE,
+    NCRYPT_SECURITY_DESCR_PROPERTY, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptEnumKeys, NCryptExportKey,
+    NCryptFinalizeKey, NCryptFreeBuffer, NCryptFreeObject, NCryptGetProperty, NCryptKeyName, NCryptOpenKey,
+    NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash,
 };
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
@@ -69,7 +69,16 @@ impl Provider {
         Ok(Key(handle))
     }
 
+    /// Opens the machine key named exactly `name`, and returns `None` for a key whose name differs from it in case alone,
+    /// which the provider also opens under `name`.
     fn key(&self, name: &str) -> anyhow::Result<Option<Key>> {
+        let Some(key) = self.key_ignoring_case(name)? else {
+            return Ok(None);
+        };
+        Ok((key.name()? == name).then_some(key))
+    }
+
+    fn key_ignoring_case(&self, name: &str) -> anyhow::Result<Option<Key>> {
         let wide_name = wide(name);
         let mut handle = NCRYPT_KEY_HANDLE::default();
         // SAFETY: The output pointer is writable and the key name is NUL-terminated.
@@ -106,6 +115,34 @@ impl Drop for Provider {
 struct Key(NCRYPT_KEY_HANDLE);
 
 impl Key {
+    /// Returns the name the key was created under, which the provider keeps as it was spelled.
+    fn name(&self) -> anyhow::Result<String> {
+        let mut bytes = [0u8; 2 * (NCRYPT_MAX_KEY_NAME_LENGTH as usize + 1)];
+        let mut used = 0;
+        // SAFETY: The writable buffer holds a NUL-terminated UTF-16 name of the longest length the provider allows.
+        unsafe {
+            NCryptGetProperty(
+                NCRYPT_HANDLE(self.0.0),
+                NCRYPT_NAME_PROPERTY,
+                Some(&mut bytes),
+                &mut used,
+                OBJECT_SECURITY_INFORMATION(0),
+            )
+        }
+        .context("read machine-key name")?;
+        let name = bytes
+            .get(..usize::try_from(used)?)
+            .filter(|bytes| bytes.len() % 2 == 0)
+            .context("invalid machine-key name")?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|&unit| unit != 0)
+            .collect::<Vec<_>>();
+        String::from_utf16(&name).context("machine-key name is not UTF-16")
+    }
+
     fn delete(self) -> windows::core::Result<()> {
         // SAFETY: NCryptDeleteKey releases this valid key handle on success.
         unsafe { NCryptDeleteKey(self.0, 0) }?;
@@ -343,7 +380,11 @@ pub(super) fn generate(name: &str) -> anyhow::Result<Box<dyn DeviceKey>> {
         .sid;
     let _lock = CreationLock::acquire(name, &user)?;
     let user = user.to_string();
-    ensure!(provider.key(name)?.is_none(), "machine key {name} already exists");
+    // The provider ignores case in key names, so a key whose name differs in case alone takes the name too.
+    ensure!(
+        provider.key_ignoring_case(name)?.is_none(),
+        "machine key {name}, or one whose name differs from it in case alone, already exists"
+    );
     let key = provider.create(name)?;
     configure_and_finalize(&key, &user)?;
     if let Err(error) = ensure_trusted_descriptor(&key) {
@@ -897,6 +938,31 @@ mod tests {
         ensure_trusted_descriptor(&planted)?;
 
         assert!(open(&name).is_err());
+        Ok(())
+    }
+
+    // oracle: intent crates/device-key/INTENT.md §Operations
+    #[test]
+    fn a_machine_key_whose_name_differs_in_case_is_another_key() -> anyhow::Result<()> {
+        if !run_machine_key_test()? {
+            return Ok(());
+        }
+        let name = crate::new_key_name("devolutions-agent-test");
+        let alias = name.to_uppercase();
+        let _cleanup = TestKey(alias.clone());
+        plant(&alias, BCRYPT_ECDSA_P256_ALGORITHM, 0, &trusted_sddl()?)?;
+        let provider = Provider::open()?;
+        let planted = export_public_key(&provider.key(&alias)?.context("planted machine key is missing")?)?;
+
+        assert!(open(&name)?.is_none());
+        delete(&name)?;
+        // oracle: issue DGW-484
+        assert!(generate(&name).is_err());
+
+        let kept = provider
+            .key(&alias)?
+            .context("the machine key was deleted through its name in lower case")?;
+        assert_eq!(export_public_key(&kept)?, planted);
         Ok(())
     }
 

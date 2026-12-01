@@ -78,6 +78,7 @@ pub struct FileOptions {
     read: bool,
     write: bool,
     share: Share,
+    exact_name: bool,
 }
 
 /// An entry of a directory, as [`Dir::entries`] lists it.
@@ -108,6 +109,7 @@ impl FileOptions {
             read: false,
             write: false,
             share: Share::Shared,
+            exact_name: false,
         }
     }
 
@@ -126,6 +128,17 @@ impl FileOptions {
     #[must_use]
     pub fn share(mut self, share: Share) -> Self {
         self.share = share;
+        self
+    }
+
+    /// Makes [`Dir::open_file`] open only an entry named exactly as given, and return `None` for an entry whose name
+    /// differs in case alone, which a file system that ignores case, such as NTFS or APFS, resolves the name to.
+    ///
+    /// On Windows, the name is compared on the open handle.
+    /// On Linux and macOS, the directory is listed after the open, and the file must still be the entry of that name.
+    #[must_use]
+    pub fn exact_name(mut self, exact_name: bool) -> Self {
+        self.exact_name = exact_name;
         self
     }
 }
@@ -261,6 +274,27 @@ impl Dir {
     pub fn remove_file(&self, name: &str) -> Result<bool> {
         let path = self.child(name)?;
         sys::remove_file(&self.inner, &path, name)
+    }
+
+    /// Renames the entry named exactly `from` to `to`, both in this directory, and returns `false`, renaming nothing,
+    /// when no entry has exactly that name, even if one differs from it in case alone.
+    ///
+    /// On Windows, the name is compared on a handle that shares no deletion, through which the entry is then renamed,
+    /// so no other process can rename the entry in between.
+    /// On Linux and macOS, the directory is listed before the rename.
+    pub fn rename_exact(&self, from: &str, to: &str, replace: Replace) -> Result<bool> {
+        let path = self.child(from)?;
+        self.child(to)?;
+        sys::rename_exact(&self.inner, &path, from, to, replace)
+    }
+
+    /// Removes the file named exactly `name`, and returns `false`, removing nothing, when no entry has exactly that
+    /// name, even if one differs from it in case alone.
+    ///
+    /// The name is compared as [`Dir::rename_exact`] compares it.
+    pub fn remove_file_exact(&self, name: &str) -> Result<bool> {
+        let path = self.child(name)?;
+        sys::remove_file_exact(&self.inner, &path, name)
     }
 
     /// Lists the entries of this directory, without `.` and `..`.
