@@ -29,12 +29,16 @@ impl Connection {
         // A token starts one operation at most, so its digest names that operation among those of its owner.
         let token_name = token.to_hex();
 
-        // UNTESTED: A request never finds a token used up before the operation it started is held.
-        // Otherwise, of two equal requests that arrive together, the second could be answered `BypassTokenRejected`
-        // while the first starts the operation, where the contract has it get that operation.
-        // Everything from the lookup of the operation to its start happens while the tokens are locked, and a test
-        // that sends requests together passes most of the time without that; when changing this function, keep the
-        // lock from the lookup until the operation is held.
+        // UNTESTED: Another request finds either the token held and no operation started with it, or the token used
+        // up and the operation it started held, and never anything in between.
+        // Were the token used up before the operation is held, of two equal requests that arrive together, the second
+        // could be answered `BypassTokenRejected` while the first starts the operation, where the contract has it get
+        // that operation.
+        // Were the operation held before the token is used up, the same request from another executable of the user
+        // could start a second operation with the token.
+        // Everything from the lookup of the operation to the use of the token happens while the tokens are locked,
+        // and a test that sends requests together passes most of the time without that; when changing this function,
+        // keep the lock from the lookup until the token is used up.
         let mut tokens = registries.bypass_tokens.lock();
 
         match registries.bypasses.existing(&caller.owner, &token_name, request) {
@@ -84,11 +88,14 @@ impl Connection {
             Reading::NotRead(reason) => return internal_error(&reason),
         };
 
-        tokens.use_up(&token);
-        match registries
+        let start = registries
             .bypasses
-            .start(&caller, &token_name, request.clone(), &package_request, ())
-        {
+            .start(&caller, &token_name, request.clone(), &package_request, ());
+        // The broker holds the operation of the token now, so the token is used up.
+        // A start that panics holds no operation and never gets here: the token then still authorizes the request.
+        tokens.use_up(&token);
+
+        match start {
             Start::Started(started) | Start::Existing(Existing::Replayed(started)) => bypass_response(started),
             // Not reached while every operation of this registry starts with the tokens locked, as above.
             Start::Existing(Existing::Conflict) => token_rejected(),

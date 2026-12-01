@@ -3084,6 +3084,36 @@ async fn a_bypass_request_the_broker_does_not_read_is_internal_error_and_keeps_i
     assert_eq!(broker.runs().await, 0);
 }
 
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_bypass_request_that_fails_before_the_broker_holds_its_operation_keeps_its_token() {
+    thread_local! {
+        /// How many times the broker of this test read the product code of the installed Devolutions Agent.
+        static READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    // The first read answers: it tells the broker that the request does not uninstall the Agent.
+    // The second one, which starting the operation of that request makes, panics, and every later one answers.
+    let agent_product_code: AgentProductCode = || {
+        let earlier_reads = READS.replace(READS.get() + 1);
+        assert_ne!(earlier_reads, 1, "the product code cannot be read");
+        Ok(None)
+    };
+    let broker = Broker::from_state(BrokerState {
+        agent_product_code,
+        ..state()
+    });
+    let request = bypass_uninstall("Npm", "left-pad");
+    hold(&broker.state, TOKEN, &request);
+
+    let failed = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+    let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+    failed.assert_error(500, "InternalError");
+    // The first request started no operation, so the token still authorizes the request.
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(broker.runs().await, 1);
+}
+
 /// Runs another executable as the user of the test process, which opens the event pipe `pipe` for reading, and
 /// returns how many of the first ten bytes of the channel it read before the channel closed the connection.
 async fn bytes_another_executable_reads(pipe: &str) -> usize {

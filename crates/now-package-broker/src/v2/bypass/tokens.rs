@@ -139,9 +139,9 @@ impl BypassTokens {
     /// Locks the tokens the broker holds now.
     ///
     /// No other request finds a token held or used up while the returned value lives.
-    /// A request keeps it from the moment it looks for the operation of its token until it has started one, so that
-    /// requests with one token that arrive together start one operation, and each of them finds either the token
-    /// held or the operation it started ([§bypass]).
+    /// A request keeps it from the moment it looks for the operation of its token until it has started one and used
+    /// the token up, so that requests with one token that arrive together start one operation, and each of them
+    /// finds either the token held or the operation it started ([§bypass]).
     ///
     /// A token whose lifetime has ended is forgotten here, used up or not.
     ///
