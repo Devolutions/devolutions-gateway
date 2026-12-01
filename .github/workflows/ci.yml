@@ -208,7 +208,7 @@ jobs:
           }
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -424,7 +424,7 @@ jobs:
           AWS_LC_SYS_NO_ASM: true
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -455,7 +455,7 @@ jobs:
           AWS_LC_SYS_NO_ASM: true
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -606,7 +606,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1073,7 +1073,7 @@ jobs:
           TARGET_OUTPUT_PATH: ${{ steps.load-variables.outputs.target-output-path }}
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1411,7 +1411,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1590,7 +1590,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1639,7 +1639,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1778,7 +1778,7 @@ jobs:
         run: ./ci/agent-service-standard-user-probe.ps1 -AgentPath ./target/debug/devolutions-agent.exe
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1803,7 +1803,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
