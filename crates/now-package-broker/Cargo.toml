@@ -30,7 +30,7 @@ now-policy = "0.5"
 now-policy-api = "0.7.1"
 # TEMPORARY: `now-policy-eval` is not published yet.
 # This git dependency must become a crates.io version before this change merges.
-now-policy-eval = { git = "https://github.com/Devolutions/now-libraries", rev = "77307f5106d9764d03a420d22fd8377c99432af5" }
+now-policy-eval = { git = "https://github.com/Devolutions/now-libraries", rev = "25e75110c067239e44e42f005abbf566f32f803a" }
 now-policy-server-template = "0.7.1"
 parking_lot = "0.12"
 regex = "1"

@@ -201,9 +201,9 @@ pub(crate) mod tests {
         Request {
             operation: Operation::Install,
             manager: Manager::Winget,
-            source: Source {
+            source: Some(Source {
                 name: "winget".to_owned(),
-            },
+            }),
             package: Package {
                 id: "Git.Git".to_owned(),
                 // An install through WinGet without a concrete version is denied whatever the policy says.
