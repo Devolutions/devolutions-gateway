@@ -62,7 +62,7 @@ Agent and Authority versions that do not both enforce the UUID and epoch fields 
 Remote inventory and remote writes have separate Agent configuration switches, both enabled by default.
 They are `DeviceManagement.RemoteInventoryEnabled` and `DeviceManagement.RemoteWritesEnabled` in the Agent configuration.
 When inventory is disabled, the Agent reports `SAFE_ENDPOINT_UNAVAILABLE` without querying UniGetUI.
-When writes are disabled, the Agent rejects a new operation without contacting UniGetUI, giving the Broker a bypass token or issuing a grant.
+When writes are disabled, the Agent rejects a new operation without contacting UniGetUI, and neither gives the Broker a bypass token nor issues a grant for it.
 Previously journaled operation IDs retain their recorded status.
 Neither switch disables discovery.
 
@@ -220,8 +220,8 @@ While its operation journal retains the operation ID, the Agent never resends it
 Every package and update entry carries `source`, a display label, and `sourceName`, the canonical Broker `Source.Name`.
 `sourceName` is empty when the canonical name is unknown, ambiguous within the manager, or unsafe to report.
 There is no separate opaque source reference.
-An install requires a nonempty `sourceName`.
-When a request names a source, UniGetUI resolves it by ordinal comparison against the manager's source names and rejects the request with `InvalidArguments` when no source or more than one matches.
+For `ExecutePackageOperation`, an install requires a nonempty `sourceName`.
+When an `ExecutePackageOperation` request names a source, UniGetUI resolves it by ordinal comparison against the manager's source names and rejects the request with `InvalidArguments` when no source or more than one matches.
 Update and uninstall do not require proof of the installed package's original source.
 UniGetUI never substitutes another source or the display label.
 
@@ -377,7 +377,7 @@ A remote install or update of the Devolutions Agent is not refused by this rule.
 ### Bypass route
 
 On the bypass route, the Agent writes a bypass request, gives the Broker a bypass token bound to it, and has UniGetUI send the request unchanged to the Broker's `POST /v2/package-requests/execute-bypass`, as [`CONTRACT.wire.md §bypass`][wire bypass] specifies.
-The Broker runs the request without consulting local policy, and its reading of the request ([`CONTRACT.wire.md §bypass-reading`][wire bypass reading]) decides what runs, so the Agent checks only what it needs to write the request.
+The Broker runs the request without consulting local policy, and its reading of the request ([`CONTRACT.wire.md §bypass-reading`][wire bypass reading]) decides what runs, so besides the rules of `CONTRACT.package-management.md §operations`, the Agent checks only what it needs to write the request.
 
 The bypass request is a JSON object with exactly the members of this table, which the Agent takes from the Authority request.
 
@@ -393,23 +393,27 @@ The bypass request is a JSON object with exactly the members of this table, whic
 | `OptIns` | for a WinGet install, an object whose only member is `NoUpgrade`, whose value is `{}`; absent otherwise |
 
 The Agent compares the scope with `user` and `machine` ignoring ASCII case and rejects any other scope.
-The scope is the only elevation choice that the Authority request makes, so a machine-scope operation runs as administrator, a user-scope operation runs with the target user's own rights, and the Agent never writes `Elevation` `Elevated` with `Scope` `User`.
+The scope is the only elevation choice that the Authority request makes, so a machine-scope operation runs with the target user's elevated token, a user-scope operation runs with the target user's own rights, and the Agent never writes `Elevation` `Elevated` with `Scope` `User`.
+When the Broker cannot run a machine-scope operation with that token, the operation launches no manager process and ends `Failed`, as [`CONTRACT.wire.md §bypass`][wire bypass] specifies.
 An uninstall's request has no `Source` and no `Package.Version`, whatever source and requested version the Authority sent, and [`CONTRACT.wire.md §bypass`][wire bypass] forbids `Source` on an uninstall.
 An install or update without a source has no `Source`, which leaves the choice of source to the manager.
+No member carries `reported_scope`, and UniGetUI does not check the selected row, so an update or uninstall acts on what the manager finds for `Package.Id` in `Scope`, which may be another installation than the selected row.
 `NoUpgrade` keeps a WinGet install from replacing an existing installation, as on the grant route.
 The Agent rejects an operation whose package ID, or whose source or requested version when the request carries it, is outside the domain that [`CONTRACT.wire.md §package-request`][wire package request] gives the member it fills, so that it never sends a request that the Broker answers `BadRequest`.
 It does not check whether the Broker can read the request, such as an elevated install or update without `Source` ([`CONTRACT.wire.md §bypass-reading`][wire bypass reading]), and the outcome table below covers the Broker's answer.
+Elevated installs and updates rely on the Broker's reading for which sources they use, and the Agent does not verify the effective feed.
 
 The Agent generates each bypass token from a cryptographically secure random source, with at least 128 random bits, in the form that [`CONTRACT.wire.md §bypass`][wire bypass] gives a bypass token, so that no process can guess a token it was not given.
 It gives the Broker the token in process, bound to the bypass request, `RequestId` included, and to the SID of the target user, as [`CONTRACT.wire.md §bypass`][wire bypass] expects.
 It gives the Broker each token once and binds no other request to it, because the Broker remembers a used-up token for a limited time and holds a token given again after that as a new one.
+How long the Broker holds a token that no request used is what [`CONTRACT.wire.md §bypass`][wire bypass] states.
 The Agent records the operation in its journal before it gives the Broker the token, and gives the Broker the token before it sends `ExecuteBypassRequest`.
 When the Broker does not hold the token it was given, the Agent sends nothing for the operation and reports the result that the outcome table below gives when no request used the token.
 
 The `ExecuteBypassRequest` arguments are exactly `operationId`, the Authority's operation ID, `request`, the bypass request as JSON text, and `token`, the bypass token, each a string.
 `request` is a string rather than an object so that UniGetUI passes on the Agent's text without parsing it.
 UniGetUI answers `InvalidArguments` without sending anything when the arguments are not exactly these or when `token` is not in the form that [`CONTRACT.wire.md §bypass`][wire bypass] gives a bypass token.
-Otherwise, UniGetUI sends `POST /v2/package-requests/execute-bypass` over the Broker execution pipe with `Content-Type: application/json`, exactly one `X-Devolutions-Bypass-Token` header whose value is `token`, and the UTF-8 encoding of `request` as the body.
+Otherwise, UniGetUI sends `POST /v2/package-requests/execute-bypass` over the Broker execution pipe with `Content-Type: application/json`, exactly one `X-Devolutions-Bypass-Token` header whose value is `token`, and the UTF-8 encoding of `request`, without a byte order mark, as the body.
 UniGetUI does not rebuild, reinterpret or check the body, so that the Broker receives exactly the request that the token binds.
 It opens the execution pipe with the access rights and security quality of service of the grant route, and authenticates the pipe server as `CONTRACT.package-management.md §registration` states.
 It sends `token` with no other request and `request` with no other token, does not copy the token into exceptions, traces or logs, and never runs the operation locally or on the grant route.
@@ -418,39 +422,45 @@ UniGetUI answers once it has stopped sending the request, without waiting for th
 An answer to `ExecuteBypassRequest` says what UniGetUI saw, not whether an operation started, because same-user code may write frames on the connection (`CONTRACT.package-management.md §registration`).
 
 When UniGetUI answers, whatever the answer, the Agent withdraws the token unless a request has used it.
-A withdrawal and a request presenting the token never both take effect: either the request used the token first, or it gets `BypassTokenRejected` and no request uses the token afterwards.
+A withdrawal and a request presenting the token never both take effect: either the request used the token first, or the request starts no operation, and no request uses the token after the withdrawal.
+A withdrawal tells the Agent whether a request had used the token.
 When the answer is `UnsupportedCommand` and the withdrawal found the token unused, the Agent falls back to the grant route: it issues a new grant and sends `ExecutePackageOperation` on the same connection, and the operation continues as `CONTRACT.package-management.md §grant-route` specifies.
 On any other answer, without an answer, or when a request used the token, the Agent does not fall back.
 After the withdrawal, no request can start an operation with the token, so the fallback does not run the operation twice, even when the answer did not come from UniGetUI.
-Registration is unchanged, so the Agent learns that an instance lacks `ExecuteBypassRequest` only from this answer.
+An answer that arrives after the Agent recorded the operation's result changes nothing.
+Neither `Hello` nor `Welcome` says which commands an instance supports, so the Agent learns that an instance lacks `ExecuteBypassRequest` only from this answer.
 While its operation journal retains the operation ID, the Agent sends `ExecuteBypassRequest` for it at most once and only to the resolved instance.
 
 The Agent learns the outcome from the Broker in process, never from UniGetUI's answer or the operation's event channel.
-The Broker shows whether a request used the token and, once one did, the operation it started: its `OperationId`, its status ([`CONTRACT.wire.md §operations`][wire operations]), whether its manager process was launched, and that process's exit code once it exited on its own, as the `StartedAt` and `ExitCode` members of [`CONTRACT.wire.md §status`][wire status] state them.
-The Agent waits until the operation's status is terminal, the Broker does not hold the token and no request used it, the Agent stops, or 30 minutes have passed since it sent `ExecuteBypassRequest`, whichever comes first.
+Until the Agent's wait for the token ends, however long the Broker holds or remembers the token on the bypass route, the Broker shows the Agent whether a request used the token and, once one did, the operation it started: its `OperationId`, its status ([`CONTRACT.wire.md §operations`][wire operations]), whether its manager process was launched, and that process's exit code once it exited on its own, as the `StartedAt` and `ExitCode` members of [`CONTRACT.wire.md §status`][wire status] state them.
+The Agent waits until the operation's status is terminal, the Broker does not hold the token and no request used it, the Agent stops, or 30 minutes have passed since it gave the Broker the token, whichever comes first.
+When the Agent proves that it did not write `ExecuteBypassRequest` to the connection, it withdraws the token and the wait ends.
 When the wait ends while no request has used the token, the Agent withdraws the token first, so that no request uses it afterwards.
-The Agent durably records start evidence before it continues to wait, and reports the result that this table gives for what the Broker shows when the wait ends.
+The Agent durably records start evidence before it continues to wait.
+Unless it falls back to the grant route, it reports the result of the first row of this table that matches what the Broker shows when the wait ends.
 
 | The Broker shows | Result | `execution_started` |
 | --- | --- | --- |
 | no request used the token | known failure `the package broker did not start the package manager: nothing was started` | absent |
-| a terminal status, and no launched manager process | the same known failure | absent |
+| a request used the token, and the Broker no longer holds the operation it started | `UNKNOWN` | true when the Agent recorded start evidence, absent otherwise |
+| a terminal status, and no launched manager process | the known failure of the first row | absent |
 | `Completed` | known success | true |
-| `Failed`, and an exit code | known failure in the exit-code format of `CONTRACT.package-management.md §grant-route` | true |
+| `Failed`, and an exit code | known failure in the exit-code format of `CONTRACT.package-management.md §grant-route`, whose `<manager>` is the Authority request's `manager` string | true |
 | `Failed` or `Canceled`, and a launched manager process without an exit code | `UNKNOWN` | true |
 | a status that is not terminal | `UNKNOWN` | true when the manager process was launched, absent otherwise |
 
 For a manager that `CONTRACT.package-management.md §grant-route` does not list among the managers whose exit code establishes the outcome, the Agent reports `UNKNOWN` instead of a known success or of a known failure with an exit code, because only for the listed managers are the Broker's launch paths known to return the manager's own exit code.
-UniGetUI's request gets one of the outcomes of [`CONTRACT.wire.md §bypass`][wire bypass], and each reaches the Agent only through what the Broker shows:
+Each response to UniGetUI's request ([`CONTRACT.wire.md §bypass`][wire bypass]) reaches the Agent only through what the Broker shows:
 
 - the bypass response used the token and started the operation;
 - the replayed bypass response started nothing and names the operation that the token started;
-- `BypassTokenRejected`, `ProtectedPackage`, `BypassRequestUnreadable`, `BrokerBusy` and every other error response started nothing and did not use the token, so unless a later request uses the token, the operation ends with the known failure when the wait ends.
+- `BypassTokenRejected`, `ProtectedPackage`, `BypassRequestUnreadable` and `BrokerBusy` started nothing and did not use the token, so unless a later request uses the token, the operation ends with the known failure when the wait ends;
+- after any other response, such as `InternalError`, or none, whether a request used the token is only what the Broker shows.
 
 <a id="grant-route"></a>
 ### Grant route
 
-The grant route runs an operation for a UniGetUI that does not list `ExecuteBypassRequest`, and the Agent uses it only as the fallback of `CONTRACT.package-management.md §bypass-route`.
+The grant route runs an operation for a UniGetUI that answers `ExecuteBypassRequest` with `UnsupportedCommand`, and the Agent uses it only as the fallback of `CONTRACT.package-management.md §bypass-route`.
 A check by which this section has the Agent reject an operation applies only on this route: on the fallback, the operation ends with the result of that check, and the Agent sends nothing more for it.
 `CONTRACT.package-management.md §broker-grant-response` and `CONTRACT.package-management.md §broker-grant-errors` give the Broker's responses on this route.
 `ExecutePackageOperation` accepts only the argument members listed in `CONTRACT.package-management.md §registration`.
