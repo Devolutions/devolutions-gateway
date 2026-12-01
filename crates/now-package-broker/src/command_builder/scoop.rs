@@ -7,7 +7,7 @@
 use anyhow::bail;
 use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
-use super::{quote_powershell_literal, uses_default_source};
+use super::{SourceChoice, quote_powershell_literal, uses_default_source};
 
 /// Build a Scoop command from a validated request.
 ///
@@ -15,12 +15,20 @@ use super::{quote_powershell_literal, uses_default_source};
 /// can materialize it in a protected temporary `.ps1` file and replace the
 /// PowerShell host with a trusted system path.
 pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_scoop_command_as(request, crate::evaluator::effective_execution_elevation(request))
+    build_scoop_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
 }
 
-/// Build the command of a run whose token has the elevation `elevation`.
-pub(crate) fn build_scoop_command_as(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
-    validate_scoop_request(request, elevation)?;
+/// Build the command of a run whose token has the elevation `elevation`, on the source that `source` chooses.
+pub(crate) fn build_scoop_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_scoop_request(request, source, elevation)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -28,7 +36,7 @@ pub(crate) fn build_scoop_command_as(request: &PackageRequest, elevation: Elevat
         Operation::Uninstall => "uninstall",
     };
 
-    let mut scoop_args = vec![operation.to_owned(), scoop_package_ref(request)?];
+    let mut scoop_args = vec![operation.to_owned(), scoop_package_ref(request, source)?];
 
     if matches!(request.operation, Operation::Install | Operation::Update) && request.options.skip_hash_check {
         scoop_args.push("--skip-hash-check".to_owned());
@@ -80,7 +88,7 @@ pub(crate) fn build_scoop_command_as(request: &PackageRequest, elevation: Elevat
     ])
 }
 
-fn validate_scoop_request(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<()> {
+fn validate_scoop_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
     // UNTESTED: refusing every update keeps Scoop from updating an app from a bucket other than the one the
     // request names, until the broker reads the bucket recorded at install (`scoop-install.json` or
     // `install.json` in the app's current version directory).
@@ -99,7 +107,7 @@ fn validate_scoop_request(request: &PackageRequest, elevation: Elevation) -> any
             "Scoop elevated execution is not supported by the broker because scoop.ps1 is resolved from the target user profile"
         );
     }
-    if !uses_default_source("Scoop", request)? && request.source.name.trim().is_empty() {
+    if !uses_default_source("Scoop", request, source)? && request.source.name.trim().is_empty() {
         bail!("Scoop package source name is required");
     }
     if request.package.version.is_some() {
@@ -140,8 +148,12 @@ fn validate_scoop_request(request: &PackageRequest, elevation: Elevation) -> any
     Ok(())
 }
 
-fn scoop_package_ref(request: &PackageRequest) -> anyhow::Result<String> {
-    let source = request.source.name.as_str();
+fn scoop_package_ref(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<String> {
+    // A request that leaves the source to Scoop names no bucket, and Scoop looks its package id up in its buckets.
+    let source = match source {
+        SourceChoice::Request => request.source.name.as_str(),
+        SourceChoice::Manager => "",
+    };
     let id = request.package.id.0.as_str();
     validate_script_argument(source)?;
     validate_script_argument(id)?;
@@ -163,7 +175,7 @@ fn scoop_package_ref(request: &PackageRequest) -> anyhow::Result<String> {
         return Ok(id.to_owned());
     }
 
-    // An update or uninstall without a bucket acts on the installed app by name.
+    // A command without a bucket names the app alone.
     if !source.is_empty() {
         validate_scoop_name("bucket name", source)?;
     }

@@ -12,16 +12,24 @@
 use anyhow::bail;
 use now_policy_api::{Elevation, Operation, PackageRequest, Scope};
 
-use super::uses_default_source;
+use super::{SourceChoice, uses_default_source};
 
 /// Build the vcpkg command line from a validated request.
 pub fn build_vcpkg_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_vcpkg_command_as(request, crate::evaluator::effective_execution_elevation(request))
+    build_vcpkg_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
 }
 
-/// Build the command of a run whose token has the elevation `elevation`.
-pub(crate) fn build_vcpkg_command_as(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
-    validate_vcpkg_request(request, elevation)?;
+/// Build the command of a run whose token has the elevation `elevation`, on the source that `source` chooses.
+pub(crate) fn build_vcpkg_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_vcpkg_request(request, source, elevation)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -29,7 +37,11 @@ pub(crate) fn build_vcpkg_command_as(request: &PackageRequest, elevation: Elevat
         Operation::Uninstall => "remove",
     };
 
-    let mut command = vec!["vcpkg.exe".to_owned(), operation.to_owned(), package_spec(request)?];
+    let mut command = vec![
+        "vcpkg.exe".to_owned(),
+        operation.to_owned(),
+        package_spec(request, source)?,
+    ];
 
     match request.operation {
         Operation::Install => {}
@@ -40,7 +52,7 @@ pub(crate) fn build_vcpkg_command_as(request: &PackageRequest, elevation: Elevat
     Ok(command)
 }
 
-fn validate_vcpkg_request(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<()> {
+fn validate_vcpkg_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("vcpkg machine-scope operations are not supported by the broker");
     }
@@ -50,7 +62,7 @@ fn validate_vcpkg_request(request: &PackageRequest, elevation: Elevation) -> any
     if request.source.url.is_some() {
         bail!("vcpkg package sources with URLs are not supported by the broker");
     }
-    if !uses_default_source("vcpkg", request)? && !is_valid_triplet(&request.source.name) {
+    if !uses_default_source("vcpkg", request, source)? && !is_valid_triplet(&request.source.name) {
         bail!("vcpkg package source name must be a triplet");
     }
     if request.package.version.is_some() {
@@ -87,8 +99,11 @@ fn validate_vcpkg_request(request: &PackageRequest, elevation: Elevation) -> any
     Ok(())
 }
 
-fn package_spec(request: &PackageRequest) -> anyhow::Result<String> {
-    let triplet = request.source.name.trim();
+fn package_spec(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<String> {
+    let triplet = match source {
+        SourceChoice::Request => request.source.name.trim(),
+        SourceChoice::Manager => "",
+    };
     let package_id = request.package.id.0.trim();
 
     if package_id.is_empty() {
