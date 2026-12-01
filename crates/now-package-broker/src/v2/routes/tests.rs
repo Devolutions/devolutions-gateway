@@ -344,7 +344,7 @@ async fn an_endpoint_for_authenticated_clients_is_unauthenticated_for_any_other(
             (401, &serde_json::json!("Unauthenticated")),
             "{target}"
         );
-        assert_eq!(reply.members(), ["Code", "Message"], "{target}");
+        reply.assert_error(401, "Unauthenticated");
     }
 }
 
@@ -1096,16 +1096,6 @@ async fn the_capability_of_a_powershell_manager_names_only_the_opt_ins_the_broke
             ("PowerShell7".to_owned(), broker_run),
         ])
     );
-}
-
-// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
-#[tokio::test]
-async fn capabilities_refuse_a_client_the_broker_does_not_authenticate() {
-    let state = Arc::new(unauthenticating_state());
-
-    let reply = send(&state, &client(), get("/v2/capabilities")).await;
-
-    reply.assert_error(401, "Unauthenticated");
 }
 
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
