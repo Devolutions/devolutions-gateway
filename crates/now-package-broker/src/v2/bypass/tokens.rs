@@ -14,9 +14,12 @@ use win_api_wrappers::identity::sid::Sid;
 ///
 /// A token authorizes one request that the Agent expects at once, so a short life bounds how long a token that
 /// reached another process stays useful.
+/// The broker remembers a token that a request used up until the same moment.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(60);
 
 /// The most tokens the broker holds at once, so that the tokens it is given never grow its memory without bound.
+///
+/// A used-up token the broker still remembers counts as one it holds.
 const MAX_HELD_TOKENS: usize = 256;
 
 /// The SHA-256 digest of a bypass token.
@@ -46,7 +49,7 @@ impl TokenDigest {
 pub(crate) enum HoldError {
     /// The text is not a bypass token.
     NotAToken,
-    /// The broker already holds this token.
+    /// The broker already holds this token, or remembers that a request used it up.
     AlreadyHeld,
     /// The broker holds [`MAX_HELD_TOKENS`] tokens.
     TooManyTokens,
@@ -56,7 +59,7 @@ impl core::fmt::Display for HoldError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.write_str(match self {
             Self::NotAToken => "the text is not a bypass token",
-            Self::AlreadyHeld => "the broker already holds this bypass token",
+            Self::AlreadyHeld => "the broker was already given this bypass token",
             Self::TooManyTokens => "the broker holds as many bypass tokens as it allows",
         })
     }
@@ -64,20 +67,26 @@ impl core::fmt::Display for HoldError {
 
 impl core::error::Error for HoldError {}
 
+/// A token the broker was given, until the lifetime it was held with ends.
+struct Given {
+    /// What the token binds while the broker holds it, or `None` once a request used the token up.
+    bound: Option<Bound>,
+    /// When the lifetime ends, and the broker remembers nothing of the token.
+    expires_at: Instant,
+}
+
 /// What a token binds.
 struct Bound {
     /// The bypass request, `RequestId` included.
     request: v2::BypassRequest,
     /// The SID of the Windows user.
     user_sid: Sid,
-    /// When the broker discards the token.
-    expires_at: Instant,
 }
 
 /// The bypass tokens the broker holds, which a restart of the broker discards.
 #[derive(Default)]
 pub(crate) struct BypassTokens {
-    held: Mutex<HashMap<TokenDigest, Bound>>,
+    given: Mutex<HashMap<TokenDigest, Given>>,
 }
 
 impl BypassTokens {
@@ -85,8 +94,15 @@ impl BypassTokens {
     /// [`TOKEN_LIFETIME`].
     ///
     /// This is how Devolutions Agent gives the broker a token.
-    /// The Agent gives each token once: the broker does not remember a token it no longer holds, so a token given
-    /// again after it was used up is held as a new one.
+    ///
+    /// The broker remembers a token that a request used up until the lifetime it was held with ends, and refuses to
+    /// hold it until then, so a used-up token authorizes nothing when it is given again ([§bypass]).
+    ///
+    /// The caller never gives a token twice.
+    /// The broker cannot check this: once the lifetime of a token has ended it remembers nothing of the token, so a
+    /// used-up token given again after that is held as a new one.
+    ///
+    /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
     #[cfg_attr(
         not(test),
         expect(
@@ -102,18 +118,17 @@ impl BypassTokens {
         let token = v2::BypassToken::parse(token).map_err(|_| HoldError::NotAToken)?;
         let digest = TokenDigest::of(token.as_str().as_bytes());
 
-        let mut held = self.lock_at(now).held;
-        if held.contains_key(&digest) {
+        let mut given = self.lock_at(now).given;
+        if given.contains_key(&digest) {
             return Err(HoldError::AlreadyHeld);
         }
-        if !(held.len() < MAX_HELD_TOKENS) {
+        if !(given.len() < MAX_HELD_TOKENS) {
             return Err(HoldError::TooManyTokens);
         }
-        held.insert(
+        given.insert(
             digest,
-            Bound {
-                request,
-                user_sid,
+            Given {
+                bound: Some(Bound { request, user_sid }),
                 expires_at: now + TOKEN_LIFETIME,
             },
         );
@@ -128,22 +143,24 @@ impl BypassTokens {
     /// requests with one token that arrive together start one operation, and each of them finds either the token
     /// held or the operation it started ([§bypass]).
     ///
+    /// A token whose lifetime has ended is forgotten here, used up or not.
+    ///
     /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
     pub(crate) fn lock(&self) -> HeldTokens<'_> {
         self.lock_at(Instant::now())
     }
 
     fn lock_at(&self, now: Instant) -> HeldTokens<'_> {
-        let mut held = self.held.lock();
-        held.retain(|_, bound| now < bound.expires_at);
+        let mut given = self.given.lock();
+        given.retain(|_, token| now < token.expires_at);
 
-        HeldTokens { held }
+        HeldTokens { given }
     }
 }
 
-/// The tokens the broker holds, locked ([`BypassTokens::lock`]).
+/// The tokens the broker holds and the used-up ones it remembers, locked ([`BypassTokens::lock`]).
 pub(crate) struct HeldTokens<'a> {
-    held: MutexGuard<'a, HashMap<TokenDigest, Bound>>,
+    given: MutexGuard<'a, HashMap<TokenDigest, Given>>,
 }
 
 impl HeldTokens<'_> {
@@ -154,14 +171,19 @@ impl HeldTokens<'_> {
     ///
     /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
     pub(crate) fn authorizes(&self, token: &TokenDigest, owner_sid: &Sid, request: &v2::BypassRequest) -> bool {
-        self.held
+        self.given
             .get(token)
+            .and_then(|given| given.bound.as_ref())
             .is_some_and(|bound| bound.user_sid == *owner_sid && bound.request == *request)
     }
 
     /// Uses up the token `token`, which never authorizes a request again.
+    ///
+    /// The broker remembers the token until the lifetime it was held with ends ([`BypassTokens::hold`]).
     pub(crate) fn use_up(&mut self, token: &TokenDigest) {
-        self.held.remove(token);
+        if let Some(given) = self.given.get_mut(token) {
+            given.bound = None;
+        }
     }
 }
 
@@ -347,5 +369,44 @@ mod tests {
         assert!(!rebound);
         assert!(still_bound);
         assert_eq!(after_they_expired, Ok(()));
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+    #[test]
+    fn a_used_up_token_given_again_is_not_held_and_authorizes_no_request() {
+        let tokens = holding();
+        let bound = request(&install());
+        let other = request(&with(install(), "RequestId", serde_json::json!("request-2")));
+        tokens.lock().use_up(&digest(TOKEN));
+
+        let again = tokens.hold(TOKEN, bound.clone(), user());
+        let rebound = tokens.hold(TOKEN, other.clone(), other_user());
+
+        assert_eq!(again, Err(HoldError::AlreadyHeld));
+        assert_eq!(rebound, Err(HoldError::AlreadyHeld));
+        assert!(!tokens.lock().authorizes(&digest(TOKEN), &user(), &bound));
+        assert!(!tokens.lock().authorizes(&digest(TOKEN), &other_user(), &other));
+    }
+
+    // oracle: mutant forgetting a used-up token before the lifetime it was held with ends, or leaving it out of the bound on held tokens, or remembering it once that lifetime has ended
+    #[test]
+    fn a_used_up_token_is_remembered_and_counted_until_the_lifetime_it_was_held_with_ends() {
+        let tokens = BypassTokens::default();
+        let given = Instant::now();
+        for index in 0..MAX_HELD_TOKENS {
+            tokens
+                .hold_at(given, &format!("token-{index}"), request(&install()), user())
+                .expect("hold the token");
+        }
+        tokens.lock_at(given + TOKEN_LIFETIME / 2).use_up(&digest("token-0"));
+
+        let just_before = given + TOKEN_LIFETIME - Duration::from_millis(1);
+        let again = tokens.hold_at(just_before, "token-0", request(&install()), user());
+        let one_more = tokens.hold_at(just_before, "one-more", request(&install()), user());
+        let after_its_lifetime = tokens.hold_at(given + TOKEN_LIFETIME, "token-0", request(&install()), user());
+
+        assert_eq!(again, Err(HoldError::AlreadyHeld));
+        assert_eq!(one_more, Err(HoldError::TooManyTokens));
+        assert_eq!(after_its_lifetime, Ok(()));
     }
 }

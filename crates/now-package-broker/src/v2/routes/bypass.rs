@@ -39,8 +39,11 @@ impl Connection {
 
         match registries.bypasses.existing(&caller.owner, &token_name, request) {
             Some(Existing::Replayed(started)) => return bypass_response(started),
-            // The token was used up for another request, and never authorizes a request again, even when the broker
-            // was given it once more.
+            // The token started the operation of another request of this owner, so it is used up, and the request is
+            // refused without asking what the token authorizes.
+            // For a request of another owner, and once the broker no longer holds that operation, the tokens answer:
+            // a used-up token authorizes nothing, and is not held again within the lifetime it was held with, but
+            // nothing tells one given again after that from a new token (`BypassTokens::hold`).
             Some(Existing::Conflict) => return token_rejected(),
             None => {}
         }

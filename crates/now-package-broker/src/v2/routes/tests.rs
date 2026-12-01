@@ -2577,13 +2577,18 @@ fn post_bypass(tokens: &[&str], body: &serde_json::Value) -> Request<Body> {
 
 /// Gives the broker `token` with the request it binds and the SID of the user it binds, as Devolutions Agent does.
 fn hold_for(state: &BrokerState, token: &str, request: &serde_json::Value, user_sid: Sid) {
+    assert!(give(state, token, request, user_sid), "the broker holds the token");
+}
+
+/// Gives the broker `token` like [`hold_for`], and returns whether the broker holds it for `request` after that.
+fn give(state: &BrokerState, token: &str, request: &serde_json::Value, user_sid: Sid) -> bool {
     let request = crate::v2::wire::read_bypass_request(request.to_string().as_bytes()).expect("a bypass request");
     state
         .operations
         .of(state)
         .bypass_tokens
         .hold(token, request, user_sid)
-        .expect("the broker holds the token");
+        .is_ok()
 }
 
 /// Gives the broker `token` bound to `request` and to the user of the test process.
@@ -2774,6 +2779,47 @@ async fn a_used_up_token_authorizes_no_other_request() {
 
     unequal.assert_error(403, "BypassTokenRejected");
     from_another_owner.assert_error(403, "BypassTokenRejected");
+    assert_eq!(broker.runs().await, 1);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_used_up_token_the_broker_is_given_again_authorizes_no_request() {
+    let broker = Broker::from_state(state());
+    start_bypass(&broker, TOKEN, &bypass_request("request-1", serde_json::json!({}))).await;
+    // The same user, who is another owner from another executable and so has no operation the token names.
+    let other = OtherExecutable::start();
+    let rebound = bypass_request("request-2", serde_json::json!({}));
+
+    let held_again = give(&broker.state, TOKEN, &rebound, client().user_sid().clone());
+    let reply = send(&broker.state, &other.client, post_bypass(&[TOKEN], &rebound)).await;
+
+    assert!(!held_again);
+    reply.assert_error(403, "BypassTokenRejected");
+    assert_eq!(broker.runs().await, 1);
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn an_equal_bypass_request_with_the_token_of_an_operation_the_broker_no_longer_holds_is_bypass_token_rejected() {
+    let broker = Broker::from_state(state());
+    let request = bypass_request("request-1", serde_json::json!({}));
+    let started = start_bypass(&broker, TOKEN, &request).await;
+    broker.step(Step::Exit(0));
+    broker.wait_for(operation_id(&started), "Completed").await;
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §operations
+    // The broker holds an operation for at least 300 seconds after it ended, and may stop holding it then.
+    let registries = broker.state.operations.of(&broker.state);
+    registries
+        .bypasses
+        .evict_expired(std::time::Instant::now() + Duration::from_secs(300));
+    let status = send(&broker.state, &client(), get(&status_path(operation_id(&started)))).await;
+    status.assert_error(404, "OperationNotFound");
+
+    let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+    reply.assert_error(403, "BypassTokenRejected");
     assert_eq!(broker.runs().await, 1);
 }
 
