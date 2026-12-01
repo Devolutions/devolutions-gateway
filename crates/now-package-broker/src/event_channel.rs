@@ -1803,10 +1803,13 @@ pub(crate) mod pipe_tests {
         for _ in 0..2 {
             let received = bytes_of_a_closed_connection(&pipe_name).await;
             assert_eq!(received, [0u8; 0]);
-            // The pipe of the channel allows no other instance.
+            // The channel kept its pipe to refuse the connection: the access control of the pipe gives the user of
+            // the test no right to create an instance of it, however many instances it allows, so creating one
+            // fails for as long as the pipe exists.
+            // It would succeed after a channel closed its pipe, until that channel created another.
             tokio::net::windows::named_pipe::ServerOptions::new()
                 .create(format!(r"\\.\pipe\{pipe_name}"))
-                .expect_err("the pipe got a second instance");
+                .expect_err("the channel closed its pipe to refuse the connection");
         }
         let frames = read_frames(&mut connect(&pipe_name).await).await;
 

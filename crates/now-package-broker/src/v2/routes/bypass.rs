@@ -92,7 +92,9 @@ impl Connection {
             .bypasses
             .start(&caller, &token_name, request.clone(), &package_request, ());
         // The broker holds the operation of the token now, so the token is used up.
-        // A start that panics holds no operation and never gets here: the token then still authorizes the request.
+        // A start that panics never gets here, so its token still authorizes the request.
+        // It holds no operation when it panics before its registry takes the operation.
+        // When it panics after that, the registry holds an operation whose token is not used up.
         tokens.use_up(&token);
 
         match start {
