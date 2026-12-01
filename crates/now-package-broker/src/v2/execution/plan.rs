@@ -880,7 +880,7 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // oracle: mutant building, for a request without a source, the elevated command that the builder of its manager refuses for a request with one
     #[test]
     fn an_elevated_install_or_update_without_a_source_gets_no_plan_where_no_elevated_command_is_built() {
         for (manager, id) in [
