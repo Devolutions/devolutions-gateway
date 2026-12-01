@@ -394,6 +394,28 @@ function Get-DirectorySnapshot {
         ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
 }
 
+# Removes a directory tree through a one-off scheduled task running as LocalSystem.
+function Remove-DirectoryAsSystem {
+    param([string] $Path)
+
+    $taskName = "agent-service-probe-cleanup-$([guid]::NewGuid().ToString('N'))"
+    $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot "System32\cmd.exe") -Argument "/d /c rd /s /q `"$Path`""
+    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -ErrorAction Stop | Out-Null
+    try {
+        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+        $deadline = [DateTime]::UtcNow.AddSeconds(60)
+        while ((Test-Path -LiteralPath $Path) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+        }
+    } finally {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $Path) {
+        throw "LocalSystem did not remove '$Path' within 60 seconds"
+    }
+}
+
 function Invoke-ServiceProbe {
     param([string] $ResolvedAgentPath)
 
@@ -505,7 +527,16 @@ function Invoke-ServiceProbe {
             $account.Password.Dispose()
         }
         try {
-            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop }
+            if (Test-Path -LiteralPath $root) {
+                # The service creates directories, such as config\identity, that only LocalSystem may access, and whether one
+                # exists by now depends on how far the service got, so what the runner account cannot remove is removed as
+                # LocalSystem.
+                try {
+                    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+                } catch {
+                    Remove-DirectoryAsSystem $root
+                }
+            }
         } catch {
             $cleanupErrors.Add("Directory cleanup failed: $_")
         }
