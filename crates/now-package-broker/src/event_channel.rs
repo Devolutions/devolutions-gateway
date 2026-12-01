@@ -576,13 +576,19 @@ mod windows_channel {
     /// the kernel pipe buffer is full, i.e. the client stopped reading.
     const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// After the channel refused a connection, how long it waits before its pipe listens again.
+    /// After the channel refused a connection, how long its pipe does not listen ([§event-channel]).
     ///
     /// Telling who a client is costs the broker far more than connecting costs a client, so a process that connects in
     /// a loop would otherwise keep a thread of the broker busy.
     /// The pipe does not listen during the wait: a client that opens it then gets a busy pipe, not a late first frame.
     /// A pipe that listened would let a client connect up to this long before the channel tells who it is, and the
     /// process that connected could be gone by then, with its id given to another process.
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    // UNTESTED: The pause of a channel of the broker is the one second the contract states.
+    // A shorter one lets a process that keeps connecting make the broker identify it more often than the contract
+    // allows, and a longer one keeps the pipe busy for the owner longer than the contract says.
+    // Every test of the pause gives its channel another one; when changing this value, check it against the contract.
     const REFUSAL_PAUSE: Duration = Duration::from_secs(1);
 
     /// How long the channel waits for the read of a refused connection to end once it closed the connection, after
@@ -853,6 +859,8 @@ mod windows_channel {
             // error at once, which drops the pipe, and the caller closes the queue.
             // After any of them the channel no longer knows who its pipe is connected to, and the frames it would
             // write next could reach a client it refused.
+            // These are the failures for which the contract has the broker close the channel (CONTRACT.wire.md
+            // §event-channel).
             // No test makes a pipe fail in these ways; when changing this function, check that none of these exits
             // listens again or returns the pipe.
             connected.context("failed to listen on the event pipe")?;
@@ -1841,7 +1849,7 @@ pub(crate) mod pipe_tests {
         assert!(closed.is_err(), "the channel closed its end first: {closed:?}");
     }
 
-    // oracle: mutant listening on the pipe during the pause after a refusal, so that a client connects long before the channel identifies it
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §event-channel
     #[tokio::test]
     async fn the_pipe_of_a_channel_is_busy_during_the_pause_after_a_refusal() {
         // The pause does not end while the test runs.
@@ -1859,7 +1867,8 @@ pub(crate) mod pipe_tests {
         }
     }
 
-    // oracle: mutant identifying the client of a connection less than one pause after it refused another
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §event-channel
+    // The pipe does not listen for the pause, so no client connects, and none is identified, before the pause ends.
     #[tokio::test]
     async fn the_channel_identifies_no_client_within_one_pause_of_a_refusal() {
         const PAUSE: Duration = Duration::from_millis(300);
@@ -1922,6 +1931,8 @@ pub(crate) mod pipe_tests {
         sink.stdout(b"output");
 
         let received = bytes_of_a_closed_connection(&pipe_name).await;
+        // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §event-channel
+        // The broker closes the channel of an identification that does not complete.
         pipe_is_gone(&pipe_name).await;
         let queue_closed = tokio::time::timeout(Duration::from_secs(10), sink.finished()).await;
         sink.stdout(b"more output");
