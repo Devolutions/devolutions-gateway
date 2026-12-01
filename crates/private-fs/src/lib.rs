@@ -229,18 +229,24 @@ impl Dir {
     }
 
     /// Opens the file `name` once it passes `rule`, or creates it as [`Dir::create_file`] does when it doesn't exist.
+    ///
+    /// With [`FileOptions::exact_name`], an entry whose name differs in case alone fails every creation but never opens,
+    /// so the creation's error is returned after a few attempts.
     pub fn open_or_create_file(&self, name: &str, rule: &Rule, options: FileOptions) -> Result<File> {
+        const EXACT_NAME_ATTEMPTS: usize = 3;
+
+        let mut attempts = 0;
         loop {
             if let Some(file) = self.open_file(name, rule, options)? {
                 return Ok(file);
             }
             match self.create_file(name, rule, options) {
-                // An entry whose name differs in case alone fails the creation but never opens under an exact name,
-                // so the open is tried only once more.
-                Err(error) if error.already_exists() && options.exact_name => {
-                    return self.open_file(name, rule, options)?.ok_or(error);
+                Err(error) if error.already_exists() => {
+                    attempts += 1;
+                    if options.exact_name && attempts == EXACT_NAME_ATTEMPTS {
+                        return Err(error);
+                    }
                 }
-                Err(error) if error.already_exists() => continue,
                 created => return created,
             }
         }
