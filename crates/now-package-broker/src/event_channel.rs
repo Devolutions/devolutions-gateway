@@ -576,12 +576,13 @@ mod windows_channel {
     /// the kernel pipe buffer is full, i.e. the client stopped reading.
     const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// After the channel refused a connection, how long it waits before it asks whether the client of another one is
-    /// admitted.
+    /// After the channel refused a connection, how long it waits before its pipe listens again.
     ///
     /// Telling who a client is costs the broker far more than connecting costs a client, so a process that connects in
     /// a loop would otherwise keep a thread of the broker busy.
-    /// The pipe listens during the wait: a client that connects then gets its first frame late, not a busy pipe.
+    /// The pipe does not listen during the wait: a client that opens it then gets a busy pipe, not a late first frame.
+    /// A pipe that listened would let a client connect up to this long before the channel tells who it is, and the
+    /// process that connected could be gone by then, with its id given to another process.
     const REFUSAL_PAUSE: Duration = Duration::from_secs(1);
 
     /// How long the channel waits for the read of a refused connection to end once it closed the connection, after
@@ -602,8 +603,8 @@ mod windows_channel {
         FirstConnection,
         /// The first connection whose client the function admits.
         ///
-        /// The channel closes a connection whose client is not admitted without sending a frame on it, and then
-        /// listens again on the same pipe instance.
+        /// The channel closes a connection whose client is not admitted without sending a frame on it, and after a
+        /// pause listens again on the same pipe instance.
         Admitted(AdmitClient),
     }
 
@@ -643,6 +644,19 @@ mod windows_channel {
         operation_id: &str,
         client_sid: &Sid,
     ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
+        open_operation_channel_pausing(audience, REFUSAL_PAUSE, version, operation_id, client_sid)
+    }
+
+    /// Create the event channel for an operation, which waits `refusal_pause` after it refused a connection.
+    ///
+    /// It is otherwise [`open_operation_channel_serving`], whose channels wait [`REFUSAL_PAUSE`].
+    pub(super) fn open_operation_channel_pausing(
+        audience: Audience,
+        refusal_pause: Duration,
+        version: ChannelVersion,
+        operation_id: &str,
+        client_sid: &Sid,
+    ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
         let sink = OperationEventSink::new();
         let pipe_name = operation_pipe_name(operation_id);
         let pipe_path = format!(r"\\.\pipe\{pipe_name}");
@@ -675,7 +689,7 @@ mod windows_channel {
         let writer_sink = sink.clone();
         let operation_id = operation_id.to_owned();
         tokio::spawn(async move {
-            run_channel(audience, version, server, writer_sink, &operation_id).await;
+            run_channel(audience, refusal_pause, version, server, writer_sink, &operation_id).await;
         });
 
         Ok((sink, descriptor))
@@ -684,6 +698,7 @@ mod windows_channel {
     /// Serve one client connection on the operation's event pipe, best-effort.
     async fn run_channel(
         audience: Audience,
+        refusal_pause: Duration,
         version: ChannelVersion,
         server: NamedPipeServer,
         sink: OperationEventSink,
@@ -691,7 +706,7 @@ mod windows_channel {
     ) {
         let connected = match audience {
             Audience::FirstConnection => accept_first(server, &sink).await,
-            Audience::Admitted(admit) => accept_admitted(server, &sink, &admit, operation_id).await,
+            Audience::Admitted(admit) => accept_admitted(server, &sink, &admit, refusal_pause, operation_id).await,
         };
         let Some(mut server) = connected else {
             debug!(operation_id, "No client connected to the event channel");
@@ -769,19 +784,26 @@ mod windows_channel {
 
     /// Waits for the first connection on `server` whose client `admit` admits, and returns the pipe connected to it.
     ///
+    /// The channel asks `admit` about a client as soon as that client is connected.
+    /// After it refused a connection, its pipe listens again once `refusal_pause` has passed.
+    ///
     /// Returns `None` when no such client connects before the channel stops waiting for one.
     async fn accept_admitted(
         server: NamedPipeServer,
         sink: &OperationEventSink,
         admit: &AdmitClient,
+        refusal_pause: Duration,
         operation_id: &str,
     ) -> Option<NamedPipeServer> {
-        // UNTESTED: The channel closes 60 seconds after the status became terminal when no admitted client connected,
-        // however many connections it refused in that time, and no refused connection closes it earlier.
+        // UNTESTED: The wait for the end of the channel is one wait for the whole loop: it starts when the status
+        // becomes terminal, lasts 60 seconds, and no refused connection starts it again.
         // A wait that started again with each refused connection would let a process that connects in a loop keep the
         // pipe and the queued output for as long as it likes.
-        // No test waits 60 seconds; when changing this function, keep one wait for the whole loop, and keep it out of
-        // the admission of a client that is already connected.
+        // The loop looks at the wait only where it pauses and where it listens, so a channel whose wait ends while a
+        // client is being identified closes later, by what is left of that identification and of closing the
+        // connection it refuses.
+        // No test waits 60 seconds; when changing this function, keep one wait for the whole loop, and let it win over
+        // the pause and over the listening.
         let linger = async {
             sink.finished().await;
             tokio::time::sleep(NEVER_CONNECTED_LINGER).await;
@@ -789,10 +811,19 @@ mod windows_channel {
         tokio::pin!(linger);
 
         let mut server = server;
-        let mut refused_before = false;
-        let mut admit_from = tokio::time::Instant::now();
+        // When the pipe listens again, once the channel refused a connection.
+        let mut listens_from = None;
 
         loop {
+            if let Some(listens_from) = listens_from {
+                // The pipe accepts no client until it listens.
+                tokio::select! {
+                    biased;
+                    () = &mut linger => return None,
+                    () = tokio::time::sleep_until(listens_from) => {}
+                }
+            }
+
             let connected = tokio::select! {
                 // A client that connects in a loop is always there, and must not keep the wait from ending.
                 biased;
@@ -802,15 +833,15 @@ mod windows_channel {
             if !connected {
                 return None;
             }
-            if refused_before {
+            if listens_from.is_some() {
                 // The pipe still holds what its read for the refused connection ended with.
                 // Taking it makes the pipe read for this connection, which the wait for the served client to close
                 // its end relies on.
                 let _ = server.try_read(&mut [0u8; 1]);
             }
 
-            tokio::time::sleep_until(admit_from).await;
-
+            // The client is identified now: the process that connected may exit, and its id go to another process,
+            // in any time left between its connection and its identification.
             let admission = tokio::task::spawn_blocking({
                 let admit = Arc::clone(admit);
                 move || {
@@ -848,8 +879,7 @@ mod windows_channel {
                 );
                 return None;
             }
-            refused_before = true;
-            admit_from = tokio::time::Instant::now() + REFUSAL_PAUSE;
+            listens_from = Some(tokio::time::Instant::now() + refusal_pause);
         }
     }
 
@@ -1674,10 +1704,26 @@ pub(crate) mod pipe_tests {
         (sink, descriptor.path)
     }
 
+    /// Opens the channel of a 2.0 operation like [`open_serving`], which waits `refusal_pause` after it refused a
+    /// connection.
+    fn open_pausing(audience: Audience, refusal_pause: Duration, tag: &str) -> (OperationEventSink, String) {
+        let (sink, descriptor) = windows_channel::open_operation_channel_pausing(
+            audience,
+            refusal_pause,
+            ChannelVersion::V2_0,
+            &test_operation_id(tag),
+            &current_user_sid(),
+        )
+        .expect("open channel");
+
+        (sink, descriptor.path)
+    }
+
+    /// What opening a pipe fails with when the pipe has no instance that listens.
+    const ERROR_PIPE_BUSY: i32 = 231;
+
     /// Opens the event pipe `pipe_name` for reading, once the pipe listens.
     pub(crate) async fn connect(pipe_name: &str) -> tokio::net::windows::named_pipe::NamedPipeClient {
-        const ERROR_PIPE_BUSY: i32 = 231;
-
         let path = format!(r"\\.\pipe\{pipe_name}");
         let connected = async {
             loop {
@@ -1686,7 +1732,7 @@ pub(crate) mod pipe_tests {
                     .open(&path)
                 {
                     Ok(client) => return client,
-                    // The pipe has one instance, which is taking its previous client off.
+                    // The pipe has one instance, which serves another client or does not listen yet.
                     Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -1768,5 +1814,54 @@ pub(crate) mod pipe_tests {
 
         assert_eq!(frames, [HELLO_2_0, EventFrame::Finish]);
         assert!(closed.is_err(), "the channel closed its end first: {closed:?}");
+    }
+
+    // oracle: mutant listening on the pipe during the pause after a refusal, so that a client connects long before the channel identifies it
+    #[tokio::test]
+    async fn the_pipe_of_a_channel_is_busy_during_the_pause_after_a_refusal() {
+        // The pause does not end while the test runs.
+        let (_sink, pipe_name) = open_pausing(admitting(&[false]), Duration::from_secs(600), "busy");
+        bytes_of_a_closed_connection(&pipe_name).await;
+
+        let path = format!(r"\\.\pipe\{pipe_name}");
+        for _ in 0..20 {
+            let error = tokio::net::windows::named_pipe::ClientOptions::new()
+                .write(false)
+                .open(&path)
+                .expect_err("the pipe listens during the pause");
+            assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_BUSY), "{error}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // oracle: mutant identifying the client of a connection less than one pause after it refused another
+    #[tokio::test]
+    async fn the_channel_identifies_no_client_within_one_pause_of_a_refusal() {
+        const PAUSE: Duration = Duration::from_millis(300);
+
+        let identified = Arc::new(Mutex::new(Vec::new()));
+        let audience = Audience::Admitted(Arc::new({
+            let identified = Arc::clone(&identified);
+            move |_pipe| {
+                let mut identified = identified.lock().expect("no identification panics");
+                identified.push(std::time::Instant::now());
+                // The first client is refused, and the second one admitted.
+                identified.len() == 2
+            }
+        }));
+        let (sink, pipe_name) = open_pausing(audience, PAUSE, "pause");
+        sink.finish();
+
+        bytes_of_a_closed_connection(&pipe_name).await;
+        let frames = read_frames(&mut connect(&pipe_name).await).await;
+
+        let identified = identified.lock().expect("no identification panics");
+        assert_eq!(frames, [HELLO_2_0, EventFrame::Finish]);
+        let [first, second] = identified[..] else {
+            panic!("the channel identified {} clients", identified.len());
+        };
+        // The channel refused the first client after it identified it.
+        let apart = second.duration_since(first);
+        assert!(PAUSE <= apart, "the identifications are {apart:?} apart");
     }
 }
