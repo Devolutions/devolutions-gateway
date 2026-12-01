@@ -275,7 +275,7 @@ fn held(store: &PolicyStore) -> Option<(String, u32)> {
 
 /// A 2.x document whose only defect is the unknown top-level key `Extra`.
 fn document_with_unknown_key(id: &str, revision: u32) -> String {
-    document(id, revision).replacen(r#""Rules""#, "\"Extra\": 1,\n  \"Rules\"", 1)
+    replacing(&document(id, revision), r#""Rules""#, "\"Extra\": 1,\n  \"Rules\"")
 }
 
 /// The error a reader reports for [`document_with_unknown_key`].
@@ -1141,7 +1141,8 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             ending_with_format_version(&repeating_its_publisher(&document("corp-baseline", 3)), "2.0.0"),
             unwritable,
         ),
-        // CONTRACT.policy.md §json: "Keys match only with their exact characters, after JSON escapes are decoded."
+        // Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §json:
+        // "Keys match only with their exact characters, after JSON escapes are decoded."
         // The reader reads the key as `PolicyFormatVersion` and accepts the document.
         (
             "document that spells its format version key with an escape",
@@ -1154,7 +1155,8 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             repeating_its_publisher(&with_escaped_key),
             unwritable,
         ),
-        // CONTRACT.policy.md §json: "A policy document is one JSON value as RFC 8259 defines it", where an escape
+        // Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §json:
+        // "A policy document is one JSON value as RFC 8259 defines it", where an escape
         // spells the character it names.
         // The reader reads the value as `2.0.0` and accepts the document.
         (
@@ -1168,7 +1170,8 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             repeating_its_publisher(&with_escaped_version),
             unwritable,
         ),
-        // CONTRACT.policy.md §json: a document is malformed when it "nests arrays and objects more than 64 levels
+        // Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §json:
+        // a document is malformed when it "nests arrays and objects more than 64 levels
         // deep, counting the top-level object as level 1".
         // The reader reads a value nested to level 64 and reports the key of that value as unknown.
         (
