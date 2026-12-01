@@ -11,7 +11,7 @@ use now_policy_api::v2;
 use tokio_util::sync::CancellationToken;
 
 use super::operations::owner_of;
-use crate::auth::PipeClient;
+use crate::auth::{PipeClient, connected_pipe_client_process_id};
 use crate::server::BrokerState;
 use crate::v2::bypass::BypassTokens;
 use crate::v2::execution::{IdentifyPipeClient, Operations};
@@ -96,8 +96,8 @@ impl HeldOperations {
 ///
 /// `skip_signature_validation` is the setting of the broker state for the clients of requests.
 // UNTESTED: The event channel of a bypass operation identifies the process of a connection the way the request pipe
-// identifies the client of a request: `PipeClient::from_connected_pipe`, then `validate_connection` with the setting
-// of the broker state, and the owner that `Connection::caller` makes of such a client.
+// identifies the client of a request: the capture of `PipeClient::from_connected_pipe`, then `validate_connection`
+// with the setting of the broker state, and the owner that `Connection::caller` makes of such a client.
 // A weaker identification would send the output of a bypassed operation to a process the broker does not
 // authenticate as its owner, and an owner made another way would be refused its own frames.
 // The tests of the channel identify with a function of their own, and the one test that runs this function connects
@@ -107,11 +107,18 @@ impl HeldOperations {
 // operation, and that an unsigned copy of it and another executable of the same user read none.
 // The process identified is the one that opened the connection: a handle that process gives to another one is used
 // without the broker seeing it.
+//
+// UNTESTED: The identification keeps the pipe of the channel only while it reads the id of the client process.
+// A channel closes its pipe when the identification does not complete in time, and cannot close it while the
+// identification keeps it, so an identification that kept the pipe while it reads the executable of the client, or
+// validates its signature, and never returned would leave the pipe connected and busy for as long as the broker runs.
+// No test makes this identification wait; when changing it, ask the pipe one thing at a time, through the channel.
 fn identify_event_client(skip_signature_validation: bool) -> IdentifyPipeClient {
     Arc::new(move |pipe| {
-        let client = pipe
-            .with(PipeClient::from_connected_pipe)
-            .context("the event channel took its pipe back")??;
+        let client = PipeClient::from_pipe_client_process(&|| {
+            pipe.with(connected_pipe_client_process_id)
+                .context("the event channel closed its pipe")?
+        })?;
         client.validate_connection(skip_signature_validation)?;
 
         Ok(owner_of(&client))

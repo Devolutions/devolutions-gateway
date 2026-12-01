@@ -95,7 +95,18 @@ impl PipeClient {
     /// must keep it off the accept loop and bound it with a connection permit.
     /// Account-name resolution remains deferred because it may contact a domain controller.
     pub(crate) fn from_connected_pipe(server: &NamedPipeServer) -> anyhow::Result<Self> {
-        let process_id = connected_pipe_client_process_id(server).context("failed to query pipe client process id")?;
+        Self::from_pipe_client_process(&|| connected_pipe_client_process_id(server))
+    }
+
+    /// Captures the identity of the process on the other end of a connected pipe instance, as
+    /// [`PipeClient::from_connected_pipe`] does, for a caller that does not lend the pipe for the whole capture.
+    ///
+    /// `client_process_id` reads the id of that process from the pipe, with [`connected_pipe_client_process_id`].
+    /// The capture asks the pipe nothing else, and calls it once as it starts and once more before it returns.
+    pub(crate) fn from_pipe_client_process(
+        client_process_id: &dyn Fn() -> anyhow::Result<u32>,
+    ) -> anyhow::Result<Self> {
+        let process_id = client_process_id().context("failed to query pipe client process id")?;
         let process = Arc::new(
             Process::get_by_pid(process_id, PROCESS_IDENTITY_ACCESS)
                 .with_context(|| format!("failed to open pipe client process {process_id}"))?,
@@ -103,8 +114,7 @@ impl PipeClient {
         Self::ensure_process_active(process_id, &process)?;
         let process_instance = process_instance_identity(process_id, &process)?;
         let client = Self::from_process(process_instance, Arc::clone(&process), ExecutableSecurityMode::Enforce)?;
-        let confirmed_process_id =
-            connected_pipe_client_process_id(server).context("failed to confirm pipe client process id")?;
+        let confirmed_process_id = client_process_id().context("failed to confirm pipe client process id")?;
         if confirmed_process_id != process_id {
             bail!("pipe client process changed while its identity was captured");
         }
@@ -475,7 +485,8 @@ pub(crate) fn connected_pipe_client_user_sid(server: &NamedPipeServer) -> anyhow
     Ok(user_sid)
 }
 
-fn connected_pipe_client_process_id(server: &NamedPipeServer) -> anyhow::Result<u32> {
+/// Reads the id of the process on the other end of a connected pipe instance.
+pub(crate) fn connected_pipe_client_process_id(server: &NamedPipeServer) -> anyhow::Result<u32> {
     use std::os::windows::io::AsRawHandle as _;
 
     use windows::Win32::Foundation::HANDLE;
