@@ -661,6 +661,9 @@ mod windows_channel {
         }
 
         /// Takes the pipe back.
+        ///
+        /// The channel takes the pipe once the identification returned, when no query of it runs: a query that ran
+        /// would put the pipe back afterwards, where nothing takes it.
         fn take(&self) -> Option<NamedPipeServer> {
             self.state.lock().server.take()
         }
@@ -1007,7 +1010,8 @@ mod windows_channel {
                     );
                 }
             };
-            // Only a channel that gave its pipe up finds none, and it returned above.
+            // A channel that gave its pipe up returned above, so none is found here only when a query of the pipe
+            // panicked, which closed the pipe, and the identification returned all the same.
             server = pipe
                 .take()
                 .context("the event channel no longer holds the pipe of the client it identified")?;
@@ -1836,7 +1840,11 @@ pub(crate) mod pipe_tests {
     fn admitting(answers: &'static [bool]) -> Audience {
         let asked = std::sync::atomic::AtomicUsize::new(0);
 
-        Audience::Admitted(Arc::new(move |_pipe| {
+        Audience::Admitted(Arc::new(move |pipe| {
+            // An identification asks the pipe for its client more than once, and the channel has the pipe after each.
+            for _ in 0..2 {
+                pipe.with(|_pipe| ()).expect("the channel holds its pipe");
+            }
             let connection = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *answers.get(connection).expect("the test opens no other connection")
         }))
@@ -2111,10 +2119,46 @@ pub(crate) mod pipe_tests {
         assert_eq!(sink.next_frame().await, None);
     }
 
-    // oracle: mutant keeping, until its identification returns, a pipe that the channel gave up while the identification asked the pipe something
+    // oracle: mutant taking the pipe back when the deadline passes, which leaves the pipe connected when a query of it runs then
     #[tokio::test]
-    async fn a_pipe_given_up_while_the_identification_asks_it_something_closes_once_it_has_answered() {
-        let pipe_name = format!("now-package-broker-{}", test_operation_id("asked"));
+    async fn a_channel_whose_deadline_passes_while_the_identification_asks_its_pipe_something_gives_its_pipe_up() {
+        // Long enough for the identification to reach its query on a loaded machine.
+        const DEADLINE: Duration = Duration::from_secs(1);
+
+        let (asked, is_asked) = std::sync::mpsc::channel::<()>();
+        let (until_the_pipe_answers, answered) = std::sync::mpsc::channel::<()>();
+        let (_until_the_test_ends, ended) = std::sync::mpsc::channel::<()>();
+        let waits = Mutex::new((asked, answered, ended));
+        let audience = Audience::Admitted(Arc::new(move |pipe| {
+            let waits = waits.lock().expect("no identification panics");
+            let (asked, answered, ended) = &*waits;
+            pipe.with(|_pipe| {
+                let _ = asked.send(());
+                let _ = answered.recv();
+            });
+            // The identification runs until the test ends, so the channel never sees it complete.
+            let _ = ended.recv();
+            true
+        }));
+        let (sink, pipe_name) = open_waiting(audience, Duration::from_secs(600), DEADLINE, "asked");
+        let _client = connect(&pipe_name).await;
+
+        // The channel closes its queue as it gives its pipe up.
+        tokio::time::timeout(Duration::from_secs(10), sink.finished())
+            .await
+            .expect("the deadline passes");
+        is_asked
+            .try_recv()
+            .expect("the identification asked the pipe something before the deadline passed");
+        drop(until_the_pipe_answers);
+
+        pipe_is_gone(&pipe_name).await;
+    }
+
+    // oracle: mutant putting back, when the query of it returns, a pipe that the channel gave up while that query ran
+    #[tokio::test]
+    async fn a_pipe_given_up_while_it_is_asked_something_closes_once_it_has_answered() {
+        let pipe_name = format!("now-package-broker-{}", test_operation_id("given-up"));
         let server = tokio::net::windows::named_pipe::ServerOptions::new()
             .create(format!(r"\\.\pipe\{pipe_name}"))
             .expect("create the pipe");
@@ -2135,7 +2179,15 @@ pub(crate) mod pipe_tests {
             .expect("the query of the pipe runs");
 
         // The query runs until the test lets the pipe answer, so the pipe is given up during it.
-        pipe.give_up();
+        // oracle: mutant waiting, to give a pipe up, for the query of it that runs, which may never return
+        let given_up = tokio::task::spawn_blocking({
+            let pipe = Arc::clone(&pipe);
+            move || pipe.give_up()
+        });
+        tokio::time::timeout(Duration::from_secs(10), given_up)
+            .await
+            .expect("the channel waits for no query to give its pipe up")
+            .expect("giving a pipe up does not panic");
         drop(until_the_pipe_answers);
         let answer = query.join().expect("the query does not panic");
 
