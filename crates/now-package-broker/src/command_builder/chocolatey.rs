@@ -4,14 +4,23 @@ use anyhow::bail;
 use now_policy_api::{Architecture, Operation, PackageRequest, Scope};
 
 use super::{
-    set_if_true, uses_default_source, validate_batch_arguments, validate_package_version, validate_source_name,
+    SourceChoice, set_if_true, uses_default_source, validate_batch_arguments, validate_package_version,
+    validate_source_name,
 };
 
 /// Build the Chocolatey command line from a validated request.
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_chocolatey_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_chocolatey_request(request)?;
+    build_chocolatey_command_with(request, SourceChoice::Request)
+}
+
+/// Build the Chocolatey command line of a request, on the source that `source` chooses.
+pub(crate) fn build_chocolatey_command_with(
+    request: &PackageRequest,
+    source: SourceChoice,
+) -> anyhow::Result<Vec<String>> {
+    validate_chocolatey_request(request, source)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -30,7 +39,7 @@ pub fn build_chocolatey_command(request: &PackageRequest) -> anyhow::Result<Vec<
 
     if matches!(request.operation, Operation::Install | Operation::Update) {
         command.push("--no-progress".to_owned());
-        if let Some(source) = chocolatey_source(request)? {
+        if let Some(source) = chocolatey_source(request, source)? {
             command.push("--source".to_owned());
             command.push(source.to_owned());
         }
@@ -57,7 +66,7 @@ pub fn build_chocolatey_command(request: &PackageRequest) -> anyhow::Result<Vec<
     Ok(command)
 }
 
-fn validate_chocolatey_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_chocolatey_request(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<()> {
     validate_chocolatey_package_id(&request.package.id.0)?;
 
     if request.source.url.is_some() {
@@ -116,7 +125,7 @@ fn validate_chocolatey_request(request: &PackageRequest) -> anyhow::Result<()> {
     }
 
     if matches!(request.operation, Operation::Install | Operation::Update) {
-        chocolatey_source(request)?;
+        chocolatey_source(request, source)?;
         if let Some(version) = request.package.version.as_deref() {
             validate_package_version("Chocolatey", version, &[])?;
         }
@@ -163,22 +172,22 @@ fn validate_chocolatey_package_id(id: &str) -> anyhow::Result<()> {
 const CHOCOLATEY_SOURCE_TYPES: [&str; 5] = ["cygwin", "python", "ruby", "windowsfeature", "windowsfeatures"];
 
 /// The named source for `--source`, or `None` to use Chocolatey's configured default sources.
-fn chocolatey_source(request: &PackageRequest) -> anyhow::Result<Option<&str>> {
-    if uses_default_source("Chocolatey", request)? {
+fn chocolatey_source(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<Option<&str>> {
+    if uses_default_source("Chocolatey", request, source)? {
         return Ok(None);
     }
-    let source = request.source.name.trim();
-    if source.is_empty() {
+    let name = request.source.name.trim();
+    if name.is_empty() {
         bail!("Chocolatey package source name is required");
     }
-    validate_source_name("Chocolatey", source)?;
+    validate_source_name("Chocolatey", name)?;
     if CHOCOLATEY_SOURCE_TYPES
         .iter()
-        .any(|source_type| source_type.eq_ignore_ascii_case(source))
+        .any(|source_type| source_type.eq_ignore_ascii_case(name))
     {
-        bail!("Chocolatey package source name '{source}' selects a Chocolatey source type, not a configured source");
+        bail!("Chocolatey package source name '{name}' selects a Chocolatey source type, not a configured source");
     }
-    Ok(Some(source))
+    Ok(Some(name))
 }
 
 #[cfg(test)]

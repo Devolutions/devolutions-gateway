@@ -4,15 +4,15 @@ use anyhow::bail;
 use now_policy_api::{Architecture, ManagerName, Operation, PackageRequest, Scope};
 
 use super::{
-    set_if_specified, set_if_true, uses_default_source, validate_batch_arguments, validate_package_version,
-    validate_source_name,
+    SourceChoice, set_if_specified, set_if_true, uses_default_source, validate_batch_arguments,
+    validate_package_version, validate_source_name,
 };
 
 /// Build the WinGet command line from a validated request.
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_winget_command_with(request, None)
+    build_winget_command_with(request, SourceChoice::Request, None)
 }
 
 /// Arguments WinGet hands to the installer it runs.
@@ -24,12 +24,13 @@ pub(crate) enum InstallerArguments<'a> {
     Replace(&'a str),
 }
 
-/// Build the WinGet command line of a request that may carry installer arguments.
+/// Build the WinGet command line of a request that may carry installer arguments, on the source that `source` chooses.
 pub(crate) fn build_winget_command_with(
     request: &PackageRequest,
+    source: SourceChoice,
     installer_arguments: Option<InstallerArguments<'_>>,
 ) -> anyhow::Result<Vec<String>> {
-    let source = if uses_default_source("WinGet", request)? {
+    let source = if uses_default_source("WinGet", request, source)? {
         None
     } else {
         validate_source_name("WinGet", &request.source.name)?;

@@ -1,7 +1,8 @@
 //! What an operation runs for a 2.0 package request.
 //!
 //! The command builders take a 1.x request, so a 2.0 request is rewritten as one.
-//! The run's elevation and the WinGet installer arguments, which a 1.x request does not state, are passed beside it.
+//! The run's elevation, the WinGet installer arguments and the absence of a source, which a 1.x request does not
+//! state, are passed beside it.
 
 use std::path::PathBuf;
 
@@ -10,8 +11,8 @@ use chrono::Utc;
 use now_policy_api as v1;
 use now_policy_eval::{Architecture, Elevation, InstallerArgumentsMode, Manager, Operation, Request, Scope};
 
-use crate::command_builder::build_command_as;
 use crate::command_builder::winget::InstallerArguments;
+use crate::command_builder::{SourceChoice, build_command_as};
 
 /// The steps of an operation ([§operations]) and the token they run with.
 ///
@@ -59,7 +60,11 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
 
     // The manager updates from the source recorded at install, whatever source the request names.
     // The broker reads no such record before the first step, so it cannot tell that each names `Source.Name`.
-    if request.operation == Operation::Update && updates_from_recorded_source(request.manager) {
+    // A request without a source names none for a record to differ from.
+    if request.operation == Operation::Update
+        && request.source.is_some()
+        && updates_from_recorded_source(request.manager)
+    {
         bail!(
             "{} updates a package from the source recorded when it was installed, which the broker has not read",
             request.manager.as_str()
@@ -78,7 +83,22 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
             InstallerArgumentsMode::Append => InstallerArguments::Append(&arguments.arguments),
             InstallerArgumentsMode::Replace => InstallerArguments::Replace(&arguments.arguments),
         });
-    let command = build_command_as(&builder_request, elevation, installer_arguments)?;
+    // A request without a source leaves the choice of source to its manager ([§bypass-reading]).
+    //
+    // [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
+    //
+    // UNTESTED: An Install or Update without a source runs no step for an elevated run under a manager other than
+    // WinGet and Chocolatey, because such a request is unreadable.
+    // Nothing here refuses it: the builders refuse some of these requests, and a Windows PowerShell or .NET tool one
+    // gets a plan.
+    // The refusal is the caller's, which has to read a request without a source as a bypass request before it plans
+    // the operation, and the tests of this module make no such reading.
+    // When changing how a request gets here, check that one without a source was read that way first.
+    let source = match request.source {
+        Some(_) => SourceChoice::Request,
+        None => SourceChoice::Manager,
+    };
+    let command = build_command_as(&builder_request, source, elevation, installer_arguments)?;
 
     // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
     // Nothing is attempted for such a name: it is left out of the plan, so the other steps still run, as they do
@@ -216,7 +236,7 @@ fn builder_request(request: &Request, elevation: v1::Elevation) -> v1::PackageRe
             Manager::Vcpkg => v1::ManagerName::Vcpkg,
         },
         source: v1::RequestSource {
-            // The builders read an empty name as a request that leaves the choice of source to its manager.
+            // The builders do not read the name of a request without a source.
             name: request
                 .source
                 .as_ref()
@@ -546,6 +566,17 @@ pub(super) mod tests {
         }
     }
 
+    // The broker reads the record for "an Update that has `Source`".
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §operations
+    #[test]
+    fn an_update_without_a_source_waits_for_no_record() {
+        for mut request in updates_from_a_recorded_source() {
+            request.source = None;
+
+            plan(&request).unwrap_or_else(|error| panic!("{}: {error:#}", request.manager.as_str()));
+        }
+    }
+
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-powershell
     #[test]
     fn a_powershell_7_update_names_its_repository_instead_of_reading_a_record() {
@@ -725,5 +756,255 @@ pub(super) mod tests {
         request.package.version = Some("2.0.0-beta.1".to_owned());
 
         plan(&request).expect("plan");
+    }
+
+    const OPERATIONS: [Operation; 3] = [Operation::Install, Operation::Update, Operation::Uninstall];
+
+    /// A request for `id` through `manager` that names no source and asks for nothing beyond the package.
+    fn without_source(operation: Operation, manager: Manager, id: &str) -> Request {
+        Request {
+            operation,
+            manager,
+            source: None,
+            package: Package {
+                id: id.to_owned(),
+                version: None,
+                architecture: None,
+            },
+            scope: None,
+            elevation: Elevation::NonElevated,
+            opt_ins: OptIns::default(),
+        }
+    }
+
+    /// `request` with the source name `name`.
+    fn from_source(mut request: Request, name: &str) -> Request {
+        request.source = Some(Source { name: name.to_owned() });
+        request
+    }
+
+    /// The command of the operation of `request`.
+    fn command_of(request: &Request) -> Vec<String> {
+        plan(request)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{} {} from {:?}: {error:#}",
+                    request.manager.as_str(),
+                    request.operation.as_str(),
+                    request.source
+                )
+            })
+            .command
+    }
+
+    // Without a source, the request is read with the only source name of its manager, "and the broker runs the
+    // command for it".
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_request_without_a_source_gets_the_command_of_the_only_source_name_of_its_manager() {
+        for (manager, only_source_name, id, operations) in [
+            // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §manager-npm
+            (Manager::Npm, "npm", "left-pad", &OPERATIONS[..]),
+            // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §manager-bun
+            (Manager::Bun, "Bun", "left-pad", &OPERATIONS[..]),
+            // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §manager-cargo
+            (Manager::Cargo, "crates.io", "ripgrep", &OPERATIONS[..]),
+            // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §manager-pip
+            (Manager::Pip, "pip", "requests", &OPERATIONS[..]),
+            // `nuget.org` is the only source name of an Install or Update.
+            // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §manager-dotnet
+            (
+                Manager::Dotnet,
+                "nuget.org",
+                "dotnetsay",
+                &[Operation::Install, Operation::Update][..],
+            ),
+        ] {
+            for operation in operations {
+                let request = without_source(*operation, manager, id);
+
+                assert_eq!(
+                    command_of(&request),
+                    command_of(&from_source(request.clone(), only_source_name)),
+                    "{} {}",
+                    manager.as_str(),
+                    operation.as_str()
+                );
+            }
+        }
+    }
+
+    // Without a source, "the broker passes no source to the manager", and the request is read in the same way.
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_command_without_a_source_is_the_one_of_a_source_without_its_source_option() {
+        for (manager, name, id, operations) in [
+            // WinGet takes `Source.Name` as `--source`.
+            // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §managers
+            (Manager::Winget, "winget", "Contoso.Tool", &OPERATIONS[..]),
+            // oracle: reference Chocolatey, "Install Command (choco install)" and "Upgrade Command (choco upgrade)" on docs.chocolatey.org, the option "-s, --source=VALUE": "Defaults to default feeds."
+            (
+                Manager::Chocolatey,
+                "community",
+                "git",
+                &[Operation::Install, Operation::Update][..],
+            ),
+        ] {
+            for operation in operations {
+                let case = format!("{} {}", manager.as_str(), operation.as_str());
+                let request = without_source(*operation, manager, id);
+                let mut expected = command_of(&from_source(request.clone(), name));
+                let option_at = position(&expected, "--source");
+                assert_eq!(expected[option_at + 1], name, "{case}: {expected:?}");
+                expected.drain(option_at..option_at + 2);
+
+                assert_eq!(command_of(&request), expected, "{case}");
+            }
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn an_uninstall_without_a_source_passes_no_source_option() {
+        for (manager, id) in [
+            // oracle: reference Chocolatey, "Install Command (choco install)" on docs.chocolatey.org, whose source option is "-s, --source=VALUE"
+            (Manager::Chocolatey, "git"),
+            // oracle: reference .NET CLI, "dotnet tool install" on Microsoft Learn, whose source options are "[--add-source <SOURCE>]" and "[--source <SOURCE>]"
+            (Manager::Dotnet, "dotnetsay"),
+        ] {
+            let command = command_of(&without_source(Operation::Uninstall, manager, id));
+
+            assert!(
+                !command.iter().any(|element| {
+                    ["-s", "--source", "--add-source"].contains(&element.as_str())
+                        || element.starts_with("--source=")
+                        || element.starts_with("--add-source=")
+                }),
+                "{}: {command:?}",
+                manager.as_str()
+            );
+        }
+    }
+
+    /// An elevated Install and an elevated Update of `id` through `manager` that name no source.
+    fn elevated_without_source(manager: Manager, id: &str) -> [Request; 2] {
+        [Operation::Install, Operation::Update].map(|operation| {
+            let mut request = without_source(operation, manager, id);
+            request.elevation = Elevation::Elevated;
+            request
+        })
+    }
+
+    // Such a request is unreadable "unless its manager is `Winget` or `Chocolatey`".
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn an_elevated_install_or_update_without_a_source_gets_a_plan_under_winget_and_chocolatey() {
+        for (manager, id) in [(Manager::Winget, "Contoso.Tool"), (Manager::Chocolatey, "git")] {
+            for request in elevated_without_source(manager, id) {
+                command_of(&request);
+            }
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn an_elevated_install_or_update_without_a_source_gets_no_plan_where_no_elevated_command_is_built() {
+        for (manager, id) in [
+            (Manager::PowerShell7, "Pester"),
+            (Manager::Npm, "left-pad"),
+            (Manager::Bun, "left-pad"),
+            (Manager::Cargo, "ripgrep"),
+            (Manager::Pip, "requests"),
+            (Manager::Scoop, "7zip"),
+            (Manager::Vcpkg, "zlib:x64-windows"),
+        ] {
+            for request in elevated_without_source(manager, id) {
+                assert!(
+                    plan(&request).is_err(),
+                    "{} {}",
+                    manager.as_str(),
+                    request.operation.as_str()
+                );
+            }
+        }
+    }
+
+    // Without a source, "the broker passes no source to the manager", which PowerShell takes as `-Repository`.
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §managers
+    #[test]
+    fn a_powershell_command_without_a_source_names_its_module_and_no_repository() {
+        for (manager, operation, cmdlet) in [
+            // oracle: reference PowerShellGet on Microsoft Learn, the cmdlets Install-Module, Update-Module and Uninstall-Module
+            (Manager::PowerShell, Operation::Install, "Install-Module"),
+            (Manager::PowerShell, Operation::Update, "Update-Module"),
+            (Manager::PowerShell, Operation::Uninstall, "Uninstall-Module"),
+            // oracle: reference PSResourceGet on Microsoft Learn, the cmdlets Install-PSResource, Update-PSResource and Uninstall-PSResource
+            (Manager::PowerShell7, Operation::Install, "Install-PSResource"),
+            (Manager::PowerShell7, Operation::Update, "Update-PSResource"),
+            (Manager::PowerShell7, Operation::Uninstall, "Uninstall-PSResource"),
+        ] {
+            let case = format!("{} {}", manager.as_str(), operation.as_str());
+            let words = script_words(&without_source(operation, manager, "Pester"));
+
+            // The broker passes the identifier "whole as the value of `-Name`".
+            // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §manager-powershell
+            let cmdlet_at = position(&words, cmdlet);
+            assert_eq!(
+                words[cmdlet_at + 1..cmdlet_at + 3],
+                ["-Name", "'Pester'"],
+                "{case}: {words:?}"
+            );
+            assert!(!words.iter().any(|word| word == "-Repository"), "{case}: {words:?}");
+        }
+    }
+
+    // Under Scoop, "the broker passes `Package.Id` alone".
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_scoop_command_without_a_source_passes_the_package_id_alone() {
+        for (operation, subcommand) in [
+            // oracle: reference Scoop, `libexec/scoop-install.ps1`: "# Usage: scoop install <app> [options]"
+            (Operation::Install, "'install'"),
+            // oracle: reference Scoop, `libexec/scoop-update.ps1`: "# Usage: scoop update <app> [options]"
+            (Operation::Update, "'update'"),
+            // oracle: reference Scoop, `libexec/scoop-uninstall.ps1`: "# Usage: scoop uninstall <app> [options]"
+            (Operation::Uninstall, "'uninstall'"),
+        ] {
+            let words = script_words(&without_source(operation, Manager::Scoop, "7zip"));
+
+            assert_eq!(
+                position(&words, subcommand) + 1,
+                position(&words, "'7zip'"),
+                "{}: {words:?}",
+                operation.as_str()
+            );
+        }
+    }
+
+    // Under Vcpkg, "the broker passes `Package.Id` as it is", where it passes `<port>:<triplet>` for a source.
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §managers
+    #[test]
+    fn a_vcpkg_command_without_a_source_passes_the_package_id_as_it_is() {
+        for operation in OPERATIONS {
+            let named = command_of(&from_source(
+                without_source(operation, Manager::Vcpkg, "zlib"),
+                "x64-windows",
+            ));
+            let spec_at = position(&named, "zlib:x64-windows");
+
+            for id in ["zlib", "zlib:x64-windows", "curl[ssl]", "curl[ssl,http2]:arm64-windows"] {
+                let mut expected = named.clone();
+                expected[spec_at] = id.to_owned();
+
+                assert_eq!(
+                    command_of(&without_source(operation, Manager::Vcpkg, id)),
+                    expected,
+                    "{} {id}",
+                    operation.as_str()
+                );
+            }
+        }
     }
 }

@@ -8,7 +8,7 @@
 use anyhow::bail;
 use now_policy_api::{Architecture, Operation, PackageRequest, Scope};
 
-use super::{set_if_specified, set_if_true, uses_default_source, validate_package_version};
+use super::{SourceChoice, set_if_specified, set_if_true, uses_default_source, validate_package_version};
 
 const NUGET_ORG_V3_SOURCE: &str = "https://api.nuget.org/v3/index.json";
 /// NuGet version range syntax, such as `[1.0,2.0)` or `1.*`.
@@ -18,7 +18,12 @@ const DOTNET_VERSION_RANGE_CHARACTERS: &[char] = &['[', ']', '(', ')', ',', '*']
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_dotnet_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_dotnet_request(request)?;
+    build_dotnet_command_with(request, SourceChoice::Request)
+}
+
+/// Build the .NET tool command line of a request, on the source that `source` chooses.
+pub(crate) fn build_dotnet_command_with(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<Vec<String>> {
+    validate_dotnet_request(request, source)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -44,7 +49,7 @@ pub fn build_dotnet_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     }
 
     if matches!(request.operation, Operation::Install | Operation::Update) {
-        append_source(&mut command, request)?;
+        append_source(&mut command, request, source)?;
         set_if_specified(&mut command, "--version", request.package.version.as_deref());
         set_if_true(&mut command, "--prerelease", request.options.pre_release);
 
@@ -63,7 +68,7 @@ pub fn build_dotnet_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     Ok(command)
 }
 
-fn validate_dotnet_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_dotnet_request(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<()> {
     // `dotnet tool` reads an element starting with `-` as an option, so such an id names no package.
     if request.package.id.0.starts_with('-') {
         bail!(".NET package id cannot start with a hyphen");
@@ -93,7 +98,7 @@ fn validate_dotnet_request(request: &PackageRequest) -> anyhow::Result<()> {
         bail!(".NET prerelease selection is not supported for uninstall operations");
     }
     if matches!(request.operation, Operation::Install | Operation::Update) {
-        dotnet_source(request)?;
+        dotnet_source(request, source)?;
         if let Some(version) = request.package.version.as_deref() {
             validate_package_version(".NET", version, DOTNET_VERSION_RANGE_CHARACTERS)?;
         }
@@ -102,8 +107,8 @@ fn validate_dotnet_request(request: &PackageRequest) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn append_source(command: &mut Vec<String>, request: &PackageRequest) -> anyhow::Result<()> {
-    if let Some(source) = dotnet_source(request)? {
+fn append_source(command: &mut Vec<String>, request: &PackageRequest, source: SourceChoice) -> anyhow::Result<()> {
+    if let Some(source) = dotnet_source(request, source)? {
         command.push("--source".to_owned());
         command.push(source.to_owned());
     }
@@ -111,8 +116,15 @@ fn append_source(command: &mut Vec<String>, request: &PackageRequest) -> anyhow:
 }
 
 /// The canonical feed to pass as `--source`, or `None` to use the NuGet configuration's default feeds.
-fn dotnet_source(request: &PackageRequest) -> anyhow::Result<Option<&'static str>> {
-    if uses_default_source(".NET", request)? {
+fn dotnet_source(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<Option<&'static str>> {
+    // A request without a source is read with `nuget.org`, the only source name of an install or update
+    // ([§bypass-reading]), so its command is the one of that name.
+    //
+    // [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
+    if source == SourceChoice::Manager {
+        return Ok(Some(NUGET_ORG_V3_SOURCE));
+    }
+    if uses_default_source(".NET", request, source)? {
         return Ok(None);
     }
 
