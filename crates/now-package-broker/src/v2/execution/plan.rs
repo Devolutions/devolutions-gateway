@@ -190,7 +190,12 @@ fn builder_request(request: &Request, elevation: v1::Elevation) -> v1::PackageRe
             Manager::Vcpkg => v1::ManagerName::Vcpkg,
         },
         source: v1::RequestSource {
-            name: request.source.name.clone(),
+            // The builders read an empty name as a request that leaves the choice of source to its manager.
+            name: request
+                .source
+                .as_ref()
+                .map(|source| source.name.clone())
+                .unwrap_or_default(),
             url: None,
         },
         package: v1::RequestPackage {
@@ -261,9 +266,9 @@ pub(super) mod tests {
         Request {
             operation: Operation::Install,
             manager: Manager::Winget,
-            source: Source {
+            source: Some(Source {
                 name: "winget".to_owned(),
-            },
+            }),
             package: Package {
                 id: "Contoso.Tool".to_owned(),
                 version: Some("1.2.3".to_owned()),
@@ -415,7 +420,7 @@ pub(super) mod tests {
         for scope in [None, Some(Scope::User)] {
             let mut request = winget_install();
             request.manager = Manager::Npm;
-            request.source.name = "npm".to_owned();
+            request.source = Some(Source { name: "npm".to_owned() });
             request.package.id = "left-pad".to_owned();
             request.elevation = Elevation::Elevated;
             request.scope = scope;
@@ -466,9 +471,9 @@ pub(super) mod tests {
         let scoop = Request {
             operation: Operation::Update,
             manager: Manager::Scoop,
-            source: Source {
+            source: Some(Source {
                 name: "main".to_owned(),
-            },
+            }),
             package: Package {
                 id: "7zip".to_owned(),
                 version: None,
@@ -481,9 +486,9 @@ pub(super) mod tests {
         let windows_powershell = Request {
             operation: Operation::Update,
             manager: Manager::PowerShell,
-            source: Source {
+            source: Some(Source {
                 name: "PSGallery".to_owned(),
-            },
+            }),
             package: Package {
                 id: "Pester".to_owned(),
                 version: Some("5.5.0".to_owned()),
@@ -521,9 +526,9 @@ pub(super) mod tests {
         let request = Request {
             operation: Operation::Update,
             manager: Manager::PowerShell7,
-            source: Source {
+            source: Some(Source {
                 name: "PSGallery".to_owned(),
-            },
+            }),
             package: Package {
                 id: "Pester".to_owned(),
                 version: Some("5.5.0".to_owned()),
@@ -574,9 +579,9 @@ pub(super) mod tests {
         Request {
             operation,
             manager,
-            source: Source {
+            source: Some(Source {
                 name: "PSGallery".to_owned(),
-            },
+            }),
             package: Package {
                 id: "Pester".to_owned(),
                 version: Some(version.to_owned()),
@@ -689,7 +694,7 @@ pub(super) mod tests {
     fn a_version_with_a_pre_release_gets_a_plan_under_a_manager_that_is_told_nothing_about_it() {
         let mut request = winget_install();
         request.manager = Manager::Npm;
-        request.source.name = "npm".to_owned();
+        request.source = Some(Source { name: "npm".to_owned() });
         request.package.id = "left-pad".to_owned();
         request.package.version = Some("2.0.0-beta.1".to_owned());
 
