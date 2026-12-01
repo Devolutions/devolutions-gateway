@@ -10,8 +10,16 @@ use now_policy_api::v2;
 
 use super::held::Decided;
 use super::{Connection, error_response, internal_error, json};
+use crate::auth::PipeClient;
 use crate::v2::execution::{Caller, Existing, OperationState, Owner, Start, StartedOperation, Status};
 use crate::v2::wire;
+
+/// Returns the owner that the client process `client` is ([§def-owner]).
+///
+/// [§def-owner]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#def-owner
+pub(super) fn owner_of(client: &PipeClient) -> Owner {
+    Owner::new(client.user_sid(), client.executable_path())
+}
 
 impl Connection {
     /// The client as the one its requests start operations for.
@@ -21,7 +29,7 @@ impl Connection {
         let user_sid = self.client.user_sid();
 
         Caller {
-            owner: Owner::new(user_sid, self.client.executable_path()),
+            owner: owner_of(&self.client),
             session_id: self.client.session_id(),
             // The name is for logs only, and resolving the account name may wait for a domain controller.
             display_name: user_sid.to_string(),

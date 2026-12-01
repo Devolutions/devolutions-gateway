@@ -3037,3 +3037,61 @@ async fn a_bypass_request_the_broker_does_not_read_is_internal_error_and_keeps_i
     }
     assert_eq!(broker.runs().await, 0);
 }
+
+/// Runs another executable as the user of the test process, which opens the event pipe `pipe` for reading, and
+/// returns how many of the first ten bytes of the channel it read before the channel closed the connection.
+async fn bytes_another_executable_reads(pipe: &str) -> usize {
+    // The name of an event pipe has letters, digits, `.`, `_` and `-` only.
+    let script = format!(
+        "$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{pipe}', [System.IO.Pipes.PipeDirection]::In); \
+         $pipe.Connect(10000); \
+         $bytes = New-Object byte[] 10; \
+         $total = 0; \
+         try {{ \
+             while ($total -lt 10) {{ \
+                 $read = $pipe.Read($bytes, $total, 10 - $total); \
+                 if ($read -eq 0) {{ break }}; \
+                 $total += $read \
+             }} \
+         }} catch [System.IO.IOException] {{ }}; \
+         [Console]::Out.Write(\"read $total\")"
+    );
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run another executable")
+    })
+    .await
+    .expect("the other executable ran");
+
+    let said = String::from_utf8_lossy(&output.stdout);
+    said.strip_prefix("read ")
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("the other executable did not connect to the pipe: {output:?}"))
+}
+
+fn event_pipe(reply: &Reply) -> &str {
+    reply.body["EventPipe"]
+        .as_str()
+        .expect("the broker created the event pipe")
+}
+
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+#[tokio::test]
+async fn another_process_of_the_user_reads_the_frames_of_an_execution_and_none_of_a_bypass() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let execution = broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    let bypass = start_bypass(&broker, TOKEN, &bypass_request("request-2", serde_json::json!({}))).await;
+
+    let of_the_execution = bytes_another_executable_reads(event_pipe(&execution)).await;
+    let of_the_bypass = bytes_another_executable_reads(event_pipe(&bypass)).await;
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §frames
+    // The first frame is `HELLO`, which has ten bytes.
+    assert_eq!(of_the_execution, 10);
+    assert_eq!(of_the_bypass, 0);
+}

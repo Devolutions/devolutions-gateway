@@ -9,9 +9,11 @@ use std::sync::{Arc, OnceLock};
 use now_policy_api::v2;
 use tokio_util::sync::CancellationToken;
 
+use super::operations::owner_of;
+use crate::auth::PipeClient;
 use crate::server::BrokerState;
 use crate::v2::bypass::BypassTokens;
-use crate::v2::execution::Operations;
+use crate::v2::execution::{IdentifyPipeClient, Operations};
 
 /// What the response to the execution request that started an operation says besides the operation ([§execute]).
 ///
@@ -40,7 +42,10 @@ pub(super) type Executions = Operations<v2::PackageRequest, Decided>;
 /// Execution requests have a registry of their own, so the `RequestId` of a request of one kind neither conflicts
 /// with nor replays a request of the other.
 ///
+/// The event channel of an operation here sends its frames to the owner of the operation only ([§event-channel]).
+///
 /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+/// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
 pub(super) type Bypasses = Operations<v2::BypassRequest, ()>;
 
 /// The operations started by the requests of the 2.0 encoding and the bypass tokens the broker holds, which a broker
@@ -66,7 +71,11 @@ impl HeldOperations {
     pub(super) fn of(&self, state: &BrokerState) -> &Registries {
         self.registries.get_or_init(|| Registries {
             executions: Operations::protecting_agent(Arc::clone(&state.executor), state.agent_product_code),
-            bypasses: Operations::protecting_agent(Arc::clone(&state.executor), state.agent_product_code),
+            bypasses: Operations::protecting_agent_with_events_for_owner(
+                Arc::clone(&state.executor),
+                state.agent_product_code,
+                identify_event_client(state.skip_signature_validation),
+            ),
             bypass_tokens: BypassTokens::default(),
         })
     }
@@ -80,4 +89,28 @@ impl HeldOperations {
         registries.executions.clone().spawn_eviction_task(shutdown.clone());
         registries.bypasses.clone().spawn_eviction_task(shutdown);
     }
+}
+
+/// Returns how the event channel of a bypass operation identifies the process of a connection.
+///
+/// `skip_signature_validation` is the setting of the broker state for the clients of requests.
+// UNTESTED: The event channel of a bypass operation identifies the process of a connection the way the request pipe
+// identifies the client of a request: `PipeClient::from_connected_pipe`, then `validate_connection` with the setting
+// of the broker state, and the owner that `Connection::caller` makes of such a client.
+// A weaker identification would send the output of a bypassed operation to a process the broker does not
+// authenticate as its owner, and an owner made another way would be refused its own frames.
+// The tests of the channel identify with a function of their own, and the one test that runs this function connects
+// another executable, which gets no frame; none connects a process that this function identifies as the owner,
+// because capture does not accept the test process on every machine.
+// When changing this, check with a signed client that the process that sent a bypass request reads the frames of its
+// operation, and that an unsigned copy of it and another executable of the same user read none.
+// The process identified is the one that opened the connection: a handle that process gives to another one is used
+// without the broker seeing it.
+fn identify_event_client(skip_signature_validation: bool) -> IdentifyPipeClient {
+    Arc::new(move |pipe| {
+        let client = PipeClient::from_connected_pipe(pipe)?;
+        client.validate_connection(skip_signature_validation)?;
+
+        Ok(owner_of(&client))
+    })
 }

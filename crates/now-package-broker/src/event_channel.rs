@@ -538,10 +538,13 @@ impl ChannelVersion {
 }
 
 #[cfg(windows)]
-pub use windows_channel::{open_operation_channel, open_operation_channel_announcing};
+pub use windows_channel::{
+    AdmitClient, Audience, open_operation_channel, open_operation_channel_announcing, open_operation_channel_serving,
+};
 
 #[cfg(windows)]
 mod windows_channel {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::Context as _;
@@ -573,6 +576,37 @@ mod windows_channel {
     /// the kernel pipe buffer is full, i.e. the client stopped reading.
     const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+    /// After the channel refused a connection, how long it waits before it asks whether the client of another one is
+    /// admitted.
+    ///
+    /// Telling who a client is costs the broker far more than connecting costs a client, so a process that connects in
+    /// a loop would otherwise keep a thread of the broker busy.
+    /// The pipe listens during the wait: a client that connects then gets its first frame late, not a busy pipe.
+    const REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+
+    /// How long the channel waits for the read of a refused connection to end once it closed the connection, after
+    /// which it gives the pipe up.
+    const REFUSED_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Tells whether the client of a connected event pipe is one the channel sends its frames to.
+    ///
+    /// The channel calls it off the async runtime, so it may block.
+    pub type AdmitClient = Arc<dyn Fn(&NamedPipeServer) -> bool + Send + Sync>;
+
+    /// The connections an event channel sends its frames on ([§event-channel]).
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    #[derive(Clone)]
+    pub enum Audience {
+        /// The first connection, whatever process it is from.
+        FirstConnection,
+        /// The first connection whose client the function admits.
+        ///
+        /// The channel closes a connection whose client is not admitted without sending a frame on it, and then
+        /// listens again on the same pipe instance.
+        Admitted(AdmitClient),
+    }
+
     /// Create the event channel for an operation.
     ///
     /// The named pipe instance is created (with its security descriptor) before this
@@ -593,6 +627,18 @@ mod windows_channel {
     /// It is otherwise [`open_operation_channel`], except that SYSTEM and Administrators open the pipe of a channel
     /// announcing 2.0 for reading only, as the client user does.
     pub fn open_operation_channel_announcing(
+        version: ChannelVersion,
+        operation_id: &str,
+        client_sid: &Sid,
+    ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
+        open_operation_channel_serving(Audience::FirstConnection, version, operation_id, client_sid)
+    }
+
+    /// Create the event channel for an operation, which sends its frames on a connection of `audience`.
+    ///
+    /// It is otherwise [`open_operation_channel_announcing`].
+    pub fn open_operation_channel_serving(
+        audience: Audience,
         version: ChannelVersion,
         operation_id: &str,
         client_sid: &Sid,
@@ -629,7 +675,7 @@ mod windows_channel {
         let writer_sink = sink.clone();
         let operation_id = operation_id.to_owned();
         tokio::spawn(async move {
-            run_channel(version, server, writer_sink, &operation_id).await;
+            run_channel(audience, version, server, writer_sink, &operation_id).await;
         });
 
         Ok((sink, descriptor))
@@ -637,29 +683,22 @@ mod windows_channel {
 
     /// Serve one client connection on the operation's event pipe, best-effort.
     async fn run_channel(
+        audience: Audience,
         version: ChannelVersion,
         server: NamedPipeServer,
         sink: OperationEventSink,
         operation_id: &str,
     ) {
-        // Wait for a client; once the operation finishes without one, linger only
-        // for a bounded grace period so late clients can still fetch the frames.
-        let connected = tokio::select! {
-            result = server.connect() => result.is_ok(),
-            () = sink.finished() => {
-                matches!(
-                    tokio::time::timeout(NEVER_CONNECTED_LINGER, server.connect()).await,
-                    Ok(Ok(()))
-                )
-            }
+        let connected = match audience {
+            Audience::FirstConnection => accept_first(server, &sink).await,
+            Audience::Admitted(admit) => accept_admitted(server, &sink, &admit, operation_id).await,
         };
-        if !connected {
+        let Some(mut server) = connected else {
             debug!(operation_id, "No client connected to the event channel");
             return;
-        }
+        };
 
         debug!(operation_id, "Client connected to the event channel");
-        let mut server = server;
 
         let (version_major, version_minor) = version.numbers();
         let hello = EventFrame::Hello {
@@ -707,6 +746,111 @@ mod windows_channel {
         })
         .await;
         debug!(operation_id, "Event channel closed");
+    }
+
+    /// Waits for the first connection on `server`, and returns the pipe once a client is connected.
+    ///
+    /// Returns `None` when no client connects before the channel stops waiting for one.
+    async fn accept_first(server: NamedPipeServer, sink: &OperationEventSink) -> Option<NamedPipeServer> {
+        // Wait for a client; once the operation finishes without one, linger only
+        // for a bounded grace period so late clients can still fetch the frames.
+        let connected = tokio::select! {
+            result = server.connect() => result.is_ok(),
+            () = sink.finished() => {
+                matches!(
+                    tokio::time::timeout(NEVER_CONNECTED_LINGER, server.connect()).await,
+                    Ok(Ok(()))
+                )
+            }
+        };
+
+        connected.then_some(server)
+    }
+
+    /// Waits for the first connection on `server` whose client `admit` admits, and returns the pipe connected to it.
+    ///
+    /// Returns `None` when no such client connects before the channel stops waiting for one.
+    async fn accept_admitted(
+        server: NamedPipeServer,
+        sink: &OperationEventSink,
+        admit: &AdmitClient,
+        operation_id: &str,
+    ) -> Option<NamedPipeServer> {
+        // UNTESTED: The channel closes 60 seconds after the status became terminal when no admitted client connected,
+        // however many connections it refused in that time, and no refused connection closes it earlier.
+        // A wait that started again with each refused connection would let a process that connects in a loop keep the
+        // pipe and the queued output for as long as it likes.
+        // No test waits 60 seconds; when changing this function, keep one wait for the whole loop, and keep it out of
+        // the admission of a client that is already connected.
+        let linger = async {
+            sink.finished().await;
+            tokio::time::sleep(NEVER_CONNECTED_LINGER).await;
+        };
+        tokio::pin!(linger);
+
+        let mut server = server;
+        let mut refused_before = false;
+        let mut admit_from = tokio::time::Instant::now();
+
+        loop {
+            let connected = tokio::select! {
+                // A client that connects in a loop is always there, and must not keep the wait from ending.
+                biased;
+                () = &mut linger => false,
+                result = server.connect() => result.is_ok(),
+            };
+            if !connected {
+                return None;
+            }
+            if refused_before {
+                // The pipe still holds what its read for the refused connection ended with.
+                // Taking it makes the pipe read for this connection, which the wait for the served client to close
+                // its end relies on.
+                let _ = server.try_read(&mut [0u8; 1]);
+            }
+
+            tokio::time::sleep_until(admit_from).await;
+
+            let admission = tokio::task::spawn_blocking({
+                let admit = Arc::clone(admit);
+                move || {
+                    let admitted = admit(&server);
+                    (server, admitted)
+                }
+            });
+            let admitted;
+            (server, admitted) = match admission.await {
+                Ok(admission) => admission,
+                Err(error) => {
+                    debug!(operation_id, %error, "Failed to tell whether the event channel admits a client");
+                    return None;
+                }
+            };
+            if admitted {
+                return Some(server);
+            }
+
+            debug!(operation_id, "Refused a connection to the event channel");
+            // The same instance listens again: the pipe never has a second one.
+            if let Err(error) = server.disconnect() {
+                debug!(operation_id, %error, "Failed to close a refused connection to the event channel");
+                return None;
+            }
+            // The pipe started a read when the client connected, which the disconnection ends.
+            // Its end is awaited here, so that it is not taken for something the next client did.
+            let read = tokio::time::timeout(REFUSED_READ_TIMEOUT, server.read(&mut [0u8; 1])).await;
+            if !matches!(read, Ok(Ok(0) | Err(_))) {
+                // A client has no write access to the pipe, and a disconnection ends a read at once.
+                debug!(
+                    operation_id,
+                    ?read,
+                    "Failed to end the read of a refused connection to the event channel"
+                );
+                return None;
+            }
+            refused_before = true;
+            admit_from = tokio::time::Instant::now() + REFUSAL_PAUSE;
+        }
     }
 
     /// Write one frame with a bounded deadline.
@@ -1156,7 +1300,7 @@ mod tests {
 }
 
 #[cfg(all(test, windows))]
-mod pipe_tests {
+pub(crate) mod pipe_tests {
     use std::time::Duration;
 
     use now_policy_api::EventChannelKind;
@@ -1190,6 +1334,11 @@ mod pipe_tests {
             .open(&path)
             .expect("connect to event channel pipe");
 
+        read_frames(&mut client).await
+    }
+
+    /// Reads the frames `client` receives, up to `Finish` or to the end of the stream.
+    async fn read_frames(client: &mut tokio::net::windows::named_pipe::NamedPipeClient) -> Vec<EventFrame> {
         let mut decoder = EventFrameDecoder::new();
         let mut frames = Vec::new();
         let mut buffer = [0u8; 4096];
@@ -1500,5 +1649,124 @@ mod pipe_tests {
         assert!(saw_finish, "finish frame must arrive even for slow readers");
         assert!(skipped > 0, "slow reader must observe overflow");
         assert_eq!(received + skipped, (chunk.len() * pushes) as u64);
+    }
+
+    /// An audience that admits the client of each connection as `answers` says, in the order of the connections.
+    fn admitting(answers: &'static [bool]) -> Audience {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+
+        Audience::Admitted(Arc::new(move |_pipe| {
+            let connection = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *answers.get(connection).expect("the test opens no other connection")
+        }))
+    }
+
+    /// Opens the channel of a 2.0 operation that sends its frames on a connection of `audience`.
+    fn open_serving(audience: Audience, tag: &str) -> (OperationEventSink, String) {
+        let (sink, descriptor) = open_operation_channel_serving(
+            audience,
+            ChannelVersion::V2_0,
+            &test_operation_id(tag),
+            &current_user_sid(),
+        )
+        .expect("open channel");
+
+        (sink, descriptor.path)
+    }
+
+    /// Opens the event pipe `pipe_name` for reading, once the pipe listens.
+    pub(crate) async fn connect(pipe_name: &str) -> tokio::net::windows::named_pipe::NamedPipeClient {
+        const ERROR_PIPE_BUSY: i32 = 231;
+
+        let path = format!(r"\\.\pipe\{pipe_name}");
+        let connected = async {
+            loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new()
+                    .write(false)
+                    .open(&path)
+                {
+                    Ok(client) => return client,
+                    // The pipe has one instance, which is taking its previous client off.
+                    Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("connect to event channel pipe: {error}"),
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), connected)
+            .await
+            .expect("the pipe listens again")
+    }
+
+    /// Connects to the event pipe `pipe_name`, and returns the bytes the channel sent before it closed the connection.
+    pub(crate) async fn bytes_of_a_closed_connection(pipe_name: &str) -> Vec<u8> {
+        let mut client = connect(pipe_name).await;
+        let mut received = Vec::new();
+        // The read ends with an error when the channel closes the connection, and keeps what it read before.
+        let _ = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut received))
+            .await
+            .expect("the channel closes the connection");
+
+        received
+    }
+
+    const HELLO_2_0: EventFrame = EventFrame::Hello {
+        version_major: 2,
+        version_minor: 0,
+    };
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_channel_for_admitted_clients_sends_its_frames_on_the_connection_of_one() {
+        let (sink, pipe_name) = open_serving(admitting(&[true]), "admitted");
+        sink.stdout(b"output");
+        sink.finish();
+
+        let frames = read_frames(&mut connect(&pipe_name).await).await;
+
+        assert_eq!(
+            frames,
+            [HELLO_2_0, EventFrame::Stdout("output".to_owned()), EventFrame::Finish]
+        );
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_refused_connection_gets_no_frame_and_the_next_admitted_one_gets_them_all() {
+        let (sink, pipe_name) = open_serving(admitting(&[false, false, true]), "refused");
+        sink.stdout(b"output");
+        sink.finish();
+
+        for _ in 0..2 {
+            let received = bytes_of_a_closed_connection(&pipe_name).await;
+            assert_eq!(received, [0u8; 0]);
+            // The pipe of the channel allows no other instance.
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .create(format!(r"\\.\pipe\{pipe_name}"))
+                .expect_err("the pipe got a second instance");
+        }
+        let frames = read_frames(&mut connect(&pipe_name).await).await;
+
+        assert_eq!(
+            frames,
+            [HELLO_2_0, EventFrame::Stdout("output".to_owned()), EventFrame::Finish]
+        );
+    }
+
+    // oracle: mutant leaving in the pipe the result of the read it started for a refused connection, which ends the wait for the served client to read its last frames as soon as FINISH is written
+    #[tokio::test]
+    async fn the_channel_waits_for_the_client_it_serves_to_close_after_it_refused_a_connection() {
+        let (sink, pipe_name) = open_serving(admitting(&[false, true]), "refused-drain");
+        sink.finish();
+        bytes_of_a_closed_connection(&pipe_name).await;
+
+        let mut client = connect(&pipe_name).await;
+        let frames = read_frames(&mut client).await;
+        let closed = tokio::time::timeout(Duration::from_millis(500), client.read(&mut [0u8; 1])).await;
+
+        assert_eq!(frames, [HELLO_2_0, EventFrame::Finish]);
+        assert!(closed.is_err(), "the channel closed its end first: {closed:?}");
     }
 }
