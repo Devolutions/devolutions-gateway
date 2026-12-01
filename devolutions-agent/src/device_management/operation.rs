@@ -1115,13 +1115,9 @@ mod tests {
     use now_policy_api as api;
 
     use super::super::rescan::RescanEndpoint;
-    use super::super::test_tempdir;
+    use super::super::{SETTLE_GUARD, test_tempdir};
     use super::*;
 
-    /// Bounds a wait that must end, generously enough to absorb slow journal I/O.
-    ///
-    /// INVARIANT: Shorter than `START_WAIT`, so an operation that waits for its start deadline still exceeds it.
-    const SETTLE_GUARD: Duration = Duration::from_secs(30);
     const _: () = assert!(SETTLE_GUARD.as_secs() < START_WAIT.as_secs());
 
     fn request(operation: PackageOperationType, manager: &str, source: &str, scope: &str) -> PackageOperationRequest {

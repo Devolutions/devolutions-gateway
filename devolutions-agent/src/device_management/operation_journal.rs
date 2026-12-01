@@ -1104,6 +1104,7 @@ mod tests {
 
     use camino::Utf8PathBuf;
 
+    use super::super::SETTLE_GUARD;
     use super::*;
 
     #[derive(Debug)]
@@ -1446,7 +1447,7 @@ mod tests {
             let journal = Arc::clone(&journal);
             std::thread::spawn(move || journal.admit("authority", &request("blocked", "pkg")))
         };
-        if let Err(error) = entered_rx.recv_timeout(Duration::from_secs(10)) {
+        if let Err(error) = entered_rx.recv_timeout(SETTLE_GUARD) {
             drop(resume_tx);
             let _ = writer.join();
             return Err(error.into());
@@ -1640,7 +1641,7 @@ mod tests {
         std::fs::remove_file(journal_path(&data).join(INDEX_NAME))?;
         assert!(journal.admit("authority", &new).is_err());
 
-        let outcome = receiver.recv_timeout(Duration::from_secs(5));
+        let outcome = receiver.recv_timeout(SETTLE_GUARD);
         if outcome.is_err() {
             let _ = journal.complete("authority", &pending, Outcome::Unknown);
         }
@@ -2074,7 +2075,7 @@ mod tests {
             std::thread::spawn(move || journal.admit("authority", &request("new", "pkg")))
         };
         let changed = (|| {
-            entered_rx.recv_timeout(Duration::from_secs(10))?;
+            entered_rx.recv_timeout(SETTLE_GUARD)?;
             change(&journal)?;
             resume_tx.send(())?;
             anyhow::Ok(())
