@@ -544,10 +544,11 @@ pub(super) mod tests {
     // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §operations
     #[test]
     fn an_update_without_a_source_waits_for_no_record() {
-        let [_, mut windows_powershell] = updates_from_a_recorded_source();
-        windows_powershell.source = None;
+        for mut request in updates_from_a_recorded_source() {
+            request.source = None;
 
-        plan(&windows_powershell).expect("Windows PowerShell");
+            plan(&request).unwrap_or_else(|error| panic!("{}: {error:#}", request.manager.as_str()));
+        }
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-powershell
@@ -929,6 +930,29 @@ pub(super) mod tests {
                 "{case}: {words:?}"
             );
             assert!(!words.iter().any(|word| word == "-Repository"), "{case}: {words:?}");
+        }
+    }
+
+    // Under Scoop, "the broker passes `Package.Id` alone".
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_scoop_command_without_a_source_passes_the_package_id_alone() {
+        for (operation, subcommand) in [
+            // oracle: reference Scoop, `libexec/scoop-install.ps1`: "# Usage: scoop install <app> [options]"
+            (Operation::Install, "'install'"),
+            // oracle: reference Scoop, `libexec/scoop-update.ps1`: "# Usage: scoop update <app> [options]"
+            (Operation::Update, "'update'"),
+            // oracle: reference Scoop, `libexec/scoop-uninstall.ps1`: "# Usage: scoop uninstall <app> [options]"
+            (Operation::Uninstall, "'uninstall'"),
+        ] {
+            let words = script_words(&without_source(operation, Manager::Scoop, "7zip"));
+
+            assert_eq!(
+                position(&words, subcommand) + 1,
+                position(&words, "'7zip'"),
+                "{}: {words:?}",
+                operation.as_str()
+            );
         }
     }
 }

@@ -89,12 +89,13 @@ pub(crate) fn build_scoop_command_as(
 }
 
 fn validate_scoop_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
-    // UNTESTED: refusing every update keeps Scoop from updating an app from a bucket other than the one the
-    // request names, until the broker reads the bucket recorded at install (`scoop-install.json` or
-    // `install.json` in the app's current version directory).
+    // UNTESTED: refusing every update of a request that chooses its source keeps Scoop from updating an app from a
+    // bucket other than the one the request names, until the broker reads the bucket recorded at install
+    // (`scoop-install.json` or `install.json` in the app's current version directory).
     // Scoop resolves that directory from `SCOOP`, its `root_path` setting or its own location, so such a check
     // must resolve it the way the `scoop.ps1` the broker runs does.
-    if request.operation == Operation::Update {
+    // A request that leaves the source to Scoop names no bucket for the recorded one to differ from.
+    if request.operation == Operation::Update && source == SourceChoice::Request {
         bail!(
             "Scoop updates are not supported by the broker because Scoop updates an app from the bucket recorded at install, not from the requested bucket"
         );
@@ -421,6 +422,40 @@ mod tests {
             request.source.name = source.to_owned();
             request.source.url = None;
             build_scoop_command(&request).expect_err("update must be rejected");
+        }
+    }
+
+    /// The command of `operation` on `id` for a request that leaves the bucket to Scoop.
+    fn build_without_bucket(operation: Operation, id: &str) -> anyhow::Result<Vec<String>> {
+        let mut request = make_request();
+        request.operation = operation;
+        request.source = RequestSource {
+            name: String::new(),
+            url: None,
+        };
+        request.package.id = PackageIdentifier::from(id.to_owned());
+        build_scoop_command_as(&request, SourceChoice::Manager, Elevation::Standard)
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn a_request_that_leaves_the_bucket_to_scoop_names_one_app_by_its_package_id() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for id in ["7zip", "git-with_openssh", "python3.12"] {
+                build_without_bucket(operation, id).unwrap_or_else(|error| panic!("{operation:?} {id}: {error:#}"));
+            }
+            for id in [
+                "",
+                "extras/7zip",
+                "7zip@24.09",
+                "7zip.json",
+                "7zip.JSON",
+                "7zip.",
+                "a...b",
+                "https://example.test/app.json",
+            ] {
+                assert!(build_without_bucket(operation, id).is_err(), "{operation:?} {id}");
+            }
         }
     }
 
