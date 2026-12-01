@@ -230,7 +230,7 @@ pub(crate) fn busy_response() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         [(axum::http::header::RETRY_AFTER, BUSY_RETRY_AFTER_SECONDS)],
         Json(error_response(
-            ErrorCode::BrokerPaused,
+            ErrorCode::BrokerBusy,
             "package broker is busy; retry later",
         )),
     )
