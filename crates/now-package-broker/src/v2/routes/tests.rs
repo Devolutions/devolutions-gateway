@@ -3490,22 +3490,28 @@ async fn bypass_requests_with_one_token_that_arrive_together_start_one_operation
 // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
 #[tokio::test]
 async fn a_readable_bypass_request_without_source_runs_its_command_without_a_source() {
+    // Each case names the option its manager takes a source with, when the command of its operation has one.
+    // Scoop and Vcpkg take a source inside the package they are given, which the tests of the plan read.
     let cases = [
         (
             "an install through WinGet",
             serde_json::json!({ "Manager": "Winget", "Package": { "Id": "Git.Git" } }),
+            Some("--source"),
         ),
         (
             "an elevated update through WinGet",
             serde_json::json!({ "Operation": "Update", "Manager": "Winget", "Elevation": "Elevated" }),
+            Some("--source"),
         ),
         (
             "an elevated install through Chocolatey",
             serde_json::json!({ "Manager": "Chocolatey", "Package": { "Id": "git" }, "Elevation": "Elevated" }),
+            Some("--source"),
         ),
         (
             "an install through PowerShell",
             serde_json::json!({ "Manager": "PowerShell", "Package": { "Id": "Pester" } }),
+            Some("-Repository"),
         ),
         (
             "an elevated uninstall through PowerShell7",
@@ -3515,22 +3521,26 @@ async fn a_readable_bypass_request_without_source_runs_its_command_without_a_sou
                 "Package": { "Id": "Pester" },
                 "Elevation": "Elevated",
             }),
+            None,
         ),
         (
             "an install through Scoop of an id that names one app",
             serde_json::json!({ "Manager": "Scoop", "Package": { "Id": "git" } }),
+            None,
         ),
         (
             "an install through Vcpkg of a port with a triplet",
             serde_json::json!({ "Manager": "Vcpkg", "Package": { "Id": "zlib:x64-windows" } }),
+            None,
         ),
         (
             "an uninstall through Dotnet",
             serde_json::json!({ "Operation": "Uninstall", "Manager": "Dotnet", "Package": { "Id": "dotnet-ef" } }),
+            None,
         ),
     ];
 
-    for (case, members) in cases {
+    for (case, members, source_option) in cases {
         let broker = Broker::from_state(state());
         let request = without_source(bypass_request("request-1", members));
         hold(&broker.state, TOKEN, &request);
@@ -3540,23 +3550,26 @@ async fn a_readable_bypass_request_without_source_runs_its_command_without_a_sou
         assert_eq!(reply.status, 200, "{case}: {reply:?}");
         // An operation whose command the broker cannot build ends `Failed` without a run.
         broker.step(Step::Launch(at(0)));
-        broker.step(Step::Exit(0));
-        broker.wait_for(operation_id(&reply), "Completed").await;
+        tokio::time::timeout(Duration::from_secs(5), broker.wait_for(operation_id(&reply), "Running"))
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the operation never ran"));
         let ran = ran(&broker);
         let [run] = ran.as_slice() else {
             panic!("{case}: the broker ran {} operations", ran.len());
         };
-        // WinGet, Chocolatey and .NET tool take a source as `--source`, and the PowerShell managers as `-Repository`.
-        assert!(
-            !run.command
-                .iter()
-                .any(|argument| argument == "--source" || argument.contains("-Repository")),
-            "{case}: {:?}",
-            run.command
-        );
+        if let Some(source_option) = source_option {
+            // A PowerShell manager gets its options inside one argument, after a space.
+            let inside = format!(" {source_option} ");
+            assert!(
+                !run.command
+                    .iter()
+                    .any(|argument| argument == source_option || argument.contains(&inside)),
+                "{case}: {:?}",
+                run.command
+            );
+        }
     }
 }
-
 // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
 #[tokio::test]
 async fn a_bypass_request_without_source_that_its_other_members_make_unreadable_is_bypass_request_unreadable() {
