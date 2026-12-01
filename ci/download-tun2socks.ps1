@@ -15,8 +15,9 @@ if (-Not (Test-Path $Destination)) {
 }
 
 # Downloads and archives go to a scratch folder that is not removed: right after extraction, a scanner can still hold
-# the new files open, and removing the folder then fails with "not empty", while the runner discards it anyway.
-$Scratch = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid())
+# the new files open, and removing the folder then fails with "not empty". The runner empties RUNNER_TEMP after each job.
+$TempRoot = if ($Env:RUNNER_TEMP) { $Env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+$Scratch = Join-Path $TempRoot ([System.Guid]::NewGuid())
 New-Item -Path $Scratch -ItemType Directory | Out-Null
 
 $WintunVersion = "0.14.1"
