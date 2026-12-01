@@ -9,6 +9,7 @@ use axum::response::Response;
 use now_policy_api::v2;
 
 use super::held::Decided;
+use super::protection::protected_package;
 use super::{Connection, error_response, internal_error, json};
 use crate::auth::PipeClient;
 use crate::v2::execution::{Caller, Existing, OperationState, Owner, Start, StartedOperation, Status};
@@ -48,6 +49,11 @@ impl Connection {
         // A request the broker holds an operation for is neither evaluated nor started.
         if let Some(existing) = executions.existing(&caller.owner, request_id, &package_request) {
             return existing_execution(existing);
+        }
+
+        // A protected uninstall starts nothing, and its `RequestId` stays unused.
+        if self.is_protected_uninstall((&package_request).into()) {
+            return protected_package();
         }
 
         let evaluated = match self.decide(&package_request) {

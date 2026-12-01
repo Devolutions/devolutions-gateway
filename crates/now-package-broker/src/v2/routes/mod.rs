@@ -10,6 +10,7 @@ mod capabilities;
 mod held;
 mod operations;
 mod policy;
+mod protection;
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -230,6 +231,10 @@ impl Connection {
     ///
     /// [§evaluate]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#evaluate
     fn evaluate(&self, request: &v2::EvaluationRequest) -> Response {
+        if self.is_protected_uninstall(request.into()) {
+            return protection::protected_package();
+        }
+
         match self.decide(request) {
             Ok(evaluated) => json(
                 StatusCode::OK,
@@ -246,7 +251,8 @@ impl Connection {
     /// Evaluates `request` against the accepted policy at the current time.
     ///
     /// The error is the response of a request that gets no evaluation response: `PolicyUnavailable` and `NotRunnable`,
-    /// in that order, are the outcomes an evaluation and an execution request share ([§evaluate], [§execute]).
+    /// in that order, are the outcomes an evaluation and an execution request share once neither is a protected
+    /// uninstall, which the caller answers before it calls this ([§evaluate], [§execute]).
     ///
     /// [§evaluate]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#evaluate
     /// [§execute]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#execute

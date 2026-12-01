@@ -5,11 +5,11 @@
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use now_policy_api::v2;
-use tracing::warn;
 
 use super::operations::operation_status;
+use super::protection::protected_package;
 use super::{Connection, error_response, internal_error, json};
-use crate::v2::bypass::{Reading, TokenDigest, read, uninstall_names_agent};
+use crate::v2::bypass::{Reading, TokenDigest, read};
 use crate::v2::execution::{Existing, Start, StartedOperation};
 
 impl Connection {
@@ -57,24 +57,9 @@ impl Connection {
             return token_rejected();
         }
 
-        if request.operation == v2::Operation::Uninstall {
-            let names_agent = match (self.state.agent_product_code)() {
-                Ok(product_code) => uninstall_names_agent(request.manager, request.package.id.as_str(), product_code),
-                Err(error) => {
-                    warn!(
-                        error = format!("{error:#}"),
-                        "Failed to read the product code of the installed Devolutions Agent"
-                    );
-                    // The broker cannot verify that the request does not uninstall the Agent.
-                    true
-                }
-            };
-            if names_agent {
-                return error_response(
-                    v2::ErrorCode::ProtectedPackage,
-                    "the broker does not uninstall Devolutions Agent",
-                );
-            }
+        // Nothing starts, so the token is not used up.
+        if self.is_protected_uninstall(request.into()) {
+            return protected_package();
         }
 
         let package_request = match read(request) {

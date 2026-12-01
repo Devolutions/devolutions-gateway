@@ -7,5 +7,5 @@
 mod reading;
 mod tokens;
 
-pub(crate) use self::reading::{Reading, read, uninstall_names_agent};
+pub(crate) use self::reading::{Reading, read};
 pub(crate) use self::tokens::{BypassTokens, TokenDigest};

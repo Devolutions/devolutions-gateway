@@ -1,11 +1,9 @@
-//! How the broker reads a bypass request ([§bypass-reading]), and which one names Devolutions Agent ([§bypass]).
+//! How the broker reads a bypass request ([§bypass-reading]).
 //!
-//! [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
 //! [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
 
 use now_policy_api::v2;
 use now_policy_eval as eval;
-use uuid::Uuid;
 
 use crate::v2::wire;
 
@@ -39,40 +37,6 @@ pub(crate) fn read(request: &v2::BypassRequest) -> Result<Reading, eval::BadRequ
             Ok(Reading::Readable(Box::new(read_as)))
         }
         eval::BypassReading::Unreadable => Ok(Reading::Unreadable),
-    }
-}
-
-/// Tells whether an Uninstall through `manager` of `package_id` names Devolutions Agent ([§bypass]).
-///
-/// `agent_product_code` is the product code of the installed Devolutions Agent, when one is installed.
-///
-/// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
-pub(crate) fn uninstall_names_agent(manager: v2::Manager, package_id: &str, agent_product_code: Option<Uuid>) -> bool {
-    let name = package_id.split_once('#').map_or(package_id, |(name, _)| name);
-    let name = name.rsplit_once('@').map_or(name, |(name, _)| name);
-
-    match manager {
-        v2::Manager::Winget => {
-            name.eq_ignore_ascii_case("Devolutions.Agent")
-                || agent_product_code
-                    .is_some_and(|code| package_id.to_ascii_lowercase().contains(&code.hyphenated().to_string()))
-        }
-        v2::Manager::Chocolatey => name.eq_ignore_ascii_case("devo-agent"),
-        v2::Manager::PowerShell
-        | v2::Manager::PowerShell7
-        | v2::Manager::Apt
-        | v2::Manager::Bun
-        | v2::Manager::Cargo
-        | v2::Manager::Dnf
-        | v2::Manager::Dotnet
-        | v2::Manager::Flatpak
-        | v2::Manager::Homebrew
-        | v2::Manager::Npm
-        | v2::Manager::Pacman
-        | v2::Manager::Pip
-        | v2::Manager::Scoop
-        | v2::Manager::Snap
-        | v2::Manager::Vcpkg => false,
     }
 }
 
@@ -397,76 +361,5 @@ mod tests {
         uninstall_with_source.operation = v2::Operation::Uninstall;
 
         assert_eq!(read(&uninstall_with_source), Err(eval::BadRequest));
-    }
-
-    const PRODUCT_CODE: &str = "0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b";
-
-    fn product_code() -> Option<Uuid> {
-        Some(PRODUCT_CODE.parse().expect("a UUID"))
-    }
-
-    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
-    #[test]
-    fn an_uninstall_names_devolutions_agent_by_its_id_or_by_its_product_code() {
-        let cases = [
-            (v2::Manager::Winget, "Devolutions.Agent"),
-            (v2::Manager::Winget, "devolutions.AGENT"),
-            // The text from the first `#` is removed, then the text from the last `@`.
-            (v2::Manager::Winget, "Devolutions.Agent#main"),
-            (v2::Manager::Winget, "Devolutions.Agent@2026.1.0"),
-            (v2::Manager::Winget, "Devolutions.Agent@1#a@b#c"),
-            (v2::Manager::Chocolatey, "devo-agent"),
-            (v2::Manager::Chocolatey, "Devo-Agent"),
-            (v2::Manager::Chocolatey, "devo-agent@2026.1.0"),
-            (v2::Manager::Winget, "{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}"),
-            (v2::Manager::Winget, "{0F2A6B3C-4D5E-4F60-8A9B-0C1D2E3F4A5B}"),
-            (
-                v2::Manager::Winget,
-                "ARP/Machine/X64/{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}@1",
-            ),
-        ];
-
-        for (manager, package_id) in cases {
-            assert!(
-                uninstall_names_agent(manager, package_id, product_code()),
-                "{manager:?} {package_id}"
-            );
-        }
-    }
-
-    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
-    #[test]
-    fn an_uninstall_of_anything_else_does_not_name_devolutions_agent() {
-        let cases = [
-            (v2::Manager::Winget, "Devolutions.Agent2"),
-            (v2::Manager::Winget, "Devolutions.Agent.Tools"),
-            (v2::Manager::Winget, "devo-agent"),
-            (v2::Manager::Chocolatey, "Devolutions.Agent"),
-            (v2::Manager::Scoop, "Devolutions.Agent"),
-            (v2::Manager::Winget, "scope@Devolutions.Agent"),
-            (v2::Manager::Winget, "other#Devolutions.Agent"),
-            // The product code names the Agent through WinGet only, and in hyphenated form.
-            (v2::Manager::Chocolatey, "{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}"),
-            (v2::Manager::Winget, "{0f2a6b3c4d5e4f608a9b0c1d2e3f4a5b}"),
-            (v2::Manager::Winget, "{1f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}"),
-        ];
-
-        for (manager, package_id) in cases {
-            assert!(
-                !uninstall_names_agent(manager, package_id, product_code()),
-                "{manager:?} {package_id}"
-            );
-        }
-    }
-
-    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
-    #[test]
-    fn without_an_installed_agent_no_product_code_names_it() {
-        assert!(!uninstall_names_agent(
-            v2::Manager::Winget,
-            "{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}",
-            None
-        ));
-        assert!(uninstall_names_agent(v2::Manager::Winget, "Devolutions.Agent", None));
     }
 }

@@ -2100,21 +2100,48 @@ async fn assert_failed_without_a_step(broker: &Broker, started: &Reply) {
     assert_eq!(broker.runs().await, 0);
 }
 
-// oracle: mutant running an allowed uninstall of the Devolutions Agent, or any uninstall when the product code of the
-// installed Agent cannot be read
+// oracle: mutant running an allowed uninstall that names the Devolutions Agent found installed when its operation
+// starts, or any allowed uninstall when the product code of the installed Agent cannot be read by then
 #[tokio::test]
-async fn an_allowed_uninstall_of_the_devolutions_agent_ends_failed_without_a_step() {
-    let broker = Broker::with_policy(ALLOW_ALL, "");
-    let started = broker.start(&uninstall("Devolutions.Agent")).await;
-    assert_eq!(started.body["Decision"]["Outcome"], "Allow");
-    assert_failed_without_a_step(&broker, &started).await;
+async fn an_allowed_uninstall_found_protected_when_its_operation_starts_ends_failed_without_a_step() {
+    thread_local! {
+        /// How many times the broker of a case read the product code of the installed Devolutions Agent.
+        static READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    // The first read of a broker, which answering the request makes, finds no installed Agent, so the request is no
+    // protected uninstall.
+    // The next one, which starting the operation makes, finds what the case says.
+    let cases: [(&str, AgentProductCode, &str); 2] = [
+        (
+            "an Agent installed in the meantime",
+            || match READS.replace(READS.get() + 1) {
+                0 => Ok(None),
+                _ => AGENT_PRODUCT_CODE(),
+            },
+            "{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}",
+        ),
+        (
+            "a product code the broker cannot read any more",
+            || match READS.replace(READS.get() + 1) {
+                0 => Ok(None),
+                _ => anyhow::bail!("the registry cannot be read"),
+            },
+            "Git.Git",
+        ),
+    ];
 
-    let broker = Broker::from_state(BrokerState {
-        agent_product_code: || anyhow::bail!("the registry cannot be read"),
-        ..state_with_policy(ALLOW_ALL, "")
-    });
-    let started = broker.start(&uninstall("Git.Git")).await;
-    assert_failed_without_a_step(&broker, &started).await;
+    for (case, agent_product_code, id) in cases {
+        READS.set(0);
+        let broker = Broker::from_state(BrokerState {
+            agent_product_code,
+            ..state_with_policy(ALLOW_ALL, "")
+        });
+
+        let started = broker.start(&uninstall(id)).await;
+
+        assert_eq!(started.body["Decision"]["Outcome"], "Allow", "{case}");
+        assert_failed_without_a_step(&broker, &started).await;
+    }
 }
 
 // oracle: mutant refusing every uninstall as one of the Devolutions Agent
@@ -2126,6 +2153,325 @@ async fn an_allowed_uninstall_of_another_package_runs() {
 
     broker.step(Step::Launch(at(0)));
     broker.wait_for(operation_id(&started), "Running").await;
+    assert_eq!(broker.runs().await, 1);
+}
+
+/// A read of the product code of the installed Devolutions Agent that finds no installed Agent.
+const NO_PRODUCT_CODE: AgentProductCode = || Ok(None);
+
+/// A read of the product code of the installed Devolutions Agent that fails.
+const UNREADABLE_PRODUCT_CODE: AgentProductCode = || anyhow::bail!("the registry cannot be read");
+
+/// The members of a package request for the package `id` of Chocolatey.
+fn chocolatey(operation: &str, id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Operation": operation,
+        "Manager": "Chocolatey",
+        "Source": { "Name": "chocolatey" },
+        "Package": { "Id": id },
+    })
+}
+
+/// The members of a package request to uninstall the package `id` of WinGet.
+fn winget_uninstall(id: &str) -> serde_json::Value {
+    serde_json::json!({ "Operation": "Uninstall", "Package": { "Id": id } })
+}
+
+fn with_uninstall_previous(mut members: serde_json::Value) -> serde_json::Value {
+    members["OptIns"] = serde_json::json!({ "UninstallPrevious": {} });
+    members
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §protected-package
+#[tokio::test]
+async fn an_evaluation_or_execution_request_that_is_a_protected_uninstall_is_protected_package() {
+    let cases: [(&str, AgentProductCode, serde_json::Value); 12] = [
+        (
+            "an uninstall of the WinGet id of the Agent",
+            NO_PRODUCT_CODE,
+            winget_uninstall("Devolutions.Agent"),
+        ),
+        (
+            "the WinGet id in another case",
+            NO_PRODUCT_CODE,
+            winget_uninstall("devolutions.AGENT"),
+        ),
+        (
+            "the WinGet id before the first `#`",
+            NO_PRODUCT_CODE,
+            winget_uninstall("Devolutions.Agent#main"),
+        ),
+        (
+            "the WinGet id before the last `@`",
+            NO_PRODUCT_CODE,
+            winget_uninstall("Devolutions.Agent@2026.1.0"),
+        ),
+        (
+            "the WinGet id before the last `@` of what the first `#` leaves",
+            NO_PRODUCT_CODE,
+            winget_uninstall("Devolutions.Agent@1#a@b#c"),
+        ),
+        (
+            "an uninstall of the Chocolatey id of the Agent",
+            NO_PRODUCT_CODE,
+            chocolatey("Uninstall", "devo-agent"),
+        ),
+        (
+            "the Chocolatey id in another case before an `@`",
+            NO_PRODUCT_CODE,
+            chocolatey("Uninstall", "Devo-Agent@2026.1.0"),
+        ),
+        (
+            "a WinGet id that contains the product code in another case",
+            AGENT_PRODUCT_CODE,
+            winget_uninstall("ARP/Machine/X64/{0F2A6B3C-4D5E-4F60-8A9B-0C1D2E3F4A5B}"),
+        ),
+        (
+            "an install of the Agent with UninstallPrevious",
+            NO_PRODUCT_CODE,
+            with_uninstall_previous(serde_json::json!({ "Package": { "Id": "Devolutions.Agent" } })),
+        ),
+        (
+            "an update of the Agent with UninstallPrevious",
+            NO_PRODUCT_CODE,
+            with_uninstall_previous(chocolatey("Update", "devo-agent")),
+        ),
+        (
+            "an uninstall of another package through any manager while the product code cannot be read",
+            UNREADABLE_PRODUCT_CODE,
+            serde_json::json!({
+                "Operation": "Uninstall",
+                "Manager": "Npm",
+                "Source": { "Name": "npm" },
+                "Package": { "Id": "left-pad" },
+            }),
+        ),
+        (
+            "an install of another package with UninstallPrevious while the product code cannot be read",
+            UNREADABLE_PRODUCT_CODE,
+            with_uninstall_previous(serde_json::json!({})),
+        ),
+    ];
+
+    for (case, agent_product_code, members) in cases {
+        for (path, request) in [
+            (EVALUATE, package_request(members.clone())),
+            (EXECUTE, execution_request("request-1", members.clone())),
+        ] {
+            // In audit mode, the policy denies no request that the broker reads.
+            let broker = Broker::from_state(BrokerState {
+                agent_product_code,
+                ..state_with_policy("[]", AUDIT_MODE)
+            });
+
+            let reply = send(&broker.state, &client(), post_value(path, &request)).await;
+
+            assert_eq!(reply.body["Code"], "ProtectedPackage", "{case} at {path}: {reply:?}");
+            reply.assert_error(422, "ProtectedPackage");
+            assert_eq!(broker.runs().await, 0, "{case} at {path}");
+        }
+    }
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §protected-package
+#[tokio::test]
+async fn a_request_that_is_no_protected_uninstall_is_evaluated() {
+    let cases: [(&str, AgentProductCode, serde_json::Value); 10] = [
+        (
+            "an install of the Agent while the product code cannot be read",
+            UNREADABLE_PRODUCT_CODE,
+            serde_json::json!({ "Package": { "Id": "Devolutions.Agent" } }),
+        ),
+        (
+            "an update of the Agent while the product code cannot be read",
+            UNREADABLE_PRODUCT_CODE,
+            chocolatey("Update", "devo-agent"),
+        ),
+        (
+            "an uninstall of another package",
+            AGENT_PRODUCT_CODE,
+            winget_uninstall("Git.Git"),
+        ),
+        (
+            "an uninstall of the WinGet id of the Agent through Chocolatey",
+            NO_PRODUCT_CODE,
+            chocolatey("Uninstall", "Devolutions.Agent"),
+        ),
+        (
+            "an uninstall of the Chocolatey id of the Agent through WinGet",
+            NO_PRODUCT_CODE,
+            winget_uninstall("devo-agent"),
+        ),
+        (
+            "an uninstall of an id that goes on after the WinGet id of the Agent",
+            NO_PRODUCT_CODE,
+            winget_uninstall("Devolutions.Agent.Tools"),
+        ),
+        (
+            "an uninstall of an id that has the WinGet id of the Agent after a `#`",
+            NO_PRODUCT_CODE,
+            winget_uninstall("other#Devolutions.Agent"),
+        ),
+        (
+            "an uninstall through Chocolatey of an id that contains the product code",
+            AGENT_PRODUCT_CODE,
+            chocolatey("Uninstall", "{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}"),
+        ),
+        (
+            "an uninstall of a WinGet id that contains the product code without its hyphens",
+            AGENT_PRODUCT_CODE,
+            winget_uninstall("{0f2a6b3c4d5e4f608a9b0c1d2e3f4a5b}"),
+        ),
+        (
+            "an uninstall of a WinGet id that contains a product code while no Agent is installed",
+            NO_PRODUCT_CODE,
+            winget_uninstall("{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}"),
+        ),
+    ];
+
+    for (case, agent_product_code, members) in cases {
+        let state = Arc::new(BrokerState {
+            agent_product_code,
+            ..state_with_policy("[]", AUDIT_MODE)
+        });
+
+        let reply = send(&state, &client(), post_value(EVALUATE, &package_request(members))).await;
+
+        assert_eq!(reply.status, 200, "{case}: {reply:?}");
+        assert_eq!(
+            reply.members(),
+            ["Decision", "EvaluatedAt", "Policy"],
+            "{case}: {reply:?}"
+        );
+    }
+}
+
+// oracle: mutant reading the product code of the installed Devolutions Agent for a request that removes no package
+#[tokio::test]
+async fn a_request_that_removes_no_package_reads_no_product_code() {
+    let broker = Broker::from_state(BrokerState {
+        agent_product_code: || panic!("the broker read the product code"),
+        ..state_with_policy(ALLOW_ALL, "")
+    });
+
+    let evaluated = send(
+        &broker.state,
+        &client(),
+        post_value(EVALUATE, &package_request(serde_json::json!({}))),
+    )
+    .await;
+    assert_eq!(evaluated.status, 200, "{evaluated:?}");
+    broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
+    start_bypass(&broker, TOKEN, &bypass_request("request-1", serde_json::json!({}))).await;
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §evaluate
+#[tokio::test]
+async fn protected_package_comes_before_the_other_outcomes_of_an_evaluation() {
+    // A broker without an accepted policy answers a request that is no protected uninstall `PolicyUnavailable`.
+    let without_policy = Arc::new(state());
+    let reply = send(
+        &without_policy,
+        &client(),
+        post_value(EVALUATE, &package_request(winget_uninstall("Devolutions.Agent"))),
+    )
+    .await;
+    reply.assert_error(422, "ProtectedPackage");
+
+    // An allowed request with a command for an elevated run is `NotRunnable` when it is no protected uninstall.
+    let allowing = Arc::new(state_with_policy(ALLOW_WITH_OPT_INS, ""));
+    let uninstall_with_a_command = |id: &str| {
+        let mut members = elevated_with_a_command();
+        members["Operation"] = serde_json::json!("Uninstall");
+        members["Package"] = serde_json::json!({ "Id": id });
+        post_value(EVALUATE, &package_request(members))
+    };
+    let other = send(&allowing, &client(), uninstall_with_a_command("Git.Git")).await;
+    let agent = send(&allowing, &client(), uninstall_with_a_command("Devolutions.Agent")).await;
+    assert_eq!(other.body["Code"], "NotRunnable", "{other:?}");
+    agent.assert_error(422, "ProtectedPackage");
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §execute
+#[tokio::test]
+async fn protected_package_comes_after_a_used_request_id_and_before_the_other_outcomes_of_an_execution() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+    let first = broker.start(&uninstall("Git.Git")).await;
+    // The same broker once it cannot read the product code of the installed Agent: every request that removes a
+    // package is a protected uninstall then.
+    let unreadable = Arc::new(BrokerState {
+        operations: broker.state.operations.clone(),
+        agent_product_code: UNREADABLE_PRODUCT_CODE,
+        ..state_with_policy(ALLOW_ALL, "")
+    });
+
+    let replay = send(&unreadable, &client(), post_value(EXECUTE, &uninstall("Git.Git"))).await;
+    let conflict = send(
+        &unreadable,
+        &client(),
+        post_value(EXECUTE, &uninstall("Devolutions.Agent")),
+    )
+    .await;
+    let mut with_an_unused_id = uninstall("Git.Git");
+    with_an_unused_id["RequestId"] = serde_json::json!("request-2");
+    let protected = send(&unreadable, &client(), post_value(EXECUTE, &with_an_unused_id)).await;
+
+    assert_eq!(replay.status, 200, "{replay:?}");
+    assert_eq!(replay.body["OperationId"], first.body["OperationId"]);
+    conflict.assert_error(409, "RequestIdConflict");
+    protected.assert_error(422, "ProtectedPackage");
+    assert_eq!(broker.runs().await, 1);
+
+    // A broker without an accepted policy answers a request that is no protected uninstall `PolicyUnavailable`.
+    let without_policy = Broker::from_state(state());
+    let reply = send(
+        &without_policy.state,
+        &client(),
+        post_value(EXECUTE, &uninstall("Devolutions.Agent")),
+    )
+    .await;
+    reply.assert_error(422, "ProtectedPackage");
+
+    // An allowed request with a command for an elevated run is `NotRunnable` when it is no protected uninstall.
+    let allowing = Broker::with_policy(ALLOW_WITH_OPT_INS, "");
+    let uninstall_with_a_command = |id: &str| {
+        let mut members = elevated_with_a_command();
+        members["Operation"] = serde_json::json!("Uninstall");
+        members["Package"] = serde_json::json!({ "Id": id });
+        post_value(EXECUTE, &execution_request("request-1", members))
+    };
+    let other = send(&allowing.state, &client(), uninstall_with_a_command("Git.Git")).await;
+    let agent = send(
+        &allowing.state,
+        &client(),
+        uninstall_with_a_command("Devolutions.Agent"),
+    )
+    .await;
+    assert_eq!(other.body["Code"], "NotRunnable", "{other:?}");
+    agent.assert_error(422, "ProtectedPackage");
+    assert_eq!(allowing.runs().await, 0);
+}
+
+// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §execute
+#[tokio::test]
+async fn a_protected_uninstall_starts_no_operation_and_leaves_its_request_id_unused() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+
+    let protected = send(
+        &broker.state,
+        &client(),
+        post_value(EXECUTE, &uninstall("Devolutions.Agent")),
+    )
+    .await;
+
+    protected.assert_error(422, "ProtectedPackage");
+    assert_eq!(broker.runs().await, 0);
+    // The request id is unused, so another package request with it starts an operation and does not conflict.
+    broker
+        .start(&execution_request("request-1", serde_json::json!({})))
+        .await;
     assert_eq!(broker.runs().await, 1);
 }
 
