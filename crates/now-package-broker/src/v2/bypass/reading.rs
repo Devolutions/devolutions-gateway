@@ -313,6 +313,23 @@ mod tests {
         }
     }
 
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass-reading
+    #[test]
+    fn an_elevated_install_or_update_without_source_through_winget_or_chocolatey_is_not_unreadable() {
+        for manager in ["Winget", "Chocolatey"] {
+            for operation in ["Install", "Update"] {
+                let request = request(serde_json::json!({
+                    "Manager": manager,
+                    "Operation": operation,
+                    "Package": { "Id": "package" },
+                    "Elevation": "Elevated",
+                }));
+
+                assert_ne!(read(&request), Reading::Unreadable, "{manager} {operation}");
+            }
+        }
+    }
+
     // oracle: mutant reading a request that has no source name under a name it does not have, or as unreadable
     #[test]
     fn a_request_that_has_no_source_name_is_not_read() {
