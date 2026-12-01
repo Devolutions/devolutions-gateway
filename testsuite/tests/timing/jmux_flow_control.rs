@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use rstest::rstest;
 use test_utils::find_unused_ports;
-use testsuite::cli::{jetsocat_tokio_cmd, spawn_and_wait_for_port_bound};
+use testsuite::cli::{jetsocat_tokio_cmd, spawn_and_wait_for_jmux_listener, spawn_and_wait_for_port_bound};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -57,16 +57,15 @@ async fn run_jmux_flow_control_case(use_websocket: bool) -> Duration {
     } else {
         format!("tcp://127.0.0.1:{jmux_server_port}")
     };
-    let mut jmux_client = spawn_and_wait_for_port_bound(
+    let mut jmux_client = spawn_and_wait_for_jmux_listener(
         jetsocat_tokio_cmd()
             .env(
                 "JETSOCAT_ARGS",
                 format!(
-                    "jmux-proxy {peer_pipe} tcp-listen://127.0.0.1:{proxy_port}/127.0.0.1:{target_port} --no-proxy"
+                    "jmux-proxy {peer_pipe} tcp-listen://127.0.0.1:{proxy_port}/127.0.0.1:{target_port} --no-proxy --log-term --color=never"
                 ),
             )
             .kill_on_drop(true),
-        proxy_port,
     )
     .await
     .expect("JMUX client proxy ready");

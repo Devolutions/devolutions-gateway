@@ -165,6 +165,7 @@ pub async fn wait_for_tcp_port(process: &mut tokio::process::Child, port: u16) -
 /// The probe binds the port itself instead, and `AddrInUse` means the process has claimed it.
 /// A process that binds while the probe holds the port fails with an address-in-use error and exits, so the process is
 /// spawned again when its stderr reports one, up to three attempts.
+/// A JMUX listener does not exit when its bind fails, so use [`spawn_and_wait_for_jmux_listener`] for it instead.
 ///
 /// The process's stderr is piped and copied to the test's stderr.
 ///
@@ -221,6 +222,68 @@ pub async fn spawn_and_wait_for_port_bound(
             .skip(1)
             .filter_map(|rest| rest.split_once(')')?.0.parse().ok())
             .any(|code| std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::AddrInUse)
+    }
+}
+
+/// Spawns a jetsocat `jmux-proxy` command and waits until its listener logs `Start listener`.
+///
+/// A JMUX listener binds in a background task, so jetsocat keeps running when that bind fails, and spawning it again
+/// cannot restore a connection that a single-accept JMUX server has already accepted.
+/// The probe of [`spawn_and_wait_for_port_bound`] could make that bind fail, so this waits for the log line instead.
+/// The command must pass `--log-term --color=never`, so that jetsocat logs to stderr, which is piped.
+///
+/// # Errors
+/// Returns an error if the process exits or a listener fails first, or if no listener starts within 30 seconds.
+pub async fn spawn_and_wait_for_jmux_listener(
+    command: &mut tokio::process::Command,
+) -> anyhow::Result<tokio::process::Child> {
+    use tokio::io::AsyncBufReadExt as _;
+
+    command.stderr(std::process::Stdio::piped());
+
+    let mut process = command.spawn().context("spawn jetsocat")?;
+    let stderr = process.stderr.take().context("take the process stderr")?;
+    let mut lines = tokio::io::BufReader::new(stderr).lines();
+    let mut logged = String::new();
+
+    let started = tokio::time::timeout(READY_TIMEOUT, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("Start listener") {
+                return Ok(true);
+            }
+
+            logged.push_str(&line);
+            logged.push('\n');
+
+            if line.contains("Task failed") {
+                return Ok(false);
+            }
+        }
+
+        // Stderr closed: the process exited.
+        Ok::<_, std::io::Error>(false)
+    })
+    .await;
+
+    match started {
+        Ok(Ok(true)) => {
+            // Keep reading so that jetsocat never blocks on a full pipe.
+            tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+
+            Ok(process)
+        }
+        Ok(Ok(false)) => {
+            let _ = process.kill().await;
+            anyhow::bail!("jetsocat listener did not start; stderr:\n{logged}")
+        }
+        Ok(Err(error)) => {
+            let _ = process.kill().await;
+            Err(anyhow::Error::new(error).context("read jetsocat stderr"))
+        }
+        Err(_) => {
+            let _ = process.kill().await;
+            anyhow::bail!("jetsocat listener did not start within {READY_TIMEOUT:?}; stderr:\n{logged}")
+        }
     }
 }
 
