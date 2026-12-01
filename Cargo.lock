@@ -5233,7 +5233,7 @@ dependencies = [
 [[package]]
 name = "now-policy"
 version = "0.5.0"
-source = "git+https://github.com/Devolutions/now-libraries?rev=f5eb9105f4a71d0d9796f26172c3df7f7e982e35#f5eb9105f4a71d0d9796f26172c3df7f7e982e35"
+source = "git+https://github.com/Devolutions/now-libraries?rev=4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6#4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6"
 dependencies = [
  "chrono",
  "schemars 0.9.0",
@@ -5247,7 +5247,7 @@ dependencies = [
 [[package]]
 name = "now-policy-api"
 version = "0.7.1"
-source = "git+https://github.com/Devolutions/now-libraries?rev=f5eb9105f4a71d0d9796f26172c3df7f7e982e35#f5eb9105f4a71d0d9796f26172c3df7f7e982e35"
+source = "git+https://github.com/Devolutions/now-libraries?rev=4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6#4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6"
 dependencies = [
  "chrono",
  "derive_more",
@@ -5263,7 +5263,7 @@ dependencies = [
 [[package]]
 name = "now-policy-server-template"
 version = "0.7.1"
-source = "git+https://github.com/Devolutions/now-libraries?rev=f5eb9105f4a71d0d9796f26172c3df7f7e982e35#f5eb9105f4a71d0d9796f26172c3df7f7e982e35"
+source = "git+https://github.com/Devolutions/now-libraries?rev=4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6#4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6"
 dependencies = [
  "aide 0.15.1",
  "async-trait",

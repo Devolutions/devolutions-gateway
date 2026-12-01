@@ -39,17 +39,30 @@ pub fn get_product_code(update_code: Uuid) -> Result<Option<Uuid>, RegistryError
         Err(source) => return Err(RegistryError::OpenKey { key: key_path, source }),
     };
 
-    // Product code is the name of the only value in the registry key.
-    let (product_code, _) = match update_code_key
+    // Each value name is a product code registered under this upgrade code. Stale entries can
+    // outlive their product (e.g. after an interrupted uninstall), so pick the first one that still
+    // has an Uninstall key.
+    let values = update_code_key
         .values()
-        .map_err(|source| RegistryError::EnumKeyValues { key: key_path, source })?
-        .next()
-    {
-        Some(value) => value,
-        None => return Ok(None),
-    };
+        .map_err(|source| RegistryError::EnumKeyValues { key: key_path, source })?;
 
-    Ok(Some(reversed_hex_to_uuid(&product_code)?))
+    for (product_code, _) in values {
+        let product_code = reversed_hex_to_uuid(&product_code)?;
+        let uninstall_key = format!("{REG_CURRENT_VERSION}\\Uninstall\\{}", product_code.braced());
+
+        match windows_registry::LOCAL_MACHINE.open(&uninstall_key) {
+            Ok(_) => return Ok(Some(product_code)),
+            Err(error) if error.code() == HRESULT_ERROR_FILE_NOT_FOUND => {}
+            Err(source) => {
+                return Err(RegistryError::OpenKey {
+                    key: uninstall_key,
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 pub enum ProductVersionEncoding {

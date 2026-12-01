@@ -1034,6 +1034,7 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[tokio::test]
     async fn agent_uninstall_is_rejected_without_spending_the_bypass_token() {
         let state = state(true, 0);
@@ -1061,6 +1062,7 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[tokio::test]
     async fn agent_uninstall_by_installed_product_code_is_rejected_without_spending_the_bypass_token() {
         let mut state = state(true, 0);

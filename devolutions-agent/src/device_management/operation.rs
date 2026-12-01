@@ -131,13 +131,16 @@ impl Plan {
         })
     }
 
-    /// Refuses an uninstall that names the Devolutions Agent.
+    /// Refuses an uninstall that names the Devolutions Agent, as the [intent] requires.
     ///
-    /// An Authority manages the device through the Agent, so no remote operation removes it and no setting lifts this.
+    /// Uninstalling the Agent would cut the device off from its Authority for good, so no remote operation removes
+    /// it, and no setting or authorization lifts this.
     /// The Broker's own predicate recognizes the package, and [`execute`] gives the Broker's own lookup.
     /// The Agent and the Broker therefore decide differently only when their two reads, made at different times,
     /// return different results.
     /// The lookup runs only for an uninstall, which is refused when the lookup fails.
+    ///
+    /// [intent]: INTENT.md#device-management-remote-operations
     fn refuse_agent_uninstall(&self, agent_product_code: AgentProductCodeLookup) -> Result<(), &'static str> {
         if self.operation != Operation::Uninstall {
             return Ok(());
@@ -3925,6 +3928,7 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[rstest::rstest]
     #[case::user("user")]
     #[case::machine("machine")]
@@ -3946,6 +3950,7 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[tokio::test]
     async fn agent_uninstall_by_installed_product_code_is_refused() -> anyhow::Result<()> {
         // A request cannot carry the `ARP\...` spelling, whose backslashes its package ID rejects, so the product
