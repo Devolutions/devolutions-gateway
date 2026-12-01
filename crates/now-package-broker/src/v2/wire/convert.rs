@@ -151,7 +151,8 @@ pub fn policy_error(error: &eval::ValidationError) -> v2::PolicyError {
 
 /// Returns the timestamp the broker writes for an instant, with the offset `Z` ([§values]).
 ///
-/// Fails when the year of the instant is outside 0001 to 9999, which no timestamp names ([§timestamps]).
+/// Fails when the year of the instant is outside 0001 to 9999, or when the instant is a leap second, neither of which
+/// a timestamp names ([§timestamps]).
 ///
 /// [§values]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#values
 /// [§timestamps]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#timestamps
