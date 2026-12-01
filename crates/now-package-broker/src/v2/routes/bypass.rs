@@ -47,8 +47,11 @@ impl Connection {
             // The token started the operation of another request of this owner, so it is used up, and the request is
             // refused without asking what the token authorizes.
             // For a request of another owner, and once the broker no longer holds that operation, the tokens answer:
-            // a used-up token authorizes nothing, and is not held again within the lifetime it was held with, but
-            // nothing tells one given again after that from a new token (`BypassTokens::hold`).
+            // a used-up token authorizes nothing, and is not held again while the broker remembers it
+            // (`BypassTokens::hold`).
+            // A token with the same characters that the Agent gives after that is a new token, which its digest does
+            // not tell from this one: while the broker holds this operation, a request of this owner with the new
+            // token is answered here and above, as one with the token that started the operation.
             Some(Existing::Conflict) => return token_rejected(),
             None => {}
         }

@@ -10,11 +10,12 @@ use parking_lot::{Mutex, MutexGuard};
 use sha2::{Digest as _, Sha256};
 use win_api_wrappers::identity::sid::Sid;
 
-/// How long the broker holds a token that no request used up, after which it discards it.
+/// How long after the Agent gave it the broker discards a token that no request used up, and forgets one that a
+/// request used up ([§bypass]).
 ///
-/// A token authorizes one request that the Agent expects at once, so a short life bounds how long a token that
-/// reached another process stays useful.
-/// The broker remembers a token that a request used up until the same moment.
+/// The contract lets the broker discard an unused token earlier, and the broker holds it for the whole of this time.
+///
+/// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
 const TOKEN_LIFETIME: Duration = Duration::from_secs(60);
 
 /// The most tokens the broker holds at once, so that the tokens it is given never grow its memory without bound.
@@ -96,11 +97,11 @@ impl BypassTokens {
     /// This is how Devolutions Agent gives the broker a token.
     ///
     /// The broker remembers a token that a request used up until the lifetime it was held with ends, and refuses to
-    /// hold it until then, so a used-up token authorizes nothing when it is given again ([§bypass]).
+    /// hold it until then, so a used-up token authorizes nothing when it is given again.
+    /// Once that lifetime has ended the broker remembers nothing of the token, and a token with the same characters
+    /// is a new token, which it holds ([§bypass]).
     ///
-    /// The caller never gives a token twice.
-    /// The broker cannot check this: once the lifetime of a token has ended it remembers nothing of the token, so a
-    /// used-up token given again after that is held as a new one.
+    /// A token the broker still holds is not held again either, and keeps what it binds.
     ///
     /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
     #[cfg_attr(
@@ -323,7 +324,6 @@ mod tests {
         assert!(!tokens.lock().authorizes(&digest(TOKEN), &user(), &bound));
     }
 
-    // oracle: mutant holding a token past its lifetime, or discarding it before
     #[test]
     fn a_token_is_discarded_when_its_lifetime_ends() {
         let tokens = BypassTokens::default();
@@ -333,11 +333,14 @@ mod tests {
             .expect("hold the token");
         let bound = request(&install());
 
+        // oracle: mutant discarding a token before its lifetime ends
         let just_before = given + TOKEN_LIFETIME - Duration::from_millis(1);
         assert!(tokens.lock_at(just_before).authorizes(&digest(TOKEN), &user(), &bound));
+        // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass
+        let sixty_seconds_after = given + Duration::from_secs(60);
         assert!(
             !tokens
-                .lock_at(given + TOKEN_LIFETIME)
+                .lock_at(sixty_seconds_after)
                 .authorizes(&digest(TOKEN), &user(), &bound)
         );
     }
@@ -388,9 +391,46 @@ mod tests {
         assert!(!tokens.lock().authorizes(&digest(TOKEN), &other_user(), &other));
     }
 
-    // oracle: mutant forgetting a used-up token before the lifetime it was held with ends, or leaving it out of the bound on held tokens, or remembering it once that lifetime has ended
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass
     #[test]
-    fn a_used_up_token_is_remembered_and_counted_until_the_lifetime_it_was_held_with_ends() {
+    fn a_used_up_token_is_remembered_until_60_seconds_after_it_was_given_and_is_a_new_token_after_that() {
+        let tokens = BypassTokens::default();
+        let given = Instant::now();
+        tokens
+            .hold_at(given, TOKEN, request(&install()), user())
+            .expect("hold the token");
+        // The 60 seconds run from when the token was given, not from when it was used up.
+        tokens.lock_at(given + Duration::from_secs(45)).use_up(&digest(TOKEN));
+        let other = request(&with(install(), "RequestId", serde_json::json!("request-2")));
+
+        let while_remembered = given + Duration::from_secs(60) - Duration::from_millis(1);
+        let again = tokens.hold_at(while_remembered, TOKEN, other.clone(), other_user());
+        let authorizes_while_remembered =
+            tokens
+                .lock_at(while_remembered)
+                .authorizes(&digest(TOKEN), &other_user(), &other);
+        let after_that = given + Duration::from_secs(61);
+        let as_a_new_token = tokens.hold_at(after_that, TOKEN, other.clone(), other_user());
+
+        assert!(again.is_err(), "the broker held a used-up token it remembers");
+        assert!(!authorizes_while_remembered);
+        assert_eq!(as_a_new_token, Ok(()));
+        // The new token authorizes the request it binds, and not the one the used-up token bound.
+        assert!(
+            tokens
+                .lock_at(after_that)
+                .authorizes(&digest(TOKEN), &other_user(), &other)
+        );
+        assert!(
+            !tokens
+                .lock_at(after_that)
+                .authorizes(&digest(TOKEN), &user(), &request(&install()))
+        );
+    }
+
+    // oracle: mutant leaving a used-up token the broker remembers out of the bound on held tokens, or remembering it at the instant the lifetime it was held with ends
+    #[test]
+    fn a_used_up_token_is_counted_until_the_lifetime_it_was_held_with_ends() {
         let tokens = BypassTokens::default();
         let given = Instant::now();
         for index in 0..MAX_HELD_TOKENS {
@@ -401,11 +441,9 @@ mod tests {
         tokens.lock_at(given + TOKEN_LIFETIME / 2).use_up(&digest("token-0"));
 
         let just_before = given + TOKEN_LIFETIME - Duration::from_millis(1);
-        let again = tokens.hold_at(just_before, "token-0", request(&install()), user());
         let one_more = tokens.hold_at(just_before, "one-more", request(&install()), user());
         let after_its_lifetime = tokens.hold_at(given + TOKEN_LIFETIME, "token-0", request(&install()), user());
 
-        assert_eq!(again, Err(HoldError::AlreadyHeld));
         assert_eq!(one_more, Err(HoldError::TooManyTokens));
         assert_eq!(after_its_lifetime, Ok(()));
     }
