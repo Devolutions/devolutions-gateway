@@ -363,6 +363,16 @@ async fn unauthenticated_wins_over_an_oversized_body() {
     reply.assert_error(401, "Unauthenticated");
 }
 
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
+#[tokio::test]
+async fn unauthenticated_wins_over_administrator_required() {
+    let state = Arc::new(unauthenticating_state());
+
+    let reply = send(&state, &standard_user(), post_json(REPLACE, "{}")).await;
+
+    reply.assert_error(401, "Unauthenticated");
+}
+
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
 #[tokio::test]
 async fn replacing_the_policy_is_administrator_required_unless_elevated_and_an_administrator() {
