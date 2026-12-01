@@ -33,10 +33,10 @@ lto = true
 
 [patch.crates-io]
 tracing-appender = { git = "https://github.com/CBenoit/tracing.git", rev = "42097daf92e683cf18da7639ddccb056721a796c" }
-# `ErrorCode::BrokerBusy` is not released yet.
-now-policy = { git = "https://github.com/Devolutions/now-libraries", rev = "f5eb9105f4a71d0d9796f26172c3df7f7e982e35" }
-now-policy-api = { git = "https://github.com/Devolutions/now-libraries", rev = "f5eb9105f4a71d0d9796f26172c3df7f7e982e35" }
-now-policy-server-template = { git = "https://github.com/Devolutions/now-libraries", rev = "f5eb9105f4a71d0d9796f26172c3df7f7e982e35" }
+# `ErrorCode::BrokerBusy` is merged in now-libraries but not released yet; move to now-policy-api 0.8.0 once it is published.
+now-policy = { git = "https://github.com/Devolutions/now-libraries", rev = "4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6" }
+now-policy-api = { git = "https://github.com/Devolutions/now-libraries", rev = "4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6" }
+now-policy-server-template = { git = "https://github.com/Devolutions/now-libraries", rev = "4b672ee9c7c04aa913dc7a739bd941b49e1ee9f6" }
 
 [workspace.lints.rust]
 # Declare the custom cfgs.
