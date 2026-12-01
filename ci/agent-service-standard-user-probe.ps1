@@ -394,28 +394,6 @@ function Get-DirectorySnapshot {
         ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
 }
 
-# Removes a directory tree through a one-off scheduled task running as LocalSystem.
-function Remove-DirectoryAsSystem {
-    param([string] $Path)
-
-    $taskName = "agent-service-probe-cleanup-$([guid]::NewGuid().ToString('N'))"
-    $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot "System32\cmd.exe") -Argument "/d /c rd /s /q `"$Path`""
-    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -ErrorAction Stop | Out-Null
-    try {
-        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
-        $deadline = [DateTime]::UtcNow.AddSeconds(60)
-        while ((Test-Path -LiteralPath $Path) -and [DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Milliseconds 250
-        }
-    } finally {
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-    }
-    if (Test-Path -LiteralPath $Path) {
-        throw "LocalSystem did not remove '$Path' within 60 seconds"
-    }
-}
-
 function Invoke-ServiceProbe {
     param([string] $ResolvedAgentPath)
 
@@ -528,13 +506,20 @@ function Invoke-ServiceProbe {
         }
         try {
             if (Test-Path -LiteralPath $root) {
-                # The service creates directories, such as config\identity, that only LocalSystem may access, and whether one
-                # exists by now depends on how far the service got, so what the runner account cannot remove is removed as
-                # LocalSystem.
+                # The service creates directories, such as config\identity, that only LocalSystem may access.
+                # Whether one exists by now depends on how far the service got.
+                # What the runner account cannot remove is therefore removed as LocalSystem, as the job's other cleanups do.
+                # UNTESTED: no run is sure to leave such a directory, so passing runs may never reach the LocalSystem removal.
+                # When changing it, run the probe with a LocalSystem-only tree under the config directory and check that cleanup removes it.
                 try {
                     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
                 } catch {
-                    Remove-DirectoryAsSystem $root
+                    $accountError = $_
+                    $systemOutput = & psexec.exe -accepteula -nobanner -s cmd.exe /d /c rd /s /q "$root" 2>&1
+                    if (Test-Path -LiteralPath $root) {
+                        throw "$accountError; removing it as LocalSystem also failed with exit code ${LASTEXITCODE}: $($systemOutput -join ' ')"
+                    }
+                    $global:LASTEXITCODE = 0
                 }
             }
         } catch {
