@@ -28,9 +28,23 @@ param(
         if ($Token) {
             $Headers.Authorization = "Bearer $Token"
         }
-        # A redirect stays on api.github.com, and without the token it would count against the runner's shared
-        # unauthenticated rate limit and could not read a private repository.
-        $Response = Invoke-WebRequest -Uri "https://api.github.com/$Endpoint" -Headers $Headers -SkipHttpErrorCheck -PreserveAuthorizationOnRedirect
+        # GitHub redirects a request for a renamed repository to its new API path.
+        # Without the token, it would count against the runner's shared unauthenticated rate limit and could not read a
+        # private repository, so redirects are followed here, and only within api.github.com, the one host given the token.
+        # A redirect anywhere else is returned as is, and its status then stops the check.
+        $Uri = [uri] "https://api.github.com/$Endpoint"
+        for ($Redirects = 0; $true; $Redirects++) {
+            $Response = Invoke-WebRequest -Uri $Uri -Headers $Headers -SkipHttpErrorCheck -MaximumRedirection 0 -ErrorAction SilentlyContinue
+            $Location = @($Response.Headers['Location'])[0]
+            if ([int] $Response.StatusCode -notin 301, 302, 307, 308 -or -not $Location -or $Redirects -ge 5) {
+                break
+            }
+            $Next = [uri]::new($Uri, $Location)
+            if ($Next.Scheme -ne 'https' -or $Next.Host -ne 'api.github.com') {
+                break
+            }
+            $Uri = $Next
+        }
         [pscustomobject]@{
             Status = [int] $Response.StatusCode
             Body = [System.Text.Encoding]::UTF8.GetString($Response.RawContentStream.ToArray())

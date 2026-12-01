@@ -419,12 +419,15 @@ Describe 'Pinned references to other repositories' {
         $Calls["repos/Org/specs/contents/docs/CONTRACT.specs.md?ref=$PinA"] | Should -Be 1
     }
 
-    It 'Calls GitHub with the token, keeps it across redirects, and returns error statuses' { # oracle: regression #2234
+    It 'Calls GitHub with the token and keeps it on a redirect within api.github.com' { # oracle: regression #2234
         Set-RepoFile $Repo 'src/lib.rs' "fn f() {} // oracle: contract Org/specs@43958682a1b2:docs/CONTRACT.specs.md §6`n"
         Invoke-Git $Repo add -A
         Mock Invoke-WebRequest {
-            [pscustomobject]@{ StatusCode = 404; RawContentStream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes('{"message":"Not Found"}')) }
-        }
+            [pscustomobject]@{ StatusCode = 301; Headers = @{ Location = @('https://api.github.com/repositories/1') }; RawContentStream = [System.IO.MemoryStream]::new() }
+        } -ParameterFilter { "$Uri" -eq 'https://api.github.com/repos/Org/specs' }
+        Mock Invoke-WebRequest {
+            [pscustomobject]@{ StatusCode = 404; Headers = @{}; RawContentStream = [System.IO.MemoryStream]::new([System.Text.Encoding]::UTF8.GetBytes('{"message":"Not Found"}')) }
+        } -ParameterFilter { "$Uri" -eq 'https://api.github.com/repositories/1' }
         $SavedToken = $Env:GH_TOKEN
         $Env:GH_TOKEN = 'token'
         try {
@@ -433,9 +436,22 @@ Describe 'Pinned references to other repositories' {
             $Env:GH_TOKEN = $SavedToken
         }
 
-        Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
-            $Uri -eq 'https://api.github.com/repos/Org/specs' -and $Headers.Authorization -eq 'Bearer token' -and $PreserveAuthorizationOnRedirect -and $SkipHttpErrorCheck
+        foreach ($Target in 'https://api.github.com/repos/Org/specs', 'https://api.github.com/repositories/1') {
+            Should -Invoke Invoke-WebRequest -Times 1 -Exactly -ParameterFilter {
+                "$Uri" -eq $Target -and $Headers.Authorization -eq 'Bearer token' -and $MaximumRedirection -eq 0 -and $SkipHttpErrorCheck
+            }
         }
+    }
+
+    It 'Stops on a redirect away from api.github.com without following it' { # oracle: regression #2234
+        Set-RepoFile $Repo 'src/lib.rs' "fn f() {} // oracle: contract Org/specs@43958682a1b2:docs/CONTRACT.specs.md §6`n"
+        Invoke-Git $Repo add -A
+        Mock Invoke-WebRequest {
+            [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = @('https://codeload.github.com/Org/specs') }; RawContentStream = [System.IO.MemoryStream]::new() }
+        }
+
+        { & $Script -Root $Repo 6>$null } | Should -Throw '*returned 302*'
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly
     }
 }
 
