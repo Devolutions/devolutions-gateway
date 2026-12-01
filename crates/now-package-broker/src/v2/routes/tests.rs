@@ -2426,13 +2426,13 @@ async fn protected_package_comes_after_a_used_request_id_and_before_the_other_ou
 
     // A broker without an accepted policy answers a request that is no protected uninstall `PolicyUnavailable`.
     let without_policy = Broker::from_state(state());
-    let reply = send(
+    let before_the_policy = send(
         &without_policy.state,
         &client(),
         post_value(EXECUTE, &uninstall("Devolutions.Agent")),
     )
     .await;
-    reply.assert_error(422, "ProtectedPackage");
+    before_the_policy.assert_error(422, "ProtectedPackage");
 
     // An allowed request with a command for an elevated run is `NotRunnable` when it is no protected uninstall.
     let allowing = Broker::with_policy(ALLOW_WITH_OPT_INS, "");
