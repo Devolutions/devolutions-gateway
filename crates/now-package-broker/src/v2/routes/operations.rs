@@ -179,6 +179,15 @@ fn execution_response(decided: Decided, operation: Option<(String, Status, Optio
     )
 }
 
+// UNTESTED: The response of a `Completed` operation has `StartedAt`.
+// A manager process that exited on its own was launched, so a client refuses a `Completed` status without the time
+// of its launch ([§status]), and then knows nothing of how the operation ended.
+// The registry records a launch only when the executor reports one, and the executor of the broker reports the
+// launch of every process whose exit it returns.
+// No test checks this of that executor; when changing an executor, or how the registry records a launch, check that
+// no exit comes without a launch.
+//
+// [§status]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#status
 fn status_response(state: OperationState) -> Result<v2::StatusResponse, v2::ValueError> {
     Ok(v2::StatusResponse {
         status: operation_status(state.status),
