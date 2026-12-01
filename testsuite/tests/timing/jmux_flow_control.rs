@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use rstest::rstest;
 use test_utils::find_unused_ports;
-use testsuite::cli::{jetsocat_tokio_cmd, wait_for_port_bound};
+use testsuite::cli::{jetsocat_tokio_cmd, spawn_and_wait_for_port_bound};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -40,32 +40,36 @@ async fn run_jmux_flow_control_case(use_websocket: bool) -> Duration {
     } else {
         format!("tcp-listen://127.0.0.1:{jmux_server_port}")
     };
-    let mut jmux_server = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("jmux-proxy {jmux_pipe} --allow-all --no-proxy"),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start JMUX server");
-
-    wait_for_port_bound(jmux_server_port).await.expect("JMUX server ready");
+    let mut jmux_server = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!("jmux-proxy {jmux_pipe} --allow-all --no-proxy"),
+            )
+            .kill_on_drop(true),
+        jmux_server_port,
+    )
+    .await
+    .expect("JMUX server ready");
 
     let peer_pipe = if use_websocket {
         format!("ws://127.0.0.1:{jmux_server_port}")
     } else {
         format!("tcp://127.0.0.1:{jmux_server_port}")
     };
-    let mut jmux_client = jetsocat_tokio_cmd()
-        .env(
-            "JETSOCAT_ARGS",
-            format!("jmux-proxy {peer_pipe} tcp-listen://127.0.0.1:{proxy_port}/127.0.0.1:{target_port} --no-proxy"),
-        )
-        .kill_on_drop(true)
-        .spawn()
-        .expect("failed to start JMUX client");
-
-    wait_for_port_bound(proxy_port).await.expect("JMUX client proxy ready");
+    let mut jmux_client = spawn_and_wait_for_port_bound(
+        jetsocat_tokio_cmd()
+            .env(
+                "JETSOCAT_ARGS",
+                format!(
+                    "jmux-proxy {peer_pipe} tcp-listen://127.0.0.1:{proxy_port}/127.0.0.1:{target_port} --no-proxy"
+                ),
+            )
+            .kill_on_drop(true),
+        proxy_port,
+    )
+    .await
+    .expect("JMUX client proxy ready");
 
     let transfer = timeout(HANG_TIMEOUT, async move {
         let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();

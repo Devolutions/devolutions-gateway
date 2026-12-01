@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, reason = "test infrastructure can panic on errors")]
 
+use std::net::Ipv4Addr;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
@@ -80,7 +82,7 @@ pub async fn start_dgw(config_handle: &crate::dgw_config::DgwConfigHandle) -> an
         .spawn()
         .context("start Devolutions Gateway")?;
 
-    if let Err(error) = wait_for_tcp_port(config_handle.http_port()).await {
+    if let Err(error) = wait_for_tcp_port(&mut process, config_handle.http_port()).await {
         let _ = process.kill().await;
         let _ = process.wait().await;
         return Err(error).context("wait for Devolutions Gateway HTTP listener");
@@ -122,74 +124,131 @@ pub fn assert_stderr_eq(output: &assert_cmd::assert::Assert, expected: expect_te
     expected.assert_eq(stderr);
 }
 
-/// Waits for a TCP port on localhost to become ready (accepting connections).
+// Devolutions Gateway creates and migrates its SQLite databases before binding its listeners.
+// On a busy machine, their writes and fsyncs alone have delayed a debug build's listeners by more than 10 seconds.
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Waits until `process` accepts connections on a localhost TCP port.
 ///
-/// This is useful for tests that spawn a server process and need to wait for it to be ready
-/// before sending requests. Polls every 50ms until the connection succeeds or 10 seconds elapse.
+/// Polls every 50ms for up to 30 seconds.
 ///
 /// # Errors
-/// Returns an error if the port is not ready within the timeout.
-pub async fn wait_for_tcp_port(port: u16) -> anyhow::Result<()> {
-    use std::net::Ipv4Addr;
-    use std::time::{Duration, Instant};
-
-    let timeout = Duration::from_secs(10);
-    let poll_interval = Duration::from_millis(50);
-    let start = Instant::now();
+/// Returns an error if the process exits first, or if the port is not ready within the timeout.
+pub async fn wait_for_tcp_port(process: &mut tokio::process::Child, port: u16) -> anyhow::Result<()> {
+    let deadline = Instant::now() + READY_TIMEOUT;
 
     loop {
-        if start.elapsed() > timeout {
-            anyhow::bail!("port {port} did not become ready within {timeout:?}");
+        if let Some(status) = process.try_wait().context("query the process status")? {
+            anyhow::bail!("process exited with {status} before port {port} became ready");
         }
 
-        match tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
-            Ok(_) => return Ok(()),
-            Err(_) => tokio::time::sleep(poll_interval).await,
+        if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_ok()
+        {
+            return Ok(());
         }
+
+        if deadline < Instant::now() {
+            anyhow::bail!("port {port} did not become ready within {READY_TIMEOUT:?}");
+        }
+
+        tokio::time::sleep(READY_POLL_INTERVAL).await;
     }
 }
 
-/// Waits until a TCP port on localhost is bound by another process, without connecting to it.
+/// Spawns `command` and waits until the process binds a localhost TCP port, without connecting to it.
 ///
-/// Use this instead of [`wait_for_tcp_port`] when the target listener accepts only a single
-/// connection (e.g. `tcp-listen://` or `ws-listen://` in jetsocat). Connecting to such a
-/// listener would consume its one accept slot. Instead, this function attempts to bind the same
-/// port itself; `AddrInUse` means the target process has already claimed it.
+/// Use this instead of [`wait_for_tcp_port`] when the listener accepts only a single connection, such as the
+/// `tcp-listen://` and `ws-listen://` pipes of jetsocat, because a probing connection would consume it.
+/// The probe binds the port itself instead, and `AddrInUse` means the process has claimed it.
+/// A process that binds while the probe holds the port fails with an address-in-use error and exits, so the process is
+/// spawned again when its stderr reports one, up to three attempts.
 ///
-/// Polls every 50ms until the port is seen as bound or 10 seconds elapse.
+/// The process's stderr is piped and copied to the test's stderr.
 ///
 /// # Errors
-/// Returns an error if the port is not bound within the timeout.
-pub async fn wait_for_port_bound(port: u16) -> anyhow::Result<()> {
-    use std::io::ErrorKind;
-    use std::net::{Ipv4Addr, SocketAddr};
-    use std::time::{Duration, Instant};
+/// Returns an error if the process exits before binding the port, or if the port is not bound within 30 seconds.
+pub async fn spawn_and_wait_for_port_bound(
+    command: &mut tokio::process::Command,
+    port: u16,
+) -> anyhow::Result<tokio::process::Child> {
+    const MAX_ATTEMPTS: usize = 3;
 
-    let timeout = Duration::from_secs(10);
-    let poll_interval = Duration::from_millis(50);
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let start = Instant::now();
+    command.stderr(std::process::Stdio::piped());
+
+    let mut attempt = 1;
 
     loop {
-        if start.elapsed() > timeout {
-            anyhow::bail!("port {port} was not bound within {timeout:?}");
+        let mut process = command.spawn().context("spawn the listening process")?;
+        let stderr = process.stderr.take().context("take the process stderr")?;
+        let stderr = tokio::spawn(copy_stderr(stderr));
+
+        let Err(error) = wait_for_port_bound(&mut process, port).await else {
+            return Ok(process);
+        };
+
+        let _ = process.kill().await;
+        let stderr = stderr.await.context("copy the process stderr")?;
+
+        if !(attempt < MAX_ATTEMPTS && reports_addr_in_use(&stderr)) {
+            return Err(error);
         }
 
-        match tokio::net::TcpListener::bind(addr).await {
-            // We managed to bind it ourselves — the target hasn't claimed it yet.
-            // Explicitly drop before awaiting: in async/await state machines, temporaries in
-            // match arms can be kept alive across the await point, which would leave the port
-            // bound while we sleep and prevent the target from claiming it.
-            Ok(listener) => {
-                drop(listener);
-                tokio::time::sleep(poll_interval).await;
-            }
-            // Someone else owns the port — the target process is ready.
-            // On Linux this is AddrInUse; on Windows with SO_EXCLUSIVEADDRUSE it is
-            // PermissionDenied (WSAEACCES).
-            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => return Ok(()),
-            // Any other error is unexpected; surface it.
-            Err(e) => return Err(e.into()),
+        attempt += 1;
+    }
+
+    async fn copy_stderr(mut stderr: tokio::process::ChildStderr) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut test_stderr = tokio::io::stderr();
+        let mut captured = Vec::new();
+        let mut buf = [0; 1024];
+
+        while let Ok(read @ 1..) = stderr.read(&mut buf).await {
+            let _ = test_stderr.write_all(&buf[..read]).await;
+            captured.extend_from_slice(&buf[..read]);
         }
+
+        String::from_utf8_lossy(&captured).into_owned()
+    }
+
+    fn reports_addr_in_use(stderr: &str) -> bool {
+        // A Rust I/O error displays the raw OS error code, which std maps to the same kind on every platform.
+        stderr
+            .split("(os error ")
+            .skip(1)
+            .filter_map(|rest| rest.split_once(')')?.0.parse().ok())
+            .any(|code| std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::AddrInUse)
+    }
+}
+
+/// Waits until `process` binds a localhost TCP port, by binding the port itself.
+async fn wait_for_port_bound(process: &mut tokio::process::Child, port: u16) -> anyhow::Result<()> {
+    use std::io::ErrorKind;
+
+    let deadline = Instant::now() + READY_TIMEOUT;
+
+    loop {
+        if let Some(status) = process.try_wait().context("query the process status")? {
+            anyhow::bail!("process exited with {status} before binding port {port}");
+        }
+
+        match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            // The process has not claimed the port yet.
+            // Drop the listener before sleeping: a temporary in a match arm can live across an await point,
+            // which would keep the port bound and prevent the process from claiming it.
+            Ok(listener) => drop(listener),
+            // On Linux this is AddrInUse; on Windows with SO_EXCLUSIVEADDRUSE it is PermissionDenied (WSAEACCES).
+            Err(error) if matches!(error.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => return Ok(()),
+            Err(error) => return Err(anyhow::Error::new(error).context("probe the port")),
+        }
+
+        if deadline < Instant::now() {
+            anyhow::bail!("port {port} was not bound within {READY_TIMEOUT:?}");
+        }
+
+        tokio::time::sleep(READY_POLL_INTERVAL).await;
     }
 }
