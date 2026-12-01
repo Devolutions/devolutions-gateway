@@ -546,7 +546,6 @@ pub use windows_channel::{
 #[cfg(windows)]
 mod windows_channel {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use anyhow::Context as _;
@@ -621,52 +620,57 @@ mod windows_channel {
     /// The identification reaches the pipe through [`ChannelPipe::with`] only, so the pipe is the channel's to take
     /// back or to close whenever the identification asks it nothing, whether or not the identification ever returns.
     pub struct ChannelPipe {
-        /// The pipe, until the channel takes it back or gives it up.
-        server: parking_lot::Mutex<Option<NamedPipeServer>>,
+        /// Where the pipe is, locked for each change and never while a query of the pipe runs.
+        state: parking_lot::Mutex<PipeState>,
+    }
+
+    struct PipeState {
+        /// The pipe, unless a query of it runs, or the channel took it back or gave it up.
+        server: Option<NamedPipeServer>,
         /// Whether the channel gave the pipe up.
-        given_up: AtomicBool,
+        given_up: bool,
     }
 
     impl ChannelPipe {
-        fn holding(server: NamedPipeServer) -> Self {
+        pub(super) fn holding(server: NamedPipeServer) -> Self {
             Self {
-                server: parking_lot::Mutex::new(Some(server)),
-                given_up: AtomicBool::new(false),
+                state: parking_lot::Mutex::new(PipeState {
+                    server: Some(server),
+                    given_up: false,
+                }),
             }
         }
 
         /// Returns what `query` returns for the pipe, or `None` once the channel took the pipe back or gave it up.
         ///
         /// The pipe stays open while `query` runs, so `query` asks the pipe one thing and returns.
+        /// One query runs at a time: a query made while another one runs finds no pipe.
         pub fn with<T>(&self, query: impl FnOnce(&NamedPipeServer) -> T) -> Option<T> {
-            let answer = self.server.lock().as_ref().map(query);
-            // A channel that gave the pipe up while `query` ran could not close it, so it is closed here.
-            //
-            // UNTESTED: Once the channel gave the pipe up, the pipe is closed whenever no query of it runs.
-            // A pipe left open then stays connected and busy until the identification returns, which it may never do.
-            // The pipe is unlocked before this looks at the mark, and the channel sets the mark before it tries the
-            // lock, so one of the two closes the pipe however they interleave.
-            // The test of a pipe given up during a query does not make them race; when changing this function or
-            // `give_up`, keep these two orders.
-            if self.given_up.load(Ordering::SeqCst) {
-                self.server.lock().take();
-            }
+            // The query has the pipe, and the lock is free while it runs, so the channel gives the pipe up without
+            // waiting for the query.
+            let server = self.state.lock().server.take()?;
+            let answer = query(&server);
 
-            answer
+            let mut state = self.state.lock();
+            if !state.given_up {
+                state.server = Some(server);
+            }
+            // Otherwise the pipe closes here: the channel gave it up while `query` ran.
+
+            Some(answer)
         }
 
         /// Takes the pipe back.
         fn take(&self) -> Option<NamedPipeServer> {
-            self.server.lock().take()
+            self.state.lock().server.take()
         }
 
         /// Closes the pipe without waiting for the identification: now, or as soon as the query of the pipe that
         /// runs now returns.
-        fn give_up(&self) {
-            self.given_up.store(true, Ordering::SeqCst);
-            if let Some(mut server) = self.server.try_lock() {
-                server.take();
-            }
+        pub(super) fn give_up(&self) {
+            let mut state = self.state.lock();
+            state.given_up = true;
+            state.server.take();
         }
     }
 
@@ -2110,30 +2114,33 @@ pub(crate) mod pipe_tests {
     // oracle: mutant keeping, until its identification returns, a pipe that the channel gave up while the identification asked the pipe something
     #[tokio::test]
     async fn a_pipe_given_up_while_the_identification_asks_it_something_closes_once_it_has_answered() {
-        const DEADLINE: Duration = Duration::from_millis(300);
-
+        let pipe_name = format!("now-package-broker-{}", test_operation_id("asked"));
+        let server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .create(format!(r"\\.\pipe\{pipe_name}"))
+            .expect("create the pipe");
+        let pipe = Arc::new(ChannelPipe::holding(server));
+        let (asked, is_asked) = std::sync::mpsc::channel::<()>();
         let (until_the_pipe_answers, answered) = std::sync::mpsc::channel::<()>();
-        let (_until_the_test_ends, ended) = std::sync::mpsc::channel::<()>();
-        let waits = Mutex::new((answered, ended));
-        let audience = Audience::Admitted(Arc::new(move |pipe| {
-            let waits = waits.lock().expect("no identification panics");
-            let (answered, ended) = &*waits;
-            pipe.with(|_pipe| {
-                let _ = answered.recv();
-            });
-            // The identification runs until the test ends, so the channel never sees it complete.
-            let _ = ended.recv();
-            true
-        }));
-        let (sink, pipe_name) = open_waiting(audience, Duration::from_secs(600), DEADLINE, "asked");
-        let _client = connect(&pipe_name).await;
+        let query = std::thread::spawn({
+            let pipe = Arc::clone(&pipe);
+            move || {
+                pipe.with(|_pipe| {
+                    asked.send(()).expect("the test waits for the query");
+                    let _ = answered.recv();
+                })
+            }
+        });
+        is_asked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the query of the pipe runs");
 
-        // The channel closes its queue as it gives its pipe up.
-        tokio::time::timeout(Duration::from_secs(10), sink.finished())
-            .await
-            .expect("the deadline passes");
+        // The query runs until the test lets the pipe answer, so the pipe is given up during it.
+        pipe.give_up();
         drop(until_the_pipe_answers);
+        let answer = query.join().expect("the query does not panic");
 
+        assert_eq!(answer, Some(()));
         pipe_is_gone(&pipe_name).await;
+        assert_eq!(pipe.with(|_pipe| ()), None);
     }
 }
