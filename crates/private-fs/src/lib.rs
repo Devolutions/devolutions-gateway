@@ -234,6 +234,11 @@ impl Dir {
                 return Ok(file);
             }
             match self.create_file(name, rule, options) {
+                // An entry whose name differs in case alone fails the creation but never opens under an exact name,
+                // so the open is tried only once more.
+                Err(error) if error.already_exists() && options.exact_name => {
+                    return self.open_file(name, rule, options)?.ok_or(error);
+                }
                 Err(error) if error.already_exists() => continue,
                 created => return created,
             }

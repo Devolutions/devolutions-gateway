@@ -1083,6 +1083,21 @@ fn exact_name_operations_leave_an_entry_whose_name_differs_in_case() -> anyhow::
     Ok(())
 }
 
+// oracle: regression #2237
+#[test]
+fn an_exact_name_open_or_create_fails_beside_an_entry_whose_name_differs_in_case() -> anyhow::Result<()> {
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    drop(base.create_file("FILE", &user_rule(), FileOptions::new())?);
+
+    let error = refusal(base.open_or_create_file("file", &user_rule(), FileOptions::new().exact_name(true)));
+    assert!(
+        matches!(error.kind(), ErrorKind::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "{error:?}"
+    );
+    Ok(())
+}
+
 // oracle: mutant an exact-name operation that acts on nothing
 #[test]
 fn exact_name_operations_act_on_an_entry_named_exactly() -> anyhow::Result<()> {

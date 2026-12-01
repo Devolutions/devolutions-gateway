@@ -871,6 +871,23 @@ fn exact_name_operations_leave_an_entry_whose_name_differs_in_case() {
     assert_eq!(names, ["KEY"]);
 }
 
+// oracle: regression #2237
+#[cfg(target_os = "macos")]
+#[test]
+fn an_exact_name_open_or_create_fails_beside_an_entry_whose_name_differs_in_case() {
+    let scratch = Scratch::new();
+    let base = scratch.base();
+    drop(base.create_file("KEY", &rule(), FileOptions::new()).unwrap());
+
+    let error = base
+        .open_or_create_file("key", &rule(), FileOptions::new().exact_name(true))
+        .unwrap_err();
+    assert!(
+        matches!(error.kind(), ErrorKind::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "{error:?}"
+    );
+}
+
 // A discard that removed by name alone would remove whatever was installed under the name since.
 // oracle: mutant a discard that removes the name although it now holds another file
 #[test]
