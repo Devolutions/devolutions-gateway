@@ -22,7 +22,8 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use win_api_wrappers::identity::sid::Sid;
 
-const GRANT_LIFETIME: Duration = Duration::from_secs(60);
+/// How long a grant stays pending after it is issued.
+pub const GRANT_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_PENDING_GRANTS: usize = 256;
 const MAX_RECORDS: usize = 1024;
 
@@ -497,6 +498,18 @@ fn comparable(request: &PackageRequest) -> Option<Value> {
 
 fn digest(secret: &[u8]) -> [u8; 32] {
     Sha256::digest(secret).into()
+}
+
+#[cfg(test)]
+impl RemoteGrantStore {
+    /// Issues a grant that expires `remaining` from now.
+    pub(crate) fn issue_expiring_in(&self, remaining: Duration, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
+        let issued_at = Instant::now()
+            .checked_sub(GRANT_LIFETIME - remaining)
+            .expect("the clock reaches back a grant lifetime");
+
+        self.issue_at(issued_at, spec)
+    }
 }
 
 #[cfg(test)]
