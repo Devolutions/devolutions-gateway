@@ -59,7 +59,11 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
 
     // The manager updates from the source recorded at install, whatever source the request names.
     // The broker reads no such record before the first step, so it cannot tell that each names `Source.Name`.
-    if request.operation == Operation::Update && updates_from_recorded_source(request.manager) {
+    // A request without a source names none for a record to differ from.
+    if request.operation == Operation::Update
+        && request.source.is_some()
+        && updates_from_recorded_source(request.manager)
+    {
         bail!(
             "{} updates a package from the source recorded when it was installed, which the broker has not read",
             request.manager.as_str()
@@ -518,6 +522,16 @@ pub(super) mod tests {
 
             plan(&request).unwrap_or_else(|error| panic!("{}: {error:#}", request.manager.as_str()));
         }
+    }
+
+    // The broker reads the record for "an Update that has `Source`".
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §operations
+    #[test]
+    fn an_update_without_a_source_waits_for_no_record() {
+        let [_, mut windows_powershell] = updates_from_a_recorded_source();
+        windows_powershell.source = None;
+
+        plan(&windows_powershell).expect("Windows PowerShell");
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-powershell
