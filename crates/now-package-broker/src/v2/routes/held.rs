@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use anyhow::Context as _;
 use now_policy_api::v2;
 use tokio_util::sync::CancellationToken;
 
@@ -108,7 +109,9 @@ impl HeldOperations {
 // without the broker seeing it.
 fn identify_event_client(skip_signature_validation: bool) -> IdentifyPipeClient {
     Arc::new(move |pipe| {
-        let client = PipeClient::from_connected_pipe(pipe)?;
+        let client = pipe
+            .with(PipeClient::from_connected_pipe)
+            .context("the event channel took its pipe back")??;
         client.validate_connection(skip_signature_validation)?;
 
         Ok(owner_of(&client))

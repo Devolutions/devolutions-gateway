@@ -539,7 +539,8 @@ impl ChannelVersion {
 
 #[cfg(windows)]
 pub use windows_channel::{
-    AdmitClient, Audience, open_operation_channel, open_operation_channel_announcing, open_operation_channel_serving,
+    AdmitClient, Audience, ChannelPipe, open_operation_channel, open_operation_channel_announcing,
+    open_operation_channel_serving,
 };
 
 #[cfg(windows)]
@@ -595,11 +596,40 @@ mod windows_channel {
     /// which it gives the pipe up.
     const REFUSED_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+    /// The pipe of a channel, for the identification of the client connected to it.
+    ///
+    /// The identification reaches the pipe through [`ChannelPipe::with`] only, so the pipe is the channel's to take
+    /// back whenever the identification asks it nothing.
+    pub struct ChannelPipe {
+        /// The pipe, until the channel takes it back.
+        server: parking_lot::Mutex<Option<NamedPipeServer>>,
+    }
+
+    impl ChannelPipe {
+        fn holding(server: NamedPipeServer) -> Self {
+            Self {
+                server: parking_lot::Mutex::new(Some(server)),
+            }
+        }
+
+        /// Returns what `query` returns for the pipe, or `None` once the channel took the pipe back.
+        ///
+        /// The channel cannot take the pipe back while `query` runs, so `query` asks the pipe one thing and returns.
+        pub fn with<T>(&self, query: impl FnOnce(&NamedPipeServer) -> T) -> Option<T> {
+            self.server.lock().as_ref().map(query)
+        }
+
+        /// Takes the pipe back.
+        fn take(&self) -> Option<NamedPipeServer> {
+            self.server.lock().take()
+        }
+    }
+
     /// Tells whether the client of a connected event pipe is one the channel sends its frames to.
     ///
     /// The channel calls it off the async runtime, so it may block.
     /// A channel in which it panics serves nobody.
-    pub type AdmitClient = Arc<dyn Fn(&NamedPipeServer) -> bool + Send + Sync>;
+    pub type AdmitClient = Arc<dyn Fn(&ChannelPipe) -> bool + Send + Sync>;
 
     /// The connections an event channel sends its frames on ([§event-channel]).
     ///
@@ -878,18 +908,20 @@ mod windows_channel {
             // which the channel would then identify in its place.
             // No test bounds that time; when changing this function, keep every wait, the pause after a refusal
             // included, out of the lines between the connection and this call.
+            let pipe = Arc::new(ChannelPipe::holding(server));
             let admission = tokio::task::spawn_blocking({
                 let admit = Arc::clone(admit);
-                move || {
-                    let admitted = admit(&server);
-                    (server, admitted)
-                }
+                let pipe = Arc::clone(&pipe);
+                move || admit(&pipe)
             });
-            let admitted;
-            // An identification that panics drops the pipe with its task, so the channel serves nobody.
-            (server, admitted) = admission
+            // An identification that panics leaves the pipe to this function, which drops it with the error it
+            // returns, so the channel serves nobody.
+            let admitted = admission
                 .await
                 .context("failed to tell whether the event channel admits a client")?;
+            server = pipe
+                .take()
+                .context("the event channel no longer holds the pipe of the client it identified")?;
             if admitted {
                 return Ok(Some(server));
             }

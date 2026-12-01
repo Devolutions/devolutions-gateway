@@ -7,14 +7,13 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use now_policy_eval::Request;
 use parking_lot::Mutex;
-use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::owner::Owner;
 use super::plan::plan_protecting_agent;
-use crate::event_channel::{Audience, ChannelVersion, OperationEventSink, open_operation_channel_serving};
+use crate::event_channel::{Audience, ChannelPipe, ChannelVersion, OperationEventSink, open_operation_channel_serving};
 use crate::executor::{
     CommandExecutor, ExecutionContext, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
 };
@@ -144,7 +143,7 @@ pub struct Operations<K, C> {
 /// It may block.
 ///
 /// [§authentication]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#authentication
-pub type IdentifyPipeClient = Arc<dyn Fn(&NamedPipeServer) -> anyhow::Result<Owner> + Send + Sync>;
+pub type IdentifyPipeClient = Arc<dyn Fn(&ChannelPipe) -> anyhow::Result<Owner> + Send + Sync>;
 
 /// The connections on which the event channels of a registry send their frames ([§event-channel]).
 ///
