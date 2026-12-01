@@ -992,6 +992,36 @@ async fn capabilities_name_the_version_the_timeout_and_each_manager_once() {
     assert_eq!(names, ["Npm", "Winget"], "{reply:?}");
 }
 
+// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §capabilities
+#[test]
+fn every_manager_capability_names_at_least_one_operation() {
+    use now_policy_api as v1;
+
+    let capability = |manager, operations| v1::ManagerCapability {
+        manager,
+        operations,
+        scopes: vec![v1::Scope::User],
+        architectures: vec![v1::Architecture::Neutral],
+        supports_custom_parameters: false,
+        supports_custom_install_location: false,
+        supports_capture_output: true,
+        supports_details: false,
+        max_operation_timeout_seconds: None,
+    };
+
+    // No manager the broker drives is without an operation today, so no request reaches this case.
+    let response = super::capabilities::response(vec![
+        capability(v1::ManagerName::Npm, vec![v1::Operation::Install]),
+        capability(v1::ManagerName::Bun, Vec::new()),
+    ])
+    .expect("a capabilities response");
+
+    let body = serde_json::to_value(&response).expect("a JSON response");
+    for manager in body["Managers"].as_array().expect("Managers is a list") {
+        assert!(!strings(manager, "Operations").is_empty(), "{manager}");
+    }
+}
+
 /// The opt-ins the capabilities name for each of `managers`, sorted, by the name of the manager.
 async fn capability_opt_ins(
     managers: Vec<now_policy_api::ManagerName>,
