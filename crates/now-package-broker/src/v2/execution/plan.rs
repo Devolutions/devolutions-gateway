@@ -75,7 +75,24 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
         Elevation::NonElevated => v1::Elevation::Standard,
         Elevation::Elevated => v1::Elevation::Elevated,
     };
-    let builder_request = builder_request(request, elevation);
+    let mut builder_request = builder_request(request, elevation);
+    // SECURITY: A run as administrator that works for the user alone would write with administrator rights into
+    // folders that the user's non-elevated processes can change.
+    // Leaving `Scope` out must not get such a run, so the command of an elevated request without `Scope` is made
+    // machine-wide where its manager takes a scope, and the request is read with the scope `Machine` ([§reading]).
+    //
+    // [§reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#reading
+    //
+    // UNTESTED: An elevated request without `Scope` whose command is not made machine-wide here runs no step,
+    // because such a request is unreadable.
+    // Nothing here refuses it: an Uninstall through Windows PowerShell, for one, gets a plan whose command names no
+    // scope.
+    // The refusal is the caller's, which has to read a request before it plans the operation, and the tests of this
+    // module make no such reading.
+    // When changing how a request gets here, check that it was read first.
+    if is_made_machine_wide(request, &builder_request) {
+        builder_request.options.scope = Some(v1::Scope::Machine);
+    }
     let installer_arguments = opt_ins
         .installer_arguments
         .as_ref()
@@ -153,6 +170,31 @@ pub(super) fn plan_protecting_agent(request: &Request, agent_product_code: Agent
     }
 
     plan(request)
+}
+
+/// Whether the broker makes the command of `request` machine-wide ([§manager-winget], [§manager-powershell]).
+///
+/// It does so for an elevated request without `Scope`, by naming the machine scope among the options it builds.
+/// WinGet takes `--scope` once, so the broker passes none of its own when a custom parameter names that option.
+/// `Uninstall-Module` takes no scope.
+///
+/// [§manager-winget]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#manager-winget
+/// [§manager-powershell]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#manager-powershell
+fn is_made_machine_wide(request: &Request, builder_request: &v1::PackageRequest) -> bool {
+    if request.elevation != Elevation::Elevated || request.scope.is_some() {
+        return false;
+    }
+
+    match request.manager {
+        Manager::Winget => {
+            crate::evaluator::custom_options(v1::ManagerName::Winget, &builder_request.options.custom_parameters)
+                .scopes
+                .is_empty()
+        }
+        Manager::PowerShell => request.operation != Operation::Uninstall,
+        Manager::PowerShell7 => true,
+        _ => false,
+    }
 }
 
 /// Whether `manager` updates a package from the source recorded when it was installed ([§managers]).
@@ -428,49 +470,277 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-winget
+    /// An elevated WinGet request without `Scope` that carries the custom parameters `parameters`.
+    fn elevated_winget_without_scope(operation: Operation, parameters: &[&str]) -> Request {
+        let mut request = winget_install();
+        request.operation = operation;
+        request.elevation = Elevation::Elevated;
+        if !parameters.is_empty() {
+            request.opt_ins.custom_parameters = Some(CustomParameters {
+                values: parameters.iter().map(|&parameter| parameter.to_owned()).collect(),
+            });
+        }
+        request
+    }
+
+    /// The number of elements of `command` that are `--scope` ignoring ASCII case, with or without a value after `=`.
+    fn scope_options(command: &[String]) -> usize {
+        command
+            .iter()
+            .filter(|element| {
+                let name = element.split('=').next().unwrap_or(element);
+                name.eq_ignore_ascii_case("--scope")
+            })
+            .count()
+    }
+
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
     #[test]
-    fn winget_without_scope_passes_no_scope_option() {
-        for elevation in [Elevation::NonElevated, Elevation::Elevated] {
+    fn winget_without_scope_passes_no_scope_option_when_the_run_is_not_elevated() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
             let mut request = winget_install();
+            request.operation = operation;
+
+            let command = command_of(&request);
+
+            assert_eq!(scope_options(&command), 0, "{}: {command:?}", operation.as_str());
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn an_elevated_winget_command_without_scope_names_the_machine_scope_before_the_custom_parameters() {
+        let no_custom_parameter_names_the_scope_option: [&[&str]; 6] = [
+            &[],
+            &["--locale", "en-US"],
+            // "An element that is exactly `--` ends the options: no later element names an option."
+            &["--", "--scope", "user"],
+            // The option takes "the next element, which is then only that value, even when it is `--` or starts with
+            // `-`".
+            &["--version", "--scope"],
+            &["-v", "--scope"],
+            &["--architecture", "--scope", "--locale", "en-US"],
+        ];
+
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for parameters in no_custom_parameter_names_the_scope_option {
+                let case = format!("{} {parameters:?}", operation.as_str());
+                let command = command_of(&elevated_winget_without_scope(operation, parameters));
+
+                let scope_at = command
+                    .iter()
+                    .position(|element| element == "--scope")
+                    .unwrap_or_else(|| panic!("{case}: {command:?}"));
+                assert_eq!(command[scope_at + 1], "machine", "{case}: {command:?}");
+                if !parameters.is_empty() {
+                    let parameters_at = command
+                        .windows(parameters.len())
+                        .position(|elements| elements == parameters)
+                        .unwrap_or_else(|| panic!("{case}: {command:?}"));
+                    assert!(scope_at + 1 < parameters_at, "{case}: {command:?}");
+                }
+            }
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn an_elevated_winget_command_gets_no_scope_of_the_broker_when_a_custom_parameter_names_the_scope_option() {
+        let one_custom_parameter_names_the_scope_option: [&[&str]; 6] = [
+            &["--scope", "machine"],
+            &["--scope=machine"],
+            // "A long option matches a name in the table ignoring ASCII case."
+            &["--SCOPE", "machine"],
+            &["--locale", "en-US", "--Scope=Machine"],
+            // An option that takes no value "still has its effect".
+            &["--locale", "en-US", "--scope"],
+            // `--locale` is not an option that the table lists with a value, so the next element names an option.
+            &["--locale", "--scope", "machine"],
+        ];
+
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for parameters in one_custom_parameter_names_the_scope_option {
+                let command = command_of(&elevated_winget_without_scope(operation, parameters));
+
+                assert_eq!(
+                    scope_options(&command),
+                    1,
+                    "{} {parameters:?}: {command:?}",
+                    operation.as_str()
+                );
+            }
+        }
+    }
+
+    // "The broker passes every option it builds, and the value of each that takes one, before the custom parameters".
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn a_winget_command_has_every_option_of_the_broker_before_the_custom_parameters() {
+        let custom_parameters: [&[&str]; 3] = [&["--locale", "en-US"], &["--log"], &["--", "--locale"]];
+
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for elevation in [Elevation::NonElevated, Elevation::Elevated] {
+                for parameters in custom_parameters {
+                    let mut request = elevated_winget_without_scope(operation, parameters);
+                    request.elevation = elevation;
+
+                    let command = command_of(&request);
+
+                    assert_eq!(
+                        &command[command.len() - parameters.len()..],
+                        parameters,
+                        "{} {}: {command:?}",
+                        operation.as_str(),
+                        elevation.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn a_winget_command_names_the_scope_of_the_request_once() {
+        let mut machine_wide = winget_install();
+        machine_wide.elevation = Elevation::Elevated;
+        machine_wide.scope = Some(Scope::Machine);
+        let for_the_user = Request {
+            scope: Some(Scope::User),
+            ..winget_install()
+        };
+
+        for (request, scope) in [(machine_wide, "machine"), (for_the_user, "user")] {
+            let command = command_of(&request);
+
+            let scope_at = position(&command, "--scope");
+            assert_eq!(command[scope_at + 1], scope, "{command:?}");
+            assert_eq!(scope_options(&command), 1, "{command:?}");
+        }
+    }
+
+    /// The words after each `-Scope` of the script that the PowerShell command of `request` runs.
+    fn powershell_scopes(request: &Request) -> Vec<String> {
+        let words = script_words(request);
+        words
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| *word == "-Scope")
+            .map(|(index, _)| words.get(index + 1).cloned().unwrap_or_default())
+            .collect()
+    }
+
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-powershell
+    #[test]
+    fn an_elevated_powershell_command_without_scope_names_the_scope_of_all_users() {
+        for (manager, operation) in [
+            (Manager::PowerShell, Operation::Install),
+            (Manager::PowerShell, Operation::Update),
+            (Manager::PowerShell7, Operation::Uninstall),
+        ] {
+            let mut request = without_source(operation, manager, "Pester");
+            request.elevation = Elevation::Elevated;
+
+            assert_eq!(
+                powershell_scopes(&request),
+                ["AllUsers"],
+                "{} {}",
+                manager.as_str(),
+                operation.as_str()
+            );
+        }
+    }
+
+    // "Under `PowerShell7`, when `Scope` is present, the broker passes `-Scope AllUsers` for `Machine` or
+    // `-Scope CurrentUser` for `User` to `Uninstall-PSResource`".
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-powershell
+    #[test]
+    fn a_powershell7_uninstall_names_the_scope_of_the_request() {
+        for (scope, elevation, expected) in [
+            (Scope::Machine, Elevation::Elevated, "AllUsers"),
+            (Scope::User, Elevation::NonElevated, "CurrentUser"),
+        ] {
+            let mut request = without_source(Operation::Uninstall, Manager::PowerShell7, "Pester");
+            request.scope = Some(scope);
             request.elevation = elevation;
 
-            let command = plan(&request)
-                .unwrap_or_else(|error| panic!("{}: {error:#}", elevation.as_str()))
-                .command;
+            assert_eq!(powershell_scopes(&request), [expected], "{scope:?}");
+        }
+    }
 
-            assert!(
-                !command.iter().any(|element| element.starts_with("--scope")),
-                "{}: {command:?}",
+    // "Under `PowerShell7`, when `Scope` is absent and `Elevation` is `NonElevated`, the broker passes no `-Scope`",
+    // and under `PowerShell` "`Uninstall-Module` takes no scope, so the command names none".
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-powershell
+    #[test]
+    fn a_powershell_uninstall_names_no_scope_where_its_command_takes_or_gets_none() {
+        for (manager, scope, elevation) in [
+            (Manager::PowerShell7, None, Elevation::NonElevated),
+            (Manager::PowerShell, None, Elevation::NonElevated),
+            (Manager::PowerShell, None, Elevation::Elevated),
+            (Manager::PowerShell, Some(Scope::User), Elevation::NonElevated),
+            (Manager::PowerShell, Some(Scope::Machine), Elevation::Elevated),
+        ] {
+            let mut request = without_source(Operation::Uninstall, manager, "Pester");
+            request.scope = scope;
+            request.elevation = elevation;
+
+            assert_eq!(
+                powershell_scopes(&request),
+                [""; 0],
+                "{} {scope:?} {}",
+                manager.as_str(),
                 elevation.as_str()
             );
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §def-elevation
+    // "The scope is `Scope`, and `User` when it is absent."
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §managers
     #[test]
-    fn the_run_has_the_elevation_the_request_asks_for_whatever_its_scope() {
-        let mut request = winget_install();
-        request.elevation = Elevation::Elevated;
-        request.scope = Some(Scope::User);
-        assert_eq!(
-            plan(&request).expect("elevated user scope").elevation,
-            v1::Elevation::Elevated
-        );
+    fn a_powershell_install_or_update_that_is_not_elevated_keeps_the_scope_of_the_current_user_without_scope() {
+        for (manager, operation) in [
+            (Manager::PowerShell, Operation::Install),
+            (Manager::PowerShell, Operation::Update),
+            (Manager::PowerShell7, Operation::Install),
+            (Manager::PowerShell7, Operation::Update),
+        ] {
+            let request = without_source(operation, manager, "Pester");
 
-        let mut request = winget_install();
-        request.elevation = Elevation::NonElevated;
-        request.scope = Some(Scope::User);
-        assert_eq!(
-            plan(&request).expect("standard user scope").elevation,
-            v1::Elevation::Standard
-        );
+            assert_eq!(
+                powershell_scopes(&request),
+                ["CurrentUser"],
+                "{} {}",
+                manager.as_str(),
+                operation.as_str()
+            );
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §def-elevation
+    #[test]
+    fn the_run_has_the_elevation_the_request_asks_for() {
+        for (elevation, scope, expected) in [
+            (Elevation::Elevated, Some(Scope::Machine), v1::Elevation::Elevated),
+            (Elevation::Elevated, None, v1::Elevation::Elevated),
+            (Elevation::NonElevated, Some(Scope::User), v1::Elevation::Standard),
+            (Elevation::NonElevated, None, v1::Elevation::Standard),
+        ] {
+            let mut request = winget_install();
+            request.elevation = elevation;
+            request.scope = scope;
+
+            assert_eq!(
+                plan(&request).expect("plan").elevation,
+                expected,
+                "{} {scope:?}",
+                elevation.as_str()
+            );
+        }
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.policy.md §manager-npm
     #[test]
     fn no_npm_command_is_built_for_an_elevated_request_whatever_its_scope() {
-        for scope in [None, Some(Scope::User)] {
+        for scope in [None, Some(Scope::Machine)] {
             let mut request = winget_install();
             request.manager = Manager::Npm;
             request.source = Some(Source { name: "npm".to_owned() });

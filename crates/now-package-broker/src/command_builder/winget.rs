@@ -12,7 +12,21 @@ use super::{
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_winget_command_with(request, SourceChoice::Request, None)
+    build(
+        request,
+        SourceChoice::Request,
+        None,
+        PackageAgreements::AfterCustomParameters,
+    )
+}
+
+/// Where a WinGet command has `--accept-package-agreements`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageAgreements {
+    /// After the custom parameters, where one of them can take the option as its value or move it after a `--`.
+    AfterCustomParameters,
+    /// Before the custom parameters, as every other option the broker builds.
+    BeforeCustomParameters,
 }
 
 /// Arguments WinGet hands to the installer it runs.
@@ -25,10 +39,27 @@ pub(crate) enum InstallerArguments<'a> {
 }
 
 /// Build the WinGet command line of a request that may carry installer arguments, on the source that `source` chooses.
+///
+/// Every option the broker builds comes before the custom parameters, so that no custom parameter takes one of them
+/// as its value or moves it after a `--`.
 pub(crate) fn build_winget_command_with(
     request: &PackageRequest,
     source: SourceChoice,
     installer_arguments: Option<InstallerArguments<'_>>,
+) -> anyhow::Result<Vec<String>> {
+    build(
+        request,
+        source,
+        installer_arguments,
+        PackageAgreements::BeforeCustomParameters,
+    )
+}
+
+fn build(
+    request: &PackageRequest,
+    source: SourceChoice,
+    installer_arguments: Option<InstallerArguments<'_>>,
+    package_agreements: PackageAgreements,
 ) -> anyhow::Result<Vec<String>> {
     let source = if uses_default_source("WinGet", request, source)? {
         None
@@ -138,6 +169,11 @@ pub(crate) fn build_winget_command_with(
         }
     }
 
+    let accepts_package_agreements = matches!(request.operation, Operation::Install | Operation::Update);
+    if accepts_package_agreements && package_agreements == PackageAgreements::BeforeCustomParameters {
+        command.push("--accept-package-agreements".to_owned());
+    }
+
     // Append any custom parameters.
     for param in &request.options.custom_parameters {
         if !param.is_empty() {
@@ -145,7 +181,7 @@ pub(crate) fn build_winget_command_with(
         }
     }
 
-    if matches!(request.operation, Operation::Install | Operation::Update) {
+    if accepts_package_agreements && package_agreements == PackageAgreements::AfterCustomParameters {
         command.push("--accept-package-agreements".to_owned());
     }
 
