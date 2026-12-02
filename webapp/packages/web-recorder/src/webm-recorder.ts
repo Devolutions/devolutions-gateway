@@ -1,4 +1,5 @@
 import { RECORDING_ENDED_CLOSE_CODE } from './close-codes';
+import { dispatchPushEvent, PushEventHandler, pushProtocols } from './push-events';
 
 const CANVAS_STREAM_FPS = 8;
 const MEDIA_RECORDER_INTERVAL_MS = 10;
@@ -17,6 +18,8 @@ export interface WebMRecorderOptions {
    * reject the start promise instead.
    */
   onError?: (error: string) => void;
+  /** Called with each push event Devolutions Gateway sends, such as how many viewers watch the recording live. */
+  onPushEvent?: PushEventHandler;
 }
 
 export class WebMRecorder {
@@ -131,7 +134,9 @@ export class WebMRecorder {
 
   private initializeWebSocket(recordingUrl: string): void {
     const separator = recordingUrl.includes('?') ? '&' : '?';
-    this.ws = new WebSocket(`${recordingUrl}${separator}fileType=webm`);
+    this.ws = new WebSocket(`${recordingUrl}${separator}fileType=webm`, pushProtocols(this.options.onPushEvent));
+    this.ws.binaryType = 'arraybuffer';
+    this.ws.onmessage = (event) => dispatchPushEvent(this.options.onPushEvent, event.data);
     this.ws.onopen = this.handleWebSocketOpen.bind(this);
     this.ws.onerror = this.handleWebSocketError.bind(this);
     this.ws.onclose = this.handleWebSocketClose.bind(this);
@@ -323,6 +328,7 @@ export class WebMRecorder {
 
     if (this.ws) {
       this.ws.onopen = null;
+      this.ws.onmessage = null;
       this.ws.onerror = null;
       this.ws.onclose = null;
     }
@@ -361,6 +367,7 @@ export class WebMRecorder {
 
     this.ws.onclose = null;
     this.ws.onerror = null;
+    this.ws.onmessage = null;
 
     if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
       this.ws.close(code);

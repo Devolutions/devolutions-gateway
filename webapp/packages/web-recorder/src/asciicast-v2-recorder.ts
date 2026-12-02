@@ -1,4 +1,5 @@
 import { RECORDING_ENDED_CLOSE_CODE } from './close-codes';
+import { dispatchPushEvent, PushEventHandler, pushProtocols } from './push-events';
 
 /** 'o' = terminal output, 'i' = keyboard input, 'r' = terminal resize */
 export type AsciiCastV2EventCode = 'o' | 'i' | 'r';
@@ -23,6 +24,8 @@ export interface AsciiCastV2RecorderOptions {
     /** Register a callback for server output. Must return an unsubscribe function. */
     onServerOutput: (callback: (data: string) => void) => () => void;
   };
+  /** Called with each push event Devolutions Gateway sends, such as how many viewers watch the recording live. */
+  onPushEvent?: PushEventHandler;
 }
 
 export class AsciiCastV2Recorder {
@@ -39,7 +42,7 @@ export class AsciiCastV2Recorder {
   public start(): Promise<void> {
     this.internalStop();
 
-    const { cols, rows, env, terminal } = this.initConfig;
+    const { cols, rows, env, terminal, onPushEvent } = this.initConfig;
     const wsUrl = new URL(this.initConfig.wsUrl);
     wsUrl.searchParams.set('fileType', 'asciicast');
 
@@ -79,11 +82,16 @@ export class AsciiCastV2Recorder {
     };
 
     try {
-      websocket = new QueuedWebSocket(wsUrl.toString(), {
+      websocket = new QueuedWebSocket(wsUrl.toString(), pushProtocols(onPushEvent), {
         onOpen: () => {
           if (this.websocket !== websocket) return;
           connected = true;
           settle();
+        },
+        onMessage: (data) => {
+          if (this.websocket === websocket) {
+            dispatchPushEvent(onPushEvent, data);
+          }
         },
         onError: fail,
         onClose: fail,
@@ -156,6 +164,7 @@ export class AsciiCastV2Recorder {
 
 interface QueuedWebSocketCallbacks {
   onOpen?: () => void;
+  onMessage?: (data: unknown) => void;
   onClose?: () => void;
   onError?: () => void;
 }
@@ -165,8 +174,10 @@ class QueuedWebSocket {
   private queue: string[] = [];
   private ready = false;
 
-  constructor(url: string, callbacks?: QueuedWebSocketCallbacks) {
-    this.ws = new WebSocket(url);
+  constructor(url: string, protocols: string[], callbacks?: QueuedWebSocketCallbacks) {
+    this.ws = new WebSocket(url, protocols);
+    this.ws.binaryType = 'arraybuffer';
+    this.ws.onmessage = (event) => callbacks?.onMessage?.(event.data);
     this.ws.onopen = () => {
       this.ready = true;
       for (const data of this.queue) {
