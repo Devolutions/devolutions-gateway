@@ -727,7 +727,7 @@ A request over the limit that is served neither this way nor as [`CONTRACT.wire.
 The Broker sends `BrokerBusy` only in the busy reply, so a client tells that reply from any other 503 by its code, without reading headers.
 The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its grants once, before it expires, and no other connection presents them, the Broker never answers the Agent's grant requests busy, whatever other connections it has.
 A busy reply to a grant request therefore means that one of these conditions did not hold; like any other rejection, it does not establish the operation's outcome.
-While the Broker is already reading or answering 16 connections over its limit, not counting those served in grant slots or served as bypass requests presenting a token it holds, it closes a further one without reading its request or responding, which also consumes no grant, whatever request the connection carries; when that request's path starts with `/v2/`, this is the close that [`CONTRACT.wire.md §transport`][wire transport] allows.
+While the Broker is already reading or answering 16 connections over its limit, not counting those served in grant slots or served as bypass requests presenting a token it holds, it closes a further one without reading its request or responding, whatever request the connection carries, which also consumes no grant; when that request's path starts with `/v2/`, this is the close that [`CONTRACT.wire.md §transport`][wire transport] allows.
 Each rejection starts no work for that request.
 It consumes no grant, except that a consumed grant may have been used by an earlier request.
 Another concurrent request may independently consume the same grant.
