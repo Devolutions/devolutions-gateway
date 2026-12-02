@@ -7,5 +7,6 @@
     "emitDeclarationOnly": true,
     "rootDir": "src",
     "outDir": "dist"
-  }
+  },
+  "exclude": ["dist", "node_modules", "src/**/*.test.ts"]
 }
