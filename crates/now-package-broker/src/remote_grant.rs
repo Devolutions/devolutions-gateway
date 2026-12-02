@@ -75,6 +75,20 @@ pub struct IssuedGrant {
     pub request_id: Uuid,
 }
 
+/// A grant that was pending when it was looked up, identified without its secret.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PendingGrant {
+    key: [u8; 32],
+    expires_at: Instant,
+}
+
+impl PendingGrant {
+    /// When the grant expires; it cannot be consumed from then on.
+    pub(crate) fn expires_at(&self) -> Instant {
+        self.expires_at
+    }
+}
+
 /// The pipe caller, after the handler has authenticated it.
 ///
 /// Constructing one asserts that the pipe handler resolved the request's `Client.EffectiveUser` to `sid`
@@ -310,6 +324,11 @@ impl RemoteGrantStore {
         }
     }
 
+    /// Identifies `grant` while it is issued, unexpired, unconsumed and not revoked, without consuming it.
+    pub(crate) fn pending(&self, grant: &str) -> Option<PendingGrant> {
+        self.pending_at(Instant::now(), grant)
+    }
+
     /// Reads the non-secret outcome summary for an issued grant without changing it.
     ///
     /// Anything other than a record for this exact grant and Broker request ID is [`OutcomeSummary::Unknown`].
@@ -363,6 +382,20 @@ impl RemoteGrantStore {
             grant: RemoteGrant(hex::encode(secret)),
             request_id,
         })
+    }
+
+    fn pending_at(&self, now: Instant, grant: &str) -> Option<PendingGrant> {
+        let key = digest(&hex::decode(grant).ok()?);
+
+        self.state
+            .lock()
+            .grants
+            .get(&key)
+            .filter(|entry| now < entry.expires_at)
+            .map(|entry| PendingGrant {
+                key,
+                expires_at: entry.expires_at,
+            })
     }
 
     fn consume_at(
@@ -827,6 +860,36 @@ mod tests {
             .issue_at(start + GRANT_LIFETIME, spec())
             .expect("expired grants make room");
         assert_eq!(store.state.lock().grants.len(), 1);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[test]
+    fn only_an_issued_unexpired_unconsumed_grant_is_pending() {
+        let (store, issued, request) = issued();
+        let grant = issued.grant.expose_secret();
+        assert!(store.pending(grant).is_some(), "an issued grant is pending");
+        assert!(store.pending(grant).is_some(), "looking a grant up does not consume it");
+        assert!(store.pending(&"00".repeat(32)).is_none(), "an unknown grant");
+        assert!(store.pending("not hex").is_none(), "a malformed grant");
+
+        let start = Instant::now();
+        let expiring = store.issue_at(start, spec()).expect("issue");
+        assert!(
+            store
+                .pending_at(start + GRANT_LIFETIME, expiring.grant.expose_secret())
+                .is_none(),
+            "an expired grant"
+        );
+
+        let revoked = store.issue(spec()).expect("issue");
+        store.revoke(&revoked.grant);
+        assert!(
+            store.pending(revoked.grant.expose_secret()).is_none(),
+            "a revoked grant"
+        );
+
+        try_consume(&store, grant, &caller(), &request).expect("consume");
+        assert!(store.pending(grant).is_none(), "a consumed grant");
     }
 
     // oracle: mutant revocation that leaves the grant usable, counted, or erases a consumed record

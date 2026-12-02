@@ -48,6 +48,7 @@ pub use connection::serve_connection;
 #[cfg(test)]
 pub(crate) use connection::serve_connection_with_header_timeout;
 pub(crate) use connection::serve_unidentified_connection;
+pub(crate) use grant::presented_grant;
 pub(crate) use pipe_identity::PipeIdentity;
 use responses::{
     api_version, diagnostics, error_response, filter_manager_capabilities, new_operation_id, parse_rule_id,
@@ -232,22 +233,29 @@ struct EvaluatedRequest {
 /// `Retry-After` value, in seconds, sent with busy replies.
 const BUSY_RETRY_AFTER_SECONDS: &str = "1";
 
-/// Build a router that answers every request with a busy error, for clients over a connection limit.
-///
-/// A request of the 2.0 encoding is answered in that encoding.
-pub(crate) fn build_busy_router() -> axum::Router {
-    let busy = axum::Router::new().fallback(|| async {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(axum::http::header::RETRY_AFTER, BUSY_RETRY_AFTER_SECONDS)],
-            Json(error_response(
-                ErrorCode::BrokerPaused,
-                "package broker is busy; retry later",
-            )),
-        )
-    });
+/// Build the busy error answered to clients over a connection limit.
+pub(crate) fn busy_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, BUSY_RETRY_AFTER_SECONDS)],
+        Json(error_response(
+            ErrorCode::BrokerBusy,
+            "package broker is busy; retry later",
+        )),
+    )
+        .into_response()
+}
 
-    crate::v2::routes::route_busy(busy)
+/// Build the error answered to a client whose identity could not be captured.
+pub(crate) fn unauthenticated_client_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(error_response(
+            ErrorCode::Unauthorized,
+            "pipe client authentication failed",
+        )),
+    )
+        .into_response()
 }
 
 /// Build the axum router for a single authenticated pipe client.
@@ -1121,6 +1129,9 @@ impl BrokerState {
     ///
     /// Every route that executes a request applies this before it starts or spends anything, so no policy and no
     /// remote grant can lift it.
+    /// For a remote grant, this realizes the rule of the Agent's device-management [intent].
+    ///
+    /// [intent]: ../../../../devolutions-agent/src/device_management/INTENT.md#device-management-remote-operations
     fn reject_agent_uninstall(&self, request: &PackageRequest) -> Result<(), Box<ErrorResponse>> {
         if evaluator::uninstalls_protected_package(request, self.installed_agent_product_code(request)?) {
             warn!(

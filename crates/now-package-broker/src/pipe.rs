@@ -3,26 +3,35 @@
 //! Creates a named pipe server with appropriate ACLs and accepts connections,
 //! forwarding them to the HTTP server.
 
+use std::collections::HashSet;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use anyhow::Context as _;
+use axum::extract::Request;
+use axum::response::Response;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tower_service::Service as _;
 use tracing::{debug, error, info, warn};
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::security::acl::{Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee};
 use win_api_wrappers::security::attributes::SecurityAttributesInit;
+use win_api_wrappers::thread::Thread;
 use windows::Win32::Foundation::GENERIC_ALL;
 use windows::Win32::Security;
 use windows::Win32::Security::Authorization::SET_ACCESS;
 use windows::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA};
 
 use crate::auth::{PipeClient, connected_pipe_client_user_sid};
+use crate::remote_grant::PendingGrant;
 use crate::server::{
-    BrokerState, PipeIdentity, build_busy_router, build_router_for_pipe, serve_connection,
-    serve_unidentified_connection,
+    BrokerState, PipeIdentity, build_router_for_pipe, busy_response, presented_grant, serve_connection,
+    serve_unidentified_connection, unauthenticated_client_response,
 };
 
 /// Default pipe name for the package broker.
@@ -38,16 +47,21 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 
 /// Maximum number of concurrently served connections per client user.
 ///
-/// Keeps a single user from holding every connection slot. The Agent never runs more concurrent
-/// package operations than this, so its remote grants are not refused as busy by this limit.
-pub const MAX_CONCURRENT_CONNECTIONS_PER_USER: usize = 8;
+/// Keeps a single user from holding every connection slot.
+const MAX_CONCURRENT_CONNECTIONS_PER_USER: usize = 8;
 
-/// Maximum number of concurrent busy replies to clients over the connection limit.
+/// Maximum number of connections served over the connection limits because their request presents a pending grant.
+///
+/// Only the Agent issues grants, and it never runs more concurrent package operations than this.
+/// Connections presenting none of its pending grants therefore never get the Agent's grants refused as busy.
+pub const MAX_CONCURRENT_GRANT_CONNECTIONS: usize = 8;
+
+/// Maximum number of clients over the connection limits whose request is being read or answered busy.
 ///
 /// Beyond this, further clients are disconnected without a reply.
 const MAX_CONCURRENT_BUSY_REPLIES: usize = 16;
 
-/// Deadline for sending a busy reply, from accept to response completion.
+/// Deadline for sending a busy reply, from accept to response completion, unless the request presents a pending grant.
 const BUSY_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Consecutive connect failures tolerated before the accept loop backs off.
@@ -111,9 +125,14 @@ async fn accept_connections(
     info!(%pipe_name, "Starting named pipe server");
 
     let busy_replies = Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES));
+    let grants = Arc::new(GrantAdmission::for_broker(
+        Arc::clone(state),
+        PipeClient::from_connected_pipe,
+    ));
     let admission = Arc::new(UserAdmission::new(
         MAX_CONCURRENT_CONNECTIONS_PER_USER,
         Arc::clone(&busy_replies),
+        Arc::clone(&grants),
     ));
 
     accept_loop(
@@ -133,7 +152,7 @@ async fn accept_connections(
             let permit = match accepted {
                 Admission::Serve(permit) => permit,
                 Admission::Busy(permit) => {
-                    connections.spawn(send_busy_reply(server, permit));
+                    connections.spawn(reply_over_limit(server, permit, Arc::clone(&grants)));
                     return;
                 }
             };
@@ -150,6 +169,7 @@ async fn accept_connections(
                 let serve = admission.serve(
                     server,
                     permit,
+                    connected_pipe_client_user_sid,
                     capture_connected_client,
                     ConnectedClient::user_sid,
                     |server, client| serve_client(state, server, client),
@@ -244,18 +264,352 @@ async fn serve_client(state: Arc<BrokerState>, server: NamedPipeServer, client: 
 struct AcceptLimits {
     /// Connections served concurrently.
     max_connections: usize,
-    /// Slots for busy replies to clients over a connection limit, shared with the per-user limit.
+    /// Slots for clients over a connection limit, shared with the per-user limit.
     busy_replies: Arc<Semaphore>,
 }
 
-/// Answer a client over a connection limit with a busy reply, holding a busy reply slot.
-async fn send_busy_reply(server: NamedPipeServer, permit: OwnedSemaphorePermit) {
-    let _permit = permit;
-    if tokio::time::timeout(BUSY_REPLY_DEADLINE, serve_connection(server, build_busy_router()))
+/// Answer a client over a connection limit, holding a busy reply slot.
+///
+/// The client's request is classified before routing.
+/// A request presenting a pending grant is served in a grant slot, which replaces the busy reply slot, until the connection deadline.
+/// It gets a busy reply instead when every grant slot is taken or another connection holds one for the same grant.
+/// Any other request gets a busy reply, which never consumes a grant, since the grant route is never reached.
+/// A request of the 2.0 encoding gets that reply in the 2.0 encoding.
+async fn reply_over_limit(server: NamedPipeServer, busy_permit: OwnedSemaphorePermit, grants: Arc<GrantAdmission>) {
+    reply_over_limit_within(server, busy_permit, grants, BUSY_REPLY_DEADLINE, CONNECTION_DEADLINE).await;
+}
+
+/// Answer a client over a connection limit as [`reply_over_limit`] does, with the given deadlines.
+///
+/// The connection closes `busy_deadline` after accept unless it holds a grant slot, and `connection_deadline` after accept otherwise.
+/// A connection cut short is disconnected, so its client sees it end even while the capture of its identity still holds the pipe.
+async fn reply_over_limit_within(
+    server: NamedPipeServer,
+    busy_permit: OwnedSemaphorePermit,
+    grants: Arc<GrantAdmission>,
+    busy_deadline: std::time::Duration,
+    connection_deadline: std::time::Duration,
+) {
+    let accepted_at = tokio::time::Instant::now();
+    let pipe = Arc::new(server);
+    let mut cut_short = DisconnectOnDrop(Some(Arc::clone(&pipe)));
+    let slot = Arc::new(parking_lot::Mutex::new(OverLimitSlot::Busy { _permit: busy_permit }));
+    let classified = axum::Router::new().fallback({
+        let pipe = Arc::clone(&pipe);
+        let slot = Arc::clone(&slot);
+        move |request: Request| serve_over_limit(request, Arc::clone(&grants), Arc::clone(&pipe), Arc::clone(&slot))
+    });
+    // No request of the 2.0 encoding presents a grant, so each gets the busy reply of its encoding without being classified.
+    let router = crate::v2::routes::route_busy(classified);
+
+    let serve = serve_connection(SharedPipe(pipe), router);
+    tokio::pin!(serve);
+    tokio::select! {
+        () = &mut serve => {
+            cut_short.disarm();
+            return;
+        }
+        () = tokio::time::sleep_until(accepted_at + busy_deadline) => {}
+    }
+    if matches!(*slot.lock(), OverLimitSlot::Busy { .. }) {
+        debug!("Closed named pipe busy reply: deadline exceeded");
+        return;
+    }
+    if tokio::time::timeout_at(accepted_at + connection_deadline, serve)
         .await
         .is_err()
     {
-        debug!("Closed named pipe busy reply: deadline exceeded");
+        warn!("Closed named pipe connection: deadline exceeded");
+    } else {
+        cut_short.disarm();
+    }
+}
+
+/// Disconnects a pipe when dropped, unless disarmed.
+///
+/// Disconnecting discards the data the client has not read yet, so only a connection cut short is disconnected.
+struct DisconnectOnDrop(Option<Arc<NamedPipeServer>>);
+
+impl DisconnectOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DisconnectOnDrop {
+    fn drop(&mut self) {
+        if let Some(pipe) = self.0.take()
+            && let Err(error) = pipe.disconnect()
+        {
+            debug!(%error, "Failed to disconnect a named pipe connection cut short");
+        }
+    }
+}
+
+/// Serve the request of a client over a connection limit, or answer it busy; see [`reply_over_limit`].
+async fn serve_over_limit(
+    request: Request,
+    grants: Arc<GrantAdmission>,
+    pipe: Arc<NamedPipeServer>,
+    slot: Arc<parking_lot::Mutex<OverLimitSlot>>,
+) -> Response {
+    let Some(grant_slot) = grants.try_claim(&request) else {
+        return busy_response();
+    };
+    let capture_deadline = grant_slot
+        .grant
+        .expires_at()
+        .checked_sub(GRANT_CAPTURE_MARGIN)
+        .unwrap_or_else(std::time::Instant::now);
+    *slot.lock() = OverLimitSlot::Grant {
+        _slot: grant_slot,
+        // Serving the grant route can record policy audit events, as any served connection can.
+        _audit_lease: crate::audit::AuditLease::acquire(),
+    };
+    debug!("Client presenting a pending grant connected to named pipe over the connection limit");
+
+    // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
+    // It also holds the grant slot, so that the slot stays taken until the capture ends.
+    let capture = {
+        let grants = Arc::clone(&grants);
+        spawn_interruptible_capture(capture_deadline, move || {
+            let _slot = slot;
+            (grants.router)(&pipe)
+        })
+    };
+    let mut router = match capture.await {
+        Ok(Ok(router)) => router,
+        Ok(Err(error)) => {
+            if let Some(suppressed) = grants.rejections.lock().record(std::time::Instant::now()) {
+                warn!(
+                    error = format!("{error:#}"),
+                    suppressed, "Rejected named pipe client presenting a pending grant"
+                );
+            }
+            return unauthenticated_client_response();
+        }
+        Err(error) => {
+            error!(
+                error = format!("{error:#}"),
+                "Named pipe client identity capture task failed"
+            );
+            return unauthenticated_client_response();
+        }
+    };
+
+    match router.call(request).await {
+        Ok(response) => response,
+        Err(infallible) => match infallible {},
+    }
+}
+
+/// How long before its grant expires the identity capture of a client presenting that grant is interrupted.
+///
+/// The Agent dispatches an operation after issuing its grant, and waits for its start until 60 seconds after dispatch.
+/// A grant lives 60 seconds, so a capture interrupted before its grant expires frees its grant slot before the Agent gives up on the operation.
+const GRANT_CAPTURE_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often the synchronous I/O of a capture past its deadline is cancelled again.
+const CAPTURE_CANCEL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The thread of a capture, as seen by the task that interrupts it.
+enum CaptureThread {
+    NotStarted,
+    Running(Thread),
+    Finished,
+}
+
+/// Marks a capture finished when dropped, including when it panics.
+struct CaptureFinished(Arc<parking_lot::Mutex<CaptureThread>>);
+
+impl Drop for CaptureFinished {
+    fn drop(&mut self) {
+        *self.0.lock() = CaptureThread::Finished;
+    }
+}
+
+/// Run blocking `capture` work that ends by `deadline`.
+///
+/// From the deadline on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
+/// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
+///
+/// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this interrupts.
+/// A capture that also waited on something else, such as an event or a lock, would not end at its deadline and would keep its grant slot.
+/// Check the waits of `PipeClient::from_connected_pipe` when changing it.
+fn spawn_interruptible_capture<T>(
+    deadline: std::time::Instant,
+    capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> JoinHandle<anyhow::Result<T>>
+where
+    T: Send + 'static,
+{
+    use windows::Win32::System::IO::CancelSynchronousIo;
+    use windows::Win32::System::Threading::{GetCurrentThreadId, THREAD_TERMINATE};
+
+    let state = Arc::new(parking_lot::Mutex::new(CaptureThread::NotStarted));
+
+    let watched = Arc::clone(&state);
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline.into()).await;
+        loop {
+            {
+                let state = watched.lock();
+                match &*state {
+                    CaptureThread::Finished => return,
+                    CaptureThread::NotStarted => {}
+                    // The lock keeps the capture from finishing, so the thread is still running it.
+                    CaptureThread::Running(thread) => {
+                        // Fails with `ERROR_NOT_FOUND` while the thread is not waiting on I/O, which the next round retries.
+                        // SAFETY: The handle is open with `THREAD_TERMINATE`, which `CancelSynchronousIo` requires.
+                        let _ = unsafe { CancelSynchronousIo(thread.handle.raw()) };
+                    }
+                }
+            }
+            tokio::time::sleep(CAPTURE_CANCEL_INTERVAL).await;
+        }
+    });
+
+    tokio::task::spawn_blocking(move || {
+        let _finished = CaptureFinished(Arc::clone(&state));
+        if deadline <= std::time::Instant::now() {
+            anyhow::bail!("identity capture deadline exceeded before it started");
+        }
+        // SAFETY: No preconditions.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let thread = Thread::get_by_id(thread_id, THREAD_TERMINATE).context("failed to open the capture thread")?;
+        *state.lock() = CaptureThread::Running(thread);
+
+        capture()
+    })
+}
+
+/// What a client over a connection limit holds while it is answered.
+enum OverLimitSlot {
+    /// A busy reply slot, until the client's request presents a pending grant.
+    Busy { _permit: OwnedSemaphorePermit },
+    /// A grant slot, for the rest of the connection.
+    Grant {
+        _slot: GrantSlot,
+        _audit_lease: crate::audit::AuditLease,
+    },
+}
+
+/// Looks up a pending grant from the value a request presents.
+type PendingGrantLookup = Box<dyn Fn(&str) -> Option<PendingGrant> + Send + Sync>;
+
+/// Captures the connected client and builds the router that serves its request; blocking.
+type GrantRouterBuilder = Box<dyn Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync>;
+
+/// Serves the clients over a connection limit whose request presents a pending grant.
+///
+/// Only the Agent issues grants, so connections presenting none of them cannot take these slots.
+/// Each grant holds at most one of them at a time.
+struct GrantAdmission {
+    max_connections: usize,
+    claimed: parking_lot::Mutex<HashSet<PendingGrant>>,
+    pending: PendingGrantLookup,
+    router: GrantRouterBuilder,
+    /// Clients presenting a pending grant whose identity could not be captured.
+    rejections: parking_lot::Mutex<LogRateLimit>,
+}
+
+impl GrantAdmission {
+    fn new(
+        max_connections: usize,
+        pending: impl Fn(&str) -> Option<PendingGrant> + Send + Sync + 'static,
+        router: impl Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            max_connections,
+            claimed: parking_lot::Mutex::new(HashSet::new()),
+            pending: Box::new(pending),
+            router: Box::new(router),
+            rejections: parking_lot::Mutex::new(LogRateLimit::default()),
+        }
+    }
+
+    fn for_broker(state: Arc<BrokerState>, capture: fn(&NamedPipeServer) -> anyhow::Result<PipeClient>) -> Self {
+        let grants = state.remote_grants.clone();
+
+        Self::new(
+            MAX_CONCURRENT_GRANT_CONNECTIONS,
+            move |grant| grants.pending(grant),
+            move |server| {
+                let client = capture(server)?;
+                Ok(build_router_for_pipe(
+                    Arc::clone(&state),
+                    client,
+                    PipeIdentity::of(server),
+                ))
+            },
+        )
+    }
+
+    /// Take a grant slot for the pending grant that `request` presents.
+    ///
+    /// Returns `None` when that grant already holds a slot or none is left.
+    fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<GrantSlot> {
+        let grant = (self.pending)(presented_grant(request)?)?;
+        let mut claimed = self.claimed.lock();
+        if self.max_connections <= claimed.len() || !claimed.insert(grant) {
+            return None;
+        }
+
+        Some(GrantSlot {
+            admission: Arc::clone(self),
+            grant,
+        })
+    }
+}
+
+/// A grant slot, released on drop.
+struct GrantSlot {
+    admission: Arc<GrantAdmission>,
+    grant: PendingGrant,
+}
+
+impl Drop for GrantSlot {
+    fn drop(&mut self) {
+        self.admission.claimed.lock().remove(&self.grant);
+    }
+}
+
+/// A connected pipe instance that its connection and the blocking capture of its client both hold.
+struct SharedPipe(Arc<NamedPipeServer>);
+
+impl AsyncRead for SharedPipe {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        loop {
+            std::task::ready!(self.0.poll_read_ready(cx))?;
+            match self.0.try_read(buf.initialize_unfilled()) {
+                Ok(read) => {
+                    buf.advance(read);
+                    return Poll::Ready(Ok(()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SharedPipe {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        loop {
+            std::task::ready!(self.0.poll_write_ready(cx))?;
+            match self.0.try_write(buf) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                result => return Poll::Ready(result),
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -277,8 +631,8 @@ enum Admission {
 /// as `NamedPipeClientStream.Connect` does.
 /// A client that cannot be handed off is disconnected, and its instance is replaced rather than
 /// listening again (see [`replace_instance`]).
-/// Clients over the connection limit are handed off for a busy reply while busy reply
-/// slots remain. Instance failures are retried with backoff instead of ending the loop.
+/// Clients over the connection limit are handed off as over the limit while busy reply slots remain (see
+/// [`reply_over_limit`]). Instance failures are retried with backoff instead of ending the loop.
 /// While neither a spare nor a replacement instance can be created, no instance listens, so
 /// clients see `ERROR_PIPE_BUSY` until creation succeeds, and the unserved instance keeps the pipe name.
 /// Repeated connect failures and rejections are rate-limited in the log, and connect failures
@@ -390,7 +744,7 @@ async fn accept_loop(
                     if let Some(suppressed) = busy_log.record(std::time::Instant::now()) {
                         warn!(
                             suppressed,
-                            "Replying busy to named pipe client: too many concurrent connections"
+                            "Named pipe client over the connection limit: replying busy unless it presents a pending grant"
                         );
                     }
                     Admission::Busy(permit)
@@ -610,22 +964,34 @@ impl Drop for UserConnectionSlot {
 /// Per-user admission of the clients that hold a connection slot.
 struct UserAdmission {
     user_slots: Arc<UserConnectionSlots>,
-    /// Slots for busy replies, shared with the connection limit of the accept loop.
+    /// Slots for clients over a connection limit, shared with the connection limit of the accept loop.
     busy_replies: Arc<Semaphore>,
+    grants: Arc<GrantAdmission>,
     rejections: parking_lot::Mutex<LogRateLimit>,
+    /// Clients whose user or identity could not be established, which any local process can cause.
+    unauthenticated_rejections: parking_lot::Mutex<LogRateLimit>,
 }
 
 impl UserAdmission {
-    fn new(max_per_user: usize, busy_replies: Arc<Semaphore>) -> Self {
+    fn new(max_per_user: usize, busy_replies: Arc<Semaphore>, grants: Arc<GrantAdmission>) -> Self {
         Self {
             user_slots: Arc::new(UserConnectionSlots::new(max_per_user)),
             busy_replies,
+            grants,
             rejections: parking_lot::Mutex::new(LogRateLimit::default()),
+            unauthenticated_rejections: parking_lot::Mutex::new(LogRateLimit::default()),
         }
     }
 
-    /// Serve a connected client, or send it a busy reply when its user already holds all of their
-    /// connection slots.
+    fn report_unauthenticated(&self, error: &anyhow::Error) {
+        let report = self.unauthenticated_rejections.lock().record(std::time::Instant::now());
+        if let Some(suppressed) = report {
+            warn!(error = format!("{error:#}"), suppressed, "Rejected named pipe client");
+        }
+    }
+
+    /// Serve a connected client, or answer it as over the limit when its user already holds all of their
+    /// connection slots (see [`reply_over_limit`]).
     ///
     /// Blocking unauthenticated work stays off the async runtime and keeps the connection slots until
     /// it actually completes. The client user is looked up first, so that the per-user limit applies
@@ -634,6 +1000,7 @@ impl UserAdmission {
         &self,
         server: NamedPipeServer,
         permit: OwnedSemaphorePermit,
+        lookup_user: fn(&NamedPipeServer) -> anyhow::Result<Sid>,
         capture: fn(&NamedPipeServer) -> anyhow::Result<C>,
         client_user: fn(&C) -> &Sid,
         serve: impl FnOnce(NamedPipeServer, C) -> Fut,
@@ -642,13 +1009,13 @@ impl UserAdmission {
         Fut: Future<Output = ()>,
     {
         let lookup = spawn_bounded_capture(permit, move || {
-            let user_sid = connected_pipe_client_user_sid(&server);
+            let user_sid = lookup_user(&server);
             (server, user_sid)
         });
         let (permit, server, user_sid) = match lookup.await {
             Ok((permit, (server, Ok(user_sid)))) => (permit, server, user_sid),
             Ok((_permit, (_server, Err(error)))) => {
-                warn!(error = format!("{error:#}"), "Rejected named pipe client");
+                self.report_unauthenticated(&error);
                 return;
             }
             Err(error) => {
@@ -670,7 +1037,7 @@ impl UserAdmission {
                     warn!(
                         %user_sid,
                         suppressed,
-                        "Replying busy to named pipe client: too many concurrent connections for the user"
+                        "Named pipe client over the per-user connection limit: replying busy unless it presents a pending grant"
                     );
                 } else {
                     warn!(
@@ -681,7 +1048,7 @@ impl UserAdmission {
                 }
             }
             if let Some(busy_permit) = busy_permit {
-                send_busy_reply(server, busy_permit).await;
+                reply_over_limit(server, busy_permit, Arc::clone(&self.grants)).await;
             }
             return;
         };
@@ -693,7 +1060,7 @@ impl UserAdmission {
         let (_slots, server, client) = match capture.await {
             Ok((slots, (server, Ok(client)))) => (slots, server, client),
             Ok((_slots, (_server, Err(error)))) => {
-                warn!(error = format!("{error:#}"), "Rejected named pipe client");
+                self.report_unauthenticated(&error);
                 return;
             }
             Err(error) => {
@@ -1478,7 +1845,7 @@ mod tests {
 
         let pipe_name = unique_pipe_name("user-change");
         let connection_permits = Arc::new(Semaphore::new(1));
-        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)));
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
         let server = create_owned_test_instance(&pipe_name, true).expect("create pipe instance");
         let mut client = open_client(&pipe_name).expect("open client");
         server.connect().await.expect("accept client");
@@ -1491,6 +1858,7 @@ mod tests {
             .serve(
                 server,
                 permit,
+                connected_pipe_client_user_sid,
                 capture_another_user,
                 same_user,
                 |_server, _user| async {
@@ -1547,6 +1915,7 @@ mod tests {
                     server,
                     permit,
                     connected_pipe_client_user_sid,
+                    connected_pipe_client_user_sid,
                     same_user,
                     |server, _user_sid| async move {
                         let _server = server;
@@ -1570,7 +1939,11 @@ mod tests {
 
         let pipe_name = unique_pipe_name("admission");
         let connection_permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let admission = Arc::new(UserAdmission::new(MAX_PER_USER, Arc::new(Semaphore::new(1))));
+        let admission = Arc::new(UserAdmission::new(
+            MAX_PER_USER,
+            Arc::new(Semaphore::new(1)),
+            no_grants(),
+        ));
         let (served_tx, mut served_rx) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
         let next_served = async |served_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>| {
@@ -1652,24 +2025,16 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn busy_reply_is_a_well_formed_service_unavailable_response() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
         let pipe_name = unique_pipe_name("busy");
         let server = create_client_access_pipe(&pipe_name);
         let mut client = open_client(&pipe_name).expect("open client");
         server.connect().await.expect("accept client");
-        let serving = tokio::spawn(serve_connection(server, build_busy_router()));
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("busy reply slot");
+        let serving = tokio::spawn(reply_over_limit(server, permit, no_grants()));
 
-        client
-            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("write request");
-        let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
-            .await
-            .expect("the busy reply completes promptly")
-            .expect("read busy reply");
-        let response = String::from_utf8(response).expect("UTF-8 response");
+        let response = exchange(&mut client, HEALTH_REQUEST).await;
 
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         assert!(
@@ -1678,9 +2043,711 @@ mod tests {
         );
         let body = response.split_once("\r\n\r\n").expect("response body").1;
         let error: now_policy_api::ErrorResponse = serde_json::from_str(body).expect("JSON error response");
-        assert_eq!(error.code, now_policy_api::ErrorCode::BrokerPaused);
+        assert_eq!(error.code, now_policy_api::ErrorCode::BrokerBusy);
 
         serving.await.expect("serving task");
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_of_the_2_0_encoding_over_the_limit_gets_the_busy_reply_of_that_encoding() {
+        let pipe_name = unique_pipe_name("busy-v2");
+        let server = create_client_access_pipe(&pipe_name);
+        let mut client = open_client(&pipe_name).expect("open client");
+        server.connect().await.expect("accept client");
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("busy reply slot");
+        let serving = tokio::spawn(reply_over_limit(server, permit, no_grants()));
+
+        let response = exchange(
+            &mut client,
+            "GET /v2/health HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        let body = response.split_once("\r\n\r\n").expect("response body").1;
+        let body: serde_json::Value = serde_json::from_str(body).expect("JSON response body");
+        let mut members: Vec<&String> = body.as_object().expect("a JSON object").keys().collect();
+        members.sort_unstable();
+        assert_eq!(members, ["Code", "Message"], "{response}");
+        assert_eq!(body["Code"], "BrokerBusy", "{response}");
+
+        serving.await.expect("serving task");
+    }
+
+    const HEALTH_REQUEST: &str = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    fn grant_request(grant: &str) -> String {
+        format!(
+            "POST /v1/package-operations/execute-grant HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {grant}\r\nContent-Length: 0\r\n\r\n",
+            now_policy_api::PACKAGE_GRANT_HEADER
+        )
+    }
+
+    /// Send `request` and read the whole response.
+    async fn exchange(client: &mut tokio::net::windows::named_pipe::NamedPipeClient, request: &str) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        client.write_all(request.as_bytes()).await.expect("write request");
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+            .await
+            .expect("the response completes promptly")
+            .expect("read response");
+
+        String::from_utf8(response).expect("UTF-8 response")
+    }
+
+    fn no_grants() -> Arc<GrantAdmission> {
+        Arc::new(GrantAdmission::new(
+            MAX_CONCURRENT_GRANT_CONNECTIONS,
+            |_| None,
+            |_| anyhow::bail!("no grant is pending"),
+        ))
+    }
+
+    fn issue_grant(store: &crate::remote_grant::RemoteGrantStore) -> String {
+        let spec = crate::remote_grant::GrantSpec {
+            operation: now_policy_api::Operation::Uninstall,
+            manager: now_policy_api::ManagerName::Winget,
+            source_name: String::new(),
+            source_url: None,
+            package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
+            version: None,
+            scope: None,
+            requested_elevation: now_policy_api::Elevation::Standard,
+            target_sid: current_user_sid(),
+            no_upgrade: false,
+        };
+
+        store.issue(spec).expect("issue grant").grant.expose_secret().to_owned()
+    }
+
+    async fn recv_within<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>, what: &str) -> T {
+        tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+            .expect("the sender is alive")
+    }
+
+    /// A grant admission over `store` whose router reports each grant request it serves on the returned receiver,
+    /// then holds it until the returned semaphore grants a permit.
+    fn held_grant_admission(
+        max_connections: usize,
+        store: crate::remote_grant::RemoteGrantStore,
+    ) -> (
+        Arc<GrantAdmission>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        Arc<Semaphore>,
+    ) {
+        let (served_tx, served) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let admission = Arc::new(GrantAdmission::new(
+            max_connections,
+            move |grant| store.pending(grant),
+            {
+                let release = Arc::clone(&release);
+                move |_server| {
+                    let served_tx = served_tx.clone();
+                    let release = Arc::clone(&release);
+                    Ok(axum::Router::new().route(
+                        "/v1/package-operations/execute-grant",
+                        axum::routing::post(move || async move {
+                            served_tx.send(()).expect("the test holds the receiver");
+                            release.acquire().await.expect("release semaphore").forget();
+                            "served"
+                        }),
+                    ))
+                }
+            },
+        ));
+
+        (admission, served, release)
+    }
+
+    async fn write_request(client: &mut tokio::net::windows::named_pipe::NamedPipeClient, request: &str) {
+        use tokio::io::AsyncWriteExt as _;
+
+        client.write_all(request.as_bytes()).await.expect("write request");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_grant_the_agent_can_run_at_once_is_served_while_one_user_holds_all_of_its_connections() {
+        let pipe_name = unique_pipe_name("grant-per-user");
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grants: Vec<_> = (0..MAX_CONCURRENT_GRANT_CONNECTIONS)
+            .map(|_| issue_grant(&store))
+            .collect();
+        let (grant_admission, mut grant_served, release_grants) =
+            held_grant_admission(MAX_CONCURRENT_GRANT_CONNECTIONS, store);
+        let connection_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+        let admission = Arc::new(UserAdmission::new(
+            MAX_CONCURRENT_CONNECTIONS_PER_USER,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
+            grant_admission,
+        ));
+        let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
+        let release_local = Arc::new(Semaphore::new(0));
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS_PER_USER {
+            held.push(
+                connect_admitted(
+                    &pipe_name,
+                    &admission,
+                    &connection_permits,
+                    served_tx.clone(),
+                    Arc::clone(&release_local),
+                )
+                .await,
+            );
+            recv_within(&mut served, "a local client is served").await;
+        }
+
+        for grant in &grants {
+            let (mut client, task) = connect_admitted(
+                &pipe_name,
+                &admission,
+                &connection_permits,
+                served_tx.clone(),
+                Arc::clone(&release_local),
+            )
+            .await;
+            write_request(&mut client, &grant_request(grant)).await;
+            recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
+            held.push((client, task));
+        }
+
+        assert!(served.try_recv().is_err(), "no grant client is served as a local one");
+        release_grants.add_permits(MAX_CONCURRENT_GRANT_CONNECTIONS);
+        release_local.add_permits(MAX_CONCURRENT_CONNECTIONS_PER_USER);
+        for (_client, task) in held {
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("a released connection ends")
+                .expect("the connection task does not panic");
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_grant_the_agent_can_run_at_once_is_served_while_local_connections_hold_every_slot() {
+        let pipe_name = unique_pipe_name("grant-overall");
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grants: Vec<_> = (0..MAX_CONCURRENT_GRANT_CONNECTIONS)
+            .map(|_| issue_grant(&store))
+            .collect();
+        let (grant_admission, mut grant_served, release_grants) =
+            held_grant_admission(MAX_CONCURRENT_GRANT_CONNECTIONS, store);
+        let (shutdown, mut dispatched, task) = spawn_accept_loop(
+            &pipe_name,
+            limits(MAX_CONCURRENT_CONNECTIONS, MAX_CONCURRENT_BUSY_REPLIES),
+        );
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            let client = open_client_when_listening(&pipe_name).await;
+            let (server, admission) = next_dispatched(&mut dispatched).await;
+            assert!(matches!(admission, Admission::Serve(_)));
+            held.push((client, server, admission));
+        }
+
+        let mut grant_clients = Vec::new();
+        for grant in &grants {
+            let mut client = open_client_when_listening(&pipe_name).await;
+            let (server, admission) = next_dispatched(&mut dispatched).await;
+            let Admission::Busy(permit) = admission else {
+                panic!("a client over the connection limit is handed off as over the limit");
+            };
+            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grant_admission)));
+            write_request(&mut client, &grant_request(grant)).await;
+            recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
+            grant_clients.push((client, serving));
+        }
+
+        release_grants.add_permits(MAX_CONCURRENT_GRANT_CONNECTIONS);
+        for (mut client, serving) in grant_clients {
+            let mut response = Vec::new();
+            {
+                use tokio::io::AsyncReadExt as _;
+                client.read_to_end(&mut response).await.expect("read grant response");
+            }
+            assert!(
+                response.starts_with(b"HTTP/1.1 200"),
+                "{}",
+                String::from_utf8_lossy(&response)
+            );
+            serving.await.expect("serving task");
+        }
+        drop(held);
+        shutdown.cancel();
+        task.await.expect("accept loop task");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_over_the_per_user_limit_presenting_a_pending_grant_is_served() {
+        use tokio::io::AsyncReadExt as _;
+
+        const MAX_GRANT_CONNECTIONS: usize = 2;
+
+        let pipe_name = unique_pipe_name("grant");
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grants = [issue_grant(&store), issue_grant(&store), issue_grant(&store)];
+        let (admission, mut grant_served, release_grant) = held_grant_admission(MAX_GRANT_CONNECTIONS, store);
+        let busy_replies = Arc::new(Semaphore::new(1));
+        let connection_permits = Arc::new(Semaphore::new(8));
+        let admission = Arc::new(UserAdmission::new(1, Arc::clone(&busy_replies), admission));
+        let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
+        let release_local = Arc::new(Semaphore::new(0));
+        let connect = async || {
+            connect_admitted(
+                &pipe_name,
+                &admission,
+                &connection_permits,
+                served_tx.clone(),
+                Arc::clone(&release_local),
+            )
+            .await
+        };
+
+        // A local connection holds the user's only connection slot.
+        let _local = connect().await;
+        recv_within(&mut served, "the local client is served").await;
+
+        let start_grant = async |grant: &str| {
+            use tokio::io::AsyncWriteExt as _;
+
+            let (mut client, task) = connect().await;
+            client
+                .write_all(grant_request(grant).as_bytes())
+                .await
+                .expect("write request");
+            (client, task)
+        };
+        // Each connection's task is joined before the next one opens, so that its busy reply slot is released.
+        let busy = async |request: &str| {
+            let (mut client, task) = connect().await;
+            let response = exchange(&mut client, request).await;
+            assert!(response.starts_with("HTTP/1.1 503"), "{request}: {response}");
+            task.await.expect("the connection task does not panic");
+        };
+
+        let first = start_grant(&grants[0]).await;
+        recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
+        assert_eq!(
+            busy_replies.available_permits(),
+            1,
+            "a served grant releases its busy reply slot"
+        );
+
+        // A grant holds one slot at a time, and only pending grants open one.
+        busy(&grant_request(&grants[0])).await;
+        busy(&grant_request(&"00".repeat(32))).await;
+        busy(HEALTH_REQUEST).await;
+
+        let second = start_grant(&grants[1]).await;
+        recv_within(&mut grant_served, "another pending grant takes the other slot").await;
+        busy(&grant_request(&grants[2])).await;
+
+        release_grant.add_permits(2);
+        for (mut client, task) in [first, second] {
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+                .await
+                .expect("the grant response completes")
+                .expect("read grant response");
+            let response = String::from_utf8(response).expect("UTF-8 response");
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.ends_with("served"), "{response}");
+            task.await.expect("the connection task does not panic");
+        }
+
+        // The finished connections released their grant slots.
+        let (mut client, _task) = connect().await;
+        release_grant.add_permits(1);
+        let response = exchange(&mut client, &grant_request(&grants[2])).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            served.try_recv().is_err(),
+            "no client over the limit is served as a local one"
+        );
+        release_local.add_permits(1);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_broker_executes_a_pending_grant_over_the_limit_on_its_grant_route() {
+        let state = Arc::new(BrokerState {
+            policy_store: crate::policy_store::PolicyStore::for_tests(None),
+            executor: Arc::new(crate::executor::DryRunExecutor),
+            pipe_name: "test-pipe".to_owned(),
+            tracker: crate::operation_tracker::OperationTracker::new(),
+            skip_signature_validation: true,
+            manager_probe_cache: Default::default(),
+            remote_grants: crate::remote_grant::RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
+            operations: Default::default(),
+        });
+        // The test process is the client, and its executable is not signed.
+        let client = PipeClient::from_current_process().expect("capture the test process");
+        let spec = crate::remote_grant::GrantSpec {
+            operation: now_policy_api::Operation::Install,
+            manager: now_policy_api::ManagerName::Winget,
+            source_name: "winget".to_owned(),
+            source_url: None,
+            package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
+            version: None,
+            scope: Some(now_policy_api::Scope::User),
+            requested_elevation: now_policy_api::Elevation::Standard,
+            target_sid: client.user_sid().clone(),
+            no_upgrade: true,
+        };
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue grant");
+        let grant = issued.grant.expose_secret().to_owned();
+        let body = serde_json::to_string(&now_policy_api::PackageRequest {
+            request_kind: now_policy_api::PackageRequestKind,
+            request_version: now_policy_api::API_VERSION_STR.into(),
+            request_id: now_policy_api::ResourceId::from(issued.request_id.to_string().as_str()),
+            created_at: chrono::Utc::now(),
+            operation: spec.operation,
+            manager: spec.manager,
+            source: now_policy_api::RequestSource {
+                name: spec.source_name.clone(),
+                url: None,
+            },
+            package: now_policy_api::RequestPackage {
+                id: spec.package_id.clone(),
+                version: None,
+                architecture: None,
+                channel: None,
+            },
+            options: now_policy_api::RequestOptions {
+                scope: spec.scope,
+                interactive: false,
+                skip_hash_check: false,
+                pre_release: false,
+                custom_install_location: None,
+                custom_parameters: Vec::new(),
+                pre_operation_command: None,
+                post_operation_command: None,
+                kill_before_operation: Vec::new(),
+                uninstall_previous: false,
+                no_upgrade: true,
+            },
+            client: now_policy_api::ClientContext {
+                transport: now_policy_api::Transport::HttpNamedPipe,
+                requested_elevation: spec.requested_elevation,
+                effective_user: client.display_name().expect("resolve the test account"),
+                client_executable_path: client.executable_path().to_string_lossy().into_owned(),
+                client_version: "1.0.0".to_owned(),
+            },
+            include_command_preview: false,
+            capture_output: true,
+        })
+        .expect("serialize request");
+        let valid_request = format!(
+            "POST /v1/package-operations/execute-grant HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\n{}: {grant}\r\nContent-Length: {}\r\n\r\n{body}",
+            now_policy_api::PACKAGE_GRANT_HEADER,
+            body.len()
+        );
+        let grants = Arc::new(GrantAdmission::for_broker(Arc::clone(&state), |_server| {
+            PipeClient::from_current_process()
+        }));
+        let pipe_name = unique_pipe_name("broker-grant");
+
+        let mut responses = Vec::new();
+        for request in [valid_request, grant_request(&"00".repeat(32))] {
+            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
+            let mut client = open_client(&pipe_name).expect("open client");
+            server.connect().await.expect("accept client");
+            let permit = Arc::new(Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("busy reply slot");
+            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants)));
+            responses.push(exchange(&mut client, &request).await);
+            serving.await.expect("serving task");
+        }
+
+        assert!(responses[0].starts_with("HTTP/1.1 200"), "{}", responses[0]);
+        assert!(state.remote_grants.pending(&grant).is_none(), "the grant is consumed");
+        assert_ne!(
+            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            crate::remote_grant::OutcomeSummary::Unknown,
+            "the grant's operation is recorded"
+        );
+        assert!(responses[1].starts_with("HTTP/1.1 503"), "{}", responses[1]);
+    }
+
+    // oracle: mutant releasing the grant slot when the connection is dropped while its identity is still captured
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_slot_stays_taken_until_a_cancelled_capture_finishes() {
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grant = issue_grant(&store);
+        let (capturing_tx, mut capturing) = tokio::sync::mpsc::unbounded_channel();
+        let (finish_tx, finish) = mpsc::channel::<()>();
+        let finish = parking_lot::Mutex::new(finish);
+        let grants = Arc::new(GrantAdmission::new(
+            1,
+            move |grant| store.pending(grant),
+            move |_server| {
+                capturing_tx.send(()).expect("the test holds the receiver");
+                finish.lock().recv().expect("the test finishes the capture");
+                Ok(axum::Router::new())
+            },
+        ));
+        let pipe_name = unique_pipe_name("grant-cancel");
+        let over_limit = async || {
+            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
+            let client = open_client(&pipe_name).expect("open client");
+            server.connect().await.expect("accept client");
+            let permit = Arc::new(Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("busy reply slot");
+            (
+                client,
+                tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants))),
+            )
+        };
+
+        let (mut cancelled_client, cancelled) = over_limit().await;
+        write_request(&mut cancelled_client, &grant_request(&grant)).await;
+        recv_within(&mut capturing, "the client's identity is being captured").await;
+        cancelled.abort();
+        assert!(cancelled.await.expect_err("the connection is cancelled").is_cancelled());
+
+        let (mut client, serving) = over_limit().await;
+        let response = exchange(&mut client, &grant_request(&grant)).await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        serving.await.expect("serving task");
+
+        finish_tx.send(()).expect("the capture is waiting");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !grants.claimed.lock().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the slot is released once the capture finishes"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps its grant slot after the Agent gives up on the operation
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
+        use std::io::Read as _;
+        use std::os::windows::io::FromRawHandle as _;
+
+        let mut read = windows::Win32::Foundation::HANDLE::default();
+        let mut write = windows::Win32::Foundation::HANDLE::default();
+        // SAFETY: Both output pointers are valid, and no security attributes are passed.
+        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
+            .expect("create an anonymous pipe");
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let capture = spawn_interruptible_capture(deadline, move || {
+            let mut byte = [0u8; 1];
+            reader.read(&mut byte).context("read the pipe")
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), capture)
+            .await
+            .expect("the blocked capture ends at its deadline")
+            .expect("the capture does not panic");
+
+        assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
+        assert!(deadline <= Instant::now());
+    }
+
+    // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_cut_short_during_capture_is_disconnected_before_the_capture_ends() {
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grant = issue_grant(&store);
+        let (capturing_tx, mut capturing) = tokio::sync::mpsc::unbounded_channel();
+        let (finish_tx, finish) = mpsc::channel::<()>();
+        let finish = parking_lot::Mutex::new(finish);
+        let grants = Arc::new(GrantAdmission::new(
+            1,
+            move |grant| store.pending(grant),
+            move |_server| {
+                capturing_tx.send(()).expect("the test holds the receiver");
+                finish.lock().recv().expect("the test finishes the capture");
+                Ok(axum::Router::new())
+            },
+        ));
+        let pipe_name = unique_pipe_name("grant-cut-short");
+        let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
+        let mut client = open_client(&pipe_name).expect("open client");
+        server.connect().await.expect("accept client");
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("busy reply slot");
+        let serving = tokio::spawn(reply_over_limit_within(
+            server,
+            permit,
+            Arc::clone(&grants),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ));
+
+        write_request(&mut client, &grant_request(&grant)).await;
+        recv_within(&mut capturing, "the client's identity is being captured").await;
+        let mut response = Vec::new();
+        let read = {
+            use tokio::io::AsyncReadExt as _;
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+                .await
+                .expect("the client sees its connection end while the capture still runs")
+        };
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "unexpected read: {read:?} {}",
+            String::from_utf8_lossy(&response)
+        );
+        serving.await.expect("serving task");
+
+        finish_tx.send(()).expect("the capture is waiting");
+    }
+
+    // oracle: mutant closing an admitted grant connection at the busy deadline, or keeping a busy one past it
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_connection_without_a_grant_slot_closes_at_the_busy_deadline() {
+        const BUSY_DEADLINE: Duration = Duration::from_millis(200);
+
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grant = issue_grant(&store);
+        let (grants, mut grant_served, release_grant) = held_grant_admission(1, store);
+        let pipe_name = unique_pipe_name("grant-deadline");
+        let over_limit = async || {
+            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
+            let client = open_client(&pipe_name).expect("open client");
+            server.connect().await.expect("accept client");
+            let permit = Arc::new(Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("busy reply slot");
+            let serving = tokio::spawn(reply_over_limit_within(
+                server,
+                permit,
+                Arc::clone(&grants),
+                BUSY_DEADLINE,
+                Duration::from_secs(10),
+            ));
+            (client, serving)
+        };
+
+        let (mut granted, granted_serving) = over_limit().await;
+        write_request(&mut granted, &grant_request(&grant)).await;
+        recv_within(&mut grant_served, "the client presenting a pending grant is served").await;
+
+        // A client that sends nothing is closed at the busy deadline, well before the request header timeout.
+        let started = Instant::now();
+        let (_idle, idle_serving) = over_limit().await;
+        tokio::time::timeout(Duration::from_secs(3), idle_serving)
+            .await
+            .expect("the idle connection is closed at the busy deadline")
+            .expect("serving task");
+        assert!(BUSY_DEADLINE <= started.elapsed());
+
+        release_grant.add_permits(1);
+        let mut response = Vec::new();
+        {
+            use tokio::io::AsyncReadExt as _;
+            granted.read_to_end(&mut response).await.expect("read grant response");
+        }
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        granted_serving.await.expect("serving task");
+    }
+
+    fn lookup_fails(_server: &NamedPipeServer) -> anyhow::Result<Sid> {
+        anyhow::bail!("injected user lookup failure")
+    }
+
+    fn capture_fails(_server: &NamedPipeServer) -> anyhow::Result<Sid> {
+        anyhow::bail!("injected capture failure")
+    }
+
+    /// Counts the warnings emitted on the thread it is the default subscriber of.
+    struct WarningCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for WarningCounter {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    // oracle: mutant logging every rejected client, at either site, which lets a local flood of failing connections fill the log
+    #[tokio::test]
+    async fn rejections_of_clients_whose_user_or_identity_cannot_be_captured_are_rate_limited_in_the_log() {
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&warnings)));
+        let pipe_name = unique_pipe_name("unauthenticated");
+        let connection_permits = Arc::new(Semaphore::new(1));
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
+        let was_served = AtomicBool::new(false);
+
+        type Lookup = fn(&NamedPipeServer) -> anyhow::Result<Sid>;
+        let failures: [(Lookup, Lookup); 4] = [
+            (lookup_fails, capture_fails),
+            (lookup_fails, capture_fails),
+            (connected_pipe_client_user_sid, capture_fails),
+            (connected_pipe_client_user_sid, capture_fails),
+        ];
+        for (lookup_user, capture) in failures {
+            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
+            let _client = open_client(&pipe_name).expect("open client");
+            server.connect().await.expect("accept client");
+            let permit = Arc::clone(&connection_permits)
+                .try_acquire_owned()
+                .expect("connection slot");
+            admission
+                .serve(
+                    server,
+                    permit,
+                    lookup_user,
+                    capture,
+                    same_user,
+                    |_server, _user| async {
+                        was_served.store(true, Ordering::SeqCst);
+                    },
+                )
+                .await;
+        }
+
+        assert!(!was_served.load(Ordering::SeqCst), "a rejected client is not served");
+        assert_eq!(
+            warnings.load(Ordering::SeqCst),
+            1,
+            "only the first of the rejections is logged, whichever step failed"
+        );
     }
 
     // oracle: regression #2029
@@ -1731,7 +2798,7 @@ mod tests {
 
         let pipe_name = unique_pipe_name(tag);
         let connection_permits = Arc::new(Semaphore::new(1));
-        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)));
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
         let server = create_owned_test_instance(&pipe_name, true).expect("create pipe instance");
         let mut client = open_client(&pipe_name).expect("open client");
         server.connect().await.expect("accept client");
@@ -1741,9 +2808,14 @@ mod tests {
         let state = broker_state();
         let serving = tokio::spawn(async move {
             admission
-                .serve(server, permit, capture, ConnectedClient::user_sid, |server, client| {
-                    serve_client(state, server, client)
-                })
+                .serve(
+                    server,
+                    permit,
+                    connected_pipe_client_user_sid,
+                    capture,
+                    ConnectedClient::user_sid,
+                    |server, client| serve_client(state, server, client),
+                )
                 .await;
         });
 
@@ -1835,7 +2907,7 @@ mod tests {
             Duration::from_secs(10),
             crate::server::serve_connection_with_header_timeout(
                 server,
-                build_busy_router(),
+                axum::Router::new(),
                 Duration::from_millis(200),
             ),
         )

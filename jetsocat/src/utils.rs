@@ -180,7 +180,7 @@ where
 
     let notify = std::sync::Arc::new(tokio::sync::Notify::new());
 
-    transport::spawn_websocket_sentinel_task(
+    let close_handle = transport::spawn_websocket_sentinel_task(
         ws.shared().with(|message: transport::WsWriteMsg| {
             future::ready(Result::<_, tungstenite::Error>::Ok(match message {
                 transport::WsWriteMsg::Ping => tungstenite::Message::Ping(Bytes::new()),
@@ -196,10 +196,14 @@ where
         Duration::from_secs(45),
     );
 
-    websocket_compat(ws)
+    websocket_compat(ws, close_handle)
 }
 
-fn websocket_compat<S>(stream: S) -> impl AsyncRead + AsyncWrite + Unpin + Send + 'static
+/// `close_handle` is moved into the returned stream: dropping it would stop the keep-alive task.
+fn websocket_compat<S>(
+    stream: S,
+    close_handle: transport::CloseWebSocketHandle,
+) -> impl AsyncRead + AsyncWrite + Unpin + Send + 'static
 where
     S: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
         + Sink<tungstenite::Message, Error = tungstenite::Error>
@@ -223,11 +227,45 @@ where
 
             core::future::ready(mapped)
         })
-        .with(|item| {
+        .with(move |item| {
+            let _ = &close_handle;
             future::ready(Ok::<_, tungstenite::Error>(tungstenite::Message::Binary(Bytes::from(
                 item,
             ))))
         });
 
     transport::WsStream::new(compat)
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Context as _;
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    use super::websocket_handle;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_websocket_sends_keep_alive_ping() -> anyhow::Result<()> {
+        // oracle: regression RDMW-25803
+        // An in-memory pipe keeps frame delivery independent of OS socket readiness, which the paused clock cannot see.
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+
+        // Held (not read) for the whole test, like a tunnel that is idle.
+        let _stream = websocket_handle(client);
+
+        tokio::time::timeout(core::time::Duration::from_secs(60), async {
+            loop {
+                if let Message::Ping(_) = server.next().await.context("stream ended")?? {
+                    return anyhow::Ok(());
+                }
+            }
+        })
+        .await
+        .context("no keep-alive ping within 60 s")?
+    }
 }

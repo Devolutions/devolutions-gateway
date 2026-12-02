@@ -15,7 +15,7 @@ use crate::operation_tracker::OperationTracker;
 use crate::policy_store::{PolicyStore, TestPolicyFile, TestWriteFault};
 use crate::remote_grant::RemoteGrantStore;
 use crate::server::{
-    BrokerState, build_busy_router, build_router_for_client, serve_connection, serve_unidentified_connection,
+    BrokerState, build_router_for_client, busy_response, serve_connection, serve_unidentified_connection,
 };
 
 const EVALUATE: &str = "/v2/package-requests/evaluate";
@@ -58,6 +58,11 @@ fn state() -> BrokerState {
         agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
         operations: Default::default(),
     }
+}
+
+/// The router of a connection over a limit whose requests present no grant.
+fn busy_router() -> axum::Router {
+    super::route_busy(axum::Router::new().fallback(|| async { busy_response() }))
 }
 
 /// A broker that authenticates no test client, because the test process has no Devolutions signature.
@@ -501,7 +506,7 @@ async fn the_first_five_outcomes_are_answered_without_any_byte_of_the_body() {
     let router = |state: BrokerState, client: PipeClient| build_router_for_client(Arc::new(state), client);
 
     for (router, path, content_type, status, code) in [
-        (build_busy_router(), EVALUATE, "application/json", 503, "BrokerBusy"),
+        (busy_router(), EVALUATE, "application/json", 503, "BrokerBusy"),
         (
             router(state(), client()),
             "/v2/unknown",
@@ -541,7 +546,7 @@ async fn the_first_five_outcomes_are_answered_without_any_byte_of_the_body() {
 #[tokio::test]
 async fn a_busy_broker_answers_broker_busy_whatever_the_request() {
     for request in [get("/v2/health"), get("/v2/unknown"), post(EVALUATE)] {
-        let mut router = build_busy_router();
+        let mut router = busy_router();
 
         let reply = reply(router.call(request).await.expect("the router is infallible")).await;
 
@@ -556,11 +561,12 @@ async fn a_path_outside_the_prefix_reaches_the_other_router() {
 
     for path in ["/v1/health", "/v2", "/v20/health", "/V2/health", "/"] {
         let served = send(&state, &client(), get(path)).await;
-        let mut busy = build_busy_router();
+        let mut busy = busy_router();
         let busy = reply(busy.call(get(path)).await.expect("the router is infallible")).await;
 
         assert_ne!(served.body["Code"], "UnknownEndpoint", "{path}");
-        assert_eq!(busy.body["Code"], "BrokerPaused", "{path}");
+        // Every 1.x error names its kind, and no response of the 2.0 encoding has this member.
+        assert_eq!(busy.body["ResponseKind"], "ErrorResponse", "{path}");
     }
 }
 
