@@ -1115,11 +1115,10 @@ mod tests {
     use now_policy_api as api;
 
     use super::super::rescan::RescanEndpoint;
-    use super::super::test_tempdir;
+    use super::super::{SETTLE_GUARD, test_tempdir};
     use super::*;
 
-    /// Bounds a wait that must end, generously enough to absorb slow journal I/O.
-    const SETTLE_GUARD: Duration = Duration::from_secs(30);
+    const _: () = assert!(SETTLE_GUARD.as_secs() < START_WAIT.as_secs());
 
     fn request(operation: PackageOperationType, manager: &str, source: &str, scope: &str) -> PackageOperationRequest {
         PackageOperationRequest {
@@ -1441,7 +1440,7 @@ mod tests {
         }
         assert!(record.mark_unobservable());
         let completion = tokio::time::timeout(
-            Duration::from_secs(3),
+            SETTLE_GUARD,
             finish_sent(pending, &grants, &issued, None, std::future::pending()),
         )
         .await?;
@@ -2055,7 +2054,7 @@ mod tests {
         let request = pending.request.clone();
         let now = Instant::now();
         let completion = tokio::time::timeout(
-            Duration::from_secs(3),
+            SETTLE_GUARD,
             finish_sent_until(
                 pending,
                 &grants,
@@ -2063,7 +2062,7 @@ mod tests {
                 None,
                 async { Err(RequestError::NotSent("connection closed").into()) },
                 WaitLimits {
-                    start_deadline: now + Duration::from_secs(60),
+                    start_deadline: now + START_WAIT,
                     operation_deadline: now + Duration::from_secs(120),
                     consumed_grace: Duration::from_secs(60),
                 },
@@ -2108,11 +2107,8 @@ mod tests {
             assert!(record.mark_started());
             Err(RequestError::NotSent("connection closed").into())
         };
-        let completion = tokio::time::timeout(
-            Duration::from_secs(3),
-            finish_sent(pending, &grants, &issued, None, delivery),
-        )
-        .await?;
+        let completion =
+            tokio::time::timeout(SETTLE_GUARD, finish_sent(pending, &grants, &issued, None, delivery)).await?;
 
         let expected = Settled {
             outcome: Outcome::Unknown,
@@ -2683,7 +2679,7 @@ mod tests {
                 pending.finish(Outcome::Succeeded, false).await
             },
         );
-        tokio::time::timeout(Duration::from_secs(10), running).await??;
+        tokio::time::timeout(SETTLE_GUARD, running).await??;
 
         let mut other_workers = Vec::new();
         while let Some(permit) = coordinator.try_worker() {
@@ -2697,18 +2693,14 @@ mod tests {
             latest_reply,
             |_| async { panic!("a redelivery must not execute again") },
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), first_result)
-                .await?
-                .is_err()
-        );
+        assert!(tokio::time::timeout(SETTLE_GUARD, first_result).await?.is_err());
         assert!(matches!(
             latest_result.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
 
         release.send(()).expect("operation is waiting");
-        let result = tokio::time::timeout(Duration::from_secs(10), latest_result).await??;
+        let result = tokio::time::timeout(SETTLE_GUARD, latest_result).await??;
         assert!(result.success);
         assert_eq!(result.error, "");
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unspecified));
@@ -2753,11 +2745,7 @@ mod tests {
             latest_reply,
             |_| async { panic!("a recorded operation must not execute again") },
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), old_result)
-                .await?
-                .is_err()
-        );
+        assert!(tokio::time::timeout(SETTLE_GUARD, old_result).await?.is_err());
         assert!(matches!(
             latest_result.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -2779,7 +2767,7 @@ mod tests {
             busy_reply,
             |_| async { panic!("an overloaded operation must not execute") },
         );
-        let busy = tokio::time::timeout(Duration::from_secs(10), busy_result).await??;
+        let busy = tokio::time::timeout(SETTLE_GUARD, busy_result).await??;
         assert!(!busy.success);
         assert_eq!(busy.error, "agent busy: nothing was started");
         assert_eq!(busy.status, i32::from(PackageOperationStatus::Unspecified));
@@ -2787,7 +2775,7 @@ mod tests {
 
         drop(workers);
         drop(admission);
-        let replay = tokio::time::timeout(Duration::from_secs(10), latest_result).await??;
+        let replay = tokio::time::timeout(SETTLE_GUARD, latest_result).await??;
         assert!(replay.success);
 
         let (later_reply, later_result) = response();
@@ -2798,7 +2786,7 @@ mod tests {
             later_reply,
             |pending| async move { pending.finish(Outcome::Unknown, true).await },
         );
-        let later = tokio::time::timeout(Duration::from_secs(10), later_result).await??;
+        let later = tokio::time::timeout(SETTLE_GUARD, later_result).await??;
         assert_eq!(later.status, i32::from(PackageOperationStatus::Unknown));
         assert_eq!(later.execution_started, Some(true));
         assert_eq!(
@@ -2835,7 +2823,7 @@ mod tests {
                 pending.finish(Outcome::Succeeded, false).await
             },
         );
-        tokio::time::timeout(Duration::from_secs(10), running).await??;
+        tokio::time::timeout(SETTLE_GUARD, running).await??;
         let (changed_reply, changed_result) = response();
         coordinator.submit(
             journal,
@@ -2844,16 +2832,12 @@ mod tests {
             changed_reply,
             |_| async { panic!("a different payload must not execute") },
         );
-        let changed = tokio::time::timeout(Duration::from_secs(10), changed_result).await??;
+        let changed = tokio::time::timeout(SETTLE_GUARD, changed_result).await??;
         assert!(!changed.success);
         assert_eq!(changed.status, i32::from(PackageOperationStatus::Unknown));
 
         release.send(()).expect("operation is waiting");
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), original_result)
-                .await??
-                .success
-        );
+        assert!(tokio::time::timeout(SETTLE_GUARD, original_result).await??.success);
         Ok(())
     }
 
@@ -2917,11 +2901,7 @@ mod tests {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
 
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10))),
-        )
-        .await???;
+        wait_for_stall(entered).await?;
         let changed = PackageOperationRequest {
             package_id: "different".to_owned(),
             ..request.clone()
@@ -2953,17 +2933,9 @@ mod tests {
         ));
         assert_eq!(executions.load(Ordering::SeqCst), 0);
         resume.send(())?;
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), latest_result)
-                .await??
-                .success
-        );
+        assert!(tokio::time::timeout(SETTLE_GUARD, latest_result).await??.success);
         assert_eq!(executions.load(Ordering::SeqCst), 1);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), new_result)
-                .await??
-                .success
-        );
+        assert!(tokio::time::timeout(SETTLE_GUARD, new_result).await??.success);
         Ok(())
     }
 
@@ -3009,17 +2981,13 @@ mod tests {
 
         drop(admission);
         for result in results {
-            assert!(tokio::time::timeout(Duration::from_secs(10), result).await??.success);
+            assert!(tokio::time::timeout(SETTLE_GUARD, result).await??.success);
         }
         Ok(())
     }
 
     async fn wait_for_stall(entered: std::sync::mpsc::Receiver<()>) -> anyhow::Result<()> {
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10))),
-        )
-        .await???;
+        tokio::task::spawn_blocking(move || entered.recv_timeout(SETTLE_GUARD)).await??;
         Ok(())
     }
 
@@ -3083,7 +3051,7 @@ mod tests {
 
         resume.send(())?;
         for result in results {
-            assert!(tokio::time::timeout(Duration::from_secs(10), result).await??.success);
+            assert!(tokio::time::timeout(SETTLE_GUARD, result).await??.success);
         }
         assert_eq!(executions.load(Ordering::SeqCst), 8);
         assert!(!journal.may_contain(&numbered_id(8)));
@@ -3142,16 +3110,8 @@ mod tests {
         ));
 
         resume.send(())?;
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), stalled_result)
-                .await??
-                .success
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), latest_result)
-                .await??
-                .success
-        );
+        assert!(tokio::time::timeout(SETTLE_GUARD, stalled_result).await??.success);
+        assert!(tokio::time::timeout(SETTLE_GUARD, latest_result).await??.success);
         assert_eq!(executions.load(Ordering::SeqCst), 1);
         Ok(())
     }
@@ -3190,7 +3150,7 @@ mod tests {
 
         let mut settled = Vec::new();
         for result in results {
-            settled.push(tokio::time::timeout(Duration::from_secs(10), result).await??);
+            settled.push(tokio::time::timeout(SETTLE_GUARD, result).await??);
         }
         let (full, succeeded): (Vec<_>, Vec<_>) = settled.into_iter().partition(|result| !result.success);
         let [full] = full.as_slice() else {
@@ -3238,7 +3198,7 @@ mod tests {
             reply,
             |_| async { panic!("a changed payload must not execute") },
         );
-        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        let result = tokio::time::timeout(SETTLE_GUARD, result).await??;
         assert_eq!(result.operation_id, original.operation_id);
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
         assert_eq!(
@@ -3272,11 +3232,7 @@ mod tests {
             let other = other.clone();
             move || journal.admit("authority", &other)
         });
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10))),
-        )
-        .await???;
+        wait_for_stall(entered).await?;
 
         let coordinator = Arc::new(Coordinator::default());
         let (first_reply, mut first_result) = response();
@@ -3287,7 +3243,7 @@ mod tests {
             first_reply,
             |_| async { panic!("a recorded operation must not execute again") },
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(SETTLE_GUARD, async {
             while coordinator.admission.available_permits() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -3311,7 +3267,7 @@ mod tests {
         ));
         resume.send(())?;
         assert_eq!(writer.await??, Admission::Admitted);
-        let result = tokio::time::timeout(Duration::from_secs(10), changed_result).await??;
+        let result = tokio::time::timeout(SETTLE_GUARD, changed_result).await??;
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
         journal.complete("authority", &other, Outcome::Unknown)?;
         Ok(())
@@ -3342,7 +3298,7 @@ mod tests {
             |_| async { panic!("a refused journal must not dispatch an operation") },
         );
 
-        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        let result = tokio::time::timeout(SETTLE_GUARD, result).await??;
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
         assert!(coordinator.tracked.lock().is_empty());
         Ok(())
@@ -3372,7 +3328,7 @@ mod tests {
             |_| async { panic!("an operation cannot start when the journal is full") },
         );
 
-        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        let result = tokio::time::timeout(SETTLE_GUARD, result).await??;
         assert_eq!(result.operation_id, request.operation_id);
         assert!(!result.success);
         assert_eq!(result.error, "agent journal full: nothing was started");
@@ -3389,7 +3345,7 @@ mod tests {
         coordinator.submit(journal, "authority".to_owned(), request, reply, |pending| async move {
             pending.finish(Outcome::Succeeded, false).await
         });
-        assert!(tokio::time::timeout(Duration::from_secs(10), later).await??.success);
+        assert!(tokio::time::timeout(SETTLE_GUARD, later).await??.success);
         Ok(())
     }
 
@@ -3428,7 +3384,7 @@ mod tests {
         assert!(journal.admit("authority", &request_with_id(&numbered_id(2))).is_err());
         drop(stalled);
 
-        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        let result = tokio::time::timeout(SETTLE_GUARD, result).await??;
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
         assert_eq!(executions.load(Ordering::SeqCst), 0);
         Ok(())
@@ -3458,7 +3414,7 @@ mod tests {
                 pending.finish(Outcome::Succeeded, false).await
             },
         );
-        tokio::time::timeout(Duration::from_secs(10), running).await??;
+        tokio::time::timeout(SETTLE_GUARD, running).await??;
         std::fs::remove_file(data.join("package-operations").join("records").join("journal.json"))?;
         assert!(journal.admit("authority", &request_with_id(&numbered_id(0))).is_err());
         assert!(journal.is_unavailable());
@@ -3473,18 +3429,14 @@ mod tests {
             }
         });
         // The redelivery replaces the original reply, so its sender drops before the operation is released.
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), first_result)
-                .await?
-                .is_err()
-        );
+        assert!(tokio::time::timeout(SETTLE_GUARD, first_result).await?.is_err());
         assert!(matches!(
             result.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty)
         ));
         release.send(()).expect("operation is waiting");
 
-        let result = tokio::time::timeout(Duration::from_secs(10), result).await??;
+        let result = tokio::time::timeout(SETTLE_GUARD, result).await??;
         assert!(result.success);
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unspecified));
         assert_eq!(redeliveries.load(Ordering::SeqCst), 0);
@@ -3512,7 +3464,7 @@ mod tests {
         coordinator.submit(journal, "authority".to_owned(), recorded, sender, |_| async {
             panic!("a recorded operation must not execute again")
         });
-        assert!(tokio::time::timeout(Duration::from_secs(10), replay).await??.success);
+        assert!(tokio::time::timeout(SETTLE_GUARD, replay).await??.success);
         drop(permits);
         Ok(())
     }
@@ -3537,10 +3489,10 @@ mod tests {
             },
         );
 
-        let outcome = tokio::time::timeout(Duration::from_secs(10), &mut receiver).await;
+        let outcome = tokio::time::timeout(SETTLE_GUARD, &mut receiver).await;
         if outcome.is_err() {
             journal.complete("authority", &request, Outcome::Unknown)?;
-            let _ = tokio::time::timeout(Duration::from_secs(10), receiver).await;
+            let _ = tokio::time::timeout(SETTLE_GUARD, receiver).await;
         }
         let result = outcome??;
         assert_eq!(result.status, i32::from(PackageOperationStatus::Unknown));
@@ -3550,7 +3502,7 @@ mod tests {
             panic!("an interrupted operation must not execute again");
         });
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), replayed).await??.status,
+            tokio::time::timeout(SETTLE_GUARD, replayed).await??.status,
             i32::from(PackageOperationStatus::Unknown)
         );
         Ok(())
@@ -3568,18 +3520,16 @@ mod tests {
             panic!("injected interruption after completion");
         });
 
-        assert!(tokio::time::timeout(Duration::from_secs(10), response).await??.success);
+        assert!(tokio::time::timeout(SETTLE_GUARD, response).await??.success);
         Ok(())
     }
 
     // oracle: mutant a stalled journal is not warned, or repeatedly warns
     #[tokio::test]
     async fn a_stalled_journal_admission_warns_once() -> anyhow::Result<()> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use tracing::{Metadata, Subscriber, span};
 
-        struct Warnings(Arc<AtomicUsize>);
+        struct Warnings(tokio::sync::watch::Sender<usize>);
 
         impl Subscriber for Warnings {
             fn enabled(&self, metadata: &Metadata<'_>) -> bool {
@@ -3595,7 +3545,7 @@ mod tests {
             fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
 
             fn event(&self, _: &tracing::Event<'_>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.0.send_modify(|count| *count += 1);
             }
 
             fn enter(&self, _: &span::Id) {}
@@ -3603,8 +3553,13 @@ mod tests {
             fn exit(&self, _: &span::Id) {}
         }
 
-        let warnings = Arc::new(AtomicUsize::new(0));
-        let _subscriber = tracing::subscriber::set_default(Warnings(Arc::clone(&warnings)));
+        let (warned, mut warnings) = tokio::sync::watch::channel(0);
+        let _subscriber = tracing::subscriber::set_default(Warnings(warned));
+        // Tracing caches a callsite's interest for the whole process when a thread first reaches it.
+        // While a single dispatcher is registered, that interest comes from the reaching thread's default dispatcher, so a
+        // parallel test whose journal stalls first, on a thread without a subscriber, would silence the warning here.
+        // A second registered dispatcher makes tracing ask every registered dispatcher instead (tokio-rs/tracing#2874).
+        let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let root = test_tempdir()?;
         let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
         let mut journal = OperationJournal::open(data)?;
@@ -3619,18 +3574,14 @@ mod tests {
             reply,
             |pending| async move { pending.finish(Outcome::Succeeded, false).await },
         );
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(10))),
-        )
-        .await???;
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let first = warnings.load(Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let second = warnings.load(Ordering::SeqCst);
+        wait_for_stall(entered).await?;
+        tokio::time::timeout(SETTLE_GUARD, warnings.wait_for(|&count| 0 < count)).await??;
+        // A repeated warning would follow the first within another warning delay.
+        tokio::time::sleep(JOURNAL_WARNING_DELAY + Duration::from_secs(1)).await;
+        let warned = *warnings.borrow();
         resume.send(())?;
-        assert!(tokio::time::timeout(Duration::from_secs(10), result).await??.success);
-        assert_eq!((first, second), (1, 1));
+        assert!(tokio::time::timeout(SETTLE_GUARD, result).await??.success);
+        assert_eq!(warned, 1);
         Ok(())
     }
 
@@ -3655,7 +3606,7 @@ mod tests {
                 journal.admit("authority", &blocked)
             })
         };
-        entered.recv_timeout(Duration::from_secs(10))?;
+        entered.recv_timeout(SETTLE_GUARD)?;
         let (dropped, drop_finished) = std::sync::mpsc::channel();
         let runtime = {
             let journal = Arc::clone(&journal);
@@ -3680,7 +3631,8 @@ mod tests {
                 });
             })
         };
-        let returned_before_resume = drop_finished.recv_timeout(Duration::from_secs(5));
+        // The stall lasts until resumed below, so a drop that blocks on it never returns within this bound.
+        let returned_before_resume = drop_finished.recv_timeout(SETTLE_GUARD);
         resume.send(())?;
         writer.join().expect("journal writer thread completed")?;
         runtime.join().expect("test runtime thread completed");
