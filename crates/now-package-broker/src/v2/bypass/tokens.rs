@@ -165,6 +165,14 @@ pub(crate) struct HeldTokens<'a> {
 }
 
 impl HeldTokens<'_> {
+    /// Tells whether the broker holds the token `token`, which it does until the token is used up or discarded
+    /// ([§bypass]).
+    ///
+    /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+    pub(crate) fn holds(&self, token: &TokenDigest) -> bool {
+        self.given.get(token).is_some_and(|given| given.bound.is_some())
+    }
+
     /// Tells whether the token `token` authorizes the bypass request `request` from an owner whose user is
     /// `owner_sid` ([§bypass]).
     ///
@@ -322,6 +330,31 @@ mod tests {
         tokens.lock().use_up(&digest(TOKEN));
 
         assert!(!tokens.lock().authorizes(&digest(TOKEN), &user(), &bound));
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[test]
+    fn the_broker_holds_a_token_from_when_it_is_given_until_it_is_used_up_or_discarded() {
+        let tokens = BypassTokens::default();
+        let given = Instant::now();
+
+        assert!(!tokens.lock_at(given).holds(&digest(TOKEN)));
+
+        tokens
+            .hold_at(given, TOKEN, request(&install()), user())
+            .expect("hold the token");
+        tokens
+            .hold_at(given, "another-token", request(&install()), user())
+            .expect("hold the other token");
+        assert!(tokens.lock_at(given).holds(&digest(TOKEN)));
+        assert!(!tokens.lock_at(given).holds(&digest("a-token-never-given")));
+
+        tokens.lock_at(given).use_up(&digest(TOKEN));
+        assert!(!tokens.lock_at(given).holds(&digest(TOKEN)));
+        assert!(tokens.lock_at(given).holds(&digest("another-token")));
+
+        let sixty_seconds_after = given + Duration::from_secs(60);
+        assert!(!tokens.lock_at(sixty_seconds_after).holds(&digest("another-token")));
     }
 
     #[test]

@@ -30,6 +30,7 @@ use tower_service::Service as _;
 use tracing::{error, warn};
 use win_api_wrappers::identity::sid::Sid;
 
+pub(crate) use self::bypass::held_bypass_token;
 pub use self::held::HeldOperations;
 use super::policy::{EvaluationError, is_not_runnable};
 use super::wire;
@@ -86,26 +87,34 @@ pub(crate) fn route_unidentified(state: Arc<BrokerState>, user_sid: Sid, other: 
     })
 }
 
-/// Returns a router that answers every request of the 2.0 encoding with `BrokerBusy`, and sends every other request to `other` ([§errors]).
+/// Returns the response to a request of the 2.0 encoding that is `BrokerBusy` ([§errors]).
 ///
-/// The response is sent without reading the request body, and nothing is started or changed.
+/// The broker sends it without reading the request body, and starts and changes nothing for the request.
 ///
 /// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
-pub(crate) fn route_busy(other: axum::Router) -> axum::Router {
-    axum::Router::new().fallback(move |request: Request| {
-        let other = other.clone();
-
-        async move {
-            if is_v2(&request) {
-                error_response(v2::ErrorCode::BrokerBusy, "the broker is busy; send the request again")
-            } else {
-                forward(other, request).await
-            }
-        }
-    })
+pub(crate) fn busy() -> Response {
+    error_response(v2::ErrorCode::BrokerBusy, "the broker is busy; send the request again")
 }
 
-fn is_v2(request: &Request) -> bool {
+/// Returns the response to a request of the 2.0 encoding whose endpoint needs an authenticated client, from a client
+/// the broker could neither identify nor name the user of ([§authentication]).
+///
+/// The body of the request is not read.
+///
+/// [§authentication]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#authentication
+pub(crate) fn refuse_unknown_client(request: Request) -> Response {
+    let (parts, _body) = request.into_parts();
+
+    match find_endpoint(&parts) {
+        Ok(_route) => unauthenticated(),
+        Err(response) => *response,
+    }
+}
+
+/// Tells whether `request` is one of the 2.0 encoding ([§transport]).
+///
+/// [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
+pub(crate) fn is_v2<B>(request: &axum::http::Request<B>) -> bool {
     request.uri().path().starts_with(PATH_PREFIX)
 }
 

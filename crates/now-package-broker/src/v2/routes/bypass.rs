@@ -9,8 +9,10 @@ use now_policy_api::v2;
 use super::operations::operation_status;
 use super::protection::protected_package;
 use super::{Connection, error_response, internal_error, json};
+use crate::server::BrokerState;
 use crate::v2::bypass::{Reading, TokenDigest, read};
 use crate::v2::execution::{Existing, Start, StartedOperation};
+use crate::v2::wire;
 
 impl Connection {
     /// Starts the operation of the bypass request `request`, when the token in `headers` authorizes it and nothing
@@ -95,6 +97,30 @@ impl Connection {
             Start::Existing(Existing::Conflict) => token_rejected(),
         }
     }
+}
+
+/// Returns the digest of the bypass token of `request`, when `request` is a bypass request with exactly one header
+/// that carries a token and the broker of `state` holds that token ([§bypass]).
+///
+/// The broker serves such a request beyond its connection limits, unless it already serves one with the same token.
+/// Nothing of the body is read, and the token authorizes nothing here: what the request gets is for its endpoint to
+/// say.
+///
+/// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+pub(crate) fn held_bypass_token<B>(state: &BrokerState, request: &axum::http::Request<B>) -> Option<TokenDigest> {
+    let route = wire::route(request.method().as_str(), request.uri().path()).ok()?;
+    if route.endpoint != v2::Endpoint::ExecuteBypass {
+        return None;
+    }
+    let token = token_of(request.headers())?;
+
+    state
+        .operations
+        .of(state)
+        .bypass_tokens
+        .lock()
+        .holds(&token)
+        .then_some(token)
 }
 
 /// Returns the digest of the bypass token of a request, when the request has exactly one header that carries one

@@ -14,9 +14,7 @@ use crate::executor::{CommandExecutor, ExecutionContext, ExecutionOutput, Proces
 use crate::operation_tracker::OperationTracker;
 use crate::policy_store::{PolicyStore, TestPolicyFile, TestWriteFault};
 use crate::remote_grant::RemoteGrantStore;
-use crate::server::{
-    BrokerState, build_router_for_client, busy_response, serve_connection, serve_unidentified_connection,
-};
+use crate::server::{BrokerState, build_router_for_client, serve_connection, serve_unidentified_connection};
 
 const EVALUATE: &str = "/v2/package-requests/evaluate";
 const EXECUTE: &str = "/v2/package-requests/execute";
@@ -60,9 +58,9 @@ fn state() -> BrokerState {
     }
 }
 
-/// The router of a connection over a limit whose requests present no grant.
+/// A router that answers every request as one of the 2.0 encoding that is `BrokerBusy`.
 fn busy_router() -> axum::Router {
-    super::route_busy(axum::Router::new().fallback(|| async { busy_response() }))
+    axum::Router::new().fallback(|| async { super::busy() })
 }
 
 /// A broker that authenticates no test client, because the test process has no Devolutions signature.
@@ -542,18 +540,6 @@ async fn the_first_five_outcomes_are_answered_without_any_byte_of_the_body() {
     }
 }
 
-// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
-#[tokio::test]
-async fn a_busy_broker_answers_broker_busy_whatever_the_request() {
-    for request in [get("/v2/health"), get("/v2/unknown"), post(EVALUATE)] {
-        let mut router = busy_router();
-
-        let reply = reply(router.call(request).await.expect("the router is infallible")).await;
-
-        reply.assert_error(503, "BrokerBusy");
-    }
-}
-
 // oracle: mutant answering a request whose path does not start with `/v2/` with a response of the 2.0 encoding
 #[tokio::test]
 async fn a_path_outside_the_prefix_reaches_the_other_router() {
@@ -561,12 +547,8 @@ async fn a_path_outside_the_prefix_reaches_the_other_router() {
 
     for path in ["/v1/health", "/v2", "/v20/health", "/V2/health", "/"] {
         let served = send(&state, &client(), get(path)).await;
-        let mut busy = busy_router();
-        let busy = reply(busy.call(get(path)).await.expect("the router is infallible")).await;
 
         assert_ne!(served.body["Code"], "UnknownEndpoint", "{path}");
-        // Every 1.x error names its kind, and no response of the 2.0 encoding has this member.
-        assert_eq!(busy.body["ResponseKind"], "ErrorResponse", "{path}");
     }
 }
 
@@ -3029,13 +3011,7 @@ fn hold_for(state: &BrokerState, token: &str, request: &serde_json::Value, user_
 
 /// Gives the broker `token` like [`hold_for`], and returns whether the broker holds it for `request` after that.
 fn give(state: &BrokerState, token: &str, request: &serde_json::Value, user_sid: Sid) -> bool {
-    let request = crate::v2::wire::read_bypass_request(request.to_string().as_bytes()).expect("a bypass request");
-    state
-        .operations
-        .of(state)
-        .bypass_tokens
-        .hold(token, request, user_sid)
-        .is_ok()
+    state.operations.give_bypass_token(state, token, request, user_sid)
 }
 
 /// Gives the broker `token` bound to `request` and to the user of the test process.

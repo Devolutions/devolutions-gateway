@@ -60,6 +60,23 @@ pub struct HeldOperations {
     registries: Arc<OnceLock<Registries>>,
 }
 
+#[cfg(test)]
+impl HeldOperations {
+    /// Gives the broker of `state` the bypass token `token` with the request and the user it binds, as Devolutions
+    /// Agent does, and returns whether the broker holds it for them after that.
+    pub(crate) fn give_bypass_token(
+        &self,
+        state: &BrokerState,
+        token: &str,
+        request: &serde_json::Value,
+        user_sid: win_api_wrappers::identity::sid::Sid,
+    ) -> bool {
+        let request = crate::v2::wire::read_bypass_request(request.to_string().as_bytes()).expect("a bypass request");
+
+        self.of(state).bypass_tokens.hold(token, request, user_sid).is_ok()
+    }
+}
+
 pub(super) struct Registries {
     pub(super) executions: Executions,
     pub(super) bypasses: Bypasses,
