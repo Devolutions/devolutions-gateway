@@ -14,6 +14,7 @@ use video_streamer::{
     RecordingClip, RecordingEvent, SHADOW_PROTOCOL_V2, SessionConfig, ShadowProtocolVersion, StartAt, stream_session,
 };
 
+use crate::recording::ShadowViewers;
 use crate::token::RecordingFileType;
 
 /// What viewers know about one recording session.
@@ -114,6 +115,7 @@ pub(crate) async fn stream_recording(
     ws: axum::extract::WebSocketUpgrade,
     shutdown_signal: ShutdownSignal,
     stream_state: watch::Receiver<RecordingStreamState>,
+    viewers: ShadowViewers,
     recording_id: Uuid,
 ) -> Response {
     // One read decides everything below, so a concurrent reconnection can’t mix two states.
@@ -164,6 +166,7 @@ pub(crate) async fn stream_recording(
                     () = opening_shutdown.wait() => return,
                 }
 
+                let _viewer = viewers.join();
                 let shutdown_notify = Arc::new(Notify::new());
                 let notify = Arc::clone(&shutdown_notify);
                 let data_appended = stream_state.clone();
@@ -182,6 +185,10 @@ pub(crate) async fn stream_recording(
             let (ws, version) = negotiate_shadow_protocol(ws);
             debug!(%recording_id, ?version, "Negotiated shadow protocol");
             ws.on_upgrade(move |socket| async move {
+                // UNTESTED: a viewer is counted from the moment its stream starts until its WebSocket task ends.
+                // Producers show who watches from this count, and no test opens `/shadow`, which needs the XMF library.
+                // When changing this or the terminal branch above, keep the `ShadowViewer` alive for the whole stream.
+                let _viewer = viewers.join();
                 if let Err(error) = setup_webm_streaming(stream_state, socket, shutdown_signal, version).await {
                     error!(error = format!("{error:#}"), "WebM streaming failed");
                 }
