@@ -81,7 +81,11 @@ async fn push_and_close(http_port: u16, session_id: Uuid, code: CloseCode) {
         "ws://127.0.0.1:{http_port}/jet/jrec/push/{session_id}?fileType=webm&token={}",
         push_token(session_id)
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.expect("open push");
+    let (mut socket, response) = tokio_tungstenite::connect_async(url).await.expect("open push");
+    assert!(
+        response.headers().get("Sec-WebSocket-Protocol").is_none(),
+        "Gateway selected a subprotocol the producer did not offer"
+    );
     socket
         .send(Message::Binary(vec![0x1A, 0x45, 0xDF, 0xA3].into()))
         .await
@@ -107,10 +111,46 @@ async fn push_and_close(http_port: u16, session_id: Uuid, code: CloseCode) {
         .await
         .expect("Gateway answered the close")
     {
-        if message.is_err() {
-            break;
+        match message {
+            Ok(Message::Text(_) | Message::Binary(_)) => {
+                panic!("Gateway sent {message:?} to a producer that did not offer push events")
+            }
+            Ok(_) => {}
+            Err(_) => break,
         }
     }
+}
+
+type PushSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a push that offers the second push protocol, and returns it with the subprotocol Gateway selected.
+async fn open_push_with_events(http_port: u16, session_id: Uuid, file_type: &str) -> (PushSocket, Option<HeaderValue>) {
+    let mut request = format!(
+        "ws://127.0.0.1:{http_port}/jet/jrec/push/{session_id}?fileType={file_type}&token={}",
+        push_token(session_id)
+    )
+    .into_client_request()
+    .expect("push request");
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(PUSH_PROTOCOL_V2));
+
+    let (socket, response) = tokio_tungstenite::connect_async(request).await.expect("open push");
+
+    (socket, response.headers().get("Sec-WebSocket-Protocol").cloned())
+}
+
+/// Reads the next push event, which must give `count` live viewers.
+async fn expect_viewers(push: &mut PushSocket, count: u64) {
+    let event = tokio::time::timeout(Duration::from_secs(10), push.next())
+        .await
+        .expect("Gateway sent an event")
+        .expect("push stays open")
+        .expect("read event");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&event.into_data()).expect("one JSON object per message"),
+        serde_json::json!({"kind": "viewers", "count": count})
+    );
 }
 
 // oracle: intent devolutions-gateway/src/recording.intent.md §Ending a recording
@@ -203,33 +243,12 @@ async fn a_producer_that_offers_the_second_push_protocol_gets_it_and_its_viewer_
         .expect("init gateway config");
     let _gateway = start_dgw(&config).await.expect("start gateway");
     let session_id = Uuid::new_v4();
-    let mut request = format!(
-        "ws://127.0.0.1:{}/jet/jrec/push/{session_id}?fileType=webm&token={}",
-        config.http_port(),
-        push_token(session_id)
-    )
-    .into_client_request()
-    .expect("push request");
-    request
-        .headers_mut()
-        .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(PUSH_PROTOCOL_V2));
 
-    let (mut socket, response) = tokio_tungstenite::connect_async(request).await.expect("open push");
+    let (mut push, selected) = open_push_with_events(config.http_port(), session_id, "webm").await;
 
     assert_eq!(
-        response
-            .headers()
-            .get("Sec-WebSocket-Protocol")
-            .map(HeaderValue::as_bytes),
+        selected.as_ref().map(HeaderValue::as_bytes),
         Some(PUSH_PROTOCOL_V2.as_bytes())
     );
-    let event = tokio::time::timeout(Duration::from_secs(10), socket.next())
-        .await
-        .expect("Gateway sent an event")
-        .expect("push stays open")
-        .expect("read event");
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&event.into_data()).expect("one JSON object per message"),
-        serde_json::json!({"kind": "viewers", "count": 0})
-    );
+    expect_viewers(&mut push, 0).await;
 }
