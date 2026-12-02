@@ -130,16 +130,23 @@ pub(super) type AgentProductCode = fn() -> anyhow::Result<Option<uuid::Uuid>>;
 /// It is [`plan`] for every other request.
 pub(super) fn plan_protecting_agent(request: &Request, agent_product_code: AgentProductCode) -> anyhow::Result<Plan> {
     // SECURITY: The broker never removes the Devolutions Agent, which hosts it, whatever allowed the request.
-    // A request that removes a package runs no step either when the product code of the installed Agent cannot be
-    // read, because an identifier that holds that code would then go unnoticed.
+    // A request that removes a package through WinGet runs no step either when the product code of the installed
+    // Agent cannot be read, because an identifier that holds that code would then go unnoticed.
+    // No identifier of another manager holds it, so the code is read for WinGet only ([§protected-package]).
+    //
+    // [§protected-package]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#protected-package
     let elevation = match request.elevation {
         Elevation::NonElevated => v1::Elevation::Standard,
         Elevation::Elevated => v1::Elevation::Elevated,
     };
     let builder_request = builder_request(request, elevation);
     if crate::evaluator::removes_package(&builder_request) {
-        let agent_product_code = agent_product_code()
-            .context("the broker cannot verify that the request does not uninstall the Devolutions Agent")?;
+        let agent_product_code = if request.manager == Manager::Winget {
+            agent_product_code()
+                .context("the broker cannot verify that the request does not uninstall the Devolutions Agent")?
+        } else {
+            None
+        };
         if crate::evaluator::uninstalls_protected_package(&builder_request, agent_product_code) {
             bail!("the broker does not uninstall the Devolutions Agent");
         }

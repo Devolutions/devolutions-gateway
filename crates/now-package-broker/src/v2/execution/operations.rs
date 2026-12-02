@@ -318,7 +318,7 @@ where
     ///
     /// `agent_product_code` reads the MSI product code of the installed Agent, `Ok(None)` when none is installed.
     /// An operation that removes a package runs no step and ends `Failed` when its request names the Agent, or when
-    /// the product code cannot be read.
+    /// it removes the package through WinGet and the product code cannot be read.
     ///
     /// The event channel of an operation sends its frames on the first connection to its pipe, whatever process it
     /// is from.

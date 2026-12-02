@@ -192,7 +192,8 @@ pub struct BrokerState {
     /// Reads the MSI product code of the installed Devolutions Agent, which no route uninstalls.
     ///
     /// `Ok(None)` means that no Agent MSI is installed.
-    /// An error rejects every request that removes a package.
+    /// An error rejects every request of the 1.x routes that removes a package, and every request of the 2.0 encoding
+    /// that removes one through WinGet.
     pub agent_product_code: fn() -> anyhow::Result<Option<uuid::Uuid>>,
     /// The version of the Devolutions Agent that hosts the broker, which the 2.0 capabilities name ([§capabilities]).
     ///

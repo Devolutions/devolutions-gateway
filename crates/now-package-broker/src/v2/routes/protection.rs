@@ -48,8 +48,8 @@ impl<'a> From<&'a v2::BypassRequest> for Target<'a> {
 impl Connection {
     /// Tells whether `request` is a protected uninstall ([§protected-package]).
     ///
-    /// The broker reads the product code of the installed Devolutions Agent for a request that removes a package, and
-    /// for no other.
+    /// The broker reads the product code of the installed Devolutions Agent for a request that removes a package
+    /// through WinGet, and for no other: no id of another manager contains it.
     ///
     /// [§protected-package]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#protected-package
     pub(super) fn is_protected_uninstall(&self, request: Target<'_>) -> bool {
@@ -62,6 +62,9 @@ impl Connection {
         if !removes_package {
             return false;
         }
+        if manager != v2::Manager::Winget {
+            return names_agent(manager, package_id, None);
+        }
 
         match (self.state.agent_product_code)() {
             Ok(agent_product_code) => names_agent(manager, package_id, agent_product_code),
@@ -70,7 +73,7 @@ impl Connection {
                     error = format!("{error:#}"),
                     "Failed to read the product code of the installed Devolutions Agent"
                 );
-                // The broker cannot verify that the request does not name the Agent.
+                // The broker cannot verify that the id of the request does not contain the product code.
                 true
             }
         }
@@ -87,7 +90,8 @@ pub(super) fn protected_package() -> Response {
 
 /// Tells whether a request through `manager` for `package_id` names Devolutions Agent ([§protected-package]).
 ///
-/// `agent_product_code` is the product code of the installed Devolutions Agent, when one is installed.
+/// `agent_product_code` is the product code of the installed Devolutions Agent, when one is installed from its MSI
+/// package.
 ///
 /// [§protected-package]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#protected-package
 fn names_agent(manager: v2::Manager, package_id: &str, agent_product_code: Option<Uuid>) -> bool {

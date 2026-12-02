@@ -2107,7 +2107,7 @@ async fn assert_failed_without_a_step(broker: &Broker, started: &Reply) {
 }
 
 // oracle: mutant running an allowed uninstall that names the Devolutions Agent found installed when its operation
-// starts, or any allowed uninstall when the product code of the installed Agent cannot be read by then
+// starts, or an allowed uninstall through WinGet when the product code of the installed Agent cannot be read by then
 #[tokio::test]
 async fn an_allowed_uninstall_found_protected_when_its_operation_starts_ends_failed_without_a_step() {
     thread_local! {
@@ -2162,7 +2162,24 @@ async fn an_allowed_uninstall_of_another_package_runs() {
     assert_eq!(broker.runs().await, 1);
 }
 
-/// A read of the product code of the installed Devolutions Agent that finds no installed Agent.
+// oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
+#[tokio::test]
+async fn an_allowed_uninstall_through_another_manager_than_winget_runs_while_the_product_code_cannot_be_read() {
+    let broker = Broker::from_state(BrokerState {
+        agent_product_code: UNREADABLE_PRODUCT_CODE,
+        ..state_with_policy(ALLOW_ALL, "")
+    });
+
+    let started = broker
+        .start(&execution_request("request-1", npm_uninstall("left-pad")))
+        .await;
+
+    broker.step(Step::Launch(at(0)));
+    broker.wait_for(operation_id(&started), "Running").await;
+    assert_eq!(broker.runs().await, 1);
+}
+
+/// A read of the product code of the installed Devolutions Agent that finds no Agent installed from its MSI package.
 const NO_PRODUCT_CODE: AgentProductCode = || Ok(None);
 
 /// A read of the product code of the installed Devolutions Agent that fails.
@@ -2183,15 +2200,25 @@ fn winget_uninstall(id: &str) -> serde_json::Value {
     serde_json::json!({ "Operation": "Uninstall", "Package": { "Id": id } })
 }
 
+/// The members of a package request to uninstall the package `id` of npm.
+fn npm_uninstall(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Operation": "Uninstall",
+        "Manager": "Npm",
+        "Source": { "Name": "npm" },
+        "Package": { "Id": id },
+    })
+}
+
 fn with_uninstall_previous(mut members: serde_json::Value) -> serde_json::Value {
     members["OptIns"] = serde_json::json!({ "UninstallPrevious": {} });
     members
 }
 
-// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §protected-package
+// oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
 #[tokio::test]
 async fn an_evaluation_or_execution_request_that_is_a_protected_uninstall_is_protected_package() {
-    let cases: [(&str, AgentProductCode, serde_json::Value); 12] = [
+    let cases: [(&str, AgentProductCode, serde_json::Value); 13] = [
         (
             "an uninstall of the WinGet id of the Agent",
             NO_PRODUCT_CODE,
@@ -2243,19 +2270,19 @@ async fn an_evaluation_or_execution_request_that_is_a_protected_uninstall_is_pro
             with_uninstall_previous(chocolatey("Update", "devo-agent")),
         ),
         (
-            "an uninstall of another package through any manager while the product code cannot be read",
+            "an uninstall of another package through WinGet while the product code cannot be read",
             UNREADABLE_PRODUCT_CODE,
-            serde_json::json!({
-                "Operation": "Uninstall",
-                "Manager": "Npm",
-                "Source": { "Name": "npm" },
-                "Package": { "Id": "left-pad" },
-            }),
+            winget_uninstall("Git.Git"),
         ),
         (
-            "an install of another package with UninstallPrevious while the product code cannot be read",
+            "an install of another package through WinGet with UninstallPrevious while the product code cannot be read",
             UNREADABLE_PRODUCT_CODE,
             with_uninstall_previous(serde_json::json!({})),
+        ),
+        (
+            "an uninstall of the Chocolatey id of the Agent while the product code cannot be read",
+            UNREADABLE_PRODUCT_CODE,
+            chocolatey("Uninstall", "devo-agent"),
         ),
     ];
 
@@ -2279,10 +2306,10 @@ async fn an_evaluation_or_execution_request_that_is_a_protected_uninstall_is_pro
     }
 }
 
-// oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §protected-package
+// oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
 #[tokio::test]
 async fn a_request_that_is_no_protected_uninstall_is_evaluated() {
-    let cases: [(&str, AgentProductCode, serde_json::Value); 10] = [
+    let cases: [(&str, AgentProductCode, serde_json::Value); 13] = [
         (
             "an install of the Agent while the product code cannot be read",
             UNREADABLE_PRODUCT_CODE,
@@ -2332,6 +2359,21 @@ async fn a_request_that_is_no_protected_uninstall_is_evaluated() {
             "an uninstall of a WinGet id that contains a product code while no Agent is installed",
             NO_PRODUCT_CODE,
             winget_uninstall("{0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b}"),
+        ),
+        (
+            "an uninstall of another package through WinGet while no Agent is installed",
+            NO_PRODUCT_CODE,
+            winget_uninstall("Git.Git"),
+        ),
+        (
+            "an uninstall of another package through npm while the product code cannot be read",
+            UNREADABLE_PRODUCT_CODE,
+            npm_uninstall("left-pad"),
+        ),
+        (
+            "an uninstall of another package through Chocolatey while the product code cannot be read",
+            UNREADABLE_PRODUCT_CODE,
+            chocolatey("Uninstall", "git"),
         ),
     ];
 
@@ -2406,7 +2448,7 @@ async fn protected_package_comes_after_a_used_request_id_and_before_the_other_ou
     let broker = Broker::with_policy(ALLOW_ALL, "");
     let first = broker.start(&uninstall("Git.Git")).await;
     // The same broker once it cannot read the product code of the installed Agent: every request that removes a
-    // package is a protected uninstall then.
+    // package through WinGet is a protected uninstall then.
     let unreadable = Arc::new(BrokerState {
         operations: broker.state.operations.clone(),
         agent_product_code: UNREADABLE_PRODUCT_CODE,
@@ -3233,7 +3275,7 @@ type AgentProductCode = fn() -> anyhow::Result<Option<uuid::Uuid>>;
 
 const AGENT_PRODUCT_CODE: AgentProductCode = || Ok(Some("0f2a6b3c-4d5e-4f60-8a9b-0c1d2e3f4a5b".parse()?));
 
-// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+// oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
 #[tokio::test]
 async fn a_bypass_request_to_uninstall_devolutions_agent_is_protected_package() {
     let cases: [(&str, AgentProductCode, &str, &str); 4] = [
@@ -3248,8 +3290,8 @@ async fn a_bypass_request_to_uninstall_devolutions_agent_is_protected_package() 
         (
             "a product code the broker cannot read",
             || anyhow::bail!("the registry cannot be read"),
-            "Npm",
-            "left-pad",
+            "Winget",
+            "Git.Git",
         ),
     ];
 
@@ -3272,12 +3314,23 @@ async fn a_bypass_request_to_uninstall_devolutions_agent_is_protected_package() 
     }
 }
 
-// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
+// oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
 #[tokio::test]
 async fn only_an_uninstall_that_may_be_of_devolutions_agent_is_protected_package() {
-    // An uninstall of another package, when the broker can tell that it is another one.
+    // An uninstall of another package through WinGet, when the broker can tell that it is another one: with the
+    // product code of the installed Agent, and with no Agent installed from its MSI package.
+    for agent_product_code in [AGENT_PRODUCT_CODE, NO_PRODUCT_CODE] {
+        let broker = Broker::from_state(BrokerState {
+            agent_product_code,
+            ..state()
+        });
+        start_bypass(&broker, TOKEN, &bypass_uninstall("Winget", "Git.Git")).await;
+    }
+
+    // An uninstall through another manager, whose ids never hold the product code, even when the broker cannot
+    // read it.
     let broker = Broker::from_state(BrokerState {
-        agent_product_code: AGENT_PRODUCT_CODE,
+        agent_product_code: UNREADABLE_PRODUCT_CODE,
         ..state()
     });
     start_bypass(&broker, TOKEN, &bypass_uninstall("Npm", "left-pad")).await;
@@ -3696,7 +3749,8 @@ async fn a_bypass_request_that_fails_before_the_broker_holds_its_operation_keeps
         agent_product_code,
         ..state()
     });
-    let request = bypass_uninstall("Npm", "left-pad");
+    // The broker reads the product code for a request that removes a package through WinGet.
+    let request = bypass_uninstall("Winget", "Git.Git");
     hold(&broker.state, TOKEN, &request);
 
     let failed = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
