@@ -406,7 +406,7 @@ Elevated installs and updates use only sources from machine-wide configuration (
 
 The Agent generates each bypass token from a cryptographically secure random source, with at least 128 random bits, in the form that [`CONTRACT.wire.md §bypass`][wire bypass] gives a bypass token, so that no process can guess a token it was not given.
 It gives the Broker the token in process, bound to the bypass request, `RequestId` included, and to the SID of the target user, as [`CONTRACT.wire.md §bypass`][wire bypass] expects.
-It never gives the Broker a token with the characters of one it gave before, and binds no other request to a token, because [`CONTRACT.wire.md §bypass`][wire bypass] relies on the Agent for a token to start at most one operation.
+It never gives the Broker a token with the characters of one it gave before, and binds each token to one request, because [`CONTRACT.wire.md §bypass`][wire bypass] relies on the Agent for a token to start at most one operation.
 How long the Broker holds a token that no request used is what [`CONTRACT.wire.md §bypass`][wire bypass] states.
 The Agent records the operation in its journal before it gives the Broker the token, and gives the Broker the token before it sends `ExecuteBypassRequest`.
 When the Broker does not hold the token it was given, the Agent sends nothing for the operation and reports the result that the outcome table below gives when no request used the token.
@@ -723,11 +723,11 @@ Messages and details contain no grant value, captured output, command preview or
 
 The Broker classifies a connection over its connection limit from its request line and headers, before routing the request.
 A `POST /v1/package-operations/execute-grant` request with exactly one grant header naming a pending grant, one that is issued, unexpired, unconsumed and not revoked, is served instead of refused, unless 8 such connections are already being served or another one presents the same grant.
-A request over the limit that is not served this way, or as [`CONTRACT.wire.md §bypass`][wire bypass] has the Broker serve a bypass request presenting a token it holds, gets the busy reply, which therefore never consumes a grant.
+A request over the limit that is served neither this way nor as [`CONTRACT.wire.md §bypass`][wire bypass] has the Broker serve a bypass request presenting a token it holds gets the busy reply, which therefore never consumes a grant.
 The Broker sends `BrokerBusy` only in the busy reply, so a client tells that reply from any other 503 by its code, without reading headers.
 The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its grants once, before it expires, and no other connection presents them, the Broker never answers the Agent's grant requests busy, whatever other connections it has.
 A busy reply to a grant request therefore means that one of these conditions did not hold; like any other rejection, it does not establish the operation's outcome.
-While the Broker is already reading or answering 16 connections over its limit, not counting those served in grant slots, it closes a further one without reading its request or responding, which also consumes no grant.
+While the Broker is already reading or answering 16 connections over its limit, not counting those served in grant slots or served as bypass requests presenting a token it holds, it closes a further one without reading its request or responding, which also consumes no grant.
 Each rejection starts no work for that request.
 It consumes no grant, except that a consumed grant may have been used by an earlier request.
 Another concurrent request may independently consume the same grant.
