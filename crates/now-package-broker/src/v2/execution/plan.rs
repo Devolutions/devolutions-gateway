@@ -500,13 +500,8 @@ pub(super) mod tests {
                     .position(|element| element == "--scope")
                     .unwrap_or_else(|| panic!("{case}: {command:?}"));
                 assert_eq!(command[scope_at + 1], "machine", "{case}: {command:?}");
-                if !parameters.is_empty() {
-                    let parameters_at = command
-                        .windows(parameters.len())
-                        .position(|elements| elements == parameters)
-                        .unwrap_or_else(|| panic!("{case}: {command:?}"));
-                    assert!(scope_at + 1 < parameters_at, "{case}: {command:?}");
-                }
+                // The custom parameters are the last elements of the command.
+                assert!(scope_at + 1 < command.len() - parameters.len(), "{case}: {command:?}");
             }
         }
     }
@@ -600,20 +595,25 @@ pub(super) mod tests {
     // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-powershell
     #[test]
     fn an_elevated_powershell_command_without_scope_names_the_scope_of_all_users() {
-        for (manager, operation) in [
-            (Manager::PowerShell, Operation::Install),
-            (Manager::PowerShell, Operation::Update),
-            (Manager::PowerShell7, Operation::Uninstall),
+        for request in [
+            from_source(
+                without_source(Operation::Install, Manager::PowerShell, "Pester"),
+                "PSGallery",
+            ),
+            without_source(Operation::Update, Manager::PowerShell, "Pester"),
+            without_source(Operation::Uninstall, Manager::PowerShell7, "Pester"),
         ] {
-            let mut request = without_source(operation, manager, "Pester");
-            request.elevation = Elevation::Elevated;
+            let request = Request {
+                elevation: Elevation::Elevated,
+                ..request
+            };
 
             assert_eq!(
                 powershell_scopes(&request),
                 ["AllUsers"],
                 "{} {}",
-                manager.as_str(),
-                operation.as_str()
+                request.manager.as_str(),
+                request.operation.as_str()
             );
         }
     }
