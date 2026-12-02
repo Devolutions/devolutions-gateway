@@ -171,7 +171,7 @@ mod tests {
             ("Chocolatey", "Install", "git", "Elevated"),
             ("Chocolatey", "Uninstall", "git", "Elevated"),
             ("PowerShell", "Install", "Pester", "NonElevated"),
-            ("PowerShell", "Uninstall", "Pester", "Elevated"),
+            ("PowerShell", "Uninstall", "Pester", "NonElevated"),
             ("PowerShell7", "Update", "Pester", "NonElevated"),
             ("Dotnet", "Uninstall", "dotnet-ef", "NonElevated"),
             ("Scoop", "Install", "git", "NonElevated"),

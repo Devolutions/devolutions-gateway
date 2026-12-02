@@ -1433,6 +1433,64 @@ async fn a_request_the_contract_refuses_whatever_the_policy_is_refused_in_audit_
     .await;
     machine_scope.assert_error(400, "BadRequest");
 
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §package-request
+    let elevated_user_scope = send(
+        &state,
+        &client(),
+        post_value(
+            EVALUATE,
+            &package_request(serde_json::json!({ "Scope": "User", "Elevation": "Elevated" })),
+        ),
+    )
+    .await;
+    elevated_user_scope.assert_error(400, "BadRequest");
+
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §reading
+    let requests_with_an_unreadable_scope = [
+        (
+            // CONTRACT.policy.md §managers: "the scope is `Scope`, and `User` when it is absent".
+            "the scope is User through the default of the manager",
+            serde_json::json!({
+                "Manager": "Dotnet",
+                "Source": { "Name": "nuget.org" },
+                "Package": { "Id": "dotnet-ef", "Version": "8.0.0" },
+                "Elevation": "Elevated",
+            }),
+        ),
+        (
+            "the scope is User through a custom parameter",
+            serde_json::json!({
+                "Elevation": "Elevated",
+                "OptIns": { "CustomParameters": { "Values": ["--scope", "user"] } },
+            }),
+        ),
+        (
+            // CONTRACT.policy.md §manager-powershell: "`Uninstall-Module` takes no scope".
+            "the scope is unknown and the request has no Scope",
+            serde_json::json!({
+                "Operation": "Uninstall",
+                "Manager": "PowerShell",
+                "Source": { "Name": "PSGallery" },
+                "Package": { "Id": "Pester" },
+                "Elevation": "Elevated",
+            }),
+        ),
+        (
+            "a custom parameter makes the scope unknown, whatever the elevation",
+            serde_json::json!({ "OptIns": { "CustomParameters": { "Values": ["--scope", "everyone"] } } }),
+        ),
+    ];
+    for (case, members) in requests_with_an_unreadable_scope {
+        let reply = send(&state, &client(), post_value(EVALUATE, &package_request(members))).await;
+
+        assert_eq!(reply.status, 200, "{case}: {reply:?}");
+        assert_eq!(
+            reply.body["Decision"],
+            decision("Deny", "UnreadableRequest", &[], false),
+            "{case}"
+        );
+    }
+
     // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §opt-ins
     let wildcard_image_name = send(
         &state,
@@ -3357,6 +3415,21 @@ async fn an_unreadable_bypass_request_is_bypass_request_unreadable() {
             )),
         ),
         (
+            // CONTRACT.policy.md §manager-powershell: "`Uninstall-Module` takes no scope", so the broker cannot make
+            // the command of this run as administrator machine-wide.
+            // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §reading
+            "an elevated uninstall without Scope through PowerShell",
+            without_source(bypass_request(
+                "request-1",
+                serde_json::json!({
+                    "Operation": "Uninstall",
+                    "Manager": "PowerShell",
+                    "Package": { "Id": "Pester" },
+                    "Elevation": "Elevated",
+                }),
+            )),
+        ),
+        (
             // CONTRACT.policy.md §manager-npm: a case that tests no `Source.Name` applies without `Source` too.
             "an Npm id that is neither a registry name nor an alias, without Source",
             without_source(bypass_request(
@@ -3593,6 +3666,80 @@ async fn a_readable_bypass_request_without_source_runs_its_command_without_the_s
             run.command
         );
     }
+}
+
+/// A rule that allows the requests whose scope is `Machine`, and no other rule.
+const ALLOW_MACHINE_WIDE: &str =
+    r#"[{ "Id": "allow-machine-wide", "Decision": "Allow", "Select": { "Scopes": ["Machine"] } }]"#;
+
+// An elevated WinGet request without `Scope` is read with the scope `Machine`, which its command names.
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
+#[tokio::test]
+async fn an_elevated_request_without_scope_is_decided_and_run_as_a_machine_wide_one() {
+    let broker = Broker::with_policy(ALLOW_MACHINE_WIDE, "");
+
+    // The scope of the same request is unknown when it is not elevated, so the rule does not allow it.
+    let not_elevated = send(
+        &broker.state,
+        &client(),
+        post_value(EVALUATE, &package_request(serde_json::json!({}))),
+    )
+    .await;
+    let started = broker
+        .start(&execution_request(
+            "request-1",
+            serde_json::json!({ "Elevation": "Elevated" }),
+        ))
+        .await;
+    broker.step(Step::Launch(at(0)));
+    broker.step(Step::Exit(0));
+    broker.wait_for(operation_id(&started), "Completed").await;
+
+    assert_eq!(not_elevated.body["Decision"]["Outcome"], "Deny", "{not_elevated:?}");
+    assert_eq!(started.body["Decision"]["Outcome"], "Allow", "{started:?}");
+    let [run] = <[ExecutionContext; 1]>::try_from(ran(&broker))
+        .unwrap_or_else(|ran| panic!("the broker ran {} operations", ran.len()));
+    assert!(
+        run.command.windows(2).any(|pair| pair == ["--scope", "machine"]),
+        "{:?}",
+        run.command
+    );
+}
+
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-powershell
+#[tokio::test]
+async fn an_elevated_bypass_request_without_scope_runs_a_machine_wide_command() {
+    let winget = run_of_a_bypass_request_without_source(
+        "an elevated update through WinGet",
+        serde_json::json!({ "Operation": "Update", "Manager": "Winget", "Elevation": "Elevated" }),
+    )
+    .await;
+    let powershell = run_of_a_bypass_request_without_source(
+        "an elevated uninstall through PowerShell7",
+        serde_json::json!({
+            "Operation": "Uninstall",
+            "Manager": "PowerShell7",
+            "Package": { "Id": "Pester" },
+            "Elevation": "Elevated",
+        }),
+    )
+    .await;
+
+    assert!(
+        winget.command.windows(2).any(|pair| pair == ["--scope", "machine"]),
+        "{:?}",
+        winget.command
+    );
+    // A PowerShell manager gets its options inside one argument.
+    assert!(
+        powershell
+            .command
+            .iter()
+            .any(|argument| argument.contains(" -Scope AllUsers")),
+        "{:?}",
+        powershell.command
+    );
 }
 
 // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
