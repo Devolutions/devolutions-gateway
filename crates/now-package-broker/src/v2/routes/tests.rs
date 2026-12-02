@@ -1476,6 +1476,18 @@ async fn a_request_the_contract_refuses_whatever_the_policy_is_refused_in_audit_
             }),
         ),
         (
+            // CONTRACT.policy.md §manager-powershell: "every `Elevated` Uninstall under `PowerShell` is unreadable".
+            "the scope is unknown and the command cannot name one, whatever the Scope",
+            serde_json::json!({
+                "Operation": "Uninstall",
+                "Manager": "PowerShell",
+                "Source": { "Name": "PSGallery" },
+                "Package": { "Id": "Pester" },
+                "Scope": "Machine",
+                "Elevation": "Elevated",
+            }),
+        ),
+        (
             "a custom parameter makes the scope unknown, whatever the elevation",
             serde_json::json!({ "OptIns": { "CustomParameters": { "Values": ["--scope", "everyone"] } } }),
         ),
