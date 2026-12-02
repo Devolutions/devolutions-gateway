@@ -680,7 +680,11 @@ fn prepare_powershell_script(
         executable.display().to_string()
     };
     prepared.push("-Command".to_owned());
-    prepared.push(powershell_inline_command(script));
+    prepared.push(powershell_inline_command(
+        script,
+        is_windows_powershell,
+        requires_elevation,
+    ));
 
     Ok(PreparedCommand::raw(&prepared).with_exe_guard(exe_guard))
 }
@@ -692,8 +696,19 @@ fn prepare_powershell_script(
 /// `-EncodedCommand` is avoided because Windows PowerShell then writes redirected error output as CLIXML.
 /// The sentinel makes a script that sets no exit code, because it runs no native command and never calls `exit`, report failure rather than success.
 /// The generated manager scripts therefore always end with an explicit `exit`.
-fn powershell_inline_command(script: &str) -> String {
-    format!("{POWERSHELL_UTF8_ENCODING_PREAMBLE}\r\n$global:LASTEXITCODE = 1\r\n{script}\r\nexit $LASTEXITCODE")
+/// When `requires_elevation` is true, `$env:PSModulePath` is pinned to machine-only directories before running
+/// `script`, because PowerShell automatically prepends the user's `Documents\...\Modules` folder at startup.
+fn powershell_inline_command(script: &str, is_windows_powershell: bool, requires_elevation: bool) -> String {
+    let module_path_pin = if !requires_elevation {
+        ""
+    } else if is_windows_powershell {
+        "$env:PSModulePath = (Join-Path $env:ProgramFiles 'WindowsPowerShell\\Modules') + ';' + (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules')\r\n"
+    } else {
+        "$env:PSModulePath = (Join-Path $env:ProgramFiles 'PowerShell\\Modules') + ';' + (Join-Path $PSHOME 'Modules') + ';' + (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules')\r\n"
+    };
+    format!(
+        "{POWERSHELL_UTF8_ENCODING_PREAMBLE}\r\n{module_path_pin}$global:LASTEXITCODE = 1\r\n{script}\r\nexit $LASTEXITCODE"
+    )
 }
 
 /// Maximum duration for the pre-execution WinGet machine-scope installed check.
@@ -706,12 +721,14 @@ const WINGET_NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014u32.cast_signed();
 struct WingetUpgradeTarget<'a> {
     id: &'a str,
     source: Option<&'a str>,
+    has_machine_scope: bool,
+    has_skip_dependencies: bool,
 }
 
 /// Extract the target package identifier and optional source from a `winget.exe upgrade` command.
 ///
 /// Returns `Ok(None)` when `command` is not a WinGet upgrade.
-/// Fails closed if an elevated upgrade targets user scope or lacks an exact package ID selector.
+/// Fails closed if an elevated upgrade targets a non-machine scope or lacks an exact package ID selector.
 fn parse_winget_upgrade_target(command: &[String]) -> anyhow::Result<Option<WingetUpgradeTarget<'_>>> {
     if !executable_is(command, "winget.exe") {
         return Ok(None);
@@ -723,11 +740,17 @@ fn parse_winget_upgrade_target(command: &[String]) -> anyhow::Result<Option<Wing
     let mut id: Option<&str> = None;
     let mut source: Option<&str> = None;
     let mut exact = false;
+    let mut has_machine_scope = false;
+    let mut has_skip_dependencies = false;
 
     let mut args = command[2..].iter();
     while let Some(arg) = args.next() {
         if arg.eq_ignore_ascii_case("--exact") || arg == "-e" {
             exact = true;
+            continue;
+        }
+        if arg.eq_ignore_ascii_case("--skip-dependencies") {
+            has_skip_dependencies = true;
             continue;
         }
         if arg.eq_ignore_ascii_case("--id") {
@@ -771,15 +794,21 @@ fn parse_winget_upgrade_target(command: &[String]) -> anyhow::Result<Option<Wing
             continue;
         }
         if arg.eq_ignore_ascii_case("--scope") {
-            if args.next().is_some_and(|scope| scope.eq_ignore_ascii_case("user")) {
-                bail!("elevated WinGet updates cannot target user scope");
+            let scope = args
+                .next()
+                .map(String::as_str)
+                .context("elevated WinGet upgrade command is missing a --scope value")?;
+            if !scope.eq_ignore_ascii_case("machine") {
+                bail!("elevated WinGet updates must target machine scope");
             }
+            has_machine_scope = true;
             continue;
         }
-        if let Some(scope) = strip_ascii_prefix_ignore_case(arg, "--scope=")
-            && scope.eq_ignore_ascii_case("user")
-        {
-            bail!("elevated WinGet updates cannot target user scope");
+        if let Some(scope) = strip_ascii_prefix_ignore_case(arg, "--scope=") {
+            if !scope.eq_ignore_ascii_case("machine") {
+                bail!("elevated WinGet updates must target machine scope");
+            }
+            has_machine_scope = true;
         }
     }
 
@@ -788,7 +817,12 @@ fn parse_winget_upgrade_target(command: &[String]) -> anyhow::Result<Option<Wing
     }
     let id = id.context("elevated WinGet upgrade requires an exact --id selector")?;
 
-    Ok(Some(WingetUpgradeTarget { id, source }))
+    Ok(Some(WingetUpgradeTarget {
+        id,
+        source,
+        has_machine_scope,
+        has_skip_dependencies,
+    }))
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -869,6 +903,11 @@ fn prepare_winget_script(
     script.push_str("\r\nset \"NO_COLOR=1\"\r\nset \"ERRORLEVEL=\"\r\n");
 
     let (executable, args) = command.split_first().context("empty WinGet command")?;
+    let elevated_upgrade = if requires_elevation {
+        parse_winget_upgrade_target(command)?
+    } else {
+        None
+    };
     let (executable, exe_guard) = user_env.map_or_else(
         || Ok((executable.clone(), None)),
         |env| {
@@ -879,6 +918,18 @@ fn prepare_winget_script(
     for arg in args {
         script.push(' ');
         append_batch_argument(&mut script, arg)?;
+    }
+    if let Some(target) = elevated_upgrade {
+        if !target.has_machine_scope {
+            script.push(' ');
+            append_batch_argument(&mut script, "--scope")?;
+            script.push(' ');
+            append_batch_argument(&mut script, "machine")?;
+        }
+        if !target.has_skip_dependencies {
+            script.push(' ');
+            append_batch_argument(&mut script, "--skip-dependencies")?;
+        }
     }
     script.push_str("\r\nexit /b %ERRORLEVEL%\r\n");
 
@@ -1745,11 +1796,12 @@ fn append_batch_set_value(script: &mut String, name: &str, value: &str) -> anyho
     Ok(())
 }
 
-/// Enforce tool-path isolation for elevated `dotnet tool update` commands.
+/// Enforce tool-path isolation and installed-package verification for elevated `dotnet tool update` commands.
 ///
-/// Rejects `--global` (user-writable `%USERPROFILE%\.dotnet\tools`) and requires
-/// `--tool-path` to point to an existing administrator-protected directory verified
-/// with `policy_security` trusted-writer checks.
+/// Rejects `--global` (user-writable `%USERPROFILE%\.dotnet\tools`), requires `--tool-path`
+/// to point to an existing administrator-protected directory verified with `policy_security`
+/// trusted-writer checks, and requires the requested package to already be installed under
+/// `<tool-path>\.store\<package-id>` because `dotnet tool update` installs missing tools.
 fn prepare_dotnet_command(
     command: &[String],
     user_env: Option<&UserEnv<'_>>,
@@ -1761,7 +1813,7 @@ fn prepare_dotnet_command(
         return Ok(PreparedCommand::raw(command));
     }
 
-    let tool_path = extract_elevated_dotnet_tool_path(command)?;
+    let (package_id, tool_path) = extract_elevated_dotnet_update_target(command)?;
     if !policy_security::is_plain_local_drive_path(tool_path) {
         bail!("elevated .NET --tool-path must be a plain local drive path");
     }
@@ -1770,17 +1822,37 @@ fn prepare_dotnet_command(
         Some(env) => env,
         None => &policy_security::ServiceOpener,
     };
-    let guard = policy_security::verify_existing_elevated_install_location(opener, Path::new(tool_path))?;
+    let tool_path = Path::new(tool_path);
+    let guard = policy_security::verify_existing_elevated_install_location(opener, tool_path)?;
+    verify_dotnet_tool_installed(tool_path, package_id, requires_elevation)?;
 
     Ok(PreparedCommand::raw(command).with_install_location_guard(Some(guard)))
 }
 
-fn extract_elevated_dotnet_tool_path(command: &[String]) -> anyhow::Result<&str> {
+fn extract_elevated_dotnet_update_target(command: &[String]) -> anyhow::Result<(&str, &str)> {
+    let package_id = command
+        .get(3)
+        .map(String::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && !id.starts_with('-')
+                && !matches!(*id, "." | "..")
+                && !id.contains(['\\', '/', ':', '@', '\0'])
+        })
+        .context("elevated .NET tool update is missing a valid package identifier")?;
+
     let mut tool_path: Option<&str> = None;
-    let mut args = command[3..].iter();
+    let mut args = command[4..].iter();
     while let Some(arg) = args.next() {
         if arg.eq_ignore_ascii_case("--global") || arg == "-g" {
             bail!("elevated .NET tool updates cannot use --global");
+        }
+        if arg.eq_ignore_ascii_case("--local")
+            || arg.eq_ignore_ascii_case("--all")
+            || arg.eq_ignore_ascii_case("--tool-manifest")
+            || strip_ascii_prefix_ignore_case(arg, "--tool-manifest=").is_some()
+        {
+            bail!("elevated .NET tool updates require an explicit package and --tool-path");
         }
         if arg.eq_ignore_ascii_case("--tool-path") {
             let value = args
@@ -1803,7 +1875,106 @@ fn extract_elevated_dotnet_tool_path(command: &[String]) -> anyhow::Result<&str>
         }
     }
 
-    tool_path.context("elevated .NET tool updates require an administrator-protected --tool-path")
+    let tool_path = tool_path.context("elevated .NET tool updates require an administrator-protected --tool-path")?;
+    Ok((package_id, tool_path))
+}
+
+/// Verify that `package_id` is already installed in `tool_path`'s `.store` directory.
+///
+/// `dotnet tool install --tool-path <dir> <id>` places package metadata at
+/// `<dir>\.store\<id>\<version>\project.assets.json`. Because `dotnet tool update`
+/// installs missing packages, elevated updates fail closed unless this structure exists
+/// without reparse points and passes elevated directory security checks.
+fn verify_dotnet_tool_installed(tool_path: &Path, package_id: &str, requires_elevation: bool) -> anyhow::Result<()> {
+    if package_id.is_empty()
+        || package_id.starts_with('-')
+        || matches!(package_id, "." | "..")
+        || package_id.contains(['\\', '/', ':', '@', '\0'])
+    {
+        bail!("invalid .NET tool package identifier '{package_id}'");
+    }
+
+    let store_dir = tool_path.join(".store");
+    open_directory_no_reparse(&store_dir, ".NET tool store directory").map_err(|error| {
+        anyhow::anyhow!(
+            ".NET tool '{package_id}' is not installed in '{}': {error:#}",
+            tool_path.display()
+        )
+    })?;
+    if requires_elevation {
+        policy_security::verify_elevated_directory_security(&store_dir, ".NET tool store directory")?;
+    }
+
+    let entries = std::fs::read_dir(&store_dir)
+        .with_context(|| format!("failed to read .NET tool store directory '{}'", store_dir.display()))?;
+    let mut matched_dir = None;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read entry in '{}'", store_dir.display()))?;
+        if policy_security::os_strings_match_case_insensitive(&entry.file_name(), std::ffi::OsStr::new(package_id)) {
+            matched_dir = Some(entry.path());
+            break;
+        }
+    }
+
+    let Some(package_dir) = matched_dir else {
+        bail!(".NET tool '{package_id}' is not installed in '{}'", tool_path.display());
+    };
+
+    open_directory_no_reparse(&package_dir, ".NET tool package directory").map_err(|error| {
+        anyhow::anyhow!(
+            ".NET tool '{package_id}' is not installed in '{}': {error:#}",
+            tool_path.display()
+        )
+    })?;
+    if requires_elevation {
+        policy_security::verify_elevated_directory_security(&package_dir, ".NET tool package directory")?;
+    }
+
+    let version_entries = std::fs::read_dir(&package_dir)
+        .with_context(|| format!("failed to read .NET tool package directory '{}'", package_dir.display()))?;
+    for entry in version_entries {
+        let entry = entry.with_context(|| format!("failed to read entry in '{}'", package_dir.display()))?;
+        let version_dir = entry.path();
+        if open_directory_no_reparse(&version_dir, ".NET tool version directory").is_err() {
+            continue;
+        }
+        if requires_elevation {
+            policy_security::verify_elevated_directory_security(&version_dir, ".NET tool version directory")?;
+        }
+        let assets = version_dir.join("project.assets.json");
+        if open_regular_file_no_reparse(&assets).is_ok() {
+            return Ok(());
+        }
+    }
+
+    bail!(
+        ".NET tool '{package_id}' is not installed in '{}' (missing installed version metadata)",
+        tool_path.display()
+    );
+}
+
+fn open_regular_file_no_reparse(path: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .with_context(|| format!("failed to open '{}'", path.display()))?;
+
+    if policy_security::is_reparse_point(&handle)? {
+        bail!("'{}' is a reparse point", path.display());
+    }
+    if !handle.metadata()?.is_file() {
+        bail!("'{}' is not a regular file", path.display());
+    }
+
+    Ok(handle)
 }
 
 struct PreparedCommand {
@@ -3619,7 +3790,8 @@ mod tests {
             "non-existent --tool-path must be rejected for elevated dotnet tool update"
         );
 
-        // Elevated update with an existing admin-protected `--tool-path` (`C:\Program Files\Common Files`) is accepted.
+        // Existing admin-protected `--tool-path` without the requested package installed MUST be rejected
+        // because `dotnet tool update` installs missing tools.
         let admin_dir = Path::new(&program_files).join("Common Files");
         assert!(admin_dir.is_dir(), "expected {} to exist", admin_dir.display());
         let admin_path_cmd = vec![
@@ -3630,12 +3802,110 @@ mod tests {
             "--tool-path".to_owned(),
             admin_dir.display().to_string(),
         ];
-        let prepared = prepare_main_command_in(&admin_path_cmd, None, None, true)
-            .expect("existing admin-protected --tool-path should be accepted");
-        assert_eq!(prepared.args(), admin_path_cmd.as_slice());
+        let error = match prepare_main_command_in(&admin_path_cmd, None, None, true) {
+            Ok(_) => panic!("uninstalled .NET tool in admin-protected directory must fail closed"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("is not installed"), "{error:#}");
 
         // Non-elevated `--global` and user-writable `--tool-path` updates remain allowed.
         prepare_main_command_in(&global_cmd, None, None, false).expect("standard --global update should pass");
         prepare_main_command_in(&user_path_cmd, None, None, false).expect("standard user-path update should pass");
+    }
+
+    #[test]
+    fn dotnet_tool_installed_check_verifies_store_package_metadata() {
+        // oracle: mutant Accepting an elevated `.NET` tool update when the package is missing from `<tool-path>\.store`.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let tool_path = temp_dir.path().join("dotnet-tools");
+        std::fs::create_dir(&tool_path).expect("create tool dir");
+
+        // Missing `.store` directory fails closed.
+        let error =
+            super::verify_dotnet_tool_installed(&tool_path, "dotnetsay", false).expect_err("missing .store must fail");
+        assert!(error.to_string().contains("is not installed"), "{error:#}");
+
+        // Sibling package name (`dotnetsay.extra`) must not satisfy exact package ID check.
+        let store_dir = tool_path.join(".store");
+        let sibling_ver = store_dir.join("dotnetsay.extra").join("1.0.0");
+        std::fs::create_dir_all(&sibling_ver).expect("create sibling version dir");
+        std::fs::write(sibling_ver.join("project.assets.json"), b"{}").expect("write sibling assets");
+        super::verify_dotnet_tool_installed(&tool_path, "dotnetsay", false)
+            .expect_err("prefix-only sibling must not satisfy exact package match");
+
+        // Exact package dir without version metadata fails closed.
+        let pkg_dir = store_dir.join("DotnetSay");
+        let version_dir = pkg_dir.join("2.1.7");
+        std::fs::create_dir_all(&version_dir).expect("create version dir");
+        super::verify_dotnet_tool_installed(&tool_path, "dotnetsay", false)
+            .expect_err("missing project.assets.json must fail closed");
+
+        // Adding `project.assets.json` inside `<tool-path>\.store\<pkg>\<version>` succeeds (case-insensitive).
+        std::fs::write(version_dir.join("project.assets.json"), b"{}").expect("write assets");
+        super::verify_dotnet_tool_installed(&tool_path, "dotnetsay", false)
+            .expect("installed .NET tool with version metadata should pass");
+
+        // Elevated check must reject an everyone-writable `.store` directory.
+        make_everyone_writable(&store_dir);
+        super::verify_dotnet_tool_installed(&tool_path, "dotnetsay", true)
+            .expect_err("elevated check must reject an everyone-writable .store directory");
+    }
+
+    #[test]
+    fn winget_elevated_upgrade_batch_pins_machine_scope_and_skips_dependencies() {
+        // oracle: mutant Executing an elevated `winget upgrade` without `--scope machine` or `--skip-dependencies`.
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let upgrade_cmd = vec![
+            "winget.exe".to_owned(),
+            "upgrade".to_owned(),
+            "--id".to_owned(),
+            "Mozilla.Firefox".to_owned(),
+            "--exact".to_owned(),
+        ];
+
+        let prepared = super::prepare_winget_script(&upgrade_cmd, Some(temp_dir.path()), None, true)
+            .expect("prepare elevated WinGet upgrade");
+        let script = std::fs::read_to_string(&prepared.args()[5]).expect("read temp script");
+        assert!(script.contains("\"--scope\" \"machine\""), "{script}");
+        assert!(script.contains("\"--skip-dependencies\""), "{script}");
+
+        // Non-elevated upgrade leaves arguments unchanged.
+        let standard = super::prepare_winget_script(&upgrade_cmd, Some(temp_dir.path()), None, false)
+            .expect("prepare standard WinGet upgrade");
+        let standard_script = std::fs::read_to_string(&standard.args()[5]).expect("read temp script");
+        assert!(!standard_script.contains("\"--scope\""), "{standard_script}");
+        assert!(
+            !standard_script.contains("\"--skip-dependencies\""),
+            "{standard_script}"
+        );
+
+        // Elevated upgrade with non-machine scope is rejected even if passed directly to script preparation.
+        let mut user_scope = upgrade_cmd;
+        user_scope.extend(["--scope".to_owned(), "user".to_owned()]);
+        assert!(super::prepare_winget_script(&user_scope, Some(temp_dir.path()), None, true).is_err());
+    }
+
+    #[test]
+    fn elevated_powershell_inline_command_pins_machine_only_psmodulepath() {
+        // oracle: mutant Letting elevated PowerShell load user-controlled modules from Documents\WindowsPowerShell\Modules or Documents\PowerShell\Modules.
+        let ps5_elevated = super::powershell_inline_command("exit 0", true, true);
+        assert!(
+            ps5_elevated.contains("$env:PSModulePath = (Join-Path $env:ProgramFiles 'WindowsPowerShell\\Modules')"),
+            "{ps5_elevated}"
+        );
+        assert!(
+            ps5_elevated.contains("System32\\WindowsPowerShell\\v1.0\\Modules"),
+            "{ps5_elevated}"
+        );
+
+        let ps7_elevated = super::powershell_inline_command("exit 0", false, true);
+        assert!(
+            ps7_elevated.contains("$env:PSModulePath = (Join-Path $env:ProgramFiles 'PowerShell\\Modules')"),
+            "{ps7_elevated}"
+        );
+        assert!(ps7_elevated.contains("(Join-Path $PSHOME 'Modules')"), "{ps7_elevated}");
+
+        let ps5_standard = super::powershell_inline_command("exit 0", true, false);
+        assert!(!ps5_standard.contains("$env:PSModulePath"), "{ps5_standard}");
     }
 }

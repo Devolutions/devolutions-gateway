@@ -65,6 +65,7 @@ pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec
                 "if (@($installedModules | Where-Object { -not [string]::IsNullOrEmpty($_.InstalledLocation) -and [System.IO.Path]::GetFullPath($_.InstalledLocation).StartsWith($allUsersModulesRoot, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) { throw 'The requested module is not installed in the AllUsers scope.' };",
             );
             append_installed_repository_check(&mut script, "$installedModules", request)?;
+            append_powershell5_allusers_dependency_check(&mut script, request)?;
         } else {
             append_installed_repository_check(&mut script, "Get-InstalledModule @installedModuleQuery", request)?;
         }
@@ -137,9 +138,9 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
 
     if request.operation == Operation::Update {
         let all_users = is_all_users_powershell_update(request);
-        let scope_flag = if all_users { " -Scope AllUsers" } else { "" };
+        let scope_name = if all_users { "AllUsers" } else { "CurrentUser" };
         let lookup = format!(
-            "Get-InstalledPSResource -Name {}{scope_flag} -ErrorAction Stop",
+            "Get-InstalledPSResource -Name {} -Scope {scope_name} -ErrorAction Stop",
             quote_powershell_literal(&request.package.id.0)
         );
         append_raw(&mut script, &format!("$installedResources = @({lookup});"));
@@ -148,10 +149,14 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
             if all_users {
                 "if ($installedResources.Count -eq 0) { throw 'The requested resource is not installed in the AllUsers scope.' };"
             } else {
-                "if ($installedResources.Count -eq 0) { throw 'The requested resource is not installed.' };"
+                "if ($installedResources.Count -eq 0) { throw 'The requested resource is not installed in the CurrentUser scope.' };"
             },
         );
-        append_installed_repository_check(&mut script, "$installedResources", request)?;
+        // Remote grants authorize the execution feed directly without proving the installed
+        // resource's original repository (see `CONTRACT.package-management.md §operations`).
+        if !remote_grant {
+            append_installed_repository_check(&mut script, "$installedResources", request)?;
+        }
     } else if request.operation == Operation::Uninstall {
         let lookup = format!(
             "Get-InstalledPSResource -Name {} -ErrorAction Stop",
@@ -182,6 +187,11 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
             }
             if matches!(request.operation, Operation::Update) {
                 append_raw(&mut script, "-Force");
+                // Elevated/AllUsers updates skip dependency installation so missing modules
+                // cannot be installed unchecked alongside an approved update.
+                if is_all_users_powershell_update(request) {
+                    append_raw(&mut script, "-SkipDependencyCheck");
+                }
             }
         }
         // Uninstall removes the installed resource without pinning a version.
@@ -222,6 +232,49 @@ fn is_all_users_powershell_update(request: &PackageRequest) -> bool {
     request.operation == Operation::Update
         && (request.options.scope == Some(Scope::Machine)
             || crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated)
+}
+
+/// Fail closed before elevated PowerShell 5 `Update-Module` if the target module version
+/// declares any dependency that is not already installed under `AllUsers`.
+///
+/// Unlike `Update-PSResource`, PowerShellGet's `Update-Module` has no `-SkipDependencyCheck`
+/// parameter and silently installs missing `RequiredModules` during an update.
+fn append_powershell5_allusers_dependency_check(script: &mut String, request: &PackageRequest) -> anyhow::Result<()> {
+    append_raw(script, "$findModuleQuery = @{ Name =");
+    append_raw(script, &quote_powershell_literal(&request.package.id.0));
+    append_raw(script, "; ErrorAction = 'Stop' };");
+    if let Some(repo) = repository(request)? {
+        append_raw(
+            script,
+            &format!("$findModuleQuery.Repository = {};", quote_powershell_literal(repo)),
+        );
+    } else {
+        append_raw(
+            script,
+            "if ($installedModules.Count -gt 0 -and -not [string]::IsNullOrEmpty($installedModules[0].Repository)) { $findModuleQuery.Repository = $installedModules[0].Repository };",
+        );
+    }
+    if let Some(version) = request.package.version.as_deref() {
+        append_raw(
+            script,
+            &format!(
+                "$findModuleQuery.RequiredVersion = {};",
+                quote_powershell_literal(version)
+            ),
+        );
+    }
+    if request.options.pre_release {
+        append_raw(
+            script,
+            "if ((Get-Command Find-Module).Parameters.ContainsKey('AllowPrerelease')) { $findModuleQuery.AllowPrerelease = $true };",
+        );
+    }
+    append_raw(script, "$targetModule = Find-Module @findModuleQuery;");
+    append_raw(
+        script,
+        "foreach ($dep in @($targetModule.Dependencies)) { if ($null -eq $dep) { continue }; $depName = if ($dep -is [System.Collections.IDictionary]) { $dep['Name'] } else { $dep.Name }; if ([string]::IsNullOrEmpty($depName)) { continue }; $depQuery = @{ Name = $depName; AllVersions = $true; ErrorAction = 'Stop' }; if ((Get-Command Get-InstalledModule).Parameters.ContainsKey('AllowPrerelease')) { $depQuery.AllowPrerelease = $true }; if (@(Get-InstalledModule @depQuery | Where-Object { -not [string]::IsNullOrEmpty($_.InstalledLocation) -and [System.IO.Path]::GetFullPath($_.InstalledLocation).StartsWith($allUsersModulesRoot, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) { throw \"Required dependency '$depName' is not installed in the AllUsers scope.\" } };",
+    );
+    Ok(())
 }
 
 fn validate_powershell_request(request: &PackageRequest, allow_default_update_source: bool) -> anyhow::Result<()> {
@@ -429,15 +482,27 @@ mod tests {
         build_powershell7_remote_grant_command(&request).expect_err("URLs remain unsupported");
     }
 
-    // oracle: mutant making the remote-grant update command differ from the local one, such as dropping `-Repository`, when the request names a source
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn remote_grant_named_source_update_is_unchanged() {
+    fn remote_grant_named_source_update_keeps_repository_without_proving_original_source() {
         let mut request = make_request(ManagerName::PowerShell7);
         request.operation = Operation::Update;
 
-        assert_eq!(
-            build_powershell7_remote_grant_command(&request).expect("grant"),
-            build_powershell7_command(&request).expect("local"),
+        let remote = build_powershell7_remote_grant_command(&request).expect("grant");
+        let local = build_powershell7_command(&request).expect("local");
+        let (remote_check, remote_update) = split_at_call(script_of(&remote), "Update-PSResource");
+        let (local_check, local_update) = split_at_call(script_of(&local), "Update-PSResource");
+
+        assert_eq!(remote_update, local_update);
+        assert!(remote_update.contains("-Repository 'PSGallery'"), "{remote_update}");
+        assert!(remote_check.contains("Get-InstalledPSResource"), "{remote_check}");
+        assert!(
+            !remote_check.contains("$_.Repository -ne"),
+            "remote grant updates must not require the original repository to match: {remote_check}"
+        );
+        assert!(
+            local_check.contains("$_.Repository -ne 'PSGallery'"),
+            "local policy updates must verify the installed repository: {local_check}"
         );
     }
 
@@ -575,24 +640,25 @@ mod tests {
             assert!(!script_of(&cmd).contains("Get-Installed"), "{manager:?} {operation:?}");
         }
 
-        // PowerShell 7 update also checks that the resource is installed and matches the requested repository.
+        // PowerShell 7 user-scope update checks CurrentUser installed presence and repository.
         let mut request = make_request(ManagerName::PowerShell7);
         request.operation = Operation::Update;
         let cmd = crate::command_builder::build_command(&request).expect("build command");
-        let (check, _) = split_at_call(script_of(&cmd), "Update-PSResource");
+        let (check, update) = split_at_call(script_of(&cmd), "Update-PSResource");
         assert!(
-            check.contains("Get-InstalledPSResource -Name 'Pester' -ErrorAction Stop"),
+            check.contains("Get-InstalledPSResource -Name 'Pester' -Scope CurrentUser -ErrorAction Stop"),
             "{check}"
         );
         assert!(
             check.contains("if (@($installedResources | Where-Object { $_.Repository -ne 'PSGallery' }).Count -ne 0)"),
             "{check}"
         );
+        assert!(!update.contains("-SkipDependencyCheck"), "{update}");
     }
 
     #[test]
-    fn powershell5_elevated_update_checks_allusers_path_and_repository() {
-        // oracle: mutant Omitting the AllUsers path check on elevated PowerShell 5 updates, letting a CurrentUser-only module elevate to AllUsers.
+    fn powershell5_elevated_update_checks_allusers_path_repository_and_dependencies() {
+        // oracle: mutant Omitting the AllUsers path or dependency check on elevated PowerShell 5 updates.
         let mut request = make_request(ManagerName::PowerShell);
         request.operation = Operation::Update;
         request.options.scope = Some(Scope::Machine);
@@ -611,6 +677,12 @@ mod tests {
             check.contains("if (@($installedModules | Where-Object { $_.Repository -ne 'PSGallery' }).Count -ne 0)"),
             "{check}"
         );
+        assert!(check.contains("Find-Module @findModuleQuery"), "{check}");
+        assert!(check.contains("$targetModule.Dependencies"), "{check}");
+        assert!(
+            check.contains("Required dependency '$depName' is not installed in the AllUsers scope."),
+            "{check}"
+        );
         assert!(update.contains("-Scope AllUsers"), "{update}");
 
         // Empty-source machine-scope update still requires an AllUsers installation while skipping the repository check.
@@ -622,8 +694,8 @@ mod tests {
     }
 
     #[test]
-    fn powershell7_elevated_update_checks_allusers_installed_resource_and_repository() {
-        // oracle: mutant Omitting `-Scope AllUsers` on elevated PowerShell 7 update pre-checks, letting a CurrentUser-only resource elevate to AllUsers.
+    fn powershell7_elevated_update_checks_allusers_installed_resource_repository_and_dependencies() {
+        // oracle: mutant Omitting `-Scope AllUsers` or `-SkipDependencyCheck` on elevated PowerShell 7 updates.
         let mut request = make_request(ManagerName::PowerShell7);
         request.operation = Operation::Update;
         request.options.scope = Some(Scope::Machine);
@@ -644,6 +716,7 @@ mod tests {
             "{check}"
         );
         assert!(update.contains("-Scope AllUsers"), "{update}");
+        assert!(update.contains("-SkipDependencyCheck"), "{update}");
 
         // Remote grant with empty source and machine scope still checks `-Scope AllUsers` installed presence without `-Repository`.
         request.source.name = String::new();
@@ -656,6 +729,7 @@ mod tests {
         assert!(check.contains("not installed in the AllUsers scope"), "{check}");
         assert!(!check.contains("$_.Repository -ne"), "{check}");
         assert!(!update.contains("-Repository"), "{update}");
+        assert!(update.contains("-SkipDependencyCheck"), "{update}");
     }
 
     #[test]
@@ -850,51 +924,120 @@ mod tests {
         build_powershell5_command(&request).expect_err("PowerShellGet -RequiredVersion only accepts exact versions");
     }
 
-    /// Runs the generated script for a module that is not installed, under a `Restricted` execution policy for this process only.
     #[cfg(windows)]
-    fn run_for_missing_module(manager: ManagerName, operation: Operation, source: &str) -> Option<i32> {
+    fn ps5_test_env() -> [(&'static str, String); 1] {
+        let program_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        [(
+            "PSModulePath",
+            format!(r"{program_files}\WindowsPowerShell\Modules;{system_root}\System32\WindowsPowerShell\v1.0\Modules"),
+        )]
+    }
+
+    /// Runs the generated script for a module that is not installed, under `policy` for this process only.
+    #[cfg(windows)]
+    fn output_for_missing_module(
+        manager: ManagerName,
+        operation: Operation,
+        scope: Option<Scope>,
+        source: &str,
+        remote_grant: bool,
+        execution_policy: &str,
+    ) -> std::process::Output {
         let mut request = make_request(manager);
         request.operation = operation;
+        request.options.scope = scope;
         request.source.name = source.to_owned();
         request.package.id = PackageIdentifier::from("Devolutions-NoSuchModule-7f3c".to_owned());
-        let build = if manager == ManagerName::PowerShell7 {
-            build_powershell7_command
+        let mut cmd = match (manager, remote_grant) {
+            (ManagerName::PowerShell7, true) => build_powershell7_remote_grant_command(&request),
+            (ManagerName::PowerShell7, false) => build_powershell7_command(&request),
+            _ => build_powershell5_command(&request),
+        }
+        .expect("build command");
+        cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), execution_policy.to_owned()]);
+        if manager == ManagerName::PowerShell {
+            let env = ps5_test_env();
+            let env_refs = [(env[0].0, env[0].1.as_str())];
+            crate::executor::output_of_prepared_for_test(&cmd, None, &env_refs)
         } else {
-            build_powershell5_command
-        };
-        let mut cmd = build(&request).expect("build command");
-        cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), "Restricted".to_owned()]);
-        crate::executor::run_prepared_for_test(&cmd, None)
+            crate::executor::output_of_prepared_for_test(&cmd, None, &[])
+        }
+    }
+
+    #[cfg(windows)]
+    fn assert_missing_package_precheck_failed(output: &std::process::Output, label: &str) {
+        assert_ne!(output.status.code(), Some(0), "{label} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !combined.contains("CouldNotAutoloadMatchingModule") && !combined.contains("running scripts is disabled"),
+            "{label} failed to load the module instead of running the installed-package check:\n{combined}"
+        );
+        assert!(
+            combined.contains("No match was found")
+                || combined.contains("because it does not exist")
+                || combined.contains("ModuleNotInstalledOnThisMachine"),
+            "{label} did not report the expected missing-package error:\n{combined}"
+        );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[cfg(windows)]
     #[test]
     fn powershell5_script_fails_for_a_module_that_is_not_installed() {
+        // Positive control: `PowerShellGet` loads cleanly under `Bypass` with Windows PowerShell's
+        // own `PSModulePath` so the assertions below exercise `Get-InstalledModule` rather than
+        // an execution-policy or cross-edition module load failure.
+        let ps5_env = ps5_test_env();
+        let ps5_env_refs = [(ps5_env[0].0, ps5_env[0].1.as_str())];
+        let control = crate::executor::output_of_prepared_for_test(
+            &[
+                "powershell.exe".to_owned(),
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-Command".to_owned(),
+                "$global:ErrorActionPreference = 'Stop'; Import-Module PowerShellGet; if (-not (Get-Command Get-InstalledModule)) { exit 2 }; exit 0".to_owned(),
+            ],
+            None,
+            &ps5_env_refs,
+        );
+        assert_eq!(
+            control.status.code(),
+            Some(0),
+            "positive control failed to load PowerShellGet: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+
         for operation in [Operation::Update, Operation::Uninstall] {
             for source in ["PSGallery", ""] {
-                assert_ne!(
-                    run_for_missing_module(ManagerName::PowerShell, operation, source),
-                    Some(0),
-                    "{operation:?} from {source:?}"
+                let output = output_for_missing_module(
+                    ManagerName::PowerShell,
+                    operation,
+                    Some(Scope::User),
+                    source,
+                    false,
+                    "Bypass",
                 );
+                assert_missing_package_precheck_failed(&output, &format!("PS5 {operation:?} from {source:?}"));
             }
         }
 
-        // Elevated/AllUsers update must also fail closed when the module is missing.
+        // Elevated/AllUsers update must also fail closed inside `Get-InstalledModule` when the module is missing.
         for source in ["PSGallery", ""] {
-            let mut request = make_request(ManagerName::PowerShell);
-            request.operation = Operation::Update;
-            request.options.scope = Some(Scope::Machine);
-            request.source.name = source.to_owned();
-            request.package.id = PackageIdentifier::from("Devolutions-NoSuchModule-7f3c".to_owned());
-            let mut cmd = build_powershell5_command(&request).expect("build command");
-            cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), "Restricted".to_owned()]);
-            assert_ne!(
-                crate::executor::run_prepared_for_test(&cmd, None),
-                Some(0),
-                "machine-scope update from {source:?}"
+            let output = output_for_missing_module(
+                ManagerName::PowerShell,
+                Operation::Update,
+                Some(Scope::Machine),
+                source,
+                false,
+                "Bypass",
             );
+            assert_missing_package_precheck_failed(&output, &format!("PS5 machine update from {source:?}"));
         }
     }
 
@@ -909,37 +1052,57 @@ mod tests {
             // PowerShell 7 is optional on Windows; nothing to check without it.
             return;
         }
+
+        // Positive control: `Microsoft.PowerShell.PSResourceGet` loads cleanly under `Bypass`.
+        let control = crate::executor::output_of_prepared_for_test(
+            &[
+                "pwsh.exe".to_owned(),
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-Command".to_owned(),
+                "$global:ErrorActionPreference = 'Stop'; Import-Module Microsoft.PowerShell.PSResourceGet; if (-not (Get-Command Get-InstalledPSResource)) { exit 2 }; exit 0".to_owned(),
+            ],
+            None,
+            &[],
+        );
+        assert_eq!(
+            control.status.code(),
+            Some(0),
+            "positive control failed to load PSResourceGet: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+
         for source in ["PSGallery", ""] {
-            assert_ne!(
-                run_for_missing_module(ManagerName::PowerShell7, Operation::Uninstall, source),
-                Some(0),
-                "uninstall from {source:?}"
+            let output = output_for_missing_module(
+                ManagerName::PowerShell7,
+                Operation::Uninstall,
+                Some(Scope::User),
+                source,
+                false,
+                "Bypass",
             );
+            assert_missing_package_precheck_failed(&output, &format!("PS7 uninstall from {source:?}"));
         }
 
-        // Update must also fail closed for a missing resource, both in machine and user scope and on remote grants.
+        // Update must fail closed inside `Get-InstalledPSResource` for both scopes and remote grants.
         for (scope, source, remote_grant) in [
             (Some(Scope::Machine), "PSGallery", false),
             (Some(Scope::User), "PSGallery", false),
             (Some(Scope::Machine), "", true),
             (Some(Scope::User), "", true),
         ] {
-            let mut request = make_request(ManagerName::PowerShell7);
-            request.operation = Operation::Update;
-            request.options.scope = scope;
-            request.source.name = source.to_owned();
-            request.package.id = PackageIdentifier::from("Devolutions-NoSuchModule-7f3c".to_owned());
-            let mut cmd = if remote_grant {
-                build_powershell7_remote_grant_command(&request)
-            } else {
-                build_powershell7_command(&request)
-            }
-            .expect("build command");
-            cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), "Restricted".to_owned()]);
-            assert_ne!(
-                crate::executor::run_prepared_for_test(&cmd, None),
-                Some(0),
-                "update scope={scope:?} source={source:?} remote_grant={remote_grant}"
+            let output = output_for_missing_module(
+                ManagerName::PowerShell7,
+                Operation::Update,
+                scope,
+                source,
+                remote_grant,
+                "Bypass",
+            );
+            assert_missing_package_precheck_failed(
+                &output,
+                &format!("PS7 update scope={scope:?} source={source:?} remote_grant={remote_grant}"),
             );
         }
     }

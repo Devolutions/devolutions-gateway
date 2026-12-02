@@ -69,12 +69,24 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
         }),
     );
 
+    let is_elevated_update = request.operation == Operation::Update
+        && crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated;
+    let has_custom_scope = request.options.custom_parameters.iter().any(|param| {
+        param.0.eq_ignore_ascii_case("--scope")
+            || param
+                .0
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("--scope="))
+    });
     set_if_specified(
         &mut command,
         "--scope",
         match request.options.scope {
             Some(Scope::User) => Some("user"),
             Some(Scope::Machine) => Some("machine"),
+            // Elevated WinGet upgrades must target machine scope so the upgrade cannot select a
+            // coexisting user-scope installation that differs from the machine-installed pre-check.
+            None if is_elevated_update && !has_custom_scope => Some("machine"),
             None => None,
         },
     );
@@ -100,6 +112,18 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     // `--uninstall-previous` applies to upgrade (remove the previous version).
     if matches!(request.operation, Operation::Update) {
         set_if_true(&mut command, "--uninstall-previous", request.options.uninstall_previous);
+    }
+
+    // Elevated updates skip dependency processing so missing packages cannot be installed
+    // unchecked alongside an approved update.
+    if is_elevated_update
+        && !request
+            .options
+            .custom_parameters
+            .iter()
+            .any(|param| param.0.eq_ignore_ascii_case("--skip-dependencies"))
+    {
+        command.push("--skip-dependencies".to_owned());
     }
 
     // Append any custom parameters.
@@ -325,8 +349,9 @@ mod tests {
         assert!(cmd.contains(&"--scope".to_owned()));
         assert!(cmd.contains(&"user".to_owned()));
 
-        // Elevated machine-scope and unspecified-scope updates remain allowed at command-build time;
-        // the executor enforces that the package is installed in machine scope before running.
+        // Elevated machine-scope and unspecified-scope updates pin `--scope machine` and
+        // `--skip-dependencies` so the upgrade matches the machine-scope pre-check and cannot
+        // install unchecked missing dependencies.
         for scope in [None, Some(Scope::Machine)] {
             let mut elevated = make_request();
             elevated.operation = Operation::Update;
@@ -334,7 +359,18 @@ mod tests {
             elevated.options.scope = scope;
             let cmd = build_winget_command(&elevated).expect("elevated update should build");
             assert_eq!(cmd[1], "upgrade");
+            assert!(
+                cmd.windows(2).any(|pair| pair == ["--scope", "machine"]),
+                "scope={scope:?}: {cmd:?}"
+            );
+            assert!(
+                cmd.contains(&"--skip-dependencies".to_owned()),
+                "scope={scope:?}: {cmd:?}"
+            );
         }
+
+        // Standard (non-elevated) user-scope updates do not force machine scope or skip dependencies.
+        assert!(!cmd.contains(&"--skip-dependencies".to_owned()));
     }
 
     #[test]

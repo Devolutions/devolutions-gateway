@@ -1009,7 +1009,7 @@ fn managed_auto_elevate_update_rules() -> Vec<PolicyRule> {
             enabled: true,
             priority: 1000,
             decision: Decision::Allow,
-            reason: Some("Allow elevated .NET tool updates.".to_owned()),
+            reason: Some("Allow elevated .NET tool updates in admin-protected tool paths.".to_owned()),
             match_criteria: PolicyMatch {
                 managers: BTreeSet::from([now_policy::ManagerName::Dotnet]),
                 operations: BTreeSet::from([now_policy::Operation::Update]),
@@ -1017,20 +1017,28 @@ fn managed_auto_elevate_update_rules() -> Vec<PolicyRule> {
                 execution_elevation: BTreeSet::from([now_policy::Elevation::Elevated]),
                 ..Default::default()
             },
-            constraints: Some(strict_constraints),
+            // `.NET` tools have no machine-global store; elevated updates must target an
+            // admin-protected `--tool-path`, so the rule constrains custom install locations
+            // to Program Files while keeping every other risky option disabled.
+            constraints: Some(now_policy::PolicyConstraints {
+                allow_custom_install_location: true,
+                allowed_install_location_patterns: vec![now_policy::StringPattern(r"C:\Program Files\*".to_owned())],
+                ..strict_constraints
+            }),
         },
     ]
 }
 
 #[test]
 fn managed_auto_elevate_update_rules_allow_clean_trusted_elevated_updates() {
-    // oracle: mutant Breaking rule matching for any of the 4 UniGetUI managed elevated-update rules.
+    // oracle: mutant Breaking rule matching or command building for any of the 4 UniGetUI managed elevated-update rules.
     let policy = make_policy(Decision::Deny, managed_auto_elevate_update_rules());
 
-    for (manager, source, scope, expected_rule) in [
+    for (manager, source, scope, custom_location, expected_rule) in [
         (
             api::ManagerName::Winget,
             "winget",
+            None,
             None,
             "unigetui.auto-elevate-updates.winget",
         ),
@@ -1038,17 +1046,20 @@ fn managed_auto_elevate_update_rules_allow_clean_trusted_elevated_updates() {
             api::ManagerName::Winget,
             "winget",
             Some(api::Scope::Machine),
+            None,
             "unigetui.auto-elevate-updates.winget",
         ),
         (
             api::ManagerName::Chocolatey,
             "community",
             Some(api::Scope::Machine),
+            None,
             "unigetui.auto-elevate-updates.chocolatey",
         ),
         (
             api::ManagerName::Chocolatey,
             "chocolatey",
+            None,
             None,
             "unigetui.auto-elevate-updates.chocolatey",
         ),
@@ -1056,18 +1067,21 @@ fn managed_auto_elevate_update_rules_allow_clean_trusted_elevated_updates() {
             api::ManagerName::PowerShell,
             "PSGallery",
             Some(api::Scope::Machine),
+            None,
             "unigetui.auto-elevate-updates.powershell",
         ),
         (
             api::ManagerName::PowerShell7,
             "PSGallery",
             Some(api::Scope::Machine),
+            None,
             "unigetui.auto-elevate-updates.powershell",
         ),
         (
             api::ManagerName::Dotnet,
             "nuget.org",
-            Some(api::Scope::Machine),
+            None,
+            Some(r"C:\Program Files\DotnetTools"),
             "unigetui.auto-elevate-updates.dotnet",
         ),
     ] {
@@ -1075,6 +1089,7 @@ fn managed_auto_elevate_update_rules_allow_clean_trusted_elevated_updates() {
         request.manager = manager;
         request.source.name = source.to_owned();
         request.options.scope = scope;
+        request.options.custom_install_location = custom_location.map(str::to_owned);
         request.client.requested_elevation = api::Elevation::Elevated;
 
         let decision = evaluate(&policy, &request);
@@ -1085,7 +1100,26 @@ fn managed_auto_elevate_update_rules_allow_clean_trusted_elevated_updates() {
             decision.reason
         );
         assert_eq!(decision.rule_id, expected_rule);
+        // Every policy-allowed elevated update must also pass command construction end-to-end.
+        crate::command_builder::build_command(&request)
+            .unwrap_or_else(|error| panic!("{manager:?} {source} {scope:?} failed command build: {error:#}"));
     }
+
+    // A .NET elevated update targeting a user-writable path is denied by the location pattern,
+    // and a .NET request with Scope::Machine is rejected by the command builder.
+    let mut user_tool_path = make_request(api::Operation::Update, "Contoso.Tool");
+    user_tool_path.manager = api::ManagerName::Dotnet;
+    user_tool_path.source.name = "nuget.org".to_owned();
+    user_tool_path.options.custom_install_location = Some(r"C:\Users\alice\tools".to_owned());
+    user_tool_path.client.requested_elevation = api::Elevation::Elevated;
+    assert_eq!(evaluate(&policy, &user_tool_path).decision, Decision::Deny);
+
+    let mut machine_dotnet = make_request(api::Operation::Update, "Contoso.Tool");
+    machine_dotnet.manager = api::ManagerName::Dotnet;
+    machine_dotnet.source.name = "nuget.org".to_owned();
+    machine_dotnet.options.scope = Some(api::Scope::Machine);
+    machine_dotnet.client.requested_elevation = api::Elevation::Elevated;
+    crate::command_builder::build_command(&machine_dotnet).expect_err("dotnet machine scope must be rejected");
 
     // User-scope and implicit-user-scope updates do not match the elevated rules.
     for (manager, source, scope) in [
