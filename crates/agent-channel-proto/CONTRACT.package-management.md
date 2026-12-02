@@ -362,15 +362,15 @@ An alias without an agreed mapping is rejected.
 The Agent and the Broker refuse every remote uninstall that names the Devolutions Agent, and no local policy, setting or grant lifts this rule.
 An uninstall names the Devolutions Agent when its manager and package ID are WinGet `Devolutions.Agent` or Chocolatey `devo-agent`, compared ignoring ASCII case after removing from the package ID a reference suffix that starts at its first `#` and then a version suffix that starts at its last `@`.
 A WinGet uninstall also names it when its package ID contains the product code of the installed Devolutions Agent MSI in hyphenated form, compared ignoring ASCII case.
-When no Devolutions Agent MSI is installed, there is no installed product code, and reading it has not failed.
+A read that finds no installed Devolutions Agent MSI finds no product code, which is not a failure to read it.
 Only a WinGet uninstall can name the Devolutions Agent by its product code, so when the Agent cannot read the installed product code, it refuses every WinGet uninstall with the known failure `cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started`.
-Otherwise, it refuses an uninstall that names the Devolutions Agent with the known failure `the Devolutions Agent cannot be uninstalled remotely: nothing was started`.
+It refuses any other uninstall that names the Devolutions Agent with the known failure `the Devolutions Agent cannot be uninstalled remotely: nothing was started`.
 The Agent decides both refusals before it gives the Broker a bypass token or mints a grant, and each is the reported failure even when the Broker, the target user or every UniGetUI instance is unavailable.
 An uninstall that the Agent does not admit, that arrives while remote writes are disabled, or that the Agent rejects as invalid gets the result of that check instead, and nothing is started for it either.
 Unlike the capacity failures, the Agent records both refusals, so a repeated delivery of the operation ID returns the recorded failure.
 The Broker applies the same rule on the grant route without consulting local policy, before it consumes a grant.
 When the Broker cannot read the installed product code, it rejects every `Uninstall` grant request whose `Manager` is `Winget` with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
-Otherwise, it rejects an `Uninstall` grant request that names the Devolutions Agent with the same status and code and the `Message` `the package broker does not uninstall the Devolutions Agent`.
+It rejects any other `Uninstall` grant request that names the Devolutions Agent with the same status and code and the `Message` `the package broker does not uninstall the Devolutions Agent`.
 On the bypass route, the Broker refuses the same uninstalls, including every WinGet uninstall while it cannot read the installed product code, with `ProtectedPackage` ([`CONTRACT.wire.md §protected-package`][wire protected package]), without using the bypass token.
 A remote install or update of the Devolutions Agent is not refused by this rule.
 
@@ -406,7 +406,7 @@ Elevated installs and updates use only sources from machine-wide configuration (
 
 The Agent generates each bypass token from a cryptographically secure random source, with at least 128 random bits, in the form that [`CONTRACT.wire.md §bypass`][wire bypass] gives a bypass token, so that no process can guess a token it was not given.
 It gives the Broker the token in process, bound to the bypass request, `RequestId` included, and to the SID of the target user, as [`CONTRACT.wire.md §bypass`][wire bypass] expects.
-It gives the Broker each token once and binds no other request to it, because [`CONTRACT.wire.md §bypass`][wire bypass] relies on the Agent for a token to start at most one operation.
+It never gives the Broker a token with the characters of one it gave before, and binds no other request to a token, because [`CONTRACT.wire.md §bypass`][wire bypass] relies on the Agent for a token to start at most one operation.
 How long the Broker holds a token that no request used is what [`CONTRACT.wire.md §bypass`][wire bypass] states.
 The Agent records the operation in its journal before it gives the Broker the token, and gives the Broker the token before it sends `ExecuteBypassRequest`.
 When the Broker does not hold the token it was given, the Agent sends nothing for the operation and reports the result that the outcome table below gives when no request used the token.
@@ -458,7 +458,7 @@ Each response to UniGetUI's request ([`CONTRACT.wire.md §bypass`][wire bypass])
 - `BypassTokenRejected`, `ProtectedPackage`, `BypassRequestUnreadable` and `BrokerBusy` started nothing and did not use the token, so unless a later request uses the token, the operation ends with the known failure when the wait ends;
 - after any other response, such as `InternalError`, or none, whether a request used the token is only what the Broker shows.
 
-[`CONTRACT.wire.md §bypass`][wire bypass] limits when a request presenting a token that the Broker holds is `BrokerBusy`, so the Broker's other connections do not keep UniGetUI's request from using the token.
+[`CONTRACT.wire.md §bypass`][wire bypass] limits when a request presenting a token that the Broker holds is `BrokerBusy`, so requests that present another token, or none, do not make UniGetUI's request `BrokerBusy`.
 
 <a id="grant-route"></a>
 ### Grant route
@@ -719,11 +719,11 @@ Messages and details contain no grant value, captured output, command preview or
 | Conflicting request or operation identity | 409 | `Conflict` |
 | Grant route not implemented by a rebuilt Broker | 501 | `UnsupportedEndpoint` |
 | Grant route absent on an older Broker | 404 | No structured body is required. |
-| Broker over its connection limit, overall or for the caller's user, and not serving the request in a grant slot as described below | 503 | `BrokerBusy` |
+| Broker over its connection limit, overall or for the caller's user, and not serving the request in a grant slot as described below or as [`CONTRACT.wire.md §bypass`][wire bypass] has it serve a bypass request presenting a token it holds | 503 | `BrokerBusy` |
 
 The Broker classifies a connection over its connection limit from its request line and headers, before routing the request.
 A `POST /v1/package-operations/execute-grant` request with exactly one grant header naming a pending grant, one that is issued, unexpired, unconsumed and not revoked, is served instead of refused, unless 8 such connections are already being served or another one presents the same grant.
-A request over the limit that is not served this way gets the busy reply, which therefore never consumes a grant.
+A request over the limit that is not served this way, or as [`CONTRACT.wire.md §bypass`][wire bypass] has the Broker serve a bypass request presenting a token it holds, gets the busy reply, which therefore never consumes a grant.
 The Broker sends `BrokerBusy` only in the busy reply, so a client tells that reply from any other 503 by its code, without reading headers.
 The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its grants once, before it expires, and no other connection presents them, the Broker never answers the Agent's grant requests busy, whatever other connections it has.
 A busy reply to a grant request therefore means that one of these conditions did not hold; like any other rejection, it does not establish the operation's outcome.
