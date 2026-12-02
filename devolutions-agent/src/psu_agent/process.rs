@@ -1908,18 +1908,21 @@ mod tests {
     async fn slowly_reading_child_is_not_killed() {
         const FRAMES: usize = 2;
         const LINES_PER_FRAME: usize = 64;
+        const LINES: usize = FRAMES * LINES_PER_FRAME;
 
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         // Reads one 1 KiB line every 50 ms, so writing a 64 KiB frame into a full Unix pipe takes twice the stall timeout.
-        // On Unix, the reader drains the rest at full speed once the first frame is read, so the lines left in the pipe when the last write completes do not outlast the exit grace period on a slow runner.
-        // On Windows, the pipe absorbs both frames, so the test only checks that slow reading is not mistaken for a stall.
+        // On Windows, the pipe absorbs the first frame and a write buffered ahead of it, so the backlog stays below the stall threshold and the test only checks that slow reading is not mistaken for a stall.
+        // The reader exits once it has read every line instead of waiting for the end of stdin, because up to a pipe full of lines is still unread when the last write completes, and reading them slowly would outlast the exit grace period on a loaded machine.
         // The reader handles a first line before reporting that it started, so loading the cmdlets it uses is not mistaken for a stall.
         let script = write_script(
             temp_dir.path(),
             "slow-reader",
-            "@powershell -NoLogo -NoProfile -NonInteractive -Command \"$null = [Console]::In.ReadLine(); Start-Sleep -Milliseconds 1; [Console]::Out.WriteLine('started'); [Console]::Out.Flush(); while ($null -ne [Console]::In.ReadLine()) { Start-Sleep -Milliseconds 50 }\"\n",
             &format!(
-                "read -r line\necho started\nslow={LINES_PER_FRAME}\nwhile IFS= read -r line; do if [ \"$slow\" -gt 0 ]; then slow=$((slow - 1)); sleep 0.05; fi; done\n"
+                "@powershell -NoLogo -NoProfile -NonInteractive -Command \"$null = [Console]::In.ReadLine(); Start-Sleep -Milliseconds 1; [Console]::Out.WriteLine('started'); [Console]::Out.Flush(); for ($line = 0; $line -lt {LINES}; $line++) {{ $null = [Console]::In.ReadLine(); Start-Sleep -Milliseconds 50 }}\"\n"
+            ),
+            &format!(
+                "read -r line\necho started\nlines=0\nwhile [ \"$lines\" -lt {LINES} ] && IFS= read -r line; do lines=$((lines + 1)); sleep 0.05; done\n"
             ),
         );
         let limits = StdinLimits {
@@ -1954,7 +1957,6 @@ mod tests {
             )
             .await;
         }
-        dispatch(&registry, "job", u64::MAX, Vec::new(), true).await;
 
         let outcome = collect_outcome(task, outgoing_rx, Duration::from_secs(60)).await;
         assert!(!outcome.stream_closed.error, "{}", outcome.stream_closed.reason);

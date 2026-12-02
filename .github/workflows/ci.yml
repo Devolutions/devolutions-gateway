@@ -188,8 +188,9 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
@@ -208,7 +209,7 @@ jobs:
           }
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -342,8 +343,9 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
@@ -424,7 +426,7 @@ jobs:
           AWS_LC_SYS_NO_ASM: true
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -455,7 +457,7 @@ jobs:
           AWS_LC_SYS_NO_ASM: true
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -505,8 +507,9 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
@@ -539,13 +542,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ runner.os == 'Windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -606,7 +609,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -954,13 +957,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -1073,7 +1076,7 @@ jobs:
           TARGET_OUTPUT_PATH: ${{ steps.load-variables.outputs.target-output-path }}
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1142,8 +1145,9 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
@@ -1258,13 +1262,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -1411,7 +1415,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1590,7 +1594,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1639,7 +1643,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1778,7 +1782,7 @@ jobs:
         run: ./ci/agent-service-standard-user-probe.ps1 -AgentPath ./target/debug/devolutions-agent.exe
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1803,7 +1807,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
