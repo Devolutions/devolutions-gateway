@@ -362,15 +362,16 @@ An alias without an agreed mapping is rejected.
 The Agent and the Broker refuse every remote uninstall that names the Devolutions Agent, and no local policy, setting or grant lifts this rule.
 An uninstall names the Devolutions Agent when its manager and package ID are WinGet `Devolutions.Agent` or Chocolatey `devo-agent`, compared ignoring ASCII case after removing from the package ID a reference suffix that starts at its first `#` and then a version suffix that starts at its last `@`.
 A WinGet uninstall also names it when its package ID contains the product code of the installed Devolutions Agent MSI in hyphenated form, compared ignoring ASCII case.
-When the Agent cannot read the installed product code, it refuses every uninstall with the known failure `cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started`.
+When no Devolutions Agent MSI is installed, there is no installed product code, and reading it has not failed.
+Only a WinGet uninstall can name the Devolutions Agent by its product code, so when the Agent cannot read the installed product code, it refuses every WinGet uninstall with the known failure `cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started`.
 Otherwise, it refuses an uninstall that names the Devolutions Agent with the known failure `the Devolutions Agent cannot be uninstalled remotely: nothing was started`.
 The Agent decides both refusals before it gives the Broker a bypass token or mints a grant, and each is the reported failure even when the Broker, the target user or every UniGetUI instance is unavailable.
 An uninstall that the Agent does not admit, that arrives while remote writes are disabled, or that the Agent rejects as invalid gets the result of that check instead, and nothing is started for it either.
 Unlike the capacity failures, the Agent records both refusals, so a repeated delivery of the operation ID returns the recorded failure.
 The Broker applies the same rule on the grant route without consulting local policy, before it consumes a grant.
-When the Broker cannot read the installed product code, it rejects every `Uninstall` grant request with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
+When the Broker cannot read the installed product code, it rejects every `Uninstall` grant request whose `Manager` is `Winget` with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
 Otherwise, it rejects an `Uninstall` grant request that names the Devolutions Agent with the same status and code and the `Message` `the package broker does not uninstall the Devolutions Agent`.
-On the bypass route, the Broker refuses the same uninstalls, including every uninstall while it cannot read the installed product code, with `ProtectedPackage` ([`CONTRACT.wire.md §protected-package`][wire protected package]), without using the bypass token.
+On the bypass route, the Broker refuses the same uninstalls, including every WinGet uninstall while it cannot read the installed product code, with `ProtectedPackage` ([`CONTRACT.wire.md §protected-package`][wire protected package]), without using the bypass token.
 A remote install or update of the Devolutions Agent is not refused by this rule.
 
 <a id="bypass-route"></a>
@@ -405,7 +406,7 @@ Elevated installs and updates use only sources from machine-wide configuration (
 
 The Agent generates each bypass token from a cryptographically secure random source, with at least 128 random bits, in the form that [`CONTRACT.wire.md §bypass`][wire bypass] gives a bypass token, so that no process can guess a token it was not given.
 It gives the Broker the token in process, bound to the bypass request, `RequestId` included, and to the SID of the target user, as [`CONTRACT.wire.md §bypass`][wire bypass] expects.
-It gives the Broker each token once and binds no other request to it, because the Broker remembers a used-up token for a limited time and holds a token given again after that as a new one.
+It gives the Broker each token once and binds no other request to it, because [`CONTRACT.wire.md §bypass`][wire bypass] relies on the Agent for a token to start at most one operation.
 How long the Broker holds a token that no request used is what [`CONTRACT.wire.md §bypass`][wire bypass] states.
 The Agent records the operation in its journal before it gives the Broker the token, and gives the Broker the token before it sends `ExecuteBypassRequest`.
 When the Broker does not hold the token it was given, the Agent sends nothing for the operation and reports the result that the outcome table below gives when no request used the token.
@@ -456,6 +457,8 @@ Each response to UniGetUI's request ([`CONTRACT.wire.md §bypass`][wire bypass])
 - the replayed bypass response started nothing and names the operation that the token started;
 - `BypassTokenRejected`, `ProtectedPackage`, `BypassRequestUnreadable` and `BrokerBusy` started nothing and did not use the token, so unless a later request uses the token, the operation ends with the known failure when the wait ends;
 - after any other response, such as `InternalError`, or none, whether a request used the token is only what the Broker shows.
+
+[`CONTRACT.wire.md §bypass`][wire bypass] limits when a request presenting a token that the Broker holds is `BrokerBusy`, so the Broker's other connections do not keep UniGetUI's request from using the token.
 
 <a id="grant-route"></a>
 ### Grant route
