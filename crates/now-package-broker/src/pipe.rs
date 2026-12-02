@@ -316,11 +316,9 @@ async fn reply_over_limit_within(
     connection_deadline: std::time::Duration,
 ) {
     let accepted_at = tokio::time::Instant::now();
-    // UNTESTED: The identity capture of a client served in the slot of a bypass token ends before its connection does.
-    // The capture keeps the slot, so one that outlived the connection would have the next request with that token answered busy while the broker serves none with it, which the contract of the 2.0 encoding does not allow.
-    // No test waits out a blocked capture against the deadline of its connection.
-    // When changing this, check that the deadline handed to the capture stays before `connection_deadline`.
-    let bypass_capture_deadline = std::time::Instant::now() + connection_deadline.saturating_sub(BYPASS_CAPTURE_MARGIN);
+    // The capture of a client served in the slot of a bypass token is cancelled when its connection ends, so this
+    // deadline only bounds a capture whose connection lasts until its own.
+    let bypass_capture_deadline = std::time::Instant::now() + connection_deadline;
     let pipe = Arc::new(server);
     let mut cut_short = DisconnectOnDrop(Some(Arc::clone(&pipe)));
     let slot = Arc::new(parking_lot::Mutex::new(OverLimitSlot::Busy { _permit: busy_permit }));
@@ -412,9 +410,14 @@ async fn serve_over_limit(
     };
     debug!("Client presenting a pending grant connected to named pipe over the connection limit");
 
+    // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
+    // It also holds the grant slot, so that the slot stays taken until the capture ends.
     let capture = {
         let grants = Arc::clone(&grants);
-        spawn_capture_in_slot(pipe, slot, capture_deadline, move |pipe| (grants.router)(pipe))
+        spawn_interruptible_capture(capture_deadline, move || {
+            let _slot = slot;
+            (grants.router)(&pipe)
+        })
     };
     let mut router = match capture.await {
         Ok(Ok(router)) => router,
@@ -460,9 +463,15 @@ async fn serve_v2_over_limit(
     };
     debug!("Client whose bypass request carries a held token connected to named pipe over the connection limit");
 
+    // Cancelled when this request is answered or its connection ends, whichever comes first.
+    let ended = CancellationToken::new();
+    let _ended = ended.clone().drop_guard();
+    // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
+    // It does not hold the slot: the connection alone does, so the slot is free as soon as the broker stops serving
+    // the request, and the capture is cancelled then.
     let capture = {
         let bypasses = Arc::clone(&bypasses);
-        spawn_capture_in_slot(pipe, slot, capture_deadline, move |pipe| (bypasses.router)(pipe))
+        spawn_cancellable_capture(capture_deadline, ended, move || (bypasses.router)(&pipe))
     };
     let mut router = match capture.await {
         Ok(Ok(router)) => router,
@@ -490,27 +499,6 @@ async fn serve_v2_over_limit(
     }
 }
 
-/// Run the blocking capture of the client of a connection that took `slot`, which ends by `deadline`, and build the router that serves its request.
-///
-/// The capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
-/// It also holds the slot, so that the slot stays taken until the capture ends.
-fn spawn_capture_in_slot(
-    pipe: Arc<NamedPipeServer>,
-    slot: Arc<parking_lot::Mutex<OverLimitSlot>>,
-    deadline: std::time::Instant,
-    router: impl FnOnce(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + 'static,
-) -> JoinHandle<anyhow::Result<axum::Router>> {
-    spawn_interruptible_capture(deadline, move || {
-        let _slot = slot;
-        router(&pipe)
-    })
-}
-
-/// How long before the deadline of its connection the identity capture of a client served in the slot of a bypass token is interrupted.
-///
-/// The capture keeps the slot, so a capture that ends before its connection does leaves the slot free once the connection is closed.
-const BYPASS_CAPTURE_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// How long before its grant expires the identity capture of a client presenting that grant is interrupted.
 ///
 /// The Agent dispatches an operation after issuing its grant, and waits for its start until 60 seconds after dispatch.
@@ -536,16 +524,28 @@ impl Drop for CaptureFinished {
     }
 }
 
-/// Run blocking `capture` work that ends by `deadline`.
+/// Run blocking `capture` work that ends by `deadline`; see [`spawn_cancellable_capture`].
+fn spawn_interruptible_capture<T>(
+    deadline: std::time::Instant,
+    capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> JoinHandle<anyhow::Result<T>>
+where
+    T: Send + 'static,
+{
+    spawn_cancellable_capture(deadline, CancellationToken::new(), capture)
+}
+
+/// Run blocking `capture` work that ends by `deadline`, or once `cancelled` is cancelled when that comes first.
 ///
-/// From the deadline on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
+/// From then on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
 /// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
 ///
 /// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this interrupts.
-/// A capture that also waited on something else, such as an event or a lock, would not end at its deadline and would keep its grant slot.
+/// A capture that also waited on something else, such as an event or a lock, would not end when it must: it would keep its thread, and its grant slot when it holds one.
 /// Check the waits of `PipeClient::from_connected_pipe` when changing it.
-fn spawn_interruptible_capture<T>(
+fn spawn_cancellable_capture<T>(
     deadline: std::time::Instant,
+    cancelled: CancellationToken,
     capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> JoinHandle<anyhow::Result<T>>
 where
@@ -557,8 +557,12 @@ where
     let state = Arc::new(parking_lot::Mutex::new(CaptureThread::NotStarted));
 
     let watched = Arc::clone(&state);
+    let watched_cancellation = cancelled.clone();
     tokio::spawn(async move {
-        tokio::time::sleep_until(deadline.into()).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline.into()) => {}
+            () = watched_cancellation.cancelled() => {}
+        }
         loop {
             {
                 let state = watched.lock();
@@ -581,6 +585,9 @@ where
         let _finished = CaptureFinished(Arc::clone(&state));
         if deadline <= std::time::Instant::now() {
             anyhow::bail!("identity capture deadline exceeded before it started");
+        }
+        if cancelled.is_cancelled() {
+            anyhow::bail!("identity capture cancelled before it started");
         }
         // SAFETY: No preconditions.
         let thread_id = unsafe { GetCurrentThreadId() };
@@ -694,7 +701,7 @@ type HeldBypassTokenLookup = Box<dyn Fn(&Request) -> Option<TokenDigest> + Send 
 ///
 /// Only the Agent gives the broker tokens, so connections carrying none of them cannot take these slots.
 /// Every token has a slot, and holds it for at most one connection at a time, so such a request is answered busy only while the broker serves another one with the same token.
-/// The tokens the broker holds bound the slots taken at once.
+/// A connection takes a slot only for a token the broker holds then, and keeps it until the connection deadline at most, so the tokens the Agent gives the broker bound the slots taken at once.
 struct BypassAdmission {
     claimed: parking_lot::Mutex<HashSet<TokenDigest>>,
     held: HeldBypassTokenLookup,
@@ -2662,6 +2669,110 @@ mod tests {
         }
     }
 
+    static FIRST_CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
+    static FIRST_CAPTURE_RELEASED: AtomicBool = AtomicBool::new(false);
+
+    /// Captures the test process, the first time only once `FIRST_CAPTURE_RELEASED` is set.
+    fn capture_the_first_client_late(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+        if !FIRST_CAPTURE_STARTED.swap(true, Ordering::SeqCst) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !FIRST_CAPTURE_RELEASED.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        capture_the_test_process(server)
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bypass_request_over_the_limit_is_served_once_the_connection_that_carried_its_token_has_ended() {
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let broker = OverLimit::of("bypass-left", &state, capture_the_first_client_late);
+
+        // The first client leaves while the broker still looks up who it is.
+        let (mut first, first_serving) = broker.connect().await;
+        write_request(&mut first, &bypass_request(&[BYPASS_TOKEN], &body)).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !FIRST_CAPTURE_STARTED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the broker looks up the first client");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(10), first_serving)
+            .await
+            .expect("the connection ends once its client has left")
+            .expect("serving task");
+
+        // The broker serves no request with the token now, although that lookup has not returned.
+        let response = broker.exchange(&bypass_request(&[BYPASS_TOKEN], &body)).await;
+        let lookup_was_pending = !FIRST_CAPTURE_RELEASED.swap(true, Ordering::SeqCst);
+
+        assert_started(&response);
+        assert!(lookup_was_pending);
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bypass_request_over_the_per_user_limit_with_a_held_token_is_served() {
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let pipe_name = unique_pipe_name("bypass-per-user");
+        let bypasses = Arc::new(BypassAdmission::for_broker(
+            Arc::clone(&state),
+            capture_the_test_process,
+        ));
+        let busy_replies = Arc::new(Semaphore::new(1));
+        let connection_permits = Arc::new(Semaphore::new(8));
+        // The user of the test process may have one connection.
+        let admission = Arc::new(UserAdmission::new(
+            1,
+            Arc::clone(&busy_replies),
+            no_grants(),
+            Arc::clone(&bypasses),
+        ));
+        let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let connect = async || {
+            connect_admitted(
+                &pipe_name,
+                &admission,
+                &connection_permits,
+                served_tx.clone(),
+                Arc::clone(&release),
+            )
+            .await
+        };
+        let (_admitted, admitted_task) = connect().await;
+        recv_within(&mut served, "the first client of the user is served").await;
+
+        // The broker serves the bypass request from its header on, and until its body has arrived.
+        let (mut held, held_task) = connect().await;
+        write_request(&mut held, &bypass_header(&[BYPASS_TOKEN], &body)).await;
+        wait_for_bypass_slots(&bypasses, 1).await;
+        // Its connection left the only busy reply slot to the next client over the limit.
+        let (mut other, other_task) = connect().await;
+        let busy = exchange(
+            &mut other,
+            "GET /v2/health HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let response = exchange(&mut held, &body).await;
+
+        assert_error(&busy, 503, "BrokerBusy", "another request over the per-user limit");
+        assert_started(&response);
+
+        other_task.await.expect("serving task");
+        held_task.await.expect("serving task");
+        release.add_permits(1);
+        admitted_task.await.expect("serving task");
+    }
+
     const HEALTH_REQUEST: &str = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
     fn grant_request(grant: &str) -> String {
@@ -3143,17 +3254,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
         use std::io::Read as _;
-        use std::os::windows::io::FromRawHandle as _;
 
-        let mut read = windows::Win32::Foundation::HANDLE::default();
-        let mut write = windows::Win32::Foundation::HANDLE::default();
-        // SAFETY: Both output pointers are valid, and no security attributes are passed.
-        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
-            .expect("create an anonymous pipe");
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+        let (mut reader, _writer) = anonymous_pipe();
         let deadline = Instant::now() + Duration::from_millis(200);
         let capture = spawn_interruptible_capture(deadline, move || {
             let mut byte = [0u8; 1];
@@ -3166,6 +3268,46 @@ mod tests {
 
         assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
         assert!(deadline <= Instant::now());
+    }
+
+    // oracle: mutant leaving the capture of a client whose connection ended blocked in synchronous I/O until its deadline, which keeps its thread
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_blocked_in_synchronous_io_ends_when_it_is_cancelled() {
+        use std::io::Read as _;
+
+        let (mut reader, _writer) = anonymous_pipe();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let cancelled = CancellationToken::new();
+        let capture = spawn_cancellable_capture(deadline, cancelled.clone(), move || {
+            let mut byte = [0u8; 1];
+            reader.read(&mut byte).context("read the pipe")
+        });
+
+        cancelled.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), capture)
+            .await
+            .expect("the blocked capture ends once it is cancelled")
+            .expect("the capture does not panic");
+
+        assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
+        assert!(Instant::now() < deadline);
+    }
+
+    /// The two ends of an anonymous pipe: one to read from, which blocks while the other one is open and writes nothing.
+    fn anonymous_pipe() -> (std::fs::File, std::fs::File) {
+        use std::os::windows::io::FromRawHandle as _;
+
+        let mut read = windows::Win32::Foundation::HANDLE::default();
+        let mut write = windows::Win32::Foundation::HANDLE::default();
+        // SAFETY: Both output pointers are valid, and no security attributes are passed.
+        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
+            .expect("create an anonymous pipe");
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let reader = unsafe { std::fs::File::from_raw_handle(read.0) };
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+
+        (reader, writer)
     }
 
     // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends

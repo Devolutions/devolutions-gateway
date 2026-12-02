@@ -58,11 +58,6 @@ fn state() -> BrokerState {
     }
 }
 
-/// A router that answers every request as one of the 2.0 encoding that is `BrokerBusy`.
-fn busy_router() -> axum::Router {
-    axum::Router::new().fallback(|| async { super::busy() })
-}
-
 /// A broker that authenticates no test client, because the test process has no Devolutions signature.
 fn unauthenticating_state() -> BrokerState {
     BrokerState {
@@ -498,13 +493,13 @@ async fn a_malformed_body_is_bad_request() {
     }
 }
 
-// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §errors
+// `BrokerBusy`, the first outcome, is the answer to a client over a connection limit, which the tests of `pipe` cover.
+// oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §errors
 #[tokio::test]
-async fn the_first_five_outcomes_are_answered_without_any_byte_of_the_body() {
+async fn the_outcomes_from_unknown_endpoint_to_administrator_required_are_answered_without_any_byte_of_the_body() {
     let router = |state: BrokerState, client: PipeClient| build_router_for_client(Arc::new(state), client);
 
     for (router, path, content_type, status, code) in [
-        (busy_router(), EVALUATE, "application/json", 503, "BrokerBusy"),
         (
             router(state(), client()),
             "/v2/unknown",

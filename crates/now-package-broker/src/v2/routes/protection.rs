@@ -133,7 +133,7 @@ mod tests {
         Some(PRODUCT_CODE.parse().expect("a UUID"))
     }
 
-    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §protected-package
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
     #[test]
     fn a_request_names_devolutions_agent_by_its_id_or_by_its_product_code() {
         let cases = [
@@ -162,7 +162,7 @@ mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §protected-package
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
     #[test]
     fn a_request_for_anything_else_does_not_name_devolutions_agent() {
         let cases = [
@@ -187,7 +187,7 @@ mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §protected-package
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §protected-package
     #[test]
     fn without_an_installed_agent_no_product_code_names_it() {
         assert!(!names_agent(
