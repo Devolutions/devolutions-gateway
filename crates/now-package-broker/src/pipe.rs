@@ -284,6 +284,8 @@ struct AcceptLimits {
 /// It gets a busy reply instead when every grant slot is taken or another connection holds one for the same grant.
 /// A bypass request of the 2.0 encoding that carries a bypass token the broker holds is served in the slot of that token, which replaces the busy reply slot, until the connection deadline.
 /// It gets a busy reply instead while another connection holds the slot of the same token.
+/// A connection holds that slot until the broker answers its request or finds the connection ended.
+/// The broker finds that a client left before it sent its whole body only when it reads that body, which it does once it has captured the client, or at the connection deadline.
 /// Any other request gets a busy reply, which never consumes a grant or uses up a token, since no route is reached.
 /// A request of the 2.0 encoding gets that reply in the 2.0 encoding.
 async fn reply_over_limit(
@@ -458,7 +460,7 @@ async fn serve_v2_over_limit(
     };
     *slot.lock() = OverLimitSlot::BypassToken {
         _slot: token_slot,
-        // Serving a bypass request can record audit events, as any served connection can.
+        // A connection served for a token holds what any served connection holds.
         _audit_lease: crate::audit::AuditLease::acquire(),
     };
     debug!("Client whose bypass request carries a held token connected to named pipe over the connection limit");
@@ -468,7 +470,7 @@ async fn serve_v2_over_limit(
     let _ended = ended.clone().drop_guard();
     // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
     // It does not hold the slot: the connection alone does, so the slot is free as soon as the broker stops serving
-    // the request, and the capture is cancelled then.
+    // the request, and the capture is cancelled then, so that it does not keep its thread.
     let capture = {
         let bypasses = Arc::clone(&bypasses);
         spawn_cancellable_capture(capture_deadline, ended, move || (bypasses.router)(&pipe))
@@ -479,7 +481,7 @@ async fn serve_v2_over_limit(
             if let Some(suppressed) = bypasses.rejections.lock().record(std::time::Instant::now()) {
                 warn!(
                     error = format!("{error:#}"),
-                    suppressed, "Rejected named pipe client whose bypass request carries a held token"
+                    suppressed, "Failed to capture the named pipe client of a bypass request that carries a held token"
                 );
             }
             return crate::v2::routes::refuse_unknown_client(request);
@@ -706,7 +708,7 @@ struct BypassAdmission {
     claimed: parking_lot::Mutex<HashSet<TokenDigest>>,
     held: HeldBypassTokenLookup,
     router: ClientRouterBuilder,
-    /// Clients whose bypass request carries a held token, and of which neither the identity nor the user could be captured.
+    /// Clients whose bypass request carries a held token, and of which neither the identity nor the user was captured.
     rejections: parking_lot::Mutex<LogRateLimit>,
 }
 
@@ -2671,6 +2673,7 @@ mod tests {
 
     static FIRST_CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
     static FIRST_CAPTURE_RELEASED: AtomicBool = AtomicBool::new(false);
+    static FIRST_CAPTURE_RETURNED: AtomicBool = AtomicBool::new(false);
 
     /// Captures the test process, the first time only once `FIRST_CAPTURE_RELEASED` is set.
     fn capture_the_first_client_late(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
@@ -2679,6 +2682,7 @@ mod tests {
             while !FIRST_CAPTURE_RELEASED.load(Ordering::SeqCst) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            FIRST_CAPTURE_RETURNED.store(true, Ordering::SeqCst);
         }
 
         capture_the_test_process(server)
@@ -2709,10 +2713,48 @@ mod tests {
 
         // The broker serves no request with the token now, although that lookup has not returned.
         let response = broker.exchange(&bypass_request(&[BYPASS_TOKEN], &body)).await;
-        let lookup_was_pending = !FIRST_CAPTURE_RELEASED.swap(true, Ordering::SeqCst);
+        let lookup_had_returned = FIRST_CAPTURE_RETURNED.load(Ordering::SeqCst);
+        FIRST_CAPTURE_RELEASED.store(true, Ordering::SeqCst);
 
         assert_started(&response);
-        assert!(lookup_was_pending);
+        assert!(!lookup_had_returned, "the lookup of the first client was still pending");
+    }
+
+    // oracle: mutant leaving the capture of a client served for a bypass token blocked after its connection ended, which keeps its thread until the connection deadline
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_capture_of_a_client_served_for_a_bypass_token_ends_when_its_connection_does() {
+        use std::io::Read as _;
+
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let (reader, _writer) = anonymous_pipe();
+        let (capturing_tx, mut capturing) = tokio::sync::mpsc::unbounded_channel();
+        let (returned_tx, mut returned) = tokio::sync::mpsc::unbounded_channel();
+        let broker = OverLimit {
+            pipe_name: unique_pipe_name("bypass-capture-cancelled"),
+            bypasses: Arc::new(BypassAdmission::new(
+                move |request| crate::v2::routes::held_bypass_token(&state, request),
+                // A capture that waits in synchronous I/O for as long as nothing cancels it.
+                move |_server| {
+                    capturing_tx.send(()).expect("the test holds the receiver");
+                    let mut byte = [0u8; 1];
+                    let read = (&reader).read(&mut byte).context("read the pipe");
+                    returned_tx.send(()).expect("the test holds the receiver");
+                    read.map(|_read| axum::Router::new())
+                },
+            )),
+        };
+
+        let (mut client, serving) = broker.connect().await;
+        write_request(&mut client, &bypass_request(&[BYPASS_TOKEN], &body)).await;
+        recv_within(&mut capturing, "the broker captures the client").await;
+        drop(client);
+
+        // The wait is shorter than the connection deadline, at which any capture ends.
+        recv_within(&mut returned, "the capture ends once its connection has").await;
+        serving.await.expect("serving task");
     }
 
     // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
