@@ -584,6 +584,12 @@ fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("operation-").tempdir_in(base)
 }
 
+/// Bounds a test wait that must end, generously enough to absorb slow journal I/O.
+///
+/// INVARIANT: Shorter than the operation start wait, so an operation that waits for its start deadline still exceeds it.
+#[cfg(test)]
+const SETTLE_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(test)]
 mod tests {
     use super::*;

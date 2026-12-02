@@ -255,13 +255,13 @@ jobs:
       - name: Configure runner (Windows)
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
