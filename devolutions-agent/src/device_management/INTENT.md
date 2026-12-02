@@ -35,6 +35,7 @@ When installation ownership cannot be determined, the inventory entry's scope is
 ## Remote operations
 
 DVLS-authorized package operations bypass local broker policy, while local policy continues to govern user self-service.
+Remote package operations never uninstall the Devolutions Agent, because uninstalling it would cut the device off from DVLS for good; DVLS authorization does not lift this rule.
 
 The Agent routes package install, update, and uninstall requests through UniGetUI IPC rather than executing them directly through WinGet.
 
