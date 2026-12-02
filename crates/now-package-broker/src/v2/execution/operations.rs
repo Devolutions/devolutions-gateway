@@ -815,7 +815,7 @@ mod tests {
         ));
         let mut request = winget_install();
         request.elevation = now_policy_eval::Elevation::Elevated;
-        request.scope = Some(now_policy_eval::Scope::User);
+        request.scope = Some(now_policy_eval::Scope::Machine);
 
         let started = fixture.start(&caller, "request-1", &request);
         fixture.step(Step::Exit(0));

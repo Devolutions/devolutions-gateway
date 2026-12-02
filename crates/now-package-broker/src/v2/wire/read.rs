@@ -279,10 +279,6 @@ mod tests {
             .set("operation Update", "/Operation", json!("Update"))
             .set("scope User", "/Scope", json!("User"))
             .set_all(
-                "scope User, elevated",
-                &[("/Scope", json!("User")), ("/Elevation", json!("Elevated"))],
-            )
-            .set_all(
                 "scope Machine, elevated",
                 &[("/Scope", json!("Machine")), ("/Elevation", json!("Elevated"))],
             )
@@ -475,6 +471,11 @@ mod tests {
                 json!("é".repeat(65)),
             )
             .set("scope Machine, non-elevated", "/Scope", json!("Machine"))
+            // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.wire.md §package-request
+            .set_all(
+                "scope User, elevated",
+                &[("/Scope", json!("User")), ("/Elevation", json!("Elevated"))],
+            )
             .set("NoUpgrade with a member", "/OptIns/NoUpgrade", json!({ "Extra": {} }))
     }
 

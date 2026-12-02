@@ -55,6 +55,8 @@ fn build_manager_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
 ///
 /// [`build_command`] derives the elevation from the request's requested elevation and scope, and passes no installer
 /// arguments; this serves a request that states its run elevation itself, and may have no source.
+/// Unlike [`build_command`], it names the scope of the request on a PowerShell 7 uninstall, and has every option of
+/// a WinGet command before the custom parameters.
 pub(crate) fn build_command_as(
     request: &PackageRequest,
     source: SourceChoice,
