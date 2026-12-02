@@ -15,7 +15,7 @@ use futures::future::Either;
 use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::{fs, io};
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
@@ -261,7 +261,14 @@ where
                     never = events_fut => match never {},
                     _ = shutdown_signal.wait() => {
                         trace!("Received shutdown signal");
-                        client_writer.shutdown().await.context("shutdown").map(|_| PushOutcome::Done)
+                        // A producer that stopped reading its push events must not keep its recording from being saved.
+                        match tokio::time::timeout(PUSH_SHUTDOWN_TIMEOUT, client_writer.shutdown()).await {
+                            Ok(result) => result.context("shutdown").map(|_| PushOutcome::Done),
+                            Err(_) => {
+                                debug!("Push stream did not shut down in time");
+                                Ok(PushOutcome::Done)
+                            }
+                        }
                     },
                 };
 
@@ -303,22 +310,31 @@ where
 async fn send_push_events(
     client_writer: &mut (dyn AsyncWrite + Unpin + Send),
     protocol: PushProtocolVersion,
-    mut viewers: watch::Receiver<usize>,
+    mut viewers: ViewerCounts,
 ) -> Infallible {
     match protocol {
         PushProtocolVersion::V1 => {}
-        PushProtocolVersion::V2 => loop {
-            let event = PushEvent::Viewers {
-                count: *viewers.borrow_and_update(),
-            };
-            if let Err(error) = send_push_event(client_writer, &event).await {
-                debug!(error = format!("{error:#}"), "Stopped sending push events");
-                break;
+        PushProtocolVersion::V2 => {
+            let mut count = viewers.current;
+            'events: loop {
+                if let Err(error) = send_push_event(client_writer, &PushEvent::Viewers { count }).await {
+                    debug!(error = format!("{error:#}"), "Stopped sending push events");
+                    break;
+                }
+                count = loop {
+                    match viewers.changes.recv().await {
+                        Ok(count) => break count,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            debug!(
+                                skipped,
+                                "Producer reads its push events too slowly; skipped the oldest counts"
+                            );
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break 'events,
+                    }
+                };
             }
-            if viewers.changed().await.is_err() {
-                break;
-            }
-        },
+        }
     }
 
     future::pending().await
@@ -366,32 +382,64 @@ impl ClipProgress {
     }
 }
 
+/// How long Gateway waits for a push stream to shut down before it saves the recording anyway.
+const PUSH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many viewer counts a producer may fall behind before it misses the oldest ones.
+const VIEWER_COUNTS_KEPT: usize = 64;
+
 /// Counts the viewers that stream a recording session live.
 #[derive(Clone, Debug)]
-pub(crate) struct ShadowViewers(watch::Sender<usize>);
+pub(crate) struct ShadowViewers(Arc<Mutex<ViewerCount>>);
+
+#[derive(Debug)]
+struct ViewerCount {
+    count: usize,
+    /// Every count in order, so that a producer learns of a viewer that came and left between two of its reads.
+    changes: broadcast::Sender<usize>,
+}
+
+/// The number of live viewers when a producer connected, and every number after that.
+struct ViewerCounts {
+    current: usize,
+    changes: broadcast::Receiver<usize>,
+}
 
 impl ShadowViewers {
     fn new() -> Self {
-        Self(watch::channel(0).0)
+        Self(Arc::new(Mutex::new(ViewerCount {
+            count: 0,
+            changes: broadcast::channel(VIEWER_COUNTS_KEPT).0,
+        })))
     }
 
     /// Counts one more viewer until the returned [`ShadowViewer`] is dropped.
     pub(crate) fn join(&self) -> ShadowViewer {
-        self.0.send_modify(|count| *count += 1);
-        ShadowViewer(self.0.clone())
+        let mut viewers = self.0.lock();
+        viewers.count += 1;
+        // No producer is connected when nobody listens.
+        let _ = viewers.changes.send(viewers.count);
+        ShadowViewer(self.clone())
     }
 
-    fn subscribe(&self) -> watch::Receiver<usize> {
-        self.0.subscribe()
+    fn subscribe(&self) -> ViewerCounts {
+        // The lock keeps a change from landing between reading the number and listening for the next one.
+        let viewers = self.0.lock();
+        ViewerCounts {
+            current: viewers.count,
+            changes: viewers.changes.subscribe(),
+        }
     }
 }
 
 /// One viewer that streams a recording session live.
-pub(crate) struct ShadowViewer(watch::Sender<usize>);
+pub(crate) struct ShadowViewer(ShadowViewers);
 
 impl Drop for ShadowViewer {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        let mut viewers = self.0.0.lock();
+        viewers.count -= 1;
+        let _ = viewers.changes.send(viewers.count);
     }
 }
 
@@ -508,7 +556,7 @@ enum RecordingManagerMessage {
         id: Uuid,
         file_type: RecordingFileType,
         disconnected_ttl: Duration,
-        channel: oneshot::Sender<(Utf8PathBuf, ClipProgress, watch::Receiver<usize>)>,
+        channel: oneshot::Sender<(Utf8PathBuf, ClipProgress, ViewerCounts)>,
     },
     AddArtifact {
         id: Uuid,
@@ -638,7 +686,7 @@ impl RecordingMessageSender {
         id: Uuid,
         file_type: RecordingFileType,
         disconnected_ttl: Duration,
-    ) -> anyhow::Result<(Utf8PathBuf, ClipProgress, watch::Receiver<usize>)> {
+    ) -> anyhow::Result<(Utf8PathBuf, ClipProgress, ViewerCounts)> {
         let (tx, rx) = oneshot::channel();
         self.channel
             .send(RecordingManagerMessage::Connect {
@@ -859,7 +907,7 @@ impl RecordingManagerTask {
         id: Uuid,
         file_type: RecordingFileType,
         disconnected_ttl: Duration,
-    ) -> anyhow::Result<(Utf8PathBuf, ClipProgress, watch::Receiver<usize>)> {
+    ) -> anyhow::Result<(Utf8PathBuf, ClipProgress, ViewerCounts)> {
         const LENGTH_WARNING_THRESHOLD: usize = 1000;
 
         if let Some(ongoing) = self.ongoing_recordings.get(&id)
@@ -947,29 +995,23 @@ impl RecordingManagerTask {
             .iter()
             .map(|file| recording_path.join(&file.file_name))
             .collect::<Vec<_>>();
-        let stream_state = match self.ongoing_recordings.get(&id) {
-            // Within the reconnect window, viewers follow the new clip on the same stream.
+        let (stream_state, viewers) = match self.ongoing_recordings.get(&id) {
+            // Within the reconnect window, viewers follow the new clip on the same stream, so they stay counted.
             Some(ongoing) if !ongoing.stream_state.borrow().has_ended(tokio::time::Instant::now()) => {
                 ongoing
                     .stream_state
                     .send_modify(|state| *state = RecordingStreamState::new(clips));
-                ongoing.stream_state.clone()
+                (ongoing.stream_state.clone(), ongoing.viewers.clone())
             }
             previous => {
-                // An ended stream stays ended for its viewers; this connection starts a new one.
+                // An ended stream stays ended for its viewers; this connection starts a new one, which nobody views yet.
                 if let Some(previous) = previous {
                     previous.stream_state.send_modify(RecordingStreamState::mark_ended);
                 }
-                watch::channel(RecordingStreamState::new(clips)).0
+                (watch::channel(RecordingStreamState::new(clips)).0, ShadowViewers::new())
             }
         };
-
-        // Viewers of an earlier connection still stream this session, so a reconnecting producer keeps their count.
-        let viewers = match self.ongoing_recordings.get(&id) {
-            Some(ongoing) => ongoing.viewers.clone(),
-            None => ShadowViewers::new(),
-        };
-        let viewer_count = viewers.subscribe();
+        let viewer_counts = viewers.subscribe();
 
         self.ongoing_recordings.insert(
             id,
@@ -993,7 +1035,7 @@ impl RecordingManagerTask {
             );
         }
 
-        Ok((recording_file, ClipProgress(stream_state), viewer_count))
+        Ok((recording_file, ClipProgress(stream_state), viewer_counts))
     }
 
     async fn handle_disconnect(&mut self, id: Uuid, end: PushEnd) -> anyhow::Result<()> {
@@ -1904,7 +1946,7 @@ mod tests {
         /// The producer's end of the push stream.
         producer: io::DuplexStream,
         task: tokio::task::JoinHandle<anyhow::Result<PushOutcome>>,
-        _shutdown_handle: ShutdownHandle,
+        shutdown_handle: ShutdownHandle,
     }
 
     impl Push {
@@ -1926,6 +1968,7 @@ mod tests {
             let claims = serde_json::from_value(json!({
                 "jet_aid": id,
                 "jet_rop": "push",
+                "jet_reuse": 30,
                 "exp": 3_331_553_599i64,
                 "jti": Uuid::new_v4(),
             }))
@@ -1944,7 +1987,7 @@ mod tests {
             Self {
                 producer,
                 task: tokio::spawn(push.run()),
-                _shutdown_handle: shutdown_handle,
+                shutdown_handle,
             }
         }
 
@@ -1965,6 +2008,76 @@ mod tests {
             drop(self.producer);
             self.task.await.expect("join push").expect("push");
         }
+    }
+
+    /// What a producer does with the push events Gateway writes to it.
+    #[derive(Clone, Copy)]
+    enum DeafProducer {
+        /// Every write fails.
+        Gone,
+        /// No write or shutdown ever completes.
+        Stuck,
+    }
+
+    /// The write side of a push stream whose producer does not take push events.
+    struct DeafProducerWriter {
+        producer: DeafProducer,
+        /// Notified each time Gateway writes.
+        written: Arc<Notify>,
+    }
+
+    impl AsyncWrite for DeafProducerWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.written.notify_one();
+            match self.producer {
+                DeafProducer::Gone => std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                DeafProducer::Stuck => std::task::Poll::Pending,
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            match self.producer {
+                DeafProducer::Gone => std::task::Poll::Ready(Ok(())),
+                DeafProducer::Stuck => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    /// Starts a V2 push whose producer sends recording bytes and does not take push events.
+    ///
+    /// Returns once Gateway tried to write the first push event.
+    async fn start_push_to_deaf_producer(harness: &Harness, id: Uuid, producer: DeafProducer) -> Push {
+        let (to_gateway, from_producer) = io::duplex(1024);
+        let written = Arc::new(Notify::new());
+        let writer = DeafProducerWriter {
+            producer,
+            written: Arc::clone(&written),
+        };
+        let push = Push::start_on(
+            harness,
+            id,
+            PushProtocolVersion::V2,
+            to_gateway,
+            io::join(from_producer, writer),
+        );
+        tokio::time::timeout(Duration::from_secs(10), written.notified())
+            .await
+            .expect("Gateway wrote a push event");
+        push
     }
 
     async fn viewers(harness: &Harness, id: Uuid) -> ShadowViewers {
@@ -1995,6 +2108,42 @@ mod tests {
         push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
         drop(second);
         push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
+    }
+
+    // oracle: intent devolutions-gateway/src/recording.intent.md §push-events
+    #[tokio::test]
+    async fn a_v2_producer_learns_of_a_viewer_that_left_before_it_read_anything() {
+        let harness = Harness::start();
+        let id = Uuid::new_v4();
+        let mut push = Push::start(&harness, id, PushProtocolVersion::V2);
+        push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
+
+        drop(viewers(&harness, id).await.join());
+
+        push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
+        push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
+    }
+
+    // oracle: intent devolutions-gateway/src/recording.intent.md §push-events
+    #[tokio::test]
+    async fn a_producer_that_connects_after_the_reconnection_window_starts_with_no_viewer() {
+        let harness = Harness::start();
+        let id = Uuid::new_v4();
+        harness
+            .sender
+            .connect(id, WEBM, Duration::ZERO)
+            .await
+            .expect("first connection");
+        let viewer_of_the_ended_stream = viewers(&harness, id).await.join();
+        harness.disconnect(id).await;
+
+        let mut push = Push::start(&harness, id, PushProtocolVersion::V2);
+
+        push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
+        let new_viewers = viewers(&harness, id).await;
+        drop(viewer_of_the_ended_stream);
+        let _viewer = new_viewers.join();
+        push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
     }
 
     // oracle: intent devolutions-gateway/src/recording.intent.md §push-events
@@ -2040,26 +2189,32 @@ mod tests {
     async fn a_recording_continues_when_gateway_cannot_send_a_push_event() {
         let harness = Harness::start();
         let id = Uuid::new_v4();
-        let (mut producer, from_producer) = io::duplex(1024);
-        // Nothing reads what Gateway sends, so every push event fails to send.
-        let (to_producer, closed) = io::duplex(1024);
-        drop(closed);
-        let client_stream = io::join(from_producer, to_producer);
-        let push = Push::start_on(&harness, id, PushProtocolVersion::V2, io::duplex(1).0, client_stream);
-        // The first push event, sent when the push connects, has failed once the recording exists.
-        let viewers = loop {
-            match harness.sender.subscribe_to_stream(id).await.expect("subscribe") {
-                Some((_, viewers)) => break viewers,
-                None => tokio::task::yield_now().await,
-            }
-        };
-        let _viewer = viewers.join();
+        let mut push = start_push_to_deaf_producer(&harness, id, DeafProducer::Gone).await;
 
-        producer.write_all(b"recording bytes").await.expect("push bytes");
-        drop(producer);
+        push.producer.write_all(b"recording bytes").await.expect("push bytes");
+        drop(push.producer);
 
         assert!(matches!(push.task.await.expect("join push"), Ok(PushOutcome::Done)));
         let recording = harness.recordings_path.join(id.to_string()).join("recording-0.webm");
         assert_eq!(std::fs::read(recording).expect("read recording"), b"recording bytes");
+    }
+
+    // oracle: intent devolutions-gateway/src/recording.intent.md §push-events
+    #[tokio::test]
+    async fn gateway_shutdown_saves_the_recording_of_a_producer_that_stopped_reading_push_events() {
+        let harness = Harness::start();
+        let id = Uuid::new_v4();
+        let mut push = start_push_to_deaf_producer(&harness, id, DeafProducer::Stuck).await;
+        push.producer.write_all(b"recording bytes").await.expect("push bytes");
+        let recording = harness.recordings_path.join(id.to_string()).join("recording-0.webm");
+        // Gateway has the bytes once it read them all from the producer, which a full pipe would keep from writing more.
+        push.producer.write_all(&[0; 1024]).await.expect("push more bytes");
+
+        tokio::time::pause();
+        push.shutdown_handle.signal();
+
+        assert!(matches!(push.task.await.expect("join push"), Ok(PushOutcome::Done)));
+        let saved = std::fs::read(recording).expect("read recording");
+        assert!(saved.starts_with(b"recording bytes"));
     }
 }
