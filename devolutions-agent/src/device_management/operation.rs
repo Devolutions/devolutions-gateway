@@ -2110,8 +2110,11 @@ mod tests {
             assert!(record.mark_started());
             Err(RequestError::NotSent("connection closed").into())
         };
-        let completion =
-            tokio::time::timeout(SETTLE_GUARD, finish_sent(pending, &bypass_tokens, &issued, None, delivery)).await?;
+        let completion = tokio::time::timeout(
+            SETTLE_GUARD,
+            finish_sent(pending, &bypass_tokens, &issued, None, delivery),
+        )
+        .await?;
 
         let expected = Settled {
             outcome: Outcome::Unknown,
