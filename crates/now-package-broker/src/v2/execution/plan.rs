@@ -83,8 +83,9 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     //
     // [§reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#reading
     //
-    // UNTESTED: An elevated request without `Scope` whose command is not made machine-wide here runs no step,
-    // because such a request is unreadable.
+    // UNTESTED: An elevated request whose command the broker cannot make machine-wide runs no step, because such a
+    // request is unreadable: an Uninstall through Windows PowerShell whatever its `Scope`, and a request without
+    // `Scope` under a manager whose commands work for the user unless they are told otherwise.
     // Nothing here refuses it: an Uninstall through Windows PowerShell, for one, gets a plan whose command names no
     // scope.
     // The refusal is the caller's, which has to read a request before it plans the operation, and the tests of this
@@ -494,7 +495,7 @@ pub(super) mod tests {
             .count()
     }
 
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn winget_without_scope_passes_no_scope_option_when_the_run_is_not_elevated() {
         for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
@@ -507,7 +508,7 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn an_elevated_winget_command_without_scope_names_the_machine_scope_before_the_custom_parameters() {
         let no_custom_parameter_names_the_scope_option: [&[&str]; 6] = [
@@ -543,7 +544,7 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn an_elevated_winget_command_gets_no_scope_of_the_broker_when_a_custom_parameter_names_the_scope_option() {
         let one_custom_parameter_names_the_scope_option: [&[&str]; 6] = [
@@ -573,7 +574,7 @@ pub(super) mod tests {
     }
 
     // "The broker passes every option it builds, and the value of each that takes one, before the custom parameters".
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn a_winget_command_has_every_option_of_the_broker_before_the_custom_parameters() {
         let custom_parameters: [&[&str]; 3] = [&["--locale", "en-US"], &["--log"], &["--", "--locale"]];
@@ -598,7 +599,7 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-winget
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn a_winget_command_names_the_scope_of_the_request_once() {
         let mut machine_wide = winget_install();
@@ -629,7 +630,7 @@ pub(super) mod tests {
             .collect()
     }
 
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-powershell
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-powershell
     #[test]
     fn an_elevated_powershell_command_without_scope_names_the_scope_of_all_users() {
         for (manager, operation) in [
@@ -652,7 +653,7 @@ pub(super) mod tests {
 
     // "Under `PowerShell7`, when `Scope` is present, the broker passes `-Scope AllUsers` for `Machine` or
     // `-Scope CurrentUser` for `User` to `Uninstall-PSResource`".
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-powershell
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-powershell
     #[test]
     fn a_powershell7_uninstall_names_the_scope_of_the_request() {
         for (scope, elevation, expected) in [
@@ -668,33 +669,25 @@ pub(super) mod tests {
     }
 
     // "Under `PowerShell7`, when `Scope` is absent and `Elevation` is `NonElevated`, the broker passes no `-Scope`",
-    // and under `PowerShell` "`Uninstall-Module` takes no scope, so the command names none".
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §manager-powershell
+    // and under `PowerShell` "`Uninstall-Module` takes no scope".
+    // An elevated Uninstall under `PowerShell` is unreadable, so it gets no command.
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-powershell
     #[test]
-    fn a_powershell_uninstall_names_no_scope_where_its_command_takes_or_gets_none() {
-        for (manager, scope, elevation) in [
-            (Manager::PowerShell7, None, Elevation::NonElevated),
-            (Manager::PowerShell, None, Elevation::NonElevated),
-            (Manager::PowerShell, None, Elevation::Elevated),
-            (Manager::PowerShell, Some(Scope::User), Elevation::NonElevated),
-            (Manager::PowerShell, Some(Scope::Machine), Elevation::Elevated),
+    fn a_powershell_uninstall_that_is_not_elevated_names_no_scope_where_its_command_takes_or_gets_none() {
+        for (manager, scope) in [
+            (Manager::PowerShell7, None),
+            (Manager::PowerShell, None),
+            (Manager::PowerShell, Some(Scope::User)),
         ] {
             let mut request = without_source(Operation::Uninstall, manager, "Pester");
             request.scope = scope;
-            request.elevation = elevation;
 
-            assert_eq!(
-                powershell_scopes(&request),
-                [""; 0],
-                "{} {scope:?} {}",
-                manager.as_str(),
-                elevation.as_str()
-            );
+            assert_eq!(powershell_scopes(&request), [""; 0], "{} {scope:?}", manager.as_str());
         }
     }
 
     // "The scope is `Scope`, and `User` when it is absent."
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §managers
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §managers
     #[test]
     fn a_powershell_install_or_update_that_is_not_elevated_keeps_the_scope_of_the_current_user_without_scope() {
         for (manager, operation) in [
@@ -715,7 +708,7 @@ pub(super) mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.policy.md §def-elevation
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §def-elevation
     #[test]
     fn the_run_has_the_elevation_the_request_asks_for() {
         for (elevation, scope, expected) in [

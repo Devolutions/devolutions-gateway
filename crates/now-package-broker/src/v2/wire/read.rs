@@ -471,7 +471,7 @@ mod tests {
                 json!("é".repeat(65)),
             )
             .set("scope Machine, non-elevated", "/Scope", json!("Machine"))
-            // oracle: contract Devolutions/now-libraries@d19fe7ae778e:policies/CONTRACT.wire.md §package-request
+            // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §package-request
             .set_all(
                 "scope User, elevated",
                 &[("/Scope", json!("User")), ("/Elevation", json!("Elevated"))],
