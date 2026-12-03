@@ -1842,7 +1842,16 @@ mod tests {
             assert_eq!(output.status.code(), Some(0), "{host}: {output:?}");
 
             let elevated_path = String::from_utf8_lossy(&output.stdout);
-            for folder in elevated_path.trim().split(';').filter(|folder| !folder.is_empty()) {
+            let folders: Vec<&str> = elevated_path
+                .trim()
+                .split(';')
+                .filter(|folder| !folder.is_empty())
+                .collect();
+            assert!(
+                !folders.is_empty(),
+                "{host}: the elevated script set an empty module path"
+            );
+            for folder in folders {
                 // A user who can't change a folder's content can't create a missing module folder in it either.
                 let folder = Path::new(folder);
                 let checked = if folder.exists() {
