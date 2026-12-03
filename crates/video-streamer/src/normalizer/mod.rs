@@ -375,9 +375,15 @@ impl ClipNormalizer {
             }
 
             while let Some(positioned) = self.decoder.decode(&mut self.input)? {
+                if self.sender.is_closed() {
+                    return Ok(());
+                }
                 self.handle_tag_with(positioned, process_frame)?;
             }
 
+            if self.sender.is_closed() {
+                return Ok(());
+            }
             if self.input.len() >= MAX_INPUT_BUFFER_BYTES {
                 anyhow::bail!("recording input exceeds the resource limit");
             }
