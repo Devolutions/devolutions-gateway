@@ -820,9 +820,9 @@ pub(crate) fn verify_elevated_executable_security(
     }))
 }
 
-/// Verify that only administrators can change the package-manager configuration file at `path`,
-/// and return the final path of the folder that holds it.
+/// Verify that only administrators can change the package-manager configuration file at `path`.
 ///
+/// The path must not go through a reparse point, because the package manager opens it again by that path.
 /// The file must be writable only by SYSTEM, built-in Administrators, or `NT SERVICE\TrustedInstaller`.
 /// Untrusted principals must not be able to add entries to its folder, nor rename or delete any ancestor.
 /// The file is not kept open, so the package manager can still rewrite it.
@@ -830,7 +830,7 @@ pub(crate) fn verify_elevated_configuration_file(
     opener: &dyn PathOpener,
     path: &Path,
     subject: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -839,6 +839,14 @@ pub(crate) fn verify_elevated_configuration_file(
         .open(&options, path)
         .with_context(|| format!("failed to open {subject}"))?;
     let final_path = verify_local_final_path(&file).with_context(|| format!("failed to resolve {subject}"))?;
+    let expected_path = dos_path_from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>());
+    if !windows_paths_equal(&final_path, &expected_path) {
+        bail!(
+            "{subject} '{}' resolved to another location '{}'",
+            path.display(),
+            final_path.display()
+        );
+    }
 
     verify_handle_security(
         &file,
@@ -846,17 +854,12 @@ pub(crate) fn verify_elevated_configuration_file(
         TrustedWriters::AdminOrTrustedInstaller,
         WRITE_ACCESS_MASK,
     )?;
-    let folder = final_path
-        .parent()
-        .with_context(|| format!("{subject} has no parent folder"))?;
     verify_directory_chain(
-        Some(folder),
+        final_path.parent(),
         subject,
         TrustedWriters::AdminOrTrustedInstaller,
         TrustedWriters::AdminOrTrustedInstaller,
-    )?;
-
-    Ok(folder.to_owned())
+    )
 }
 
 /// Pin an executable the broker launches directly, verifying it when it runs elevated.
@@ -2939,7 +2942,7 @@ mod tests {
 
     // oracle: mutant skipping the check of a configuration file that elevated runs read their sources from
     #[test]
-    fn everyone_writable_configuration_file_is_rejected() {
+    fn configuration_file_that_non_administrators_can_write_is_rejected() {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = temp_dir.path().join("chocolatey.config");
         std::fs::write(&config, b"<chocolatey />").unwrap();
@@ -2948,25 +2951,39 @@ mod tests {
         set_security(&config, None, &[grant(GENERIC_ALL.0, everyone)]).unwrap();
 
         let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
+        // The folder chain is user-owned too, so only a file-level error shows that the file itself was checked.
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("test configuration file"),
+            message.starts_with("test configuration file "),
+            "unexpected error: {error:#}"
+        );
+        assert!(!message.contains("ancestor directory"), "unexpected error: {error:#}");
+    }
+
+    // oracle: mutant checking the target of a link while the package manager opens the configuration by the
+    // original path, whose link a user may retarget
+    #[test]
+    fn configuration_path_through_a_link_is_rejected() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let link = temp_dir.path().join("config");
+        std::os::windows::fs::symlink_dir(Path::new(&system_root).join("System32"), &link).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &link.join("cmd.exe"), "test file").unwrap_err();
+        assert!(
+            error.to_string().contains("another location"),
             "unexpected error: {error:#}"
         );
     }
 
-    // oracle: mutant rejecting a configuration file only administrators can write, or returning a folder other than the file's own
+    // oracle: mutant rejecting a configuration file only administrators can write
     #[test]
     fn protected_system32_file_is_accepted_as_configuration() {
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
         let system32 = Path::new(&system_root).join("System32");
 
-        let folder = verify_elevated_configuration_file(&ServiceOpener, &system32.join("cmd.exe"), "test file")
+        verify_elevated_configuration_file(&ServiceOpener, &system32.join("cmd.exe"), "test file")
             .expect("a protected System32 file must be accepted");
-        assert!(
-            windows_paths_equal(&folder, &system32),
-            "unexpected folder: {}",
-            folder.display()
-        );
     }
 
     #[test]
