@@ -131,7 +131,12 @@ async fn accept_connections(
         Arc::clone(state),
         PipeClient::from_connected_pipe,
     ));
-    let bypasses = Arc::new(BypassAdmission::for_broker(Arc::clone(state), capture_connected_client));
+    let unidentified = Arc::new(UnidentifiedClientLog::default());
+    let bypasses = Arc::new(BypassAdmission::for_broker(
+        Arc::clone(state),
+        capture_connected_client,
+        Arc::clone(&unidentified),
+    ));
     let admission = Arc::new(UserAdmission::new(
         MAX_CONCURRENT_CONNECTIONS_PER_USER,
         Arc::clone(&busy_replies),
@@ -168,6 +173,7 @@ async fn accept_connections(
 
             let state = Arc::clone(state);
             let admission = Arc::clone(&admission);
+            let unidentified = Arc::clone(&unidentified);
             let connection_deadline = tokio::time::Instant::now() + CONNECTION_DEADLINE;
             connections.spawn(async move {
                 // Serving this connection can commit a policy and record its terminal
@@ -181,7 +187,7 @@ async fn accept_connections(
                     connected_pipe_client_user_sid,
                     capture_connected_client,
                     ConnectedClient::user_sid,
-                    |server, client| serve_client(state, server, client),
+                    |server, client| serve_client(state, server, client, &unidentified),
                 );
 
                 // Enforce a deadline so idle or slow clients cannot pin
@@ -206,6 +212,8 @@ enum ConnectedClient {
     Unidentified {
         /// The user the client process seemed to run as when it connected.
         user_sid: Sid,
+        /// Why the broker failed to identify the process.
+        error: anyhow::Error,
     },
 }
 
@@ -215,6 +223,9 @@ impl ConnectedClient {
     /// A client whose process is not identified stays connected, because the broker answers some requests whoever
     /// sends them.
     /// It is refused when its user cannot be looked up either, since the limit of connections per user needs one.
+    ///
+    /// Nothing is logged here: whoever serves the client reports why its process was not identified, through an
+    /// [`UnidentifiedClientLog`].
     fn capture(
         server: &NamedPipeServer,
         identify: fn(&NamedPipeServer) -> anyhow::Result<PipeClient>,
@@ -225,14 +236,7 @@ impl ConnectedClient {
         };
 
         match connected_pipe_client_user_sid(server) {
-            Ok(user_sid) => {
-                warn!(
-                    error = format!("{error:#}"),
-                    %user_sid,
-                    "Failed to identify named pipe client; none of its requests is authenticated"
-                );
-                Ok(Self::Unidentified { user_sid })
-            }
+            Ok(user_sid) => Ok(Self::Unidentified { user_sid, error }),
             Err(_) => Err(error),
         }
     }
@@ -240,7 +244,28 @@ impl ConnectedClient {
     fn user_sid(&self) -> &Sid {
         match self {
             Self::Identified(client) => client.user_sid(),
-            Self::Unidentified { user_sid } => user_sid,
+            Self::Unidentified { user_sid, .. } => user_sid,
+        }
+    }
+}
+
+/// Reports the clients whose process the broker failed to identify, which any local process can be.
+///
+/// It logs one of them at most in each [`REPEATED_LOG_REPORT_INTERVAL`], with the number of those it left out, so
+/// that connections of such clients cannot fill the log.
+#[derive(Default)]
+struct UnidentifiedClientLog(parking_lot::Mutex<LogRateLimit>);
+
+impl UnidentifiedClientLog {
+    fn report(&self, user_sid: &Sid, error: &anyhow::Error) {
+        let report = self.0.lock().record(std::time::Instant::now());
+        if let Some(suppressed) = report {
+            warn!(
+                error = format!("{error:#}"),
+                %user_sid,
+                suppressed,
+                "Failed to identify named pipe client; none of its requests is authenticated"
+            );
         }
     }
 }
@@ -257,16 +282,30 @@ fn capture_connected_client(server: &NamedPipeServer) -> anyhow::Result<Connecte
 }
 
 /// Serve the requests of an admitted client until its connection ends.
-async fn serve_client(state: Arc<BrokerState>, server: NamedPipeServer, client: ConnectedClient) {
-    info!("Client connected to named pipe");
+///
+/// A client whose process the broker failed to identify is reported to `unidentified`.
+async fn serve_client(
+    state: Arc<BrokerState>,
+    server: NamedPipeServer,
+    client: ConnectedClient,
+    unidentified: &UnidentifiedClientLog,
+) {
     match client {
         ConnectedClient::Identified(client) => {
+            info!("Client connected to named pipe");
             let router = build_router_for_pipe(state, *client, PipeIdentity::of(&server));
             serve_connection(server, router).await;
+            info!("Client disconnected from named pipe");
         }
-        ConnectedClient::Unidentified { user_sid } => serve_unidentified_connection(server, state, user_sid).await,
+        ConnectedClient::Unidentified { user_sid, error } => {
+            unidentified.report(&user_sid, &error);
+            // Any local process can connect as such a client as often as it likes, so the lines of each connection
+            // are below `INFO`.
+            debug!(%user_sid, "Unidentified client connected to named pipe");
+            serve_unidentified_connection(server, state, user_sid).await;
+            debug!("Unidentified client disconnected from named pipe");
+        }
     }
-    info!("Client disconnected from named pipe");
 }
 
 /// Concurrency limits applied by [`accept_loop`].
@@ -725,7 +764,11 @@ impl BypassAdmission {
         }
     }
 
-    fn for_broker(state: Arc<BrokerState>, capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>) -> Self {
+    fn for_broker(
+        state: Arc<BrokerState>,
+        capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
+        unidentified: Arc<UnidentifiedClientLog>,
+    ) -> Self {
         let tokens = Arc::clone(&state);
 
         Self::new(
@@ -737,7 +780,15 @@ impl BypassAdmission {
                     ConnectedClient::Identified(client) => {
                         crate::v2::routes::route_connection(Arc::clone(&state), *client, other)
                     }
-                    ConnectedClient::Unidentified { user_sid } => {
+                    // UNTESTED: A client whose process is not identified, and which is served over a connection limit
+                    // for the bypass token it carries, is reported to the same log as the clients served within the
+                    // limits, and nothing else is logged for it above `DEBUG`.
+                    // A line for each such connection would let a process that has a held token fill the log for as
+                    // long as the broker holds the token.
+                    // The test of that log serves its clients within the limits; when changing this arm, check that
+                    // it still reports to `unidentified` and logs nothing else for each client.
+                    ConnectedClient::Unidentified { user_sid, error } => {
+                        unidentified.report(&user_sid, &error);
                         crate::v2::routes::route_unidentified(Arc::clone(&state), user_sid, other)
                     }
                 };
@@ -2331,7 +2382,7 @@ mod tests {
         ) -> Self {
             Self {
                 pipe_name: unique_pipe_name(tag),
-                bypasses: Arc::new(BypassAdmission::for_broker(Arc::clone(state), capture)),
+                bypasses: Arc::new(BypassAdmission::for_broker(Arc::clone(state), capture, Arc::default())),
             }
         }
 
@@ -2564,6 +2615,7 @@ mod tests {
         let bypasses = Arc::new(BypassAdmission::for_broker(
             Arc::clone(&state),
             capture_the_test_process,
+            Arc::default(),
         ));
         let pipe_name = unique_pipe_name("bypass-slots");
         // The broker reads the request of one client over the connection limit at a time.
@@ -2768,6 +2820,7 @@ mod tests {
         let bypasses = Arc::new(BypassAdmission::for_broker(
             Arc::clone(&state),
             capture_the_test_process,
+            Arc::default(),
         ));
         let busy_replies = Arc::new(Semaphore::new(1));
         let connection_permits = Arc::new(Semaphore::new(8));
@@ -3539,6 +3592,42 @@ mod tests {
         );
     }
 
+    // oracle: mutant logging every client whose process the broker fails to identify, where it identifies them or where it serves them, which lets a local flood of such connections fill the log
+    #[tokio::test]
+    async fn clients_whose_process_is_not_identified_are_rate_limited_in_the_log() {
+        static WARNINGS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
+            std::sync::LazyLock::new(Arc::default);
+
+        /// Identifies no client process, like [`capture_no_process`], and counts the warnings of the capture.
+        ///
+        /// The capture runs on another thread than the test, where the subscriber of the test counts nothing.
+        fn capture(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+            let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&WARNINGS)));
+            capture_no_process(server)
+        }
+
+        let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&WARNINGS)));
+        let unidentified = Arc::new(UnidentifiedClientLog::default());
+
+        for tag in ["unidentified-first", "unidentified-second"] {
+            let health = exchange_reporting(
+                tag,
+                capture,
+                "GET /v2/health HTTP/1.1\r\nHost: broker\r\n\r\n",
+                Arc::clone(&unidentified),
+            )
+            .await;
+
+            assert!(health.starts_with("HTTP/1.1 200"), "the client is served: {health}");
+        }
+
+        assert_eq!(
+            WARNINGS.load(Ordering::SeqCst),
+            1,
+            "only the first of the clients is logged"
+        );
+    }
+
     // oracle: regression #2029
     #[tokio::test]
     async fn connected_client_user_is_looked_up_from_the_pipe() {
@@ -3583,6 +3672,17 @@ mod tests {
         capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
         request: &str,
     ) -> String {
+        exchange_reporting(tag, capture, request, Arc::default()).await
+    }
+
+    /// Exchanges `request` like [`exchange_captured`], with a broker that reports to `unidentified` the clients
+    /// whose process it fails to identify.
+    async fn exchange_reporting(
+        tag: &str,
+        capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
+        request: &str,
+        unidentified: Arc<UnidentifiedClientLog>,
+    ) -> String {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let pipe_name = unique_pipe_name(tag);
@@ -3603,7 +3703,7 @@ mod tests {
                     connected_pipe_client_user_sid,
                     capture,
                     ConnectedClient::user_sid,
-                    |server, client| serve_client(state, server, client),
+                    |server, client| serve_client(state, server, client, &unidentified),
                 )
                 .await;
         });
