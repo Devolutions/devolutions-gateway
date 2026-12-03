@@ -8,7 +8,8 @@ use now_policy_eval::{Decision, Elevation, Outcome, Policy, Request};
 
 /// A valid 2.x policy document, as the broker holds it once it accepted it.
 ///
-/// The policy keeps the text it was read from, so the broker can evaluate requests against the document and report its identity without reading it again.
+/// The policy keeps the text it was read from, so the broker can evaluate requests against the document and report its
+/// identity without reading it again.
 #[derive(Debug, Clone)]
 pub struct AcceptedPolicy {
     document: String,
@@ -18,7 +19,8 @@ pub struct AcceptedPolicy {
 }
 
 impl AcceptedPolicy {
-    /// Reads a policy document from its bytes, which are those of a policy file or the UTF-8 encoding of a submitted document.
+    /// Reads a policy document from its bytes, which are those of a policy file or the UTF-8 encoding of a submitted
+    /// document.
     ///
     /// The errors are those the policy contract has a reader report for the document, and there is at least one.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Vec<PolicyError>> {
