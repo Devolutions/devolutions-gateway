@@ -30,7 +30,7 @@ use win_api_wrappers::raw::Win32::Security::{
     TOKEN_IMPERSONATE, TOKEN_QUERY, TokenImpersonation,
 };
 use win_api_wrappers::raw::Win32::Storage::FileSystem::{
-    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfo,
+    DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfo,
     SetFileInformationByHandle,
 };
 use win_api_wrappers::security::acl::{
@@ -1063,6 +1063,75 @@ fn remove_file_reports_whether_the_file_existed() -> anyhow::Result<()> {
     assert!(base.remove_file("file")?);
     assert!(!test.path().join("file").exists());
     assert!(!base.remove_file("file")?);
+    Ok(())
+}
+
+// oracle: mutant an exact-name operation that compares names ignoring case, as NTFS resolves them
+#[test]
+fn exact_name_operations_leave_an_entry_whose_name_differs_in_case() -> anyhow::Result<()> {
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    drop(base.create_file("FILE", &user_rule(), FileOptions::new())?);
+
+    let exact = FileOptions::new().read(true).exact_name(true);
+    assert!(base.open_file("file", &user_rule(), exact)?.is_none());
+    assert!(!base.rename_exact("file", "moved", Replace::Refuse)?);
+    assert!(!base.remove_file_exact("file")?);
+
+    let names: Vec<_> = base.entries()?.into_iter().map(|entry| entry.name).collect();
+    assert_eq!(names, ["FILE"]);
+    Ok(())
+}
+
+// oracle: regression #2237
+#[test]
+fn an_exact_name_open_or_create_fails_beside_an_entry_whose_name_differs_in_case() -> anyhow::Result<()> {
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    drop(base.create_file("FILE", &user_rule(), FileOptions::new())?);
+
+    let error = refusal(base.open_or_create_file("file", &user_rule(), FileOptions::new().exact_name(true)));
+    assert!(
+        matches!(error.kind(), ErrorKind::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+// oracle: mutant an exact-name operation that acts on nothing
+#[test]
+fn exact_name_operations_act_on_an_entry_named_exactly() -> anyhow::Result<()> {
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    drop(base.create_file("file", &user_rule(), FileOptions::new())?);
+
+    let exact = FileOptions::new().read(true).exact_name(true);
+    assert!(base.open_file("file", &user_rule(), exact)?.is_some());
+    assert!(base.rename_exact("file", "moved", Replace::Refuse)?);
+    assert!(base.remove_file_exact("moved")?);
+    assert!(base.entries()?.is_empty());
+    Ok(())
+}
+
+// oracle: mutant an exact-name rename whose handle shares deletion, so another handle can rename the entry meanwhile
+#[test]
+fn an_exact_name_rename_fails_while_another_handle_can_rename_the_entry() -> anyhow::Result<()> {
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    drop(base.create_file("file", &user_rule(), FileOptions::new())?);
+    // DELETE access, sharing everything, as a handle that renames the entry would hold.
+    let renamer = std::fs::OpenOptions::new()
+        .access_mode(DELETE.0)
+        .share_mode(0x7) // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        .open(test.path().join("file"))?;
+
+    let error = refusal(base.rename_exact("file", "moved", Replace::Refuse));
+    assert!(
+        matches!(error.kind(), ErrorKind::Io { source, .. } if source.raw_os_error() == Some(SHARING_VIOLATION)),
+        "{error:?}"
+    );
+    drop(renamer);
+    assert!(test.path().join("file").exists());
     Ok(())
 }
 

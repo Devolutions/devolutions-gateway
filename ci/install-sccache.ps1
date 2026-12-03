@@ -18,10 +18,29 @@ $Arch = @{'x64'='x86_64'; 'arm64'='aarch64'}[$Architecture]
 $downloadFolder = Join-Path ([System.IO.Path]::GetTempPath()) ([System.Guid]::NewGuid())
 New-Item -ItemType Directory -Path $downloadFolder | Out-Null
 
+# Retries every failure because the release CDN fails in ways that are hard to classify (DNS errors, 5xx, and a
+# non-standard "618 jwt:expired" for an expired download token); each retry follows a fresh redirect and token.
+function Invoke-WebRequestWithRetry {
+	param([hashtable]$Parameters, [int]$MaxAttempts = 5)
+
+	for ($attempt = 1; $true; $attempt++) {
+		try {
+			return Invoke-WebRequest @Parameters
+		} catch {
+			if ($attempt -ge $MaxAttempts) {
+				throw
+			}
+			$delay = 5 * [Math]::Pow(2, $attempt - 1)
+			Write-Warning "Request to $($Parameters.Uri) failed on attempt ${attempt}, retrying in ${delay}s: $_"
+			Start-Sleep -Seconds $delay
+		}
+	}
+}
+
 function Get-ExpectedChecksum {
 	param([string]$ChecksumUrl)
 
-	$response = Invoke-WebRequest -Uri $ChecksumUrl -UseBasicParsing
+	$response = Invoke-WebRequestWithRetry @{ Uri = $ChecksumUrl; UseBasicParsing = $true }
 	# Convert byte array to string if needed.
 	$checksumText = if ($response.Content -is [byte[]]) {
 		[System.Text.Encoding]::UTF8.GetString($response.Content)
@@ -53,7 +72,7 @@ try
 		$DownloadPath = Join-Path $downloadFolder $ArchiveFile
 
 		Write-Host "Downloading sccache from $Url"
-		Invoke-WebRequest -Uri $Url -OutFile $DownloadPath
+		Invoke-WebRequestWithRetry @{ Uri = $Url; OutFile = $DownloadPath }
 
 		Write-Host "Verifying checksum"
 		$expectedHash = Get-ExpectedChecksum -ChecksumUrl $ChecksumUrl
@@ -63,7 +82,10 @@ try
 		$installFolder = Join-Path $Env:RUNNER_TOOL_CACHE "sccache" $Version $Arch
 		New-Item -ItemType Directory -Path $installFolder -Force | Out-Null
 		Expand-Archive -Path $DownloadPath -DestinationPath $installFolder -Force
-		Write-Output (Join-Path $installFolder $Archive) | Out-File -FilePath $Env:GITHUB_PATH -Encoding utf8 -Append
+		$binFolder = Join-Path $installFolder $Archive
+		Write-Output $binFolder | Out-File -FilePath $Env:GITHUB_PATH -Encoding utf8 -Append
+		# GITHUB_PATH applies from the next step; the caller may run sccache in this one.
+		$Env:PATH = $binFolder + [System.IO.Path]::PathSeparator + $Env:PATH
 	} else {
 		$Suffix = @{'linux'='unknown-linux-musl'; 'osx'='apple-darwin'}[$Platform]
 		$Archive = "sccache-v${Version}-${Arch}-${Suffix}"
@@ -73,7 +95,7 @@ try
 		$DownloadPath = Join-Path $downloadFolder $ArchiveFile
 
 		Write-Host "Downloading sccache from $Url"
-		Invoke-WebRequest -Uri $Url -OutFile $DownloadPath
+		Invoke-WebRequestWithRetry @{ Uri = $Url; OutFile = $DownloadPath }
 
 		Write-Host "Verifying checksum"
 		$expectedHash = Get-ExpectedChecksum -ChecksumUrl $ChecksumUrl

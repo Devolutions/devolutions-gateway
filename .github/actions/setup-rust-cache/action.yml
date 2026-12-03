@@ -30,14 +30,36 @@ runs:
         script: |
           core.exportVariable('SCCACHE_GHA_ENABLED', 'on');
           core.exportVariable('RUSTC_WRAPPER', 'sccache');
+          // A compilation whose server connection fails falls back to the local compiler instead of failing the build.
+          core.exportVariable('SCCACHE_IGNORE_SERVER_IO_ERROR', '1');
           core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on');
           core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL);
           core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN);
 
+    # sccache only speeds up the build, so when it cannot be installed or started, the job builds without it.
+    # The server is started here, not by the first compilation, because its startup checks the cache storage and
+    # fails on transient GitHub cache errors, which would otherwise fail the compilation.
     - name: Install sccache
       if: ${{ inputs.sccache-enabled == 'true' }}
       shell: pwsh
       run: |
         $Platform = @{'Windows'='win'; 'Linux'='linux'; 'macOS'='osx'}['${{ runner.os }}']
         $Arch = @{'X64'='x64'; 'ARM64'='arm64'}['${{ runner.arch }}']
-        ${{ github.workspace }}/ci/install-sccache.ps1 -Platform $Platform -Architecture $Arch
+        try {
+          & '${{ github.workspace }}/ci/install-sccache.ps1' -Platform $Platform -Architecture $Arch
+
+          # The server keeps running for the rest of the job rather than stopping after ten idle minutes.
+          $Env:SCCACHE_IDLE_TIMEOUT = '0'
+          for ($Attempt = 1; $true; $Attempt++) {
+            sccache --start-server
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($Attempt -ge 3) { throw "sccache server failed to start after $Attempt attempts with exit code $LASTEXITCODE" }
+            Start-Sleep -Seconds (15 * $Attempt)
+          }
+        } catch {
+          Write-Output "::warning title=sccache unavailable::Building without sccache: $_"
+          # An empty RUSTC_WRAPPER makes Cargo run rustc directly.
+          Write-Output 'RUSTC_WRAPPER=' | Out-File -FilePath $Env:GITHUB_ENV -Encoding utf8 -Append
+          # The step ends with `exit $LASTEXITCODE`, which would otherwise fail it with sccache's exit code.
+          $global:LASTEXITCODE = 0
+        }

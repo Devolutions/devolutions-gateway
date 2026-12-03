@@ -68,6 +68,9 @@ openssl-probe = "0.2" # Same dependency as rustls-native-certs
 rustls-pemfile = "2.2" # Same dependency as rustls-native-certs
 base64 = "0.23" # Same dependency as rustls-pemfile
 
+[dev-dependencies]
+tokio = { version = "1.52", features = ["test-util"] }
+
 [target.'cfg(not(any(target_os = "windows", target_vendor = "apple")))'.dependencies]
 # doctor
 openssl = { version = "0.10", optional = true } # Same dependency as tokio-tungstenite/native-tls
