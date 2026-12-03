@@ -215,7 +215,7 @@ It is evidence for the Agent only, which never forwards it to the Authority.
 WinGet lists no machine entry with the architecture `Arm` on a supported system, and UniGetUI sends no `installedEntry` for one.
 `key` is the uninstall subkey name, verbatim.
 UniGetUI sends `installedEntry` for every WinGet row whose matched installation it knows, including rows linked to a catalog package.
-When `installedEntry` members would make the response exceed the frame size in `CONTRACT.package-management.md §registration`, UniGetUI omits `installedEntry` from every row instead of failing.
+When evidence members would make the response exceed the frame size in `CONTRACT.package-management.md §registration`, UniGetUI omits `installLocation` from every row instead of failing, and then `installedEntry` from every row if the response is still too large.
 The Agent treats an `installedEntry` as absent for that row, without failing the snapshot, when it is not an object, its `kind` is neither `Arp` nor `Msix`, or a member its `kind` requires is missing, not a string, or not one of the values above.
 For `Arp`, `key` must also be 1 to 255 characters with no backslash and no NUL; for `Msix`, both names must be nonempty with no backslash and no NUL.
 Other members are ignored.
@@ -366,7 +366,7 @@ It resolves the folder's final path, after links and junctions, and reports `UNK
 | `chocolatey` | ends with `lib\<package ID>` | a file `<package ID>.nuspec` that contains `<version>` followed by the row's version and `</version>` |
 | `uv` | ends with `<package ID>` | a file `uv-receipt.toml` and a directory `Lib\site-packages\<name>-<version>.dist-info` |
 | `npm`, `bun` | ends with `node_modules\<package ID>` and holds no other `node_modules` component, where `/` in a scoped package ID `@<scope>/<name>` separates two components | a file `package.json` whose `name` is the package ID and whose `version` is the row's version |
-| `winps`, `pwsh` | ends with `<package ID>\<version>` | a file `<package ID>.psd1` |
+| `winps`, `pwsh` | ends with `Modules\<package ID>\<version>` | a file `<package ID>.psd1` |
 | `dotnet-tool` | ends with `.store\<package ID>\<version>` | a directory `<package ID>\<version>` |
 | `pip` | any | a directory `<name>-<version>.dist-info` |
 
@@ -375,16 +375,19 @@ Path components compare ignoring ASCII case, and a file read for its content is 
 A package ID or version that is empty, `.` or `..`, or contains `\`, `/` (other than the one in a scoped npm or Bun package ID), `:` or NUL is never used.
 
 The folder's owner then decides the row's scope, from the profile directories that `ProfileImagePath`, expanded as Windows expands a `REG_EXPAND_SZ` value, names in `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList`.
-The Agent compares the folder's final path, ignoring case, with each profile directory as written and, when it can resolve it with its own rights, with that directory's final path:
+The Agent compares the folder's final path with each profile directory as written and, for the target user's profile, with that directory's final path resolved with the target user's rights; a path is inside a directory when it is that directory or continues it after a `\`, comparing with `CompareStringOrdinal` ignoring case.
+The Agent never resolves another account's profile directory; a folder in that profile reached through a link fails the machine checks below, because that profile's owner can change it.
 
-- `USER` when the final path is inside the target user's profile directory; the Agent checks the folder's contents with the target user's rights.
-- `MACHINE` when the final path is outside every profile directory, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced.
+- `USER` when the final path is inside the target user's profile directory; the Agent checks the folder's contents with the target user's rights, and each entry it checks must resolve to exactly the folder's final path followed by the entry's relative path.
+- `MACHINE` when the final path is outside every profile directory, the manager is not `npm`, `bun` or `pip`, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced.
   No directory on the way may be a link, be owned by a principal other than SYSTEM, the Administrators group, `NT SERVICE\TrustedInstaller` or a Windows process trust label, or grant any other principal a right to delete, rename or re-permission it or to delete its entries; the folder also grants no other principal a right to add entries.
   The Agent checks the folder's contents the same way, and each file it checks grants no other principal a right to change it.
 - `UNKNOWN` when the final path is inside another account's profile; when the folder is missing, unreadable or not on a local disk volume; when the Agent cannot act as the target user; or when the `ProfileList` key, one of its subkeys or the `TSUserEnabled` value cannot be read, or the `ProfileList` key or one of its subkeys, reached without a link, is not a trusted key as defined for trusted machine entries.
 
+An application can ship its own `node_modules` or Python environment, which holds the same layout without being a device-wide installation of the package, so an `npm`, `bun` or `pip` folder outside every profile is `UNKNOWN`.
+
 A row whose folder identifies the same installation as another row of its manager, by its final path and, for `pip`, the package's normalized `<name>`, is `UNKNOWN`, whether or not either row's contents check passes.
-When the Agent's checks take longer than 20 seconds, or the checks of four earlier replies are still running, it reports `UNKNOWN` for every row of that reply.
+When the Agent's checks take longer than 20 seconds, or the checks of four earlier replies are still running, it reports `UNKNOWN` for every row of that reply, and it starts no folder lookup for that reply after the 20 seconds.
 
 A WinGet row without an `installedEntry` is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that key is a trusted machine entry whose `DisplayName` and `DisplayVersion` equal the row's `name` and `version`, and `USER` when that key is such a trusted per-user product instead.
 That is the ID WinGet gives an uninstall entry under `HKLM` it does not link to a catalog package, including one Windows Installer wrote for a product installed for one user.

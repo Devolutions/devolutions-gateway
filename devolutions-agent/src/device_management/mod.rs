@@ -608,16 +608,17 @@ async fn collect_inventory(
     let user_sid = endpoint.user_sid().clone();
     let session_id = endpoint.session_id();
     let unproven = snapshot.clone();
-    // UNTESTED: An install folder behind a link to an unresponsive share can stall a worker past the request, so at most `MAX_OWNERSHIP_WORKERS` workers run at once, and a reply that finds none free or waits too long reports every row as unknown.
+    // UNTESTED: An install folder behind a link to an unresponsive share can stall a worker past the request, so at most `MAX_OWNERSHIP_WORKERS` workers run at once, a worker starts no folder lookup once the timeout has passed, and a reply that finds no worker free or waits too long reports every row as unknown.
     // Check that a worker keeps its slot until it exits and that the timeout still bounds the request when changing this function.
     let Ok(slot) = OWNERSHIP_WORKERS.try_acquire() else {
         warn!("Too many ownership checks are still running; every package reports an unknown scope");
         return Ok(unproven);
     };
+    let deadline = std::time::Instant::now() + OWNERSHIP_TIMEOUT;
     let classified = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let mut snapshot = snapshot;
-        ownership::classify_device_rows(&user_sid, session_id, &mut snapshot.packages, &evidence);
+        ownership::classify_device_rows(&user_sid, session_id, deadline, &mut snapshot.packages, &evidence);
         snapshot
     });
     match tokio::time::timeout(OWNERSHIP_TIMEOUT, classified).await {
