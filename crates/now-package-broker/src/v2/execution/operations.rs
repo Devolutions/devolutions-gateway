@@ -9,7 +9,7 @@ use now_policy_api::v2;
 use now_policy_eval::Request;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, trace, warn};
 use uuid::Uuid;
 
 use super::owner::Owner;
@@ -131,7 +131,8 @@ impl EventAudience {
         Audience::Admitted(Arc::new(move |pipe| match identify(pipe) {
             Ok(client) => client == owner,
             Err(error) => {
-                debug!(
+                // This failure may repeat with every connection the channel refuses for it.
+                trace!(
                     %operation_id,
                     error = format!("{error:#}"),
                     "Failed to identify the client of an event channel"

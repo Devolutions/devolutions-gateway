@@ -512,15 +512,10 @@ fn has_json_media_type(headers: &HeaderMap) -> bool {
         //
         // [RFC 9110 §5.5]: https://www.rfc-editor.org/rfc/rfc9110#section-5.5
         let value = value.as_bytes();
-        let mut media_type = value.split(|byte| *byte == b';').next().unwrap_or(value);
-        while let [b' ' | b'\t', rest @ ..] = media_type {
-            media_type = rest;
-        }
-        while let [rest @ .., b' ' | b'\t'] = media_type {
-            media_type = rest;
-        }
+        let media_type = value.split(|byte| *byte == b';').next().unwrap_or(value);
 
-        media_type.eq_ignore_ascii_case(b"application/json")
+        // Space and tab are the only ASCII whitespace a header value holds.
+        media_type.trim_ascii().eq_ignore_ascii_case(b"application/json")
     })
 }
 

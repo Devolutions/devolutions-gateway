@@ -554,7 +554,7 @@ mod windows_channel {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use tokio_util::sync::CancellationToken;
-    use tracing::{debug, warn};
+    use tracing::{debug, trace, warn};
     use win_api_wrappers::identity::sid::Sid;
     use win_api_wrappers::security::acl::{Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee};
     use win_api_wrappers::security::attributes::SecurityAttributesInit;
@@ -1053,7 +1053,8 @@ mod windows_channel {
                 return Ok(Some(server));
             }
 
-            debug!(operation_id, "Refused a connection to the event channel");
+            // A process that is refused may connect again after every pause, for as long as the operation runs.
+            trace!(operation_id, "Refused a connection to the event channel");
             // The same instance listens again: the pipe never has a second one.
             server
                 .disconnect()

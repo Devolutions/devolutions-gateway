@@ -153,15 +153,8 @@ fn token_of(headers: &HeaderMap) -> Option<TokenDigest> {
         return None;
     }
 
-    let mut value = value.as_bytes();
-    while let [b' ' | b'\t', rest @ ..] = value {
-        value = rest;
-    }
-    while let [rest @ .., b' ' | b'\t'] = value {
-        value = rest;
-    }
-
-    Some(TokenDigest::of(value))
+    // Space and tab are the only ASCII whitespace a header value holds.
+    Some(TokenDigest::of(value.as_bytes().trim_ascii()))
 }
 
 /// The response to a request the broker holds `started` for, with the status the operation has now.
