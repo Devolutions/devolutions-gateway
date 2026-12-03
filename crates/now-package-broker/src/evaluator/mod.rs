@@ -205,11 +205,13 @@ pub(crate) fn has_unacceptable_kill_process_name(request: &PackageRequest) -> bo
         .any(|process| !is_acceptable_kill_process_name(&normalize_kill_process_name(&process.0)))
 }
 
-/// Whether the request runs with the standard token although it acts machine-wide, or with a scope that its
-/// custom parameters leave unknown, without asking for the machine scope in its scope option.
+/// Whether the request runs with the standard token and either acts machine-wide without asking for the
+/// machine scope in its scope option, or has a scope that its custom parameters leave unknown.
 ///
 /// Such a request would install, update or uninstall machine-wide without saying so, as Chocolatey does when
 /// the scope is absent or WinGet does with `--scope machine` in its custom parameters.
+/// Custom parameters leave the scope unknown when they set it although the scope option is present, set it
+/// more than once, or give it an unrecognized value; the request may then act machine-wide too.
 /// The server rejects it before policy evaluation so audit mode cannot override the rejection.
 pub(crate) fn has_unannounced_machine_scope(request: &PackageRequest) -> bool {
     if effective_execution_elevation(request) != Elevation::Standard {

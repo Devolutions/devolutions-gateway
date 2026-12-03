@@ -204,6 +204,8 @@ pub(crate) fn is_manifest_location(value: &str) -> bool {
 /// A percent-encoded character, a fragment, user information, an explicit port, an empty host, a trailing
 /// `.` on the host or on a path segment, a numeric host, or an absent path, which URL rules read as `/`,
 /// would let another text fetch the same manifest, which a policy naming the URL would not match.
+/// So would an empty path segment, other than the root's, because servers commonly merge repeated slashes
+/// and ignore a trailing one.
 /// Scoop may also split the text after an `@` off the URL as a version.
 /// .NET, which fetches the manifest, also reads `\` as `/` and maps a non-ASCII host to its ASCII
 /// spelling, so only printable ASCII other than `\` is accepted.
@@ -240,6 +242,11 @@ fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
     // `...` acts as `..`.
     if path.split('/').any(|segment| segment.ends_with('.')) {
         bail!("Scoop manifest URL path segments cannot end with a period: {url}");
+    }
+    // Servers commonly merge repeated slashes and ignore a trailing one, so `//app.json` and `app.json/` may
+    // fetch `app.json`; only the root `https://host/` keeps its empty path.
+    if !path.is_empty() && path.split('/').any(str::is_empty) {
+        bail!("Scoop manifest URL path segments cannot be empty: {url}");
     }
 
     Ok(())
@@ -511,6 +518,12 @@ mod tests {
             "https://example.test/app.json.",
             "https://example.test/x./app.json",
             "https://example.test/.../app.json",
+            // Servers commonly merge repeated slashes and ignore a trailing one.
+            // oracle: reference nginx `merge_slashes`, which is on by default
+            "https://example.test//app.json",
+            "https://example.test/apps//app.json",
+            // oracle: reference Express `strict routing`, off by default, under which `/app.json/` routes as `/app.json`
+            "https://example.test/app.json/",
         ] {
             let mut request = make_request();
             request.source.name = url.to_owned();

@@ -1022,16 +1022,18 @@ impl BrokerState {
         }
 
         // A request that acts machine-wide with the standard token, without asking for the machine scope, would
-        // install, update or uninstall for every user without saying so. Like the gates above, this is not
-        // bypassable by audit mode.
+        // install, update or uninstall for every user without saying so.
+        // A scope that custom parameters leave unknown may be machine-wide too.
+        // Like the gates above, this is not bypassable by audit mode.
         if evaluator::has_unannounced_machine_scope(request) {
             warn!(
                 request_id = %request.request_id,
-                "Rejecting request: machine-wide operation without the machine scope"
+                "Rejecting request: machine-wide operation without the machine scope, or a scope custom parameters leave unknown"
             );
             return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
-                "an operation that acts machine-wide must request the machine scope",
+                "an operation that acts machine-wide must request the machine scope, and custom parameters may set \
+                 the scope only when the request leaves it unset, at most once, and with a recognized value",
             )));
         }
 

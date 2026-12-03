@@ -68,6 +68,19 @@ fn validate_dotnet_request(request: &PackageRequest) -> anyhow::Result<()> {
     if request.package.id.0.starts_with('-') {
         bail!(".NET package id cannot start with a hyphen");
     }
+    // `dotnet` replaces an element starting with `@` by the lines of the response file it names, which may
+    // name another package or add options.
+    if request.package.id.0.starts_with('@') {
+        bail!(".NET package id cannot start with '@'");
+    }
+    if request
+        .options
+        .custom_install_location
+        .as_deref()
+        .is_some_and(|path| path.starts_with('@'))
+    {
+        bail!(".NET tool path cannot start with '@'");
+    }
     if request.options.interactive {
         bail!(".NET interactive operations are not supported by the broker");
     }
@@ -298,6 +311,28 @@ mod tests {
         let mut request = make_request();
         request.package.id = PackageIdentifier::from("dotnet-ef".to_owned());
         build_dotnet_command(&request).expect("inner hyphen is accepted");
+    }
+
+    // oracle: reference .NET SDK 10.0.401, where `dotnet tool list @h.rsp` with `--help` in `h.rsp` prints the help
+    #[test]
+    fn arguments_naming_a_response_file_are_rejected() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            let mut request = make_request();
+            request.operation = operation;
+            request.package.version = None;
+            request.package.architecture = None;
+            request.package.id = PackageIdentifier::from(r"@C:\Users\u\tool.rsp".to_owned());
+            build_dotnet_command(&request).expect_err("response file");
+
+            request.package.id = PackageIdentifier::from("dotnetsay".to_owned());
+            build_dotnet_command(&request).expect("plain id");
+
+            request.options.custom_install_location = Some(r"@C:\Users\u\tool.rsp".to_owned());
+            build_dotnet_command(&request).expect_err("response file as tool path");
+
+            request.options.custom_install_location = Some(r"C:\Tools".to_owned());
+            build_dotnet_command(&request).expect("plain tool path");
+        }
     }
 
     #[test]
