@@ -585,12 +585,9 @@ mod tests {
     }
     impl Machine {
         fn new() -> Self {
-            // The system temporary directory can be writable by other accounts, which fails the check of the directories
-            // above, so the root is under the user's local application data directory where there is one.
-            let base = std::env::var_os("LOCALAPPDATA")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let root = tempfile::tempdir_in(base).expect("create test directory");
+            // The directories above must pass private-fs's check, so a temporary directory that other accounts can
+            // replace makes every test fail, as it does for the private-fs suite.
+            let root = tempfile::tempdir().expect("create test directory");
             let path = Utf8Path::from_path(root.path())
                 .expect("the test directory path is UTF-8")
                 .to_owned();
