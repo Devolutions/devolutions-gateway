@@ -6,7 +6,9 @@
 //! `MACHINE` needs state that only administrators can write, and `USER` needs state in the target user's own profile.
 //! Every row the Agent cannot prove keeps an unknown scope.
 //!
-//! The rules are in `crates/agent-channel-proto/CONTRACT.package-management.md` §inventory.
+//! The rules are in [CONTRACT.package-management.md §inventory "Inventory"][contract].
+//!
+//! [contract]: ../../../crates/agent-channel-proto/CONTRACT.package-management.md#inventory
 
 use std::collections::HashMap;
 
@@ -256,25 +258,34 @@ fn machine_arp_key(id: &str) -> Option<(View, &str)> {
 }
 
 /// Returns the installation a WinGet package ID names in any case, when it is WinGet's local ID for an uninstall entry or MSIX package.
+///
+/// Names are checked before their case is folded, because folding can lengthen them.
 fn package_id_target(id: &str) -> Option<Target> {
-    let id = fold_key_case(id);
-    let view = |architecture: &str| match architecture {
+    let strip = |prefix: &str| {
+        id.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &id[prefix.len()..])
+    };
+    let view = |architecture: &str| match architecture.to_ascii_uppercase().as_str() {
         "X64" | "ARM64" => Some(View::Wide),
         "X86" => Some(View::Narrow),
         _ => None,
     };
-    if let Some((architecture, key)) = id.strip_prefix(r"ARP\MACHINE\").and_then(|rest| rest.split_once('\\')) {
+    if let Some((architecture, key)) = strip(r"ARP\Machine\").and_then(|rest| rest.split_once('\\')) {
         return view(architecture)
             .filter(|_| is_entry_key(key))
-            .map(|view| Target::Machine(view, key.to_owned()));
+            .map(|view| Target::Machine(view, fold_key_case(key)));
     }
-    if let Some((architecture, key)) = id.strip_prefix(r"ARP\USER\").and_then(|rest| rest.split_once('\\')) {
-        return (view(architecture).is_some() && is_entry_key(key)).then(|| Target::User(key.to_owned()));
+    if let Some((architecture, key)) = strip(r"ARP\User\").and_then(|rest| rest.split_once('\\')) {
+        return (view(architecture).is_some() && is_entry_key(key)).then(|| Target::User(fold_key_case(key)));
     }
-    let full_name = id.strip_prefix(r"MSIX\")?;
-    is_plain(full_name).then(|| Target::Msix(full_name.to_owned()))
+    let full_name = strip(r"MSIX\")?;
+    is_plain(full_name).then(|| Target::Msix(fold_key_case(full_name)))
 }
 /// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid`.
+// UNTESTED: When `MachineRegistryTrust::establish` fails, no row is `MACHINE`, because legacy application compatibility mode lets Remote Desktop users write machine uninstall entries.
+// When the MSIX package manager cannot be created, no MSIX row is `USER`.
+// Tests use a fake for both and cannot reach these failures; check that `machine_entry` and `msix_registered` still fail closed when changing this function.
 #[cfg(windows)]
 pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPackage], evidence: &[Evidence]) {
     let trust = now_package_broker::MachineRegistryTrust::establish()
@@ -847,6 +858,25 @@ mod tests {
         ];
 
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 4]);
+    }
+
+    #[test]
+    fn package_id_whose_key_lengthens_when_folded_still_names_its_installation() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let key = "ß".repeat(128);
+        let id = format!(r"ARP\Machine\X64\{key}");
+        let mut installations = Fake::default();
+        let rows = vec![
+            (winget_row(&id, "Example", "1.0"), Evidence::default()),
+            (winget_row(&id, "Example", "1.0"), Evidence::default()),
+        ];
+
+        assert_eq!(
+            package_id_target(&id),
+            Some(Target::Machine(View::Wide, "SS".repeat(128)))
+        );
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
+        assert_eq!(installations.lookups, 0);
     }
 
     #[test]
