@@ -342,7 +342,8 @@ Every other row is `UNKNOWN`, including any row whose evidence disagrees with wh
 
 Names and versions compare exactly, including case.
 An `installedEntry` is compared by version only, because a row linked to a catalog package carries the catalog's name.
-Which entry a catalog-linked row names comes from WinGet's matching in the target user's session, so a forged `installedEntry` can name any trusted machine entry with the row's version that no other row of its manager names.
+A scope proven from an `installedEntry` means that the installation the entry names exists, is owned as that scope says, and has the row's version; it does not prove that WinGet linked the row's package to that installation, which only WinGet's matching in the target user's session establishes and the Agent does not run.
+A forged `installedEntry` can therefore name any trusted machine entry with the row's version that no other row of its manager names.
 A row describes the one installation its `installedEntry` names.
 When the same package and version are installed both machine-wide and for the target user, UniGetUI may report one row that names either entry; its scope is that of the entry it names, and it says nothing about the other installation.
 When the Agent cannot read `TSUserEnabled`, no row is `MACHINE`.
