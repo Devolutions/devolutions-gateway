@@ -83,7 +83,9 @@ mod matching;
 mod version;
 mod wildcard;
 
-pub(crate) use builtin_rules::{is_acceptable_kill_process_name, normalize_kill_process_name};
+pub(crate) use builtin_rules::{
+    is_acceptable_kill_process_name, is_literal_kill_process_name, normalize_kill_process_name,
+};
 pub(crate) use custom_options::{custom_options, has_non_ascii_option_name};
 pub(crate) use wildcard::has_powershell_wildcard_syntax;
 

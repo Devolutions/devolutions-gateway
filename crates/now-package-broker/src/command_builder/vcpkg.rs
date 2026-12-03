@@ -12,11 +12,24 @@
 use anyhow::bail;
 use now_policy_api::{Elevation, Operation, PackageRequest, Scope};
 
-use super::uses_default_source;
+use super::{SourceChoice, uses_default_source};
 
 /// Build the vcpkg command line from a validated request.
 pub fn build_vcpkg_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_vcpkg_request(request)?;
+    build_vcpkg_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
+}
+
+/// Build the command of a run whose token has the elevation `elevation`, on the source that `source` chooses.
+pub(crate) fn build_vcpkg_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_vcpkg_request(request, source, elevation)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -24,7 +37,11 @@ pub fn build_vcpkg_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
         Operation::Uninstall => "remove",
     };
 
-    let mut command = vec!["vcpkg.exe".to_owned(), operation.to_owned(), package_spec(request)?];
+    let mut command = vec![
+        "vcpkg.exe".to_owned(),
+        operation.to_owned(),
+        package_spec(request, source)?,
+    ];
 
     match request.operation {
         Operation::Install => {}
@@ -35,17 +52,17 @@ pub fn build_vcpkg_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
     Ok(command)
 }
 
-fn validate_vcpkg_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_vcpkg_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("vcpkg machine-scope operations are not supported by the broker");
     }
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("vcpkg elevated operations are not supported by the broker");
     }
     if request.source.url.is_some() {
         bail!("vcpkg package sources with URLs are not supported by the broker");
     }
-    if !uses_default_source("vcpkg", request)? && !is_valid_triplet(&request.source.name) {
+    if !uses_default_source("vcpkg", request, source)? && !is_valid_triplet(&request.source.name) {
         bail!("vcpkg package source name must be a triplet");
     }
     if request.package.version.is_some() {
@@ -82,8 +99,11 @@ fn validate_vcpkg_request(request: &PackageRequest) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn package_spec(request: &PackageRequest) -> anyhow::Result<String> {
-    let triplet = request.source.name.trim();
+fn package_spec(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<String> {
+    let triplet = match source {
+        SourceChoice::Request => request.source.name.trim(),
+        SourceChoice::Manager => "",
+    };
     let package_id = request.package.id.0.trim();
 
     if package_id.is_empty() {
@@ -103,8 +123,14 @@ fn package_spec(request: &PackageRequest) -> anyhow::Result<String> {
         }
         Ok(package_id.to_owned())
     } else if triplet.is_empty() {
-        // vcpkg would otherwise act on the default triplet, which may not be the installed one.
-        bail!("vcpkg package id must carry a triplet when the request has no source");
+        match source {
+            // vcpkg would otherwise act on the default triplet, which may not be the installed one.
+            SourceChoice::Request => {
+                bail!("vcpkg package id must carry a triplet when the request has no source")
+            }
+            // The request leaves the triplet to vcpkg, which acts on its default one.
+            SourceChoice::Manager => Ok(package_id.to_owned()),
+        }
     } else {
         Ok(format!("{package_id}:{triplet}"))
     }
@@ -242,6 +268,36 @@ mod tests {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
         build_vcpkg_command(&request).expect_err("install requires a source");
     }
+
+    // The package id of a request that leaves the triplet to vcpkg is still a port spec.
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §bypass-reading
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.policy.md §manager-vcpkg
+    #[test]
+    fn a_request_that_leaves_the_triplet_to_vcpkg_must_name_a_port_spec() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for id in [
+                "",
+                "Zlib",
+                "-zlib",
+                "zlib:",
+                "zlib:x64:windows",
+                "zlib[]",
+                "zlib[core",
+                "zlib --overlay-ports=ports",
+            ] {
+                let mut request = make_request();
+                request.operation = operation;
+                request.source.name = String::new();
+                request.package.id = PackageIdentifier::from(id.to_owned());
+
+                assert!(
+                    build_vcpkg_command_as(&request, SourceChoice::Manager, Elevation::Standard).is_err(),
+                    "{operation:?} {id}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn install_appends_source_triplet() {
         let request = make_request();

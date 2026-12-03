@@ -263,8 +263,11 @@ impl OperationEventSink {
     }
 
     /// Queue a `StatusUpdated` notification frame.
+    ///
+    /// Never panics: an operation may be ended while a panic unwinds, where a second panic aborts the process.
+    /// A queue whose lock is poisoned is used as it is.
     pub fn status_updated(&self) {
-        let mut state = self.queue.state.lock().expect("event queue lock poisoned");
+        let mut state = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return;
         }
@@ -277,8 +280,10 @@ impl OperationEventSink {
     ///
     /// Flushes buffered incomplete UTF-8 sequences first, so `Finish` is always
     /// the last frame.
+    ///
+    /// Never panics, for the reason [`Self::status_updated`] does not.
     pub fn finish(&self) {
-        let mut state = self.queue.state.lock().expect("event queue lock poisoned");
+        let mut state = self.queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return;
         }
@@ -508,15 +513,39 @@ fn overflow_frame(stream: OutputStream, bytes_skipped: u32) -> EventFrame {
     }
 }
 
+/// The protocol version an event channel announces in its `Hello` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelVersion {
+    /// The version of the channel of an operation started on a 1.x route.
+    V1_0,
+    /// The version of the channel of an operation started by a 2.0 request ([§frames]).
+    ///
+    /// [§frames]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#frames
+    V2_0,
+}
+
+impl ChannelVersion {
+    /// The major and minor numbers of the version.
+    #[cfg(windows)]
+    fn numbers(self) -> (u16, u16) {
+        use now_policy_api::event_channel::{EVENT_CHANNEL_VERSION_MAJOR, EVENT_CHANNEL_VERSION_MINOR};
+
+        match self {
+            Self::V1_0 => (EVENT_CHANNEL_VERSION_MAJOR, EVENT_CHANNEL_VERSION_MINOR),
+            Self::V2_0 => (2, 0),
+        }
+    }
+}
+
 #[cfg(windows)]
-pub use windows_channel::open_operation_channel;
+pub use windows_channel::{open_operation_channel, open_operation_channel_announcing};
 
 #[cfg(windows)]
 mod windows_channel {
     use std::time::Duration;
 
     use anyhow::Context as _;
-    use now_policy_api::event_channel::{EVENT_CHANNEL_VERSION_MAJOR, EVENT_CHANNEL_VERSION_MINOR, EventFrame};
+    use now_policy_api::event_channel::EventFrame;
     use now_policy_api::{EventChannel, EventChannelKind};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -529,7 +558,7 @@ mod windows_channel {
     use windows::Win32::Security::Authorization::SET_ACCESS;
     use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
 
-    use super::{OperationEventSink, operation_pipe_name};
+    use super::{ChannelVersion, OperationEventSink, operation_pipe_name};
 
     /// How long the channel stays available for a late client connection after the
     /// operation finished without any client having connected.
@@ -556,11 +585,23 @@ mod windows_channel {
         operation_id: &str,
         client_sid: &Sid,
     ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
+        open_operation_channel_announcing(ChannelVersion::V1_0, operation_id, client_sid)
+    }
+
+    /// Create the event channel for an operation, whose `Hello` frame announces `version`.
+    ///
+    /// It is otherwise [`open_operation_channel`], except that SYSTEM and Administrators open the pipe of a channel
+    /// announcing 2.0 for reading only, as the client user does.
+    pub fn open_operation_channel_announcing(
+        version: ChannelVersion,
+        operation_id: &str,
+        client_sid: &Sid,
+    ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
         let sink = OperationEventSink::new();
         let pipe_name = operation_pipe_name(operation_id);
         let pipe_path = format!(r"\\.\pipe\{pipe_name}");
 
-        let security_attributes = build_channel_security_attributes(client_sid)
+        let security_attributes = build_channel_security_attributes(version, client_sid)
             .context("failed to build event channel security attributes")?;
 
         // SAFETY: `create_with_security_attributes_raw` requires a pointer to a valid
@@ -588,14 +629,19 @@ mod windows_channel {
         let writer_sink = sink.clone();
         let operation_id = operation_id.to_owned();
         tokio::spawn(async move {
-            run_channel(server, writer_sink, &operation_id).await;
+            run_channel(version, server, writer_sink, &operation_id).await;
         });
 
         Ok((sink, descriptor))
     }
 
     /// Serve one client connection on the operation's event pipe, best-effort.
-    async fn run_channel(server: NamedPipeServer, sink: OperationEventSink, operation_id: &str) {
+    async fn run_channel(
+        version: ChannelVersion,
+        server: NamedPipeServer,
+        sink: OperationEventSink,
+        operation_id: &str,
+    ) {
         // Wait for a client; once the operation finishes without one, linger only
         // for a bounded grace period so late clients can still fetch the frames.
         let connected = tokio::select! {
@@ -615,9 +661,10 @@ mod windows_channel {
         debug!(operation_id, "Client connected to the event channel");
         let mut server = server;
 
+        let (version_major, version_minor) = version.numbers();
         let hello = EventFrame::Hello {
-            version_major: EVENT_CHANNEL_VERSION_MAJOR,
-            version_minor: EVENT_CHANNEL_VERSION_MINOR,
+            version_major,
+            version_minor,
         };
         if let Err(error) = write_frame(&mut server, &hello).await {
             sink.abandon();
@@ -678,27 +725,48 @@ mod windows_channel {
         Ok(())
     }
 
-    /// Security descriptor for a per-operation event pipe:
-    /// - SYSTEM: full control
-    /// - Administrators: full control
+    /// The access the event pipe of an operation grants, when its channel announces `version`:
+    /// - SYSTEM and Administrators: read on a channel that announces 2.0 ([§event-channel]), and full control on
+    ///   one that announces 1.0, which 1.x clients may depend on
     /// - requesting client user: read (the channel is one-way, server to client)
-    fn build_channel_security_attributes(
+    ///
+    /// The broker's own end is the handle that created the pipe, whose access these entries do not decide.
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    pub(super) fn channel_access_entries(
+        version: ChannelVersion,
         client_sid: &Sid,
-    ) -> anyhow::Result<win_api_wrappers::security::attributes::SecurityAttributes> {
+    ) -> anyhow::Result<[ExplicitAccess; 3]> {
         let system_sid =
             Sid::from_well_known(Security::WinLocalSystemSid, None).context("failed to create SYSTEM SID")?;
         let admins_sid = Sid::from_well_known(Security::WinBuiltinAdministratorsSid, None)
             .context("failed to create Administrators SID")?;
 
-        let entries = [
+        // UNTESTED: A process of the local system or of an elevated member of the Administrators group opens the pipe
+        // of a 2.0 operation for reading, and no entry grants it write access to the data of the pipe.
+        // Full control would let those two principals write to the channel.
+        // The entries do not decide what the owner of the pipe can do: it keeps the right to read and to change the
+        // DACL.
+        // The tests read these entries and open the pipe as the user that runs them only; when changing the entries
+        // or how the descriptor is built from them, open such a pipe for reading and for writing from a process of
+        // each of the two principals.
+        //
+        // Full control is for the version existing 1.x clients use, and no other: a version added to the type gets
+        // its access decided here.
+        let privileged_access = match version {
+            ChannelVersion::V1_0 => GENERIC_ALL.0,
+            ChannelVersion::V2_0 => FILE_GENERIC_READ.0,
+        };
+
+        Ok([
             ExplicitAccess {
-                access_permissions: GENERIC_ALL.0,
+                access_permissions: privileged_access,
                 access_mode: SET_ACCESS,
                 inheritance: Security::ACE_FLAGS(0),
                 trustee: Trustee::Sid(system_sid),
             },
             ExplicitAccess {
-                access_permissions: GENERIC_ALL.0,
+                access_permissions: privileged_access,
                 access_mode: SET_ACCESS,
                 inheritance: Security::ACE_FLAGS(0),
                 trustee: Trustee::Sid(admins_sid),
@@ -709,7 +777,16 @@ mod windows_channel {
                 inheritance: Security::ACE_FLAGS(0),
                 trustee: Trustee::Sid(client_sid.clone()),
             },
-        ];
+        ])
+    }
+
+    /// Security descriptor for a per-operation event pipe, whose DACL is protected and has the entries of
+    /// [`channel_access_entries`] only.
+    fn build_channel_security_attributes(
+        version: ChannelVersion,
+        client_sid: &Sid,
+    ) -> anyhow::Result<win_api_wrappers::security::attributes::SecurityAttributes> {
+        let entries = channel_access_entries(version, client_sid)?;
 
         let empty_acl = Acl::new().context("failed to create empty ACL")?;
         let dacl = empty_acl.set_entries(&entries).context("failed to set ACL entries")?;
@@ -1057,6 +1134,25 @@ mod tests {
 
         assert_eq!(sink.next_frame().await, None);
     }
+
+    // oracle: mutant panicking in a status update or a finish on a poisoned queue lock, which aborts the broker when an operation is ended while a panic unwinds
+    #[test]
+    fn a_status_update_and_a_finish_close_a_queue_whose_lock_is_poisoned() {
+        let sink = OperationEventSink::new();
+        let poisoner = sink.clone();
+        std::thread::spawn(move || {
+            let _state = poisoner.queue.state.lock().expect("lock the queue");
+            panic!("poison the queue lock");
+        })
+        .join()
+        .expect_err("the thread panics");
+        assert!(sink.queue.state.is_poisoned());
+
+        sink.status_updated();
+        sink.finish();
+
+        assert!(sink.queue.finished.is_cancelled());
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -1122,6 +1218,134 @@ mod pipe_tests {
             Some(&EventFrame::Hello {
                 version_major: EVENT_CHANNEL_VERSION_MAJOR,
                 version_minor: EVENT_CHANNEL_VERSION_MINOR,
+            })
+        );
+    }
+
+    // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §frames
+    #[tokio::test]
+    async fn the_channel_of_a_2_0_operation_announces_version_2_0() {
+        let operation_id = test_operation_id("hello-2-0");
+        let (sink, descriptor) =
+            open_operation_channel_announcing(ChannelVersion::V2_0, &operation_id, &current_user_sid())
+                .expect("open channel");
+
+        let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .write(false)
+            .open(format!(r"\\.\pipe\{}", descriptor.path))
+            .expect("connect to event channel pipe");
+        let mut frame = [0u8; 10];
+        client.read_exact(&mut frame).await.expect("first frame");
+        sink.finish();
+
+        assert_eq!(
+            frame,
+            [
+                0x04, 0x00, 0x00, 0x00, // Body size.
+                0x00, 0x00, // HELLO.
+                0x02, 0x00, // Major version.
+                0x00, 0x00, // Minor version.
+            ]
+        );
+    }
+
+    /// Checks that the pipe of a channel announcing `version` grants the local system and Administrators the access
+    /// `privileged_access`, the client user read access, and nobody else anything.
+    fn assert_channel_access(version: ChannelVersion, privileged_access: u32) {
+        use win_api_wrappers::security::acl::Trustee;
+        use windows::Win32::Security::Authorization::SET_ACCESS;
+        use windows::Win32::Security::{WinBuiltinAdministratorsSid, WinLocalSystemSid};
+        use windows::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+
+        let client = current_user_sid();
+
+        let entries = windows_channel::channel_access_entries(version, &client).expect("entries");
+
+        assert!(
+            entries.iter().all(|entry| entry.access_mode == SET_ACCESS),
+            "{entries:?}"
+        );
+        let granted: Vec<(Sid, u32)> = entries
+            .into_iter()
+            .map(|entry| {
+                let Trustee::Sid(sid) = entry.trustee;
+                (sid, entry.access_permissions)
+            })
+            .collect();
+        let expected = [
+            (
+                Sid::from_well_known(WinLocalSystemSid, None).expect("local system"),
+                privileged_access,
+            ),
+            (
+                Sid::from_well_known(WinBuiltinAdministratorsSid, None).expect("Administrators"),
+                privileged_access,
+            ),
+            (client, FILE_GENERIC_READ.0),
+        ];
+        assert_eq!(granted.len(), expected.len(), "{granted:?}");
+        for principal in &expected {
+            assert!(granted.contains(principal), "{principal:?} is not in {granted:?}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[test]
+    fn the_pipe_of_a_2_0_operation_grants_its_three_principals_read_access_and_no_other() {
+        assert_channel_access(
+            ChannelVersion::V2_0,
+            windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0,
+        );
+    }
+
+    // oracle: mutant narrowing the access to the pipe of a 1.x operation, which 1.x clients may depend on
+    #[test]
+    fn the_pipe_of_a_1_x_operation_grants_the_local_system_and_administrators_full_control() {
+        assert_channel_access(ChannelVersion::V1_0, windows::Win32::Foundation::GENERIC_ALL.0);
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn the_user_of_a_2_0_operation_opens_its_pipe_for_reading_and_never_for_writing() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let operation_id = test_operation_id("read-only-2-0");
+        let (sink, descriptor) =
+            open_operation_channel_announcing(ChannelVersion::V2_0, &operation_id, &current_user_sid())
+                .expect("open channel");
+        let path = format!(r"\\.\pipe\{}", descriptor.path);
+
+        for (read, write) in [(true, true), (false, true)] {
+            let error = ClientOptions::new()
+                .read(read)
+                .write(write)
+                .open(&path)
+                .expect_err("the pipe opened for writing");
+
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "read {read}, write {write}: {error}"
+            );
+        }
+        ClientOptions::new().write(false).open(&path).expect("open for reading");
+        sink.finish();
+    }
+
+    // oracle: reference now-policy-api 0.7.1 EVENT_CHANNEL_VERSION_MAJOR and EVENT_CHANNEL_VERSION_MINOR
+    #[tokio::test]
+    async fn the_channel_of_a_1_x_operation_announces_version_1_0() {
+        let operation_id = test_operation_id("hello-1-0");
+        let (sink, descriptor) = open_operation_channel(&operation_id, &current_user_sid()).expect("open channel");
+        sink.finish();
+
+        let frames = read_all_frames(&descriptor.path).await;
+
+        assert_eq!(
+            frames.first(),
+            Some(&EventFrame::Hello {
+                version_major: 1,
+                version_minor: 0,
             })
         );
     }

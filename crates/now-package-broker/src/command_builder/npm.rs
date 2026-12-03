@@ -13,7 +13,9 @@
 use anyhow::bail;
 use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
-use super::{quote_powershell_literal, uses_default_source, validate_npm_package_name, validate_package_version};
+use super::{
+    SourceChoice, quote_powershell_literal, uses_default_source, validate_npm_package_name, validate_package_version,
+};
 
 /// npm version selectors that are inert when passed through the `npm.cmd` shim, such as `~1.2` or `1.x`.
 const NPM_VERSION_EXTRA_CHARACTERS: &[char] = &['~', '*'];
@@ -28,7 +30,20 @@ const SCRIPT_PREFIX: &str = "$ErrorActionPreference = 'Stop'; \
 
 /// Build an npm command from a validated request.
 pub fn build_npm_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_npm_request(request)?;
+    build_npm_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
+}
+
+/// Build the command of a run whose token has the elevation `elevation`, on the source that `source` chooses.
+pub(crate) fn build_npm_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_npm_request(request, source, elevation)?;
 
     let mut script = String::from(SCRIPT_PREFIX);
 
@@ -55,17 +70,17 @@ pub fn build_npm_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
     ])
 }
 
-fn validate_npm_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_npm_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("npm machine-scope operations are not supported by the broker");
     }
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("npm elevated operations are not supported by the broker");
     }
     if request.source.url.is_some() {
         bail!("npm package sources with URLs are not supported by the broker");
     }
-    if !uses_default_source("npm", request)? && !request.source.name.eq_ignore_ascii_case("npm") {
+    if !uses_default_source("npm", request, source)? && !request.source.name.eq_ignore_ascii_case("npm") {
         bail!("npm package source must be 'npm'");
     }
     match request.package.architecture {

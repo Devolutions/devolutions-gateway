@@ -3,7 +3,7 @@
 use anyhow::bail;
 use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
-use super::{set_if_specified, uses_default_source, validate_batch_arguments, validate_package_version};
+use super::{SourceChoice, set_if_specified, uses_default_source, validate_batch_arguments, validate_package_version};
 
 const CRATES_IO_SOURCE_NAME: &str = "crates.io";
 const CRATES_IO_SOURCE_URL: &str = "https://index.crates.io";
@@ -14,7 +14,20 @@ const CARGO_VERSION_EXTRA_CHARACTERS: &[char] = &['=', '~', '*'];
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_cargo_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_cargo_request(request)?;
+    build_cargo_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
+}
+
+/// Build the command of a run whose token has the elevation `elevation`, on the source that `source` chooses.
+pub(crate) fn build_cargo_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_cargo_request(request, source, elevation)?;
 
     let operation = match request.operation {
         Operation::Install | Operation::Update => "install",
@@ -60,14 +73,14 @@ pub fn build_cargo_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
     Ok(command)
 }
 
-fn validate_cargo_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_cargo_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("cargo machine-scope operations are not supported by the broker");
     }
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("cargo elevated operations are not supported by the broker");
     }
-    if !uses_default_source("cargo", request)? {
+    if !uses_default_source("cargo", request, source)? {
         if !request.source.name.eq_ignore_ascii_case(CRATES_IO_SOURCE_NAME) {
             bail!("cargo package source must be crates.io");
         }

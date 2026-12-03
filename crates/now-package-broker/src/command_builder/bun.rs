@@ -13,7 +13,7 @@
 use anyhow::bail;
 use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
-use super::{uses_default_source, validate_npm_package_name};
+use super::{SourceChoice, uses_default_source, validate_npm_package_name};
 
 const BUN_SOURCE_NAME: &str = "Bun";
 const BUN_SOURCE_URL: &str = "https://www.npmjs.com";
@@ -22,7 +22,20 @@ const BUN_SOURCE_URL: &str = "https://www.npmjs.com";
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_bun_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_bun_request(request)?;
+    build_bun_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
+}
+
+/// Build the command of a run whose token has the elevation `elevation`, on the source that `source` chooses.
+pub(crate) fn build_bun_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_bun_request(request, source, elevation)?;
 
     let operation = match request.operation {
         Operation::Install | Operation::Update => "add",
@@ -44,16 +57,16 @@ pub fn build_bun_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
     ])
 }
 
-fn validate_bun_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_bun_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("machine-scope Bun package operations are not supported by the broker");
     }
 
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("elevated Bun package operations are not supported by the broker");
     }
 
-    if !uses_default_source("Bun", request)?
+    if !uses_default_source("Bun", request, source)?
         && (!request.source.name.eq_ignore_ascii_case(BUN_SOURCE_NAME)
             || request
                 .source

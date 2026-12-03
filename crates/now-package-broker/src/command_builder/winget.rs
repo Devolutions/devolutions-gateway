@@ -4,15 +4,64 @@ use anyhow::bail;
 use now_policy_api::{Architecture, ManagerName, Operation, PackageRequest, Scope};
 
 use super::{
-    set_if_specified, set_if_true, uses_default_source, validate_batch_arguments, validate_package_version,
-    validate_source_name,
+    SourceChoice, set_if_specified, set_if_true, uses_default_source, validate_batch_arguments,
+    validate_package_version, validate_source_name,
 };
 
 /// Build the WinGet command line from a validated request.
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    let source = if uses_default_source("WinGet", request)? {
+    build(
+        request,
+        SourceChoice::Request,
+        None,
+        PackageAgreements::AfterCustomParameters,
+    )
+}
+
+/// Where a WinGet command has `--accept-package-agreements`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageAgreements {
+    /// After the custom parameters, where one of them can take the option as its value or move it after a `--`.
+    AfterCustomParameters,
+    /// Before the custom parameters, as every other option the broker builds.
+    BeforeCustomParameters,
+}
+
+/// Arguments WinGet hands to the installer it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallerArguments<'a> {
+    /// Arguments added to the ones WinGet passes to the installer.
+    Append(&'a str),
+    /// Arguments replacing the ones WinGet passes to the installer.
+    Replace(&'a str),
+}
+
+/// Build the WinGet command line of a request that may carry installer arguments, on the source that `source` chooses.
+///
+/// Every option the broker builds comes before the custom parameters, so that no custom parameter takes one of them
+/// as its value or moves it after a `--`.
+pub(crate) fn build_winget_command_with(
+    request: &PackageRequest,
+    source: SourceChoice,
+    installer_arguments: Option<InstallerArguments<'_>>,
+) -> anyhow::Result<Vec<String>> {
+    build(
+        request,
+        source,
+        installer_arguments,
+        PackageAgreements::BeforeCustomParameters,
+    )
+}
+
+fn build(
+    request: &PackageRequest,
+    source: SourceChoice,
+    installer_arguments: Option<InstallerArguments<'_>>,
+    package_agreements: PackageAgreements,
+) -> anyhow::Result<Vec<String>> {
+    let source = if uses_default_source("WinGet", request, source)? {
         None
     } else {
         validate_source_name("WinGet", &request.source.name)?;
@@ -104,6 +153,28 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
         set_if_true(&mut command, "--uninstall-previous", request.options.uninstall_previous);
     }
 
+    // The installer arguments come before the custom parameters, so that no custom parameter takes them as its value
+    // or moves them after a `--`.
+    // `winget uninstall` takes neither option.
+    if matches!(request.operation, Operation::Install | Operation::Update) {
+        match installer_arguments {
+            Some(InstallerArguments::Append(arguments)) => {
+                command.push("--custom".to_owned());
+                command.push(arguments.to_owned());
+            }
+            Some(InstallerArguments::Replace(arguments)) => {
+                command.push("--override".to_owned());
+                command.push(arguments.to_owned());
+            }
+            None => {}
+        }
+    }
+
+    let accepts_package_agreements = matches!(request.operation, Operation::Install | Operation::Update);
+    if accepts_package_agreements && package_agreements == PackageAgreements::BeforeCustomParameters {
+        command.push("--accept-package-agreements".to_owned());
+    }
+
     // Append any custom parameters.
     for param in &request.options.custom_parameters {
         if !param.is_empty() {
@@ -111,7 +182,7 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
         }
     }
 
-    if matches!(request.operation, Operation::Install | Operation::Update) {
+    if accepts_package_agreements && package_agreements == PackageAgreements::AfterCustomParameters {
         command.push("--accept-package-agreements".to_owned());
     }
 

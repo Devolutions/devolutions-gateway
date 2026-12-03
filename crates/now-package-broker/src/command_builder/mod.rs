@@ -15,7 +15,7 @@ pub mod vcpkg;
 pub mod winget;
 
 use anyhow::bail;
-use now_policy_api::{ManagerName, Operation, PackageRequest};
+use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest};
 
 /// Build a command line from a validated request, dispatching to the appropriate
 /// package manager builder.
@@ -47,6 +47,34 @@ fn build_manager_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
         ManagerName::Pip => pip::build_pip_command(request),
         ManagerName::Scoop => scoop::build_scoop_command(request),
         ManagerName::Vcpkg => vcpkg::build_vcpkg_command(request),
+        unsupported => bail!("package manager is not supported by the broker: {unsupported}"),
+    }
+}
+
+/// Build the command line of a run whose token elevation the caller states, with the installer arguments it carries.
+///
+/// [`build_command`] derives the elevation from the request's requested elevation and scope, and passes no installer
+/// arguments; this serves a request that states its run elevation itself, and may have no source.
+/// Unlike [`build_command`], it names the scope of the request on a PowerShell 7 uninstall, and has every option of
+/// a WinGet command before the custom parameters.
+pub(crate) fn build_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+    installer_arguments: Option<winget::InstallerArguments<'_>>,
+) -> anyhow::Result<Vec<String>> {
+    match request.manager {
+        ManagerName::Bun => bun::build_bun_command_as(request, source, elevation),
+        ManagerName::Cargo => cargo::build_cargo_command_as(request, source, elevation),
+        ManagerName::Dotnet => dotnet::build_dotnet_command_with(request, source),
+        ManagerName::Npm => npm::build_npm_command_as(request, source, elevation),
+        ManagerName::Winget => winget::build_winget_command_with(request, source, installer_arguments),
+        ManagerName::PowerShell => powershell::build_powershell5_command_as(request, source, elevation),
+        ManagerName::PowerShell7 => powershell::build_powershell7_command_as(request, source, elevation),
+        ManagerName::Chocolatey => chocolatey::build_chocolatey_command_with(request, source),
+        ManagerName::Pip => pip::build_pip_command_as(request, source, elevation),
+        ManagerName::Scoop => scoop::build_scoop_command_as(request, source, elevation),
+        ManagerName::Vcpkg => vcpkg::build_vcpkg_command_as(request, source, elevation),
         unsupported => bail!("package manager is not supported by the broker: {unsupported}"),
     }
 }
@@ -129,11 +157,34 @@ pub(crate) fn validate_source_name(manager: &str, name: &str) -> anyhow::Result<
     Ok(())
 }
 
+/// Who chooses the source that the command of a request acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceChoice {
+    /// The request, by its source name.
+    ///
+    /// An empty name builds no install, and leaves an update or an uninstall to the sources its manager is
+    /// configured with.
+    Request,
+    /// The manager, for a request that has no source ([§bypass-reading]).
+    ///
+    /// The source name of the request is not read.
+    ///
+    /// [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
+    Manager,
+}
+
 /// Report whether the request leaves the source to the manager's ordinary default.
 ///
-/// Only update and uninstall may carry an empty source name, and never with a URL.
-/// An install must always name its source.
-pub(crate) fn uses_default_source(manager: &str, request: &PackageRequest) -> anyhow::Result<bool> {
+/// A request that chooses its source may carry an empty source name only for update and uninstall, and never with a
+/// URL: its install must always name its source.
+pub(crate) fn uses_default_source(
+    manager: &str,
+    request: &PackageRequest,
+    source: SourceChoice,
+) -> anyhow::Result<bool> {
+    if source == SourceChoice::Manager {
+        return Ok(true);
+    }
     if !request.source.name.is_empty() {
         return Ok(false);
     }

@@ -14,6 +14,7 @@
 //! Uninstall and `Update-Module` take no `-Repository`: they act on installed modules, and
 //! `Update-Module` updates from the repository a module was installed from. Those commands
 //! first check that every installed version came from the requested source instead.
+//! A request that leaves the source to the manager gets neither `-Repository` nor that check.
 //! Options that don't apply to PowerShell modules (interactive, custom install
 //! location, skip hash check, winget's no-upgrade / uninstall-previous) are intentionally omitted.
 //! PowerShellGet has no installer hash check to skip: its `-SkipPublisherCheck` skips the
@@ -22,7 +23,9 @@
 use anyhow::bail;
 use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest, Scope};
 
-use super::{quote_powershell_literal, uses_default_source, validate_package_version, validate_source_name};
+use super::{
+    SourceChoice, quote_powershell_literal, uses_default_source, validate_package_version, validate_source_name,
+};
 
 /// The repository PowerShellGet registers by default, with a URL built into the module.
 const POWERSHELL_GALLERY: &str = "PSGallery";
@@ -44,18 +47,28 @@ const SCRIPT_SUFFIX: &str = "; exit 0";
 
 /// Build a Windows PowerShell 5.x (PowerShellGet) command from a validated request.
 pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_powershell5(request, crate::evaluator::effective_execution_elevation(request))
+    build_powershell5_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
 }
 
 /// Build a Windows PowerShell 5.x command for a remote grant, which runs with the requested elevation.
 ///
 /// The caller must enforce the grant's target-user token and requested elevation.
 pub(super) fn build_powershell5_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_powershell5(request, request.client.requested_elevation)
+    build_powershell5_command_as(request, SourceChoice::Request, request.client.requested_elevation)
 }
 
-fn build_powershell5(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, false, elevation)?;
+/// Build the Windows PowerShell command of a run whose token has the elevation `elevation`, on the source that
+/// `source` chooses.
+pub(crate) fn build_powershell5_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_powershell_request(request, source, false, elevation)?;
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
@@ -67,7 +80,12 @@ fn build_powershell5(request: &PackageRequest, elevation: Elevation) -> anyhow::
             &mut script,
             "; AllVersions = $true; ErrorAction = 'Stop' }; if ((Get-Command Get-InstalledModule).Parameters.ContainsKey('AllowPrerelease')) { $installedModuleQuery.AllowPrerelease = $true };",
         );
-        append_installed_repository_check(&mut script, "Get-InstalledModule @installedModuleQuery", request)?;
+        append_installed_repository_check(
+            &mut script,
+            "Get-InstalledModule @installedModuleQuery",
+            request,
+            source,
+        )?;
     }
 
     let verb = match request.operation {
@@ -78,8 +96,11 @@ fn build_powershell5(request: &PackageRequest, elevation: Elevation) -> anyhow::
 
     append_raw(&mut script, verb);
     append_flag_value(&mut script, "-Name", &request.package.id.0);
-    if request.operation == Operation::Install {
-        append_repository(&mut script, request)?;
+    // Without `-Repository`, `Install-Module` searches every repository registered for the user.
+    if request.operation == Operation::Install
+        && let Some(repository) = repository(request, source)?
+    {
+        append_flag_value(&mut script, "-Repository", repository);
     }
     append_raw(&mut script, "-Confirm:$false");
     append_raw(&mut script, "-Force");
@@ -113,7 +134,32 @@ fn build_powershell5(request: &PackageRequest, elevation: Elevation) -> anyhow::
 
 /// Build a PowerShell 7.x (PSResourceGet) command from a validated request.
 pub fn build_powershell7_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_powershell7(request, false)
+    build_powershell7(
+        request,
+        SourceChoice::Request,
+        false,
+        UninstallScope::Unnamed,
+        crate::evaluator::effective_execution_elevation(request),
+    )
+}
+
+/// Whether `Uninstall-PSResource` is told the scope it removes a resource from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UninstallScope {
+    /// The command names no scope, so PSResourceGet removes the resource from where it finds it.
+    Unnamed,
+    /// The command names the scope of the request, when the request has one.
+    OfRequest,
+}
+
+/// Build the PowerShell 7 command of a run whose token has the elevation `elevation`, on the source that `source`
+/// chooses, with an uninstall that names the scope of the request when the request has one.
+pub(crate) fn build_powershell7_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    build_powershell7(request, source, false, UninstallScope::OfRequest, elevation)
 }
 
 /// Build a PowerShell 7.x command for a remote grant.
@@ -122,17 +168,26 @@ pub fn build_powershell7_command(request: &PackageRequest) -> anyhow::Result<Vec
 /// passes an authorized installed scope to uninstall.
 /// The caller must enforce the grant's target-user token and requested elevation.
 pub(super) fn build_powershell7_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    build_powershell7(request, true)
+    build_powershell7(
+        request,
+        SourceChoice::Request,
+        true,
+        UninstallScope::OfRequest,
+        // A remote grant runs with the requested elevation, even with a machine scope.
+        request.client.requested_elevation,
+    )
 }
 
-fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<Vec<String>> {
-    // A remote grant runs with the requested elevation, even with a machine scope.
-    let elevation = if remote_grant {
-        request.client.requested_elevation
-    } else {
-        crate::evaluator::effective_execution_elevation(request)
-    };
-    validate_powershell_request(request, remote_grant, elevation)?;
+fn build_powershell7(
+    request: &PackageRequest,
+    source: SourceChoice,
+    remote_grant: bool,
+    uninstall_scope: UninstallScope,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    // A request that has no source leaves the repositories of its update to the manager, as a remote grant does.
+    let allow_default_update_source = remote_grant || source == SourceChoice::Manager;
+    validate_powershell_request(request, source, allow_default_update_source, elevation)?;
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
@@ -141,7 +196,7 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
             "Get-InstalledPSResource -Name {} -ErrorAction Stop",
             quote_powershell_literal(&request.package.id.0)
         );
-        append_installed_repository_check(&mut script, &lookup, request)?;
+        append_installed_repository_check(&mut script, &lookup, request, source)?;
     }
 
     let verb = match request.operation {
@@ -153,7 +208,7 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
     append_raw(&mut script, verb);
     append_flag_value(&mut script, "-Name", &request.package.id.0);
     if request.operation != Operation::Uninstall
-        && let Some(repository) = repository(request)?
+        && let Some(repository) = repository(request, source)?
     {
         append_flag_value(&mut script, "-Repository", repository);
     }
@@ -184,7 +239,7 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
             Some(Scope::Machine) => append_raw(&mut script, "-Scope AllUsers"),
             Some(Scope::User) | None => append_raw(&mut script, "-Scope CurrentUser"),
         }
-    } else if remote_grant {
+    } else if uninstall_scope == UninstallScope::OfRequest {
         match request.options.scope {
             Some(Scope::Machine) => append_raw(&mut script, "-Scope AllUsers"),
             Some(Scope::User) => append_raw(&mut script, "-Scope CurrentUser"),
@@ -202,16 +257,17 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
     ])
 }
 
-/// Validate a request that runs with `elevation`.
+/// Validate a request that runs with `elevation`, on the source that `source` chooses.
 fn validate_powershell_request(
     request: &PackageRequest,
+    source: SourceChoice,
     allow_default_update_source: bool,
     elevation: Elevation,
 ) -> anyhow::Result<()> {
     if request.source.url.is_some() {
         bail!("PowerShell package sources with URLs are not supported by the broker");
     }
-    let repository = repository(request)?;
+    let repository = repository(request, source)?;
     // Update-PSResource without -Repository searches every registered repository and the script trusts them.
     if repository.is_none()
         && !allow_default_update_source
@@ -270,9 +326,9 @@ fn validate_powershell_request(
     Ok(())
 }
 
-/// The repository name, or `None` when update or uninstall leaves the source to the manager.
-fn repository(request: &PackageRequest) -> anyhow::Result<Option<&str>> {
-    if uses_default_source("PowerShell", request)? {
+/// The repository name, or `None` when the request leaves the source to the manager.
+fn repository(request: &PackageRequest, source: SourceChoice) -> anyhow::Result<Option<&str>> {
+    if uses_default_source("PowerShell", request, source)? {
         return Ok(None);
     }
     let repository = request.source.name.trim();
@@ -280,14 +336,6 @@ fn repository(request: &PackageRequest) -> anyhow::Result<Option<&str>> {
         bail!("PowerShell package source name is required");
     }
     Ok(Some(repository))
-}
-
-fn append_repository(script: &mut String, request: &PackageRequest) -> anyhow::Result<()> {
-    let Some(repository) = repository(request)? else {
-        bail!("PowerShell package source name is required");
-    };
-    append_flag_value(script, "-Repository", repository);
-    Ok(())
 }
 
 /// Fail the script unless every installed version that `lookup` lists was installed from
@@ -303,8 +351,9 @@ fn append_installed_repository_check(
     script: &mut String,
     lookup: &str,
     request: &PackageRequest,
+    source: SourceChoice,
 ) -> anyhow::Result<()> {
-    let Some(repository) = repository(request)? else {
+    let Some(repository) = repository(request, source)? else {
         return Ok(());
     };
     append_raw(

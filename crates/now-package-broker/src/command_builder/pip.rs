@@ -3,7 +3,7 @@
 use anyhow::bail;
 use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
-use super::uses_default_source;
+use super::{SourceChoice, uses_default_source};
 
 /// Build the Pip command line from a validated request.
 ///
@@ -12,7 +12,20 @@ use super::uses_default_source;
 /// a batch script, which cannot carry `!`; a version with an epoch such as `1!2.0` then fails
 /// before Pip runs, while the same request runs through any other `python.exe`.
 pub fn build_pip_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_pip_request(request)?;
+    build_pip_command_as(
+        request,
+        SourceChoice::Request,
+        crate::evaluator::effective_execution_elevation(request),
+    )
+}
+
+/// Build the command of a run whose token has the elevation `elevation`, on the source that `source` chooses.
+pub(crate) fn build_pip_command_as(
+    request: &PackageRequest,
+    source: SourceChoice,
+    elevation: Elevation,
+) -> anyhow::Result<Vec<String>> {
+    validate_pip_request(request, source, elevation)?;
 
     let mut command = vec![
         "python.exe".to_owned(),
@@ -56,17 +69,17 @@ pub fn build_pip_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
     Ok(command)
 }
 
-fn validate_pip_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_pip_request(request: &PackageRequest, source: SourceChoice, elevation: Elevation) -> anyhow::Result<()> {
     if request.options.scope == Some(Scope::Machine) {
         bail!("pip machine-scope operations are not supported by the broker");
     }
-    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+    if elevation == Elevation::Elevated {
         bail!("pip elevated operations are not supported by the broker");
     }
     if request.source.url.is_some() {
         bail!("pip package sources with urls are not supported by the broker");
     }
-    if !uses_default_source("pip", request)? && !request.source.name.eq_ignore_ascii_case("pip") {
+    if !uses_default_source("pip", request, source)? && !request.source.name.eq_ignore_ascii_case("pip") {
         bail!("pip package source must be pip");
     }
     validate_distribution_name(&request.package.id.0)?;
