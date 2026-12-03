@@ -318,14 +318,17 @@ A trusted machine entry is a key `<key>` under `HKLM\Software\Microsoft\Windows\
   When the subkeys of `UserData`, of a SID key below it or of that SID's `Products` key change between that listing and the end of the Agent's checks, including when a `Products` key is created, no row is `MACHINE`.
 - The Agent reads `DisplayName`, `DisplayVersion`, `WindowsInstaller` and `InstallLocation` again after the ownership check, and they are unchanged.
 
-A trusted per-user product is a key that meets every condition of a trusted machine entry except that its braced product code is registered under the target user's SID alone, which Windows Installer writes as SYSTEM.
+A trusted per-user product is a key that meets every condition of a trusted machine entry except one: its braced product code is registered under the target user's SID alone instead of `S-1-5-18`, and that registration passes the same checks.
+Windows Installer, running as SYSTEM, writes that registration.
 A user entry is a key `<key>` under `Software\Microsoft\Windows\CurrentVersion\Uninstall` in the target user's loaded hive with a `REG_SZ` `DisplayVersion`.
 
-A row names an installation through its `installedEntry`, when the Agent considers it, and through its package ID when that ID is WinGet's local ID for an installation: `ARP\Machine\<architecture>\<key>` a machine entry, `ARP\User\<architecture>\<key>` a user entry and `MSIX\<package full name>` an MSIX package.
+A row names an installation through its `installedEntry`, when the Agent considers it, and a WinGet row also through its package ID when that ID is WinGet's local ID for an installation: `ARP\Machine\<architecture>\<key>` a machine entry, `ARP\User\<architecture>\<key>` a user entry and `MSIX\<package full name>` an MSIX package.
+The components before the key or package full name compare after full Unicode uppercasing.
 In a package ID, the architecture `X64` or `Arm64` selects the 64-bit view and `X86` the 32-bit view; any other architecture, or a key containing a backslash or NUL, names nothing.
 A machine entry's view is part of its identity.
 The Agent considers the `installedEntry` of WinGet and `installer` rows only.
-A row that names an installation another row of the same manager also names is `UNKNOWN`, and so is a row whose `installedEntry` names another installation than its package ID does.
+A row that names an installation another row of the same manager also names is `UNKNOWN`, and so is a WinGet row whose `installedEntry` names another installation than its package ID does.
+Within a row, an `installedEntry` and a package ID name the same installation only when they are of the same kind, name the same view for a machine entry, and their keys or package full names are equal ignoring ASCII case only, because full uppercasing also merges names the registry keeps apart.
 
 A row with an `installedEntry` the Agent considers is classified from it alone:
 
