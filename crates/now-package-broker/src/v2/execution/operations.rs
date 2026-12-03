@@ -433,7 +433,7 @@ where
                 // The name is the request's and may hold line breaks, which would otherwise forge a log record.
                 // When changing this field, keep the `?` form or escape the name another way.
                 ?process,
-                "Left a process to stop out of the operation, because its name is not one image name"
+                "Left a process to stop out of the operation, because taskkill cannot take its name as one image name"
             );
         }
         match &failure {

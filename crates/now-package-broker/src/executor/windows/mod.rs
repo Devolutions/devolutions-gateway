@@ -631,10 +631,6 @@ fn check_kill_process_names(ctx: &ExecutionContext) -> anyhow::Result<()> {
 ///
 /// `/IM` alone matches processes of every session and user the execution token can reach.
 fn kill_command(process_name: &str, session_id: u32, user: Option<&str>) -> Vec<String> {
-    // UNTESTED: No name a plan may hold makes `taskkill` stop processes other than those of that image name.
-    // A name that spells one of its switches, such as `-T`, is one a plan of literal names may hold, and it matters
-    // that `taskkill` then fails for a missing value of `/IM` and stops nothing, which only a run of `taskkill` shows.
-    // When changing the arguments below or the names `KillProcessNames` accepts, run `taskkill` with such names.
     let mut command = vec![
         trusted_system32_executable("taskkill.exe"),
         "/F".to_owned(),
@@ -3257,6 +3253,13 @@ mod tests {
         ctx.kill_processes.push("*.scr".to_owned());
         let error = super::check_kill_process_names(&ctx).expect_err("a wildcard among literal names");
         assert!(error.to_string().contains("'*.scr'"), "{error:#}");
+
+        ctx.kill_processes = vec!["-tool.exe".to_owned()];
+        let error = super::check_kill_process_names(&ctx).expect_err("a name that starts with `-` among literal names");
+        assert!(error.to_string().contains("'-tool.exe'"), "{error:#}");
+
+        ctx.kill_process_names = KillProcessNames::Executables;
+        super::check_kill_process_names(&ctx).expect("a name that starts with `-` among executables");
     }
 
     #[test]

@@ -116,8 +116,7 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     //
     // UNTESTED: An Install or Update without a source runs no step for an elevated run under a manager other than
     // WinGet and Chocolatey, because such a request is unreadable.
-    // Nothing here refuses it: the builders refuse some of these requests, and a Windows PowerShell or .NET tool one
-    // gets a plan.
+    // Nothing here refuses it: the builders refuse most of these requests, and a .NET tool one gets a plan.
     // The refusal is the caller's, which has to read a request without a source as a bypass request before it plans
     // the operation, and the tests of this module make no such reading.
     // When changing how a request gets here, check that one without a source was read that way first.
@@ -144,15 +143,22 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     };
 
     // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
-    // Such a name has a path, drive or stream separator, a quote or a control character.
+    // Such a name has a path, drive or stream separator, a quote or a control character, or starts with `-`, which
+    // `taskkill` reads as one of its switches.
     // Nothing is attempted for it: it is left out of the plan, so the other steps still run, as they do after a
-    // process could not be stopped, and it is returned beside the plan for the caller to log.
-    let (kill_processes, skipped_kill_processes) = opt_ins
+    // process could not be stopped, and it is returned beside the plan, as the request spells it, for the caller to
+    // log.
+    let (kill_processes, skipped_kill_processes): (Vec<String>, Vec<String>) = opt_ins
         .kill_before_operation
         .iter()
         .flat_map(|kill| &kill.processes)
         .cloned()
         .partition(|name| KillProcessNames::Literal.accepts(name));
+    // A name without `.` stands for the executable of that name, so it is stopped as that name with `.exe`.
+    let kill_processes = kill_processes
+        .into_iter()
+        .map(|name| crate::evaluator::normalize_kill_process_name(&name).into_owned())
+        .collect();
 
     Ok(Plan {
         kill_processes,
@@ -218,7 +224,33 @@ fn is_made_machine_wide(request: &Request, builder_request: &v1::PackageRequest)
 
     match request.manager {
         Manager::Winget => {
-            crate::evaluator::custom_options(v1::ManagerName::Winget, &builder_request.options.custom_parameters)
+            // "An element that is exactly `--` ends the options: no later element names an option"
+            // ([§manager-winget]), so a request whose only `--scope` comes after one was read with the scope
+            // `Machine`.
+            // The reader below follows WinGet instead, which may take a `--` as the value of the option before it and
+            // read on, so it gets only the custom parameters before the first `--`.
+            // The two readings are the same for those: a 2.0 custom parameter is never empty, and the builder refuses
+            // one that starts with `---`.
+            // A `--` that the contract reads as the value of an option ends this reading too, so the broker may pass
+            // its own scope although a later custom parameter names one.
+            //
+            // [§manager-winget]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#manager-winget
+            //
+            // UNTESTED: An elevated run never works for the user alone because of a `--scope` that WinGet reads after
+            // a `--` among the custom parameters.
+            // Such a request was read with the scope `Machine`, so the rules that allowed it are those of a
+            // machine-wide run.
+            // Its command names `--scope` twice, and it matters that WinGet refuses such a command, which only a run
+            // of WinGet shows.
+            // When changing which custom parameters are read here, check that a `--scope` that WinGet may read and
+            // the contract does not is never the only one of a command.
+            let parameters = &builder_request.options.custom_parameters;
+            let end_of_options = parameters
+                .iter()
+                .position(|parameter| parameter.0 == "--")
+                .unwrap_or(parameters.len());
+
+            crate::evaluator::custom_options(v1::ManagerName::Winget, &parameters[..end_of_options])
                 .scopes
                 .is_empty()
         }
@@ -541,11 +573,16 @@ pub(super) mod tests {
     // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn an_elevated_winget_command_without_scope_names_the_machine_scope_before_the_custom_parameters() {
-        let no_custom_parameter_names_the_scope_option: [&[&str]; 6] = [
+        let no_custom_parameter_names_the_scope_option: [&[&str]; 9] = [
             &[],
             &["--locale", "en-US"],
             // "An element that is exactly `--` ends the options: no later element names an option."
             &["--", "--scope", "user"],
+            // `--log` and `-o` are not options that the table lists with a value, so the `--` after one ends the
+            // options.
+            &["--log", "--", "--scope", "user"],
+            &["-o", "--", "--scope=user"],
+            &["--locale", "en-US", "--", "--SCOPE", "user"],
             // The option takes "the next element, which is then only that value, even when it is `--` or starts with
             // `-`".
             &["--version", "--scope"],
@@ -941,12 +978,30 @@ pub(super) mod tests {
     fn the_plan_stops_processes_whose_image_name_does_not_end_in_exe() {
         let mut request = winget_install();
         request.opt_ins.kill_before_operation = Some(KillBeforeOperation {
-            processes: vec!["Mystify.scr".to_owned(), "helper.com".to_owned(), "notepad".to_owned()],
+            processes: vec!["Mystify.scr".to_owned(), "helper.com".to_owned(), "chrome.".to_owned()],
         });
 
         let plan = plan(&request).expect("plan");
 
-        assert_eq!(plan.kill_processes, ["Mystify.scr", "helper.com", "notepad"]);
+        assert_eq!(plan.kill_processes, ["Mystify.scr", "helper.com", "chrome."]);
+        assert_eq!(plan.skipped_kill_processes, [""; 0]);
+    }
+
+    // oracle: mutant handing `taskkill /IM` a name without `.` as the request spells it, which stops no process of the executable it stands for
+    #[test]
+    fn the_plan_stops_a_name_without_a_dot_as_that_name_with_the_exe_extension() {
+        let mut request = winget_install();
+        request.opt_ins.kill_before_operation = Some(KillBeforeOperation {
+            processes: vec![
+                "notepad".to_owned(),
+                "Contoso Tool".to_owned(),
+                "notepad.exe".to_owned(),
+            ],
+        });
+
+        let plan = plan(&request).expect("plan");
+
+        assert_eq!(plan.kill_processes, ["notepad.exe", "Contoso Tool.exe", "notepad.exe"]);
         assert_eq!(plan.skipped_kill_processes, [""; 0]);
     }
 
@@ -960,6 +1015,10 @@ pub(super) mod tests {
             "\"tool.exe\"",
             "to'ol.exe",
             "tool\n.exe",
+            // `taskkill` reads an argument that starts with `-` as one of its switches.
+            "-T",
+            "-tool.exe",
+            "-tool",
         ];
         let mut request = winget_install();
         request.opt_ins.kill_before_operation = Some(KillBeforeOperation {
@@ -1270,6 +1329,14 @@ pub(super) mod tests {
                     request.operation.as_str()
                 );
             }
+        }
+    }
+
+    // oracle: mutant building an elevated Windows PowerShell command that names no repository, which leaves the choice among the registered repositories to PowerShellGet
+    #[test]
+    fn an_elevated_windows_powershell_install_or_update_without_a_source_gets_no_plan() {
+        for request in elevated_without_source(Manager::PowerShell, "Pester") {
+            assert!(plan(&request).is_err(), "{}", request.operation.as_str());
         }
     }
 
