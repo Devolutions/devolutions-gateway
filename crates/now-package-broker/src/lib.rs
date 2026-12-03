@@ -28,6 +28,8 @@ pub mod policy_loader;
 #[cfg(windows)]
 mod policy_security;
 #[cfg(windows)]
+pub use policy_security::MachineRegistryTrust;
+#[cfg(windows)]
 pub mod policy_store;
 #[cfg(windows)]
 pub mod policy_watcher;

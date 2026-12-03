@@ -1,6 +1,8 @@
 //! Handles device-management requests for UniGetUI discovery, package inventory and software catalogs.
 
 mod context;
+#[cfg(any(windows, test))]
+mod machine_scope;
 #[cfg(windows)]
 mod operation;
 #[cfg(any(windows, test))]
@@ -524,7 +526,17 @@ async fn collect_inventory(
         .request("GetInventorySnapshot", serde_json::json!({}))
         .await
         .context("safe UniGetUI inventory snapshot is unavailable")?;
-    unigetui::parse_snapshot(snapshot)
+    let mut snapshot = unigetui::parse_snapshot(snapshot)?;
+
+    let packages = std::mem::take(&mut snapshot.packages);
+    snapshot.packages = tokio::task::spawn_blocking(move || {
+        let mut packages = packages;
+        machine_scope::prove_machine_rows(&mut packages);
+        packages
+    })
+    .await
+    .context("machine-scope worker failed")?;
+    Ok(snapshot)
 }
 
 #[cfg(not(windows))]
