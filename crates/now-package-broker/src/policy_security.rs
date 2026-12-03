@@ -1269,8 +1269,11 @@ fn open_trusted_directory(path: &Path, leaf: bool) -> anyhow::Result<File> {
     if !handle.metadata().context("failed to inspect directory")?.is_dir() {
         bail!("{subject} is not a directory");
     }
+    // UNTESTED: A leaf whose attributes an untrusted principal can write is rejected, because an empty directory could be turned into a junction after this check.
+    // Every ancestor holds the next directory, which no untrusted principal can delete, so only a leaf can be empty.
+    // Tests cannot create directories that administrators own; keep FILE_WRITE_ATTRIBUTES in the leaf mask when changing this function.
     let mask = if leaf {
-        PARENT_DIRECTORY_TAMPER_MASK
+        PARENT_DIRECTORY_TAMPER_MASK | FILE_WRITE_ATTRIBUTES.0
     } else {
         DIRECTORY_TAMPER_MASK
     };
