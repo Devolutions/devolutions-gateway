@@ -3503,6 +3503,43 @@ async fn the_outcomes_of_a_bypass_request_come_in_their_order() {
     with_its_token.assert_error(422, "ProtectedPackage");
 }
 
+// "`OptIns` has no key other than `NoUpgrade`, and any other key is `BadRequest`", so no bypass request carries an
+// install location, a command or a process to stop.
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §bypass
+#[tokio::test]
+async fn a_bypass_request_with_an_opt_in_other_than_no_upgrade_is_bad_request() {
+    let broker = Broker::from_state(state());
+    // Each value is well-formed for its key (CONTRACT.wire.md §opt-ins), so only the key makes the request malformed.
+    let other_opt_ins = [
+        ("Interactive", serde_json::json!({})),
+        ("SkipHashCheck", serde_json::json!({})),
+        ("CustomInstallLocation", serde_json::json!({ "Path": r"C:\Tools\Git" })),
+        ("CustomParameters", serde_json::json!({ "Values": ["--silent"] })),
+        (
+            "InstallerArguments",
+            serde_json::json!({ "Arguments": "/S", "Mode": "Append" }),
+        ),
+        ("PrePostCommands", serde_json::json!({ "Pre": "whoami" })),
+        ("KillBeforeOperation", serde_json::json!({ "Processes": ["git.exe"] })),
+        ("UninstallPrevious", serde_json::json!({})),
+    ];
+
+    for (key, value) in other_opt_ins {
+        let request = bypass_request("request-1", serde_json::json!({ "OptIns": { key: value } }));
+
+        let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+        assert_eq!(reply.body["Code"], "BadRequest", "{key}: {reply:?}");
+        reply.assert_error(400, "BadRequest");
+    }
+
+    // The broker holds no token, so a well-formed request is the second outcome of the section.
+    let no_upgrade = bypass_request("request-1", serde_json::json!({ "OptIns": { "NoUpgrade": {} } }));
+    let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &no_upgrade)).await;
+    reply.assert_error(403, "BypassTokenRejected");
+    assert_eq!(broker.runs().await, 0);
+}
+
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass-reading
 #[tokio::test]
 async fn a_bypass_request_without_source_runs_the_command_for_the_only_source_name_of_its_manager() {
