@@ -76,6 +76,8 @@ const USER_DATA_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Installe
 pub(super) struct Registrations {
     user_data: windows_registry::Key,
     sids: Vec<String>,
+    /// The subkey count and last write time of `UserData` when the SIDs were listed.
+    state: (u32, u32, u32),
 }
 
 #[cfg(windows)]
@@ -92,37 +94,44 @@ impl Registrations {
             USER_DATA_KEY,
             KEY_WOW64_64KEY.0,
         )?;
-        let before = subkey_state(&user_data)?;
+        let state = subkey_state(&user_data)?;
         let sids: Vec<String> = user_data.keys().ok()?.collect();
-        let complete = u32::try_from(sids.len()).ok() == Some(before.0);
-        return (complete && subkey_state(&user_data)? == before).then_some(Self { user_data, sids });
-
-        fn subkey_state(key: &windows_registry::Key) -> Option<(u32, u32, u32)> {
-            use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
-            use windows::Win32::System::Registry::{HKEY, RegQueryInfoKeyW};
-
-            let mut count = 0u32;
-            let mut written = FILETIME::default();
-            // SAFETY: `key` is an open registry key, and `count` and `written` are live out variables.
-            let status = unsafe {
-                RegQueryInfoKeyW(
-                    HKEY(key.as_raw()),
-                    None,
-                    None,
-                    None,
-                    Some(&mut count),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(&mut written),
-                )
-            };
-            (status == ERROR_SUCCESS).then_some((count, written.dwLowDateTime, written.dwHighDateTime))
-        }
+        let complete = u32::try_from(sids.len()).ok() == Some(state.0);
+        (complete && subkey_state(&user_data)? == state).then_some(Self { user_data, sids, state })
     }
+
+    /// Returns whether the SIDs under `Installer\UserData` are still those listed, so that no registration added since can have been missed.
+    pub(super) fn are_current(&self) -> bool {
+        subkey_state(&self.user_data) == Some(self.state)
+    }
+}
+
+/// Returns the subkey count and last write time of `key`.
+#[cfg(windows)]
+fn subkey_state(key: &windows_registry::Key) -> Option<(u32, u32, u32)> {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+    use windows::Win32::System::Registry::{HKEY, RegQueryInfoKeyW};
+
+    let mut count = 0u32;
+    let mut written = FILETIME::default();
+    // SAFETY: `key` is an open registry key, and `count` and `written` are live out variables.
+    let status = unsafe {
+        RegQueryInfoKeyW(
+            HKEY(key.as_raw()),
+            None,
+            None,
+            None,
+            Some(&mut count),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut written),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some((count, written.dwLowDateTime, written.dwHighDateTime))
 }
 
 /// Returns the owner of the machine uninstall entry `entry`, named `key`, from the Windows Installer registrations of its product.

@@ -113,7 +113,7 @@ fn entry_key(key: &str) -> Option<&str> {
 }
 
 /// Marks the WinGet rows of `packages` that a machine-wide uninstall entry proves, leaving every row unknown when the registry cannot be trusted.
-// UNTESTED: When `MachineRegistryTrust::establish` fails, no row is marked; tests cannot turn on legacy application compatibility mode to reach that path.
+// UNTESTED: When `MachineRegistryTrust::establish` fails, or the Windows Installer registrations change before every row is checked, no row is marked; tests can neither turn on legacy application compatibility mode nor change `UserData`.
 #[cfg(windows)]
 pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
     let trust = match now_package_broker::MachineRegistryTrust::establish() {
@@ -127,9 +127,19 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
         }
     };
     let registrations = super::windows_installer::Registrations::read();
-    mark_machine_rows(packages, |view, key| {
+    let mut marked = packages.to_vec();
+    mark_machine_rows(&mut marked, |view, key| {
         machine_entry(&trust, registrations.as_ref(), view, key)
     });
+    // A registration added after the SIDs were listed could have been missed, so a change discards every proof.
+    if registrations
+        .as_ref()
+        .is_some_and(|registrations| !registrations.are_current())
+    {
+        warn!("Windows Installer registrations changed during the inventory; every package reports an unknown scope");
+        return;
+    }
+    packages.clone_from_slice(&marked);
 }
 
 /// Returns a machine uninstall entry that only trusted principals can change.
