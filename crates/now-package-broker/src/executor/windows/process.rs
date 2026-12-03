@@ -185,6 +185,16 @@ pub(super) fn create_process(
         _ => None,
     };
 
+    // Taking the capture lock can wait for another spawn's process creation.
+    // A cancellation that arrived during that wait must not launch the command, which could already start an installer.
+    // The check at the top of this function cannot see it.
+    // Dropping the guard on this path clears the inherit flags as usual.
+    if let Some(cancel) = cancel
+        && cancel.is_cancelled()
+    {
+        return Err(anyhow::Error::new(OperationCanceled));
+    }
+
     let spawn_result = process::create_process_as_user(
         Some(token),
         Some(&resolved_exe),
@@ -373,8 +383,9 @@ static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// The pipes of one captured child: the broker's read ends and the child's ends.
 ///
-/// Every end is non-inheritable; [`CaptureSpawn`] makes the child's ends inheritable for the
-/// spawn only. The stdin pipe's write end is closed at creation so the child reads EOF.
+/// Every end is non-inheritable.
+/// [`CaptureSpawn`] makes the child's ends inheritable for the spawn only.
+/// The stdin pipe's write end is closed at creation so the child reads EOF.
 struct CapturePipes {
     stdout_read: Pipe,
     stdout_write: Pipe,
@@ -404,9 +415,8 @@ impl CapturePipes {
 
 /// Restricts a capturing spawn to the child's three std handles.
 ///
-/// The handles are made inheritable only for the lifetime of this value, and
-/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensures no other inheritable handle of the process
-/// reaches the child.
+/// The handles are made inheritable only for the lifetime of this value.
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensures no other inheritable handle of the process reaches the child.
 struct CaptureSpawn {
     handles: [HANDLE; 3],
     // Owns the memory `startup_info.attribute_list` points into; must outlive the spawn.
@@ -1004,11 +1014,18 @@ mod tests {
         let ThreadAttributeType::HandleList(listed) = &spawn._handle_list else {
             panic!("the guard must carry a handle list");
         };
-        assert_eq!(
-            *listed,
-            [in_read.handle.raw(), out_write.handle.raw(), err_write.handle.raw()],
-            "the handle list must hold exactly the three child ends, in order"
-        );
+        // The attribute does not depend on the order of the list.
+        assert_eq!(listed.len(), 3, "the handle list must hold exactly three entries");
+        for (name, end) in [
+            ("stdin read", &in_read.handle),
+            ("stdout write", &out_write.handle),
+            ("stderr write", &err_write.handle),
+        ] {
+            assert!(
+                listed.contains(&end.raw()),
+                "the handle list lacks the {name} child end"
+            );
+        }
         assert!(is_inheritable(&in_read.handle));
         assert!(is_inheritable(&out_write.handle));
         assert!(is_inheritable(&err_write.handle));
@@ -1026,6 +1043,58 @@ mod tests {
     fn reader_panic_is_reported_as_incomplete() {
         let handle = std::thread::spawn(|| -> ReaderResult { panic!("reader failure") });
         assert!(!join_output_reader(handle).complete);
+    }
+
+    // oracle: mutant cancellation arriving while waiting for the capture lock still launches the command
+    #[test]
+    fn cancellation_while_waiting_for_the_capture_lock_launches_nothing() {
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let command = vec![
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "Start-Sleep -Seconds 30".to_owned(),
+        ];
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query token session id");
+        let cancel = CancellationToken::new();
+        let started = Arc::new(AtomicBool::new(false));
+
+        let lock = CAPTURE_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let spawned = std::thread::spawn({
+            let cancel = cancel.clone();
+            let started = Arc::clone(&started);
+            move || {
+                let process_started: ProcessStartedCallback = Arc::new(move |_| started.store(true, Ordering::SeqCst));
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(true, None),
+                    false,
+                    Some(process_started),
+                    Some(&cancel),
+                )
+            }
+        });
+        // Long enough for the thread to resolve the executable and block on the lock.
+        std::thread::sleep(Duration::from_secs(2));
+        cancel.cancel();
+        drop(lock);
+
+        let error = spawned
+            .join()
+            .expect("spawn thread")
+            .expect_err("a canceled spawn must fail");
+        assert!(
+            error.chain().any(|cause| cause.is::<OperationCanceled>()),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "a process was created after the cancellation"
+        );
     }
 
     // oracle: regression DGW-516
