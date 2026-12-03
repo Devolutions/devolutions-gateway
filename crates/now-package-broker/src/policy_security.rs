@@ -2826,12 +2826,20 @@ mod tests {
 
     #[test]
     fn machine_registry_key_writable_or_owned_by_a_user_is_rejected() {
-        // oracle: mutant registry keys are checked without the value write right or the owner
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         for sddl in [
             // KEY_SET_VALUE.
             "O:SYD:(A;;KA;;;SY)(A;;0x2;;;BU)",
             // GENERIC_WRITE.
             "O:SYD:(A;;KA;;;SY)(A;;GW;;;WD)",
+            // DELETE.
+            "O:SYD:(A;;KA;;;SY)(A;;SD;;;BU)",
+            // WRITE_DAC.
+            "O:SYD:(A;;KA;;;SY)(A;;WD;;;BU)",
+            // WRITE_OWNER.
+            "O:SYD:(A;;KA;;;SY)(A;;WO;;;BU)",
+            // GENERIC_ALL.
+            "O:SYD:(A;;KA;;;SY)(A;;GA;;;BU)",
             // A key the user created.
             "O:S-1-5-21-1-2-3-1001D:(A;;KA;;;SY)(A;;KR;;;BU)",
         ] {
