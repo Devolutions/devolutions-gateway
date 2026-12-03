@@ -105,6 +105,11 @@ impl FileDouble {
         *self.read_only.lock() = Some((capability, reason));
     }
 
+    /// Makes the storage accept writes from now on, without changing the file.
+    fn allow_writes(&self) {
+        *self.read_only.lock() = None;
+    }
+
     fn fail_next_write(&self, fault: Fault) {
         *self.fault.lock() = Some(fault);
     }
@@ -946,6 +951,47 @@ async fn revision_that_is_not_higher_for_the_same_id_is_refused_before_writing()
         assert_eq!(storage.content(), Some(text.into_bytes()), "{name}");
         assert_eq!(storage.writes(), 0, "{name}");
     }
+}
+
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §errors
+#[tokio::test]
+async fn refused_revision_is_answered_with_the_state_after_the_request() {
+    let storage = FileDouble::read_only(
+        &document("corp-baseline", 3),
+        PolicyWriteCapability::ReadOnly,
+        PolicyReadOnlyReason::InsufficientPermissions,
+    );
+    let store = store(&storage);
+    let before = management(&store);
+
+    storage.allow_writes();
+    let outcome = replace(&store, &before.store_token, &document("corp-baseline", 3)).await;
+
+    assert_eq!(code(&outcome), "RevisionNotHigher");
+    let after = state_after(outcome).expect("a refused revision carries the state after the request");
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §replacement
+    assert_eq!(after.read_only_reason, None);
+    assert_eq!(after, management(&store));
+    // oracle: mutant a refused replacement gives the unchanged file another store token
+    assert_eq!(after.store_token, before.store_token);
+}
+
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn state_read_after_an_invalid_document_is_the_one_the_request_was_decided_on() {
+    let storage = FileDouble::read_only(
+        &document("corp-baseline", 3),
+        PolicyWriteCapability::ReadOnly,
+        PolicyReadOnlyReason::InsufficientPermissions,
+    );
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+
+    storage.allow_writes();
+    let outcome = replace(&store, &expected, &document_with_unknown_key("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "InvalidPolicy");
+    assert_eq!(management(&store).read_only_reason, None);
 }
 
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
