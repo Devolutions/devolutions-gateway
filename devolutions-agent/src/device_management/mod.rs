@@ -137,6 +137,8 @@ pub(crate) fn handle(
             return;
         }
         let is_operation = matches!(&request, Request::PackageOperation(_));
+        #[cfg(windows)]
+        let catalog_shutdown = shutdown.clone();
         let processing = async move {
             match request {
                 Request::SyncInventory(request) => {
@@ -159,7 +161,7 @@ pub(crate) fn handle(
                 }
                 Request::CatalogSync(request) => {
                     #[cfg(windows)]
-                    let response = sync_catalog(identity_id, request).await;
+                    let response = sync_catalog(identity_id, request, catalog_shutdown).await;
                     #[cfg(not(windows))]
                     let response = catalog_unavailable_report(request.revision);
                     reporter.send(Some(id), response);
@@ -228,12 +230,21 @@ fn report(report: Report) -> DeviceManagementReport {
 }
 
 /// Applies a catalog synchronization, and reports whether the catalog is left as it asks.
+///
+/// Dropping the returned future doesn't stop a synchronization already started, so it is cancelled once `shutdown`
+/// says the identity's workers are stopping, before it changes anything.
 #[cfg(windows)]
-async fn sync_catalog(identity_id: Uuid, request: agent_channel_proto::CatalogSync) -> DeviceManagementReport {
+async fn sync_catalog(
+    identity_id: Uuid,
+    request: agent_channel_proto::CatalogSync,
+    shutdown: watch::Receiver<bool>,
+) -> DeviceManagementReport {
     let revision = request.revision;
     let applied = tokio::task::spawn_blocking(move || {
         let locations = catalog::Locations::system()?;
-        catalog::sync(&locations, &catalog::Rules::system(), identity_id, request)
+        catalog::sync(&locations, &catalog::Rules::system(), identity_id, request, &|| {
+            *shutdown.borrow()
+        })
     })
     .await
     .context("software catalog synchronization task failed")

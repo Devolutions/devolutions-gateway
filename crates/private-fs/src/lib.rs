@@ -156,6 +156,8 @@ impl Dir {
     /// The first directory of `path` that exists, and every directory above it on its resolved path up to the root,
     /// must be owned by the system account, administrators or an account of `rule`, and no other account may be able
     /// to rename or replace them; being able to add an entry beside one does not count.
+    /// An account of `rule` is one it allows to own, or grants full or read-write access; a read or add-only grant
+    /// doesn't let its account replace what `rule` covers, so it doesn't let it replace a directory above either.
     /// That first directory and everything below it must not be a link.
     /// Each directory created has exactly `rule` from the moment it exists, and one that another process creates first
     /// counts as created only if it passes `rule`.
