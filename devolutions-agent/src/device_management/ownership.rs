@@ -94,8 +94,8 @@ pub(super) trait Installations {
     /// Reads the file `relative` below the last directory, when `contains` accepts it.
     fn read(&mut self, relative: &[&str]) -> Option<String>;
 
-    /// Returns whether `directory` is a module directory PowerShell loads modules from for every user.
-    fn is_machine_module_root(&mut self, directory: &str) -> bool;
+    /// Returns whether `directory` is where `manager` installs packages for every user: Scoop's global `apps`, Chocolatey's `lib`, or a PowerShell module directory of every user.
+    fn is_machine_root(&mut self, manager: &str, directory: &str) -> bool;
 }
 
 /// Reads each row's evidence from a UniGetUI `GetInventorySnapshot` result, in `installedPackages` order.
@@ -263,34 +263,17 @@ pub(super) fn classify_rows(
             None => install_location_scope(installations, package, evidence.install_location.as_deref()?),
         })
         .collect();
-    let written: Vec<Option<String>> = packages
-        .iter()
-        .zip(&rows)
-        .zip(&evidence)
-        .map(|((package, (claim, _)), evidence)| match claim {
-            Some(_) => None,
-            None => written_location(package, evidence.install_location.as_deref()?),
-        })
-        .collect();
-    let mut location_counts: HashMap<(String, &str, bool), usize> = HashMap::new();
-    for ((package, location), written) in packages.iter().zip(&locations).zip(&written) {
-        let manager = package.manager.to_ascii_lowercase();
+    let mut location_counts: HashMap<(String, &str), usize> = HashMap::new();
+    for (package, location) in packages.iter().zip(&locations) {
         if let Some((_, identity)) = location {
             *location_counts
-                .entry((manager.clone(), identity.as_str(), true))
+                .entry((package.manager.to_ascii_lowercase(), identity.as_str()))
                 .or_default() += 1;
         }
-        if let Some(written) = written {
-            *location_counts.entry((manager, written.as_str(), false)).or_default() += 1;
-        }
     }
-    for (((package, location), written), scope) in packages.iter().zip(&locations).zip(&written).zip(&mut scopes) {
-        let manager = package.manager.to_ascii_lowercase();
-        let unique =
-            |identity: &str, resolved: bool| location_counts.get(&(manager.clone(), identity, resolved)) == Some(&1);
+    for ((package, location), scope) in packages.iter().zip(&locations).zip(&mut scopes) {
         if let Some((Some(proven), identity)) = location
-            && unique(identity, true)
-            && written.as_deref().is_none_or(|written| unique(written, false))
+            && location_counts.get(&(package.manager.to_ascii_lowercase(), identity.as_str())) == Some(&1)
         {
             *scope = Some(proven);
         }
@@ -416,6 +399,7 @@ const LOCATION_MANAGERS: [&str; 9] = [
 /// Returns the installation the directory `location` names for `package`, and the scope it proves once the directory's final path and contents show it holds this package and version.
 ///
 /// The installation is the directory's final path, and for `pip`, which shares one directory between packages, the package's name within it.
+/// The directory is resolved even when the package ID or version cannot be used, so that the row still counts toward its installation.
 fn install_location_scope(
     installations: &mut dyn Installations,
     package: &InstalledPackage,
@@ -436,11 +420,19 @@ fn install_location_scope(
         [scope, _] => matches!(manager.as_str(), "npm" | "bun") && scope.starts_with('@'),
         _ => false,
     };
-    if !(id_shape && id_parts.iter().all(|part| is_component(part)) && is_component(&package.version)) {
-        return None;
-    }
+    let usable = id_shape && id_parts.iter().all(|part| is_component(part)) && is_component(&package.version);
 
     let (owner, final_path) = installations.directory(location)?;
+    let id = package.id.as_str();
+    let version = package.version.as_str();
+    let identity = match manager.as_str() {
+        "pip" => format!(r"{final_path}\{}", distribution_name(id)),
+        _ => final_path.clone(),
+    };
+    if !usable {
+        return Some((None, fold_key_case(&identity)));
+    }
+
     let components: Vec<&str> = final_path.split('\\').filter(|part| !part.is_empty()).collect();
     let ends_with = |expected: &[&str]| {
         expected.len() <= components.len()
@@ -449,13 +441,6 @@ fn install_location_scope(
                 .zip(expected)
                 .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
     };
-    let id = package.id.as_str();
-    let version = package.version.as_str();
-
-    let identity = match manager.as_str() {
-        "pip" => format!(r"{final_path}\{}", distribution_name(id)),
-        _ => final_path.clone(),
-    };
     let belongs = match manager.as_str() {
         // Scoop keeps each installed version in its own directory, next to the `current` link.
         "scoop" => ends_with(&["apps", id]) && installations.contains(&[version, "manifest.json"], true),
@@ -463,15 +448,13 @@ fn install_location_scope(
             ends_with(&["lib", id])
                 && installations
                     .read(&[&format!("{id}.nuspec")])
-                    .is_some_and(|nuspec| declares_version(&nuspec, version))
+                    .is_some_and(|nuspec| nuspec_version(&nuspec).as_deref() == Some(version))
         }
         // uv writes a receipt into each tool's environment, which holds the tool's package metadata.
         "uv" => {
             ends_with(&[id])
                 && installations.contains(&["uv-receipt.toml"], true)
-                && dist_info_names(id, version)
-                    .iter()
-                    .any(|name| installations.contains(&["Lib", "site-packages", name], false))
+                && holds_distribution(installations, &["Lib", "site-packages"], id, version)
         }
         // A dependency of another package lives in a nested `node_modules`, so the path holds exactly one.
         "npm" | "bun" => {
@@ -500,23 +483,23 @@ fn install_location_scope(
             ends_with(&[".store", id, version])
                 && installations
                     .read(&[id, version, &format!("{id}.nuspec")])
-                    .is_some_and(|nuspec| declares_version(&nuspec, version))
+                    .is_some_and(|nuspec| nuspec_version(&nuspec).as_deref() == Some(version))
         }
-        "pip" => dist_info_names(id, version)
-            .iter()
-            .any(|name| installations.contains(&[name], false)),
+        "pip" => holds_distribution(installations, &[], id, version),
         _ => false,
     };
 
-    // An application can ship its own `node_modules`, Python environment, tool directory or PowerShell modules, which hold the same layout without being a device-wide installation of the package.
-    // Only Scoop's and Chocolatey's layouts, and PowerShell modules in a module directory of every user, are a manager's shared installation.
-    let machine_wide = match manager.as_str() {
-        "scoop" | "chocolatey" => true,
-        "winps" | "pwsh" => {
-            belongs && installations.is_machine_module_root(&components[..components.len() - 2].join(r"\"))
-        }
-        _ => false,
+    // An application can ship its own copy of any manager's layout without it being a device-wide installation of the package.
+    // Only the directory where Scoop or Chocolatey installs for every user, or a PowerShell module directory of every user, is a manager's shared installation.
+    let root_depth = match manager.as_str() {
+        "scoop" | "chocolatey" => Some(1),
+        "winps" | "pwsh" => Some(2),
+        _ => None,
     };
+    let machine_wide = belongs
+        && root_depth.is_some_and(|depth| {
+            installations.is_machine_root(&manager, &components[..components.len() - depth].join(r"\"))
+        });
     let scope = match owner {
         DirectoryOwner::TargetUser => Some(USER_SCOPE),
         DirectoryOwner::Machine => machine_wide.then_some(MACHINE_SCOPE),
@@ -524,24 +507,62 @@ fn install_location_scope(
     Some((scope.filter(|_| belongs), fold_key_case(&identity)))
 }
 
-/// Returns whether a NuGet manifest declares `version`, and declares a version once only, so that release notes or a comment cannot supply another.
-fn declares_version(nuspec: &str, version: &str) -> bool {
-    nuspec.matches("<version>").count() == 1 && nuspec.contains(&format!("<version>{version}</version>"))
+/// Returns the version a NuGet manifest's `version` element declares, ignoring comments and character data, or `None` unless exactly one such element exists.
+fn nuspec_version(nuspec: &str) -> Option<String> {
+    let mut text = String::with_capacity(nuspec.len());
+    let mut rest = nuspec;
+    loop {
+        let comment = rest.find("<!--");
+        let data = rest.find("<![CDATA[");
+        let (start, close) = match (comment, data) {
+            (Some(comment), Some(data)) if data < comment => (data, "]]>"),
+            (Some(comment), _) => (comment, "-->"),
+            (None, Some(data)) => (data, "]]>"),
+            (None, None) => break,
+        };
+        text.push_str(&rest[..start]);
+        let end = rest[start..].find(close)?;
+        rest = &rest[start + end + close.len()..];
+    }
+    text.push_str(rest);
+
+    let mut found = None;
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("<version") {
+        let after = &rest[start + "<version".len()..];
+        if !after.starts_with(|next: char| next == '>' || next == '/' || next.is_whitespace()) {
+            rest = after;
+            continue;
+        }
+        let open_end = after.find('>')?;
+        if found.is_some() || after[..open_end].trim_end().ends_with('/') {
+            return None;
+        }
+        let body = &after[open_end + 1..];
+        let end = body.find("</version")?;
+        found = Some(body[..end].trim().to_owned());
+        rest = &body[end..];
+    }
+    found
 }
 
-/// Returns the folded install location a row names, as written, for rows its install location classifies.
-///
-/// Rows that name one location in the same spelling share an installation even when a row's package ID or version keeps its location from being opened.
-fn written_location(package: &InstalledPackage, location: &str) -> Option<String> {
-    let manager = package.manager.to_ascii_lowercase();
-    if !LOCATION_MANAGERS.contains(&manager.as_str()) {
-        return None;
-    }
-    let location = location.trim_end_matches('\\');
-    Some(fold_key_case(&match manager.as_str() {
-        "pip" => format!(r"{location}\{}", distribution_name(&package.id)),
-        _ => location.to_owned(),
-    }))
+/// Returns whether the directory `relative` below the checked directory holds the metadata of `id` at `version`, as the Python installed-project specification records it.
+fn holds_distribution(installations: &mut dyn Installations, relative: &[&str], id: &str, version: &str) -> bool {
+    dist_info_names(id, version).iter().any(|name| {
+        let path: Vec<&str> = relative.iter().copied().chain([name.as_str(), "METADATA"]).collect();
+        installations.read(&path).is_some_and(|metadata| {
+            let mut name_matches = false;
+            let mut version_matches = false;
+            for line in metadata.lines().take_while(|line| !line.is_empty()) {
+                if let Some(value) = line.strip_prefix("Name:") {
+                    name_matches = distribution_name(value.trim()) == distribution_name(id);
+                } else if let Some(value) = line.strip_prefix("Version:") {
+                    version_matches = value.trim() == version;
+                }
+            }
+            name_matches && version_matches
+        })
+    })
 }
 
 /// Returns the names an installer gives a Python distribution's metadata directory: after the normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase, or after the name with each `-` replaced by `_`.
@@ -708,9 +729,9 @@ struct DeviceInstallations<'a> {
     directory: Option<CheckedDirectory>,
 }
 
-/// The SID and directories of each profile.
+/// The SID and directory of each profile.
 #[cfg(windows)]
-type Profiles = Vec<(String, Vec<std::path::PathBuf>)>;
+type Profiles = Vec<(String, std::path::PathBuf)>;
 
 #[cfg(windows)]
 enum CheckedDirectory {
@@ -728,18 +749,9 @@ impl DeviceInstallations<'_> {
     // Check the key path, the trust check and the expansion of `ProfileImagePath` when changing this function.
     fn profiles(&mut self) -> Result<&Profiles, ()> {
         if self.profiles.is_none() {
-            let profiles = read_profiles(self.trust.as_ref().ok_or(())?).map(|mut profiles| {
-                // Only the target user's profile is resolved, with that user's rights, because a link in it could lead the Agent's own rights to a remote share.
-                // A folder in another profile reached through a link fails the machine directory check anyway, since that profile's owner can change it.
-                for (sid, directories) in &mut profiles {
-                    if sid.eq_ignore_ascii_case(self.user_sid) {
-                        let written = directories[0].clone();
-                        let resolved = self.as_user(|| now_package_broker::resolve_directory(&written).ok());
-                        directories.extend(resolved.map(|resolved| resolved.path));
-                    }
-                }
-                profiles
-            });
+            // Profile directories are compared as written: resolving them as SYSTEM could follow a link to a remote share, and as the user could follow a drive letter that user redefined.
+            // A folder in a profile reached through a link is then outside every profile, and only a manager's shared directory can prove it machine-wide.
+            let profiles = read_profiles(self.trust.as_ref().ok_or(())?);
             if let Err(error) = &profiles {
                 warn!(
                     error = format!("{error:#}"),
@@ -791,7 +803,7 @@ fn read_profiles(trust: &now_package_broker::MachineRegistryTrust) -> anyhow::Re
             Err(error) => return Err(error).context("read a profile directory"),
         };
         let image = expand_environment(&image)?;
-        profiles.push((sid, vec![std::path::PathBuf::from(image)]));
+        profiles.push((sid, std::path::PathBuf::from(image)));
     }
     Ok(profiles)
 }
@@ -936,11 +948,8 @@ impl Installations for DeviceInstallations<'_> {
 
         let user_sid = self.user_sid.to_owned();
         let mut target = false;
-        for (sid, directories) in self.profiles().ok()? {
-            if directories
-                .iter()
-                .any(|directory| now_package_broker::path_within(&resolved.path, directory))
-            {
+        for (sid, directory) in self.profiles().ok()? {
+            if now_package_broker::path_within(&resolved.path, directory) {
                 if !sid.eq_ignore_ascii_case(&user_sid) {
                     return None;
                 }
@@ -986,16 +995,22 @@ impl Installations for DeviceInstallations<'_> {
         String::from_utf8(content).ok()
     }
 
-    fn is_machine_module_root(&mut self, directory: &str) -> bool {
-        // The module directories of every user that Windows PowerShell and PowerShell 7 search by default.
-        const ROOTS: [&str; 4] = [
-            r"%ProgramFiles%\WindowsPowerShell\Modules",
-            r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules",
-            r"%ProgramFiles%\PowerShell\Modules",
-            r"%ProgramFiles%\PowerShell\7\Modules",
-        ];
+    // UNTESTED: The roots are Scoop's global `apps` (`SCOOP_GLOBAL`, by default `%ProgramData%\scoop`), Chocolatey's `lib` (`ChocolateyInstall`, by default `%ProgramData%\chocolatey`), and the four module directories of every user that Windows PowerShell and PowerShell 7 search by default, expanded from the Agent's environment, which holds the machine's variables.
+    // Tests use a fake for this check; a wrong root or a prefix match instead of equality would let an application's private copy prove `MACHINE`, so check each root against its manager's documentation when changing it.
+    fn is_machine_root(&mut self, manager: &str, directory: &str) -> bool {
+        let roots: &[&str] = match manager {
+            "scoop" => &[r"%SCOOP_GLOBAL%\apps", r"%ProgramData%\scoop\apps"],
+            "chocolatey" => &[r"%ChocolateyInstall%\lib", r"%ProgramData%\chocolatey\lib"],
+            "winps" | "pwsh" => &[
+                r"%ProgramFiles%\WindowsPowerShell\Modules",
+                r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules",
+                r"%ProgramFiles%\PowerShell\Modules",
+                r"%ProgramFiles%\PowerShell\7\Modules",
+            ],
+            _ => &[],
+        };
         let directory = std::path::Path::new(directory);
-        ROOTS.iter().any(|root| {
+        roots.iter().any(|root| {
             expand_environment(&windows_registry::HSTRING::from(*root)).is_ok_and(|root| {
                 let root = std::path::Path::new(&root);
                 now_package_broker::path_within(directory, root) && now_package_broker::path_within(root, directory)
@@ -1133,6 +1148,8 @@ mod tests {
         subdirectories: Vec<&'static str>,
         current: Option<String>,
         lookups: usize,
+        /// Content checks below a directory.
+        contents: usize,
     }
 
     impl Fake {
@@ -1182,6 +1199,7 @@ mod tests {
         }
 
         fn contains(&mut self, relative: &[&str], file: bool) -> bool {
+            self.contents += 1;
             let Some(path) = self.below(relative) else {
                 return false;
             };
@@ -1195,6 +1213,7 @@ mod tests {
         }
 
         fn read(&mut self, relative: &[&str]) -> Option<String> {
+            self.contents += 1;
             let path = self.below(relative)?;
             self.files
                 .iter()
@@ -1202,8 +1221,14 @@ mod tests {
                 .map(|entry| entry.1.to_owned())
         }
 
-        fn is_machine_module_root(&mut self, directory: &str) -> bool {
-            directory.eq_ignore_ascii_case(r"C:\Program Files\WindowsPowerShell\Modules")
+        fn is_machine_root(&mut self, manager: &str, directory: &str) -> bool {
+            let root = match manager {
+                "scoop" => r"C:\ProgramData\scoop\apps",
+                "chocolatey" => r"C:\ProgramData\chocolatey\lib",
+                "winps" | "pwsh" => r"C:\Program Files\WindowsPowerShell\Modules",
+                _ => return false,
+            };
+            directory.eq_ignore_ascii_case(root)
         }
     }
 
@@ -2052,11 +2077,20 @@ mod tests {
                     r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0\dotnet-ef\9.0.0\dotnet-ef.nuspec",
                     "<package><metadata><id>dotnet-ef</id><version>9.0.0</version></metadata></package>",
                 ),
+                (
+                    r"C:\Users\alice\AppData\Roaming\uv\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info\METADATA",
+                    "Metadata-Version: 2.1\nName: ruff\nVersion: 0.6.0\n\nDescription",
+                ),
+                (
+                    r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\zope_interface-6.0.dist-info\METADATA",
+                    "Metadata-Version: 2.1\nName: zope.interface\nVersion: 6.0\n\nDescription",
+                ),
+                (
+                    r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\six-1.16.0.dist-info\METADATA",
+                    "Metadata-Version: 2.1\nName: six\nVersion: 1.16.0\n\nDescription",
+                ),
             ],
-            &[
-                r"C:\Users\alice\AppData\Roaming\uv\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info",
-                r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\zope_interface-6.0.dist-info",
-            ],
+            &[],
         );
         let rows = vec![
             (
@@ -2091,11 +2125,18 @@ mod tests {
                 row("pip", "zope.interface", "zope.interface", "6.0"),
                 at(r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages"),
             ),
+            // A second package in the same shared directory.
+            (
+                row("pip", "six", "six", "1.16.0"),
+                at(r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages"),
+            ),
         ];
 
         assert_eq!(
             classify(&mut installations, rows),
-            ["USER", "MACHINE", "USER", "USER", "USER", "MACHINE", "USER", "USER"]
+            [
+                "USER", "MACHINE", "USER", "USER", "USER", "MACHINE", "USER", "USER", "USER"
+            ]
         );
     }
 
@@ -2110,9 +2151,21 @@ mod tests {
                 (r"C:\Program Files\Acme\tools\ruff", MACHINE),
                 (r"C:\Program Files\Acme\tools\.store\dotnet-ef\9.0.0", MACHINE),
                 (r"C:\Program Files\Acme\Modules\Pester\5.6.1", MACHINE),
+                (r"C:\Program Files\Acme\lib\git", MACHINE),
+                (r"C:\Program Files\Acme\apps\git", MACHINE),
             ],
             &[
                 (r"C:\Program Files\Acme\tools\ruff\uv-receipt.toml", ""),
+                (r"C:\Program Files\Acme\lib\git\git.nuspec", "<version>2.47.0</version>"),
+                (r"C:\Program Files\Acme\apps\git\2.47.0\manifest.json", "{}"),
+                (
+                    r"C:\Program Files\Acme\python\Lib\site-packages\requests-2.32.3.dist-info\METADATA",
+                    "Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n",
+                ),
+                (
+                    r"C:\Program Files\Acme\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info\METADATA",
+                    "Metadata-Version: 2.1\nName: ruff\nVersion: 0.6.0\n",
+                ),
                 (
                     r"C:\Program Files\Acme\tools\.store\dotnet-ef\9.0.0\dotnet-ef\9.0.0\dotnet-ef.nuspec",
                     "<version>9.0.0</version>",
@@ -2127,10 +2180,7 @@ mod tests {
                     r#"{"name":"left-pad","version":"1.3.0"}"#,
                 ),
             ],
-            &[
-                r"C:\Program Files\Acme\python\Lib\site-packages\requests-2.32.3.dist-info",
-                r"C:\Program Files\Acme\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info",
-            ],
+            &[],
         );
         let rows = vec![
             (
@@ -2158,9 +2208,18 @@ mod tests {
                 row("winps", "Pester", "Pester", "5.6.1"),
                 at(r"C:\Program Files\Acme\Modules\Pester\5.6.1"),
             ),
+            // Chocolatey and Scoop layouts outside those managers' shared directories.
+            (
+                row("chocolatey", "git", "git", "2.47.0"),
+                at(r"C:\Program Files\Acme\lib\git"),
+            ),
+            (
+                row("scoop", "git", "git", "2.47.0"),
+                at(r"C:\Program Files\Acme\apps\git"),
+            ),
         ];
 
-        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 6]);
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 8]);
     }
 
     #[test]
@@ -2183,6 +2242,7 @@ mod tests {
                 (r"C:\Program Files\Acme\Pester\5.6.1", MACHINE),
                 (r"C:\ProgramData\chocolatey\lib\vlc", MACHINE),
                 (r"C:\ProgramData\chocolatey\lib\curl", MACHINE),
+                (r"C:\ProgramData\chocolatey\lib\jq", MACHINE),
                 (r"C:\Users\alice\AppData\Roaming\uv\tools\black", USER),
                 (r"C:\Users\alice\.dotnet\tools\.store\dotnet-t4\3.0.0", USER),
                 (r"C:\Program Files\WindowsPowerShell\Modules\PSReadLine\2.3.5", MACHINE),
@@ -2213,6 +2273,18 @@ mod tests {
                     "<package><metadata><version>8.0</version><releaseNotes><![CDATA[<version>7.0</version>]]></releaseNotes></metadata></package>",
                 ),
                 (r"C:\Users\alice\AppData\Roaming\uv\tools\black\uv-receipt.toml", ""),
+                (
+                    r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\requests-2.32.3.dist-info\METADATA",
+                    "Metadata-Version: 2.1\nName: requests\nVersion: 2.32.3\n",
+                ),
+                (
+                    r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\six-1.16.0.dist-info\METADATA",
+                    "Metadata-Version: 2.1\nName: other\nVersion: 1.16.0\n",
+                ),
+                (
+                    r"C:\ProgramData\chocolatey\lib\jq\jq.nuspec",
+                    "<package><metadata><version >1.8</version><releaseNotes><![CDATA[<version>1.7</version>]]></releaseNotes></metadata></package>",
+                ),
                 (r"C:\Users\alice\scoop\buckets\git\2.47.0\manifest.json", "{}"),
                 (
                     r"C:\Users\alice\AppData\Roaming\npm\lib\chalk\package.json",
@@ -2229,7 +2301,7 @@ mod tests {
                 ),
             ],
             &[
-                r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\requests-2.32.3.dist-info",
+                r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\idna-3.7.dist-info",
                 r"C:\Users\alice\.dotnet\tools\.store\dotnet-t4\3.0.0\dotnet-t4\3.0.0",
             ],
         );
@@ -2291,6 +2363,19 @@ mod tests {
                 row("chocolatey", "curl", "curl", "7.0"),
                 at(r"C:\ProgramData\chocolatey\lib\curl"),
             ),
+            (
+                row("chocolatey", "jq", "jq", "1.7"),
+                at(r"C:\ProgramData\chocolatey\lib\jq"),
+            ),
+            // A metadata directory without its `METADATA` file, or whose file names another project.
+            (
+                row("pip", "idna", "idna", "3.7"),
+                at(r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages"),
+            ),
+            (
+                row("pip", "six", "six", "1.16.0"),
+                at(r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages"),
+            ),
             // A uv tool environment without the package's metadata.
             (
                 row("uv", "black", "black", "24.0"),
@@ -2323,7 +2408,7 @@ mod tests {
             (row("scoop", "git", "git", "2.47.0"), at(r"C:\Users\bob\scoop\apps\git")),
         ];
 
-        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 20]);
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 23]);
     }
 
     #[test]
@@ -2342,16 +2427,16 @@ mod tests {
                 row("chocolatey", "git", "git", "2.47.0"),
                 at(r"C:\ProgramData\chocolatey\lib\git"),
             ),
-            (
-                row("chocolatey", "GIT", "git", "2.47.0"),
-                at(r"C:\ProgramData\chocolatey\lib\GIT"),
-            ),
+            (row("chocolatey", "GIT", "git", "2.47.0"), at(r"C:\Choco\lib\GIT")),
         ];
-        installations.directories.push((
-            r"C:\ProgramData\chocolatey\lib\GIT",
-            MACHINE,
-            r"C:\ProgramData\chocolatey\lib\git",
-        ));
+        installations.directories.extend([
+            (r"C:\Choco\lib\GIT", MACHINE, r"C:\ProgramData\chocolatey\lib\git"),
+            (
+                r"C:\ProgramData\chocolatey\lib\.\git",
+                MACHINE,
+                r"C:\ProgramData\chocolatey\lib\git",
+            ),
+        ]);
 
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
 
@@ -2363,7 +2448,7 @@ mod tests {
             ),
             (
                 row("chocolatey", "git", "git", ""),
-                at(r"C:\ProgramData\chocolatey\lib\git\"),
+                at(r"C:\ProgramData\chocolatey\lib\.\git"),
             ),
         ];
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
@@ -2394,7 +2479,7 @@ mod tests {
     }
 
     #[test]
-    fn unusable_install_locations_are_never_opened() {
+    fn unusable_package_ids_and_versions_never_name_a_path() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let rows = vec![
             (
@@ -2420,10 +2505,21 @@ mod tests {
             ),
             (row("winget", "Git.Git", "Git", "2.47.0"), at(r"C:\Program Files\Git")),
         ];
-        let mut installations = Fake::default();
+        let mut installations = layout(
+            &[
+                (r"C:\Program Files\Python312\Lib\site-packages", MACHINE),
+                (r"C:\ProgramData\scoop\apps", MACHINE),
+                (r"C:\Program Files\nodejs\node_modules\a\b\c", MACHINE),
+                (r"C:\ProgramData\scoop\apps\tool", MACHINE),
+                (r"C:\Users\alice\.cargo\bin", USER),
+                (r"C:\Program Files\Git", MACHINE),
+            ],
+            &[],
+            &[],
+        );
 
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 7]);
-        assert_eq!(installations.lookups, 0);
+        assert_eq!(installations.contents, 0);
     }
 
     #[test]
