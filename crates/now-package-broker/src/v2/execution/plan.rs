@@ -191,7 +191,33 @@ fn is_made_machine_wide(request: &Request, builder_request: &v1::PackageRequest)
 
     match request.manager {
         Manager::Winget => {
-            crate::evaluator::custom_options(v1::ManagerName::Winget, &builder_request.options.custom_parameters)
+            // "An element that is exactly `--` ends the options: no later element names an option"
+            // ([§manager-winget]), so a request whose only `--scope` comes after one was read with the scope
+            // `Machine`.
+            // The reader below follows WinGet instead, which may take a `--` as the value of the option before it and
+            // read on, so it gets only the custom parameters before the first `--`.
+            // The two readings are the same for those: a 2.0 custom parameter is never empty, and the builder refuses
+            // one that starts with `---`.
+            // A `--` that the contract reads as the value of an option ends this reading too, so the broker may pass
+            // its own scope although a later custom parameter names one.
+            //
+            // [§manager-winget]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#manager-winget
+            //
+            // UNTESTED: An elevated run never works for the user alone because of a `--scope` that WinGet reads after
+            // a `--` among the custom parameters.
+            // Such a request was read with the scope `Machine`, so the rules that allowed it are those of a
+            // machine-wide run.
+            // Its command names `--scope` twice, and it matters that WinGet refuses such a command, which only a run
+            // of WinGet shows.
+            // When changing which custom parameters are read here, check that a `--scope` that WinGet may read and
+            // the contract does not is never the only one of a command.
+            let parameters = &builder_request.options.custom_parameters;
+            let end_of_options = parameters
+                .iter()
+                .position(|parameter| parameter.0 == "--")
+                .unwrap_or(parameters.len());
+
+            crate::evaluator::custom_options(v1::ManagerName::Winget, &parameters[..end_of_options])
                 .scopes
                 .is_empty()
         }
@@ -514,11 +540,16 @@ pub(super) mod tests {
     // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn an_elevated_winget_command_without_scope_names_the_machine_scope_before_the_custom_parameters() {
-        let no_custom_parameter_names_the_scope_option: [&[&str]; 6] = [
+        let no_custom_parameter_names_the_scope_option: [&[&str]; 9] = [
             &[],
             &["--locale", "en-US"],
             // "An element that is exactly `--` ends the options: no later element names an option."
             &["--", "--scope", "user"],
+            // `--log` and `-o` are not options that the table lists with a value, so the `--` after one ends the
+            // options.
+            &["--log", "--", "--scope", "user"],
+            &["-o", "--", "--scope=user"],
+            &["--locale", "en-US", "--", "--SCOPE", "user"],
             // The option takes "the next element, which is then only that value, even when it is `--` or starts with
             // `-`".
             &["--version", "--scope"],
