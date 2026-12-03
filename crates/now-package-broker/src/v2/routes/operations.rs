@@ -111,12 +111,7 @@ impl Connection {
             return operation_not_found();
         };
 
-        json(
-            StatusCode::OK,
-            &v2::CancelResponse {
-                status: operation_status(status),
-            },
-        )
+        json(StatusCode::OK, &v2::CancelResponse { status })
     }
 
     /// Looks up the operation that the path of `route` names among those the broker holds for the client.
@@ -156,7 +151,7 @@ fn execution_response(decided: Decided, operation: Option<(String, Status, Optio
     let named = operation.map(|(operation_id, status, event_pipe)| {
         Ok::<_, v2::ValueError>((
             v2::Identifier::parse(&operation_id)?,
-            operation_status(status),
+            status,
             event_pipe.as_deref().map(v2::EventPipe::parse).transpose()?,
         ))
     });
@@ -190,23 +185,12 @@ fn execution_response(decided: Decided, operation: Option<(String, Status, Optio
 // [§status]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#status
 fn status_response(state: OperationState) -> Result<v2::StatusResponse, v2::ValueError> {
     Ok(v2::StatusResponse {
-        status: operation_status(state.status),
+        status: state.status,
         started_at: state.started_at.map(wire::timestamp).transpose()?,
         completed_at: state.completed_at.map(wire::timestamp).transpose()?,
         exit_code: state.exit_code,
-        message: state.message.as_deref().map(wire::message),
+        message: state.message,
     })
-}
-
-pub(super) fn operation_status(status: Status) -> v2::OperationStatus {
-    match status {
-        Status::Starting => v2::OperationStatus::Starting,
-        Status::Running => v2::OperationStatus::Running,
-        Status::Canceling => v2::OperationStatus::Canceling,
-        Status::Completed => v2::OperationStatus::Completed,
-        Status::Failed => v2::OperationStatus::Failed,
-        Status::Canceled => v2::OperationStatus::Canceled,
-    }
 }
 
 fn operation_not_found() -> Response {

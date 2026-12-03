@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use now_policy_api::v2;
 use now_policy_eval::Request;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -23,48 +24,10 @@ use crate::executor::{
 /// [§operations]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#operations
 pub const RETENTION: Duration = Duration::from_secs(300);
 
-/// The most bytes the message of an operation has ([§status]).
-///
-/// [§status]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#status
-pub const MAX_MESSAGE_BYTES: usize = 2048;
-
 /// The status of an operation ([§operations]).
 ///
 /// [§operations]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#operations
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    /// The operation was started, and its manager process has not been launched.
-    Starting,
-    /// The operation has launched its manager process.
-    Running,
-    /// The operation was asked to cancel and has not ended.
-    Canceling,
-    /// The operation ended after its manager process exited on its own with code 0.
-    Completed,
-    /// The operation ended otherwise.
-    Failed,
-    /// The broker ended the operation on a cancel request.
-    Canceled,
-}
-
-impl Status {
-    /// Whether an operation with this status has ended.
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Canceled)
-    }
-
-    /// The name of the status in a response.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Starting => "Starting",
-            Self::Running => "Running",
-            Self::Canceling => "Canceling",
-            Self::Completed => "Completed",
-            Self::Failed => "Failed",
-            Self::Canceled => "Canceled",
-        }
-    }
-}
+pub type Status = v2::OperationStatus;
 
 /// What a status response says about an operation ([§status]).
 ///
@@ -78,8 +41,8 @@ pub struct OperationState {
     pub completed_at: Option<DateTime<Utc>>,
     /// The exit code of the manager process, when it exited on its own.
     pub exit_code: Option<i32>,
-    /// Text for a person, of at most [`MAX_MESSAGE_BYTES`] bytes.
-    pub message: Option<String>,
+    /// Text for a person.
+    pub message: Option<v2::Message>,
 }
 
 /// The authenticated client process a request came from.
@@ -220,7 +183,7 @@ struct Record<K, C> {
     request_key: K,
     context: C,
     event_pipe: Option<String>,
-    /// The sender of the event channel, absent when the broker could not create it.
+    /// The sender of the event channel, absent when the broker could not create it and once the operation ended.
     events: Option<OperationEventSink>,
     /// Asks the steps of the operation to stop.
     cancel: CancellationToken,
@@ -246,26 +209,17 @@ impl<K, C> Record<K, C> {
 
         self.state.completed_at = Some(Utc::now());
         self.state.exit_code = exit_code;
-        self.state.message = message.map(|message| truncated(message, MAX_MESSAGE_BYTES));
+        self.state.message = message.map(|message| crate::v2::wire::message(&message));
         self.ended = Some(Instant::now());
         self.set_status(status);
         // `FINISH` is the last frame, after the frame for the terminal status and the output read before it.
-        if let Some(events) = &self.events {
+        // A terminal status never changes, so the sender has nothing left to send and is given up here.
+        // The frames it queued then live only as long as the task that writes them to the pipe, where a sender kept
+        // until the broker stops holding the operation would keep the output no client came to read for that long.
+        if let Some(events) = self.events.take() {
             events.finish();
         }
     }
-}
-
-/// Returns `text` without the characters that do not fit in `max_bytes` bytes.
-fn truncated(mut text: String, max_bytes: usize) -> String {
-    if max_bytes < text.len() {
-        let mut end = max_bytes;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
 }
 
 /// Ends its operation `Failed` when dropped while the operation has not ended.
@@ -281,8 +235,8 @@ struct EndOnDrop<K, C> {
 
 impl<K, C> Drop for EndOnDrop<K, C> {
     fn drop(&mut self) {
-        // Nothing here may panic: this runs while a panic of the task unwinds, where a second panic aborts the
-        // broker. The registry lock is never poisoned, and the event sink takes a status update and a finish without
+        // Nothing here may panic: this runs while a panic of the task unwinds, where a second panic aborts the broker.
+        // The registry lock is never poisoned, and the event sink takes a status update and a finish without
         // panicking, even on a queue whose lock a panic poisoned.
         let mut state = self.operations.inner.state.lock();
         if let Some(record) = state.operations.get_mut(&self.operation_id)
@@ -764,8 +718,10 @@ mod tests {
 
         /// Waits until the operation `operation_id` of `owner` has the status `status`, and returns its state.
         async fn wait_for(&self, owner: &Owner, operation_id: &str, status: Status) -> OperationState {
-            self.wait_until(owner, operation_id, status.as_str(), |state| state.status == status)
-                .await
+            self.wait_until(owner, operation_id, &format!("{status:?}"), |state| {
+                state.status == status
+            })
+            .await
         }
 
         /// Waits until the state of the operation `operation_id` of `owner` is `expected`, and returns it.
@@ -907,7 +863,7 @@ mod tests {
             .wait_for(&alice.owner, &started.operation_id, Status::Failed)
             .await;
         let message = failed.message.expect("message");
-        assert!(message.len() <= 2048, "{} bytes", message.len());
+        assert!(message.as_str().len() <= 2048, "{} bytes", message.as_str().len());
     }
 
     // oracle: mutant running the plan as another user, in another session, or with a token the request did not ask for
@@ -1376,6 +1332,31 @@ mod tests {
             fixture.operations.existing(&caller.owner, "request-1", &"request"),
             None
         );
+    }
+
+    /// Whether the registry of `fixture` holds the sender of the event channel of the operation `operation_id`.
+    fn holds_event_sender(fixture: &Fixture, operation_id: &str) -> bool {
+        let state = fixture.operations.inner.state.lock();
+        let record = state.operations.get(operation_id).expect("held operation");
+        record.events.is_some()
+    }
+
+    // oracle: mutant keeping the sender of the event channel of an ended operation for as long as the broker holds the operation
+    #[tokio::test]
+    async fn an_ended_operation_releases_the_sender_of_its_event_channel() {
+        let fixture = Fixture::new();
+        let alice = alice();
+        let started = fixture.start(&alice, "request-1", &winget_install());
+        // The operation has a channel, whose sender the registry holds while the operation may still change.
+        assert!(started.event_pipe.is_some());
+        assert!(holds_event_sender(&fixture, &started.operation_id));
+
+        fixture.step(Step::Exit(0));
+        fixture
+            .wait_for(&alice.owner, &started.operation_id, Status::Completed)
+            .await;
+
+        assert!(!holds_event_sender(&fixture, &started.operation_id));
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §operations

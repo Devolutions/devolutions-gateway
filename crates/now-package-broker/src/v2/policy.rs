@@ -6,9 +6,6 @@ use chrono::{DateTime, Utc};
 use now_policy_api::v2::{PolicyError, PolicyErrorCode, PolicyIdentity, Revision, Timestamp};
 use now_policy_eval::{Decision, Elevation, Outcome, Policy, Request};
 
-/// The UTF-8 byte order mark, one of which a reader ignores at the start of a document.
-const BYTE_ORDER_MARK: char = '\u{FEFF}';
-
 /// A valid 2.x policy document, as the broker holds it once it accepted it.
 ///
 /// The policy keeps the text it was read from, so the broker can evaluate requests against the document and report its identity without reading it again.
@@ -28,9 +25,15 @@ impl AcceptedPolicy {
         let policy = now_policy_eval::parse_policy(bytes)
             .map_err(|errors| errors.iter().map(super::wire::policy_error).collect::<Vec<_>>())?;
 
-        // A valid document is UTF-8 and carries its identity, so neither step fails after the reader accepted the bytes.
-        // Reporting the whole document as malformed keeps an unexpected disagreement between the two readers from
-        // being held as an accepted policy without an identity.
+        // Two conversions stay fallible by their types: the bytes to text, and the revision to the range a response
+        // carries.
+        // Neither fails for bytes the evaluator accepted, which are UTF-8 and give a revision from 1 to 2147483647,
+        // the range of `Revision`.
+        //
+        // UNTESTED: a document the evaluator accepts and one of the two conversions refuses is reported as malformed.
+        // No test reaches it, because the evaluator accepts no such document, and the broker could report neither the
+        // text nor the identity of a policy it held from one.
+        // When the evaluator changes what it accepts, check that both conversions still cover it.
         let unreadable = || {
             vec![PolicyError {
                 code: PolicyErrorCode::MalformedDocument,
@@ -38,13 +41,13 @@ impl AcceptedPolicy {
             }]
         };
         let document = core::str::from_utf8(bytes).map_err(|_| unreadable())?;
-        let (id, revision) = read_identity(document).ok_or_else(unreadable)?;
+        let revision = Revision::new(policy.revision()).map_err(|_| unreadable())?;
 
         Ok(Self {
             document: document.to_owned(),
-            policy,
-            id,
+            id: policy.id().to_owned(),
             revision,
+            policy,
         })
     }
 
@@ -128,17 +131,6 @@ pub fn is_not_runnable(request: &Request, decision: &Decision) -> bool {
     decision.outcome == Outcome::Allow
         && request.opt_ins.pre_post_commands.is_some()
         && request.elevation == Elevation::Elevated
-}
-
-/// Reads `Metadata.Id` and `Metadata.Revision` from the text of a valid document.
-fn read_identity(document: &str) -> Option<(String, Revision)> {
-    let json = document.strip_prefix(BYTE_ORDER_MARK).unwrap_or(document);
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let metadata = value.get("Metadata")?;
-    let id = metadata.get("Id")?.as_str()?.to_owned();
-    let revision = u32::try_from(metadata.get("Revision")?.as_u64()?).ok()?;
-
-    Some((id, Revision::new(revision).ok()?))
 }
 
 #[cfg(test)]

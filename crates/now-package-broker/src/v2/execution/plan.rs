@@ -94,6 +94,17 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     if is_made_machine_wide(request, &builder_request) {
         builder_request.options.scope = Some(v1::Scope::Machine);
     }
+    // SECURITY: An elevated install writes with administrator rights into the folder the request names, and the
+    // executor verifies that folder only when the plan carries it.
+    // The plan has no location for a path the broker cannot normalize, as one with a segment that ends with `.`,
+    // while the command would keep that path as written.
+    // A request with such a location fails the install location check ([§install-location]) and is denied before an
+    // operation starts; this refusal keeps the broker from running anything for one that gets here all the same.
+    //
+    // [§install-location]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#install-location
+    if crate::evaluator::has_unacceptable_install_location(&builder_request) {
+        bail!("the install location is not a plain local path");
+    }
     let installer_arguments = opt_ins
         .installer_arguments
         .as_ref()
@@ -117,6 +128,22 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
         None => SourceChoice::Manager,
     };
     let command = build_command_as(&builder_request, source, elevation, installer_arguments)?;
+    // "No command the broker builds limits an uninstall to packages installed from `Source.Name`" ([§managers]).
+    // The script that the PowerShell builders make for an uninstall that names its source fails unless the module
+    // was installed from that source, so the command of such an uninstall is the one of a request that leaves the
+    // source to its manager.
+    // Neither cmdlet takes a repository, so that choice changes nothing else in the script.
+    // The command above is built first all the same, so that the plan refuses the source names the builders refuse.
+    //
+    // [§managers]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#managers
+    let command = if source == SourceChoice::Request
+        && request.operation == Operation::Uninstall
+        && matches!(request.manager, Manager::PowerShell | Manager::PowerShell7)
+    {
+        build_command_as(&builder_request, SourceChoice::Manager, elevation, installer_arguments)?
+    } else {
+        command
+    };
 
     // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
     // Nothing is attempted for such a name: it is left out of the plan, so the other steps still run, as they do
@@ -222,10 +249,6 @@ fn names_pre_release(request: &Request) -> bool {
 ///
 /// [§version-scheme]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#version-scheme
 fn is_pre_release(version: &str) -> bool {
-    fn is_numeric(text: &str) -> bool {
-        text.bytes().all(|byte| byte.is_ascii_digit())
-    }
-
     let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
     // The build metadata may have a `-`, which starts no pre-release.
     let (version, build_metadata) = version.split_once('+').unwrap_or((version, ""));
@@ -233,7 +256,7 @@ fn is_pre_release(version: &str) -> bool {
         return false;
     };
 
-    release
+    return release
         .split('.')
         .all(|component| !component.is_empty() && is_numeric(component))
         && pre_release.split('.').all(|identifier| {
@@ -245,7 +268,11 @@ fn is_pre_release(version: &str) -> bool {
         })
         && build_metadata
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+
+    fn is_numeric(text: &str) -> bool {
+        text.bytes().all(|byte| byte.is_ascii_digit())
+    }
 }
 
 /// Rewrites `request` as the 1.x request the command builders read.
@@ -351,8 +378,8 @@ fn builder_request(request: &Request, elevation: v1::Elevation) -> v1::PackageRe
 #[cfg(test)]
 pub(super) mod tests {
     use now_policy_eval::{
-        CustomParameters, InstallerArguments as RequestInstallerArguments, KillBeforeOperation, OptIns, Package,
-        PrePostCommands, Source,
+        CustomInstallLocation, CustomParameters, InstallerArguments as RequestInstallerArguments, KillBeforeOperation,
+        OptIns, Package, PrePostCommands, Source,
     };
 
     use super::*;
@@ -1227,6 +1254,74 @@ pub(super) mod tests {
             );
             assert!(!words.iter().any(|word| word == "-Repository"), "{case}: {words:?}");
         }
+    }
+
+    // "No command the broker builds limits an uninstall to packages installed from `Source.Name`".
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §managers
+    #[test]
+    fn a_powershell_uninstall_from_a_source_does_not_check_the_repository_recorded_for_its_module() {
+        for manager in [Manager::PowerShell, Manager::PowerShell7] {
+            let request = from_source(without_source(Operation::Uninstall, manager, "Pester"), "PSGallery");
+
+            let command = command_of(&request);
+
+            // PowerShell reads names ignoring case.
+            let script = command.last().expect("script").to_ascii_lowercase();
+            // oracle: reference PowerShellGet and PSResourceGet on Microsoft Learn, the objects that Get-InstalledModule and Get-InstalledPSResource return, whose property `Repository` is the repository a module was installed from
+            assert!(!script.contains(".repository"), "{}: {script}", manager.as_str());
+            assert!(!script.contains("throw"), "{}: {script}", manager.as_str());
+        }
+    }
+
+    // oracle: mutant building the command of an uninstall for a source name that the PowerShell builders refuse
+    #[test]
+    fn a_powershell_uninstall_from_a_source_name_that_its_builder_refuses_gets_no_plan() {
+        for manager in [Manager::PowerShell, Manager::PowerShell7] {
+            let request = from_source(without_source(Operation::Uninstall, manager, "Pester"), "PS;Gallery");
+
+            assert!(plan(&request).is_err(), "{}", manager.as_str());
+        }
+    }
+
+    /// An elevated WinGet install into the folder `path`.
+    fn elevated_winget_install_into(path: &str) -> Request {
+        let mut request = winget_install();
+        request.elevation = Elevation::Elevated;
+        request.opt_ins.custom_install_location = Some(CustomInstallLocation { path: path.to_owned() });
+        request
+    }
+
+    // A plain local path starts with "an ASCII letter followed by `:` and a separator", and a segment of it "is not
+    // `.` or `..`, does not start with a space (U+0020), does not end with `.` or a space".
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §install-location
+    #[test]
+    fn an_install_location_that_is_not_a_plain_local_path_gets_no_plan() {
+        let planned: Vec<&str> = [
+            r"C:\Users\Public\Tools.",
+            r"C:\Users\Public\Tools ",
+            r"C:\Users\Public\ Tools",
+            r"C:\Users\Public\..\Tools",
+            r"\\server\share\Tools",
+            r"Public\Tools",
+        ]
+        .into_iter()
+        .filter(|path| plan(&elevated_winget_install_into(path)).is_ok())
+        .collect();
+
+        assert_eq!(planned, [] as [&str; 0]);
+    }
+
+    // A plain local path passes the install location check.
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §install-location
+    // oracle: mutant leaving the install location of a request out of its plan, so that the executor verifies no folder
+    #[test]
+    fn a_plan_carries_an_install_location_that_is_a_plain_local_path() {
+        let plan = plan(&elevated_winget_install_into(r"C:\Users\Public\Tools")).expect("plan");
+
+        assert_eq!(
+            plan.custom_install_location,
+            Some(PathBuf::from(r"C:\Users\Public\Tools"))
+        );
     }
 
     // Under Scoop, "the broker passes `Package.Id` alone".

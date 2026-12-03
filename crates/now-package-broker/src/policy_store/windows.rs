@@ -1829,6 +1829,9 @@ fn observation_from_parts(
             (FileContent::Invalid(errors), is_format_2)
         }
     };
+    // A valid 2.x document is not a file that failed, so the refusal of its bytes by the 1.x reader is not logged.
+    // The refusal of any other file is, because nothing else logs that the file was refused.
+    let log_format_1_refusal = !matches!(accepted, FileContent::Accepted(_));
     // What the 2.0 endpoints read from a file the 1.x reader does not accept.
     let unread_by_format_1 = DocumentObservation {
         content: accepted,
@@ -1878,7 +1881,9 @@ fn observation_from_parts(
             // API: it is heuristically derived from attacker/corruption-controlled bytes
             // and could otherwise leak content fragments to any authenticated (but not
             // necessarily elevated) caller of `GET /v1/policy/management`.
-            tracing::warn!(%parse_error, "Configured policy file content failed to parse");
+            if log_format_1_refusal {
+                tracing::warn!(%parse_error, "Configured policy file content failed to parse");
+            }
             return invalid_with(
                 validation::DiskFailureReason::MalformedContent,
                 hosting_dir,
@@ -1893,10 +1898,12 @@ fn observation_from_parts(
         // not exposed: they are derived from the committed file's own content, which
         // `GET /v1/policy/management` exposes to any authenticated (but not necessarily
         // elevated/Administrator, and not necessarily the file's author) caller.
-        tracing::warn!(
-            findings = ?committed_validation.findings,
-            "Configured policy file failed authoritative semantic validation"
-        );
+        if log_format_1_refusal {
+            tracing::warn!(
+                findings = ?committed_validation.findings,
+                "Configured policy file failed authoritative semantic validation"
+            );
+        }
         return invalid_with(
             validation::DiskFailureReason::FailedSemanticValidation,
             hosting_dir,
@@ -1957,13 +1964,20 @@ fn observe_leaf_under_unverifiable_directory(
                 read_only_reason: document::read_only_reason(Some(read_only_reason)),
             },
         },
-        Ok(_) | Err(_) => invalid_observation(
-            configured_path,
-            validation::DiskFailureReason::Unreadable,
-            InvalidContext::default(),
-            write_capability,
-            Some(read_only_reason),
-        ),
+        Ok(_) | Err(_) => {
+            let mut observation = invalid_observation(
+                configured_path,
+                validation::DiskFailureReason::Unreadable,
+                InvalidContext::default(),
+                write_capability,
+                Some(read_only_reason),
+            );
+            // The 1.x management state reports an entry under a directory that failed verification as unreadable.
+            // The storage never tried to open it, so the 2.0 management state reports its location as failing the
+            // storage security checks.
+            observation.document.content = FileContent::Unusable(InvalidReason::InsecureStorage);
+            observation
+        }
     }
 }
 
@@ -5263,6 +5277,14 @@ mod tests {
         assert!(format!("{error:#}").contains("reparse point"));
     }
 
+    /// The reason the 2.0 state gives for a file the storage does not rely on.
+    fn unusable_reason(observation: &DiskObservation) -> Option<InvalidReason> {
+        match observation.document.content {
+            FileContent::Unusable(reason) => Some(reason),
+            FileContent::Missing | FileContent::Accepted(_) | FileContent::Format1(_) | FileContent::Invalid(_) => None,
+        }
+    }
+
     #[test]
     fn unverifiable_directory_classifies_dangling_reparse_as_invalid() {
         let dir = temp_dir();
@@ -5278,6 +5300,13 @@ mod tests {
         assert_eq!(observation.state, PolicyManagementState::Invalid);
         assert_eq!(observation.write_capability, PolicyWriteCapability::ReadOnly);
         assert_eq!(observation.read_only_reason, Some(PolicyReadOnlyReason::UnsafePath));
+        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §management-state
+        assert_eq!(unusable_reason(&observation), Some(InvalidReason::InsecureStorage));
+        // oracle: mutant the finding the 1.x endpoints report changes with the reason of the 2.0 state
+        assert_eq!(
+            observation.invalid_diagnostics.expect("invalid diagnostics").findings[0].message,
+            "the configured policy file could not be opened or read"
+        );
     }
 
     #[test]
@@ -5295,6 +5324,13 @@ mod tests {
         assert_eq!(observation.state, PolicyManagementState::Invalid);
         assert_eq!(observation.write_capability, PolicyWriteCapability::ReadOnly);
         assert_eq!(observation.read_only_reason, Some(PolicyReadOnlyReason::UnsafePath));
+        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §management-state
+        assert_eq!(unusable_reason(&observation), Some(InvalidReason::InsecureStorage));
+        // oracle: mutant the finding the 1.x endpoints report changes with the reason of the 2.0 state
+        assert_eq!(
+            observation.invalid_diagnostics.expect("invalid diagnostics").findings[0].message,
+            "the configured policy file could not be opened or read"
+        );
     }
 
     #[test]

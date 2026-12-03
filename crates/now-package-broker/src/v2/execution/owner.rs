@@ -1,5 +1,6 @@
 //! Who an operation belongs to.
 
+use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -7,22 +8,32 @@ use win_api_wrappers::identity::sid::Sid;
 
 /// The owner of an operation ([§def-owner]): the user and the executable of the caller that started it.
 ///
-/// Two owners are equal when their SIDs are equal and their paths are equal ignoring case.
+/// Two owners are equal when their SIDs are equal and their paths are equal ignoring case ([§text-comparison]).
 ///
 /// [§def-owner]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#def-owner
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// [§text-comparison]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#text-comparison
+#[derive(Debug, Clone)]
 pub struct Owner {
     user_sid: Sid,
-    /// The code points of the executable path, each replaced by its uppercase mapping.
-    folded_path: Box<[u32]>,
+    /// The code points of the executable path.
+    ///
+    /// A path is a sequence of 16-bit units that need not be valid UTF-16; an unpaired surrogate stands for itself.
+    path: Box<[u32]>,
 }
 
 impl Owner {
     /// Returns the owner made of the user `user_sid` and the executable at `executable_path`.
     pub fn new(user_sid: &Sid, executable_path: &Path) -> Self {
+        let path = char::decode_utf16(executable_path.as_os_str().encode_wide())
+            .map(|unit| match unit {
+                Ok(character) => u32::from(character),
+                Err(unpaired) => u32::from(unpaired.unpaired_surrogate()),
+            })
+            .collect();
+
         Self {
             user_sid: user_sid.clone(),
-            folded_path: fold(executable_path),
+            path,
         }
     }
 
@@ -32,36 +43,39 @@ impl Owner {
     }
 }
 
-/// Returns the code points of `path` after the replacement that makes equal paths compare equal ignoring case
-/// ([§text-comparison]).
-///
-/// A path is a sequence of 16-bit units that need not be valid UTF-16; an unpaired surrogate stands for itself.
-///
-/// [§text-comparison]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#text-comparison
-fn fold(path: &Path) -> Box<[u32]> {
-    char::decode_utf16(path.as_os_str().encode_wide())
-        .map(|unit| match unit {
-            Ok(character) => u32::from(simple_uppercase(character)),
-            Err(unpaired) => u32::from(unpaired.unpaired_surrogate()),
-        })
-        .collect()
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        // The comparison of two characters is the policy evaluator's, which has the uppercase mappings the contract
+        // names: the broker has no table of its own, and the mappings of the toolchain are those of another Unicode
+        // version.
+        // It replaces each code point on its own, so comparing two paths one code point at a time gives what
+        // comparing them whole does.
+        self.user_sid == other.user_sid
+            && self.path.len() == other.path.len()
+            && self.path.iter().zip(&other.path).all(|(&left, &right)| {
+                match (char::from_u32(left), char::from_u32(right)) {
+                    (Some(left), Some(right)) => {
+                        now_policy_eval::eq_ignore_case(left.encode_utf8(&mut [0; 4]), right.encode_utf8(&mut [0; 4]))
+                    }
+                    // An unpaired surrogate is no character: it has no mapping, and is equal to itself only.
+                    _ => left == right,
+                }
+            })
+    }
 }
 
-/// Returns the simple uppercase mapping of `character`, or `character` when it has none.
-///
-/// UNTESTED: The result is the simple uppercase mapping of `UnicodeData.txt` of Unicode 16.0.0 for every code point.
-/// The standard library gives the full mapping of the Unicode version of the toolchain, and no simple mapping.
-/// A full mapping of one character is the simple one, so this differs from the contract for a code point whose full
-/// mapping is several characters while `UnicodeData.txt` gives it a simple one, such as U+1F80, which stays itself
-/// here instead of becoming U+1F88, and for a code point whose mapping changed between the two Unicode versions.
-/// Two callers whose paths differ only by such a code point are then two owners where the contract has one, or one
-/// owner where it has two, and an owner is what decides who sees, replays and cancels an operation.
-/// The policy evaluator has the pinned table but does not export it; use its comparison once it does.
-fn simple_uppercase(character: char) -> char {
-    let mut mapping = character.to_uppercase();
-    match (mapping.next(), mapping.next()) {
-        (Some(upper), None) => upper,
-        _ => character,
+impl Eq for Owner {}
+
+impl Hash for Owner {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Equal owners must hash alike, so the hash covers only what the comparison keeps whatever the case of a
+        // path: the SID and the number of code points.
+        // The evaluator exports its comparison and not its mappings, and no mapping made here would agree with it:
+        // it takes some characters outside ASCII to ASCII letters, as U+0131 to `I` and U+017F to `S`.
+        // The paths of one user that have one length therefore share a hash, which costs little among the few
+        // operations that the broker holds for a user.
+        self.user_sid.hash(state);
+        self.path.len().hash(state);
     }
 }
 
@@ -93,6 +107,55 @@ pub(super) mod tests {
                 Owner::new(&system_sid(), Path::new(right)),
                 "{left} and {right}"
             );
+        }
+    }
+
+    fn hash_of(owner: &Owner) -> u64 {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+        let mut hasher = DefaultHasher::new();
+        owner.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §def-owner
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §text-comparison
+    #[test]
+    fn owners_whose_paths_are_equal_by_the_simple_uppercase_mappings_of_unicode_16_are_the_same_and_hash_alike() {
+        for (name, left, right) in [
+            // oracle: reference `UnicodeData.txt` of Unicode 16.0.0, the line of 1F80, whose simple uppercase field is 1F88
+            ("U+1F80 and U+1F88", "C:\\Tool\\\u{1f80}.exe", "C:\\Tool\\\u{1f88}.exe"),
+            // oracle: reference `UnicodeData.txt` of Unicode 16.0.0, the line of 0131, whose simple uppercase field is 0049
+            ("U+0131 and U+0049", "C:\\Tool\\\u{131}.exe", "C:\\Tool\\I.exe"),
+        ] {
+            let left = Owner::new(&system_sid(), Path::new(left));
+            let right = Owner::new(&system_sid(), Path::new(right));
+
+            assert_eq!(left, right, "{name}");
+            // oracle: reference Rust standard library, the trait `Hash`: "k1 == k2 -> hash(k1) == hash(k2)"
+            assert_eq!(hash_of(&left), hash_of(&right), "{name}");
+        }
+    }
+
+    // oracle: mutant comparing an unpaired surrogate of a path as equal to another code point
+    #[test]
+    fn an_unpaired_surrogate_of_a_path_is_equal_to_itself_only() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let owner = |unit: u16| {
+            let path: Vec<u16> = r"C:\Tool\"
+                .encode_utf16()
+                .chain([unit])
+                .chain(".exe".encode_utf16())
+                .collect();
+            Owner::new(&system_sid(), Path::new(&OsString::from_wide(&path)))
+        };
+
+        assert_eq!(owner(0xD800), owner(0xD800));
+        // Another unpaired surrogate, and the character that a lossy conversion puts in the place of each.
+        for other in [0xD801, 0xDC00, 0xFFFD] {
+            assert_ne!(owner(0xD800), owner(other), "{other:#06X}");
         }
     }
 

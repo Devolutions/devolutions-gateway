@@ -6,7 +6,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use now_policy_api::v2;
 
-use super::operations::operation_status;
 use super::protection::protected_package;
 use super::{Connection, error_response, internal_error, json};
 use crate::server::BrokerState;
@@ -153,7 +152,7 @@ fn bypass_response(started: StartedOperation<()>) -> Response {
     let response = (|| {
         Ok::<_, v2::ValueError>(v2::BypassResponse {
             operation_id: v2::Identifier::parse(&started.operation_id)?,
-            status: operation_status(started.status),
+            status: started.status,
             event_pipe: started.event_pipe.as_deref().map(v2::EventPipe::parse).transpose()?,
         })
     })();
