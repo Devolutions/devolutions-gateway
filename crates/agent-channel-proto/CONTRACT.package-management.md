@@ -271,6 +271,8 @@ The Agent reports `MACHINE` for a row whose manager is WinGet when all of the fo
 
 Names and versions compare exactly, including case.
 When the Agent cannot read `TSUserEnabled`, it reports `UNKNOWN` for every row.
+The Agent reads `TSUserEnabled` again once it has checked every row, and reports `UNKNOWN` for every row unless it is still absent or zero.
+A key whose `SymbolicLinkValue` the Agent cannot query, other than because it is absent, counts as a registry link.
 A key changed by a Remote Desktop user while `TSUserEnabled` was nonzero, or by a session that logged on then and has not logged off, can still prove a row.
 A catalog-linked WinGet row carries the catalog's package ID and name, so it is `UNKNOWN`.
 The Agent does not report `USER`.
