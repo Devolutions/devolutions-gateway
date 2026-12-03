@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
 use now_policy::PolicyDocument;
+use now_policy_api::v2::{InvalidReason, ReadOnlyReason};
 use now_policy_api::{
     API_VERSION_STR, InvalidPolicyDiagnostics, PolicyConfigurationSource, PolicyManagementState, PolicyReadOnlyReason,
     PolicyStoreToken, PolicyWriteCapability,
@@ -44,7 +45,9 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
 use crate::policy_security::{self, FileIdentity};
-use crate::policy_store::validation;
+use crate::policy_store::document::{self, DocumentObservation, FileContent};
+use crate::policy_store::{format_1, validation};
+use crate::v2::policy::{self as policy_2, AcceptedPolicy};
 
 /// Base file name for the policy file (a fixed name inside its dedicated directory).
 pub(super) const POLICY_FILE_NAME: &str = "package-broker-policy.json";
@@ -1159,7 +1162,9 @@ pub(super) struct DiskObservation {
     pub read_only_reason: Option<PolicyReadOnlyReason>,
     /// Canonical path formed from the verified parent handle and exact configured `.json` leaf name; see item 22.
     /// Falls back to the literal configured path when the path cannot be canonicalized.
-    /// Trusted target access, publication, display, and watching use this path as applicable.
+    /// Trusted target access, publication, watching, and the path the 1.x management state shows use this path as
+    /// applicable.
+    /// The policy management state of the 2.0 endpoints carries the configured path instead.
     /// `PolicyStore` retains the original configured path for authoritative re-observation and security-chain validation.
     pub canonical_path: PathBuf,
     /// The hosting directory verified during this observation.
@@ -1167,6 +1172,8 @@ pub(super) struct DiskObservation {
     pub hosting_dir: Option<VerifiedHostingDirectory>,
     /// Exact target handle retained by write observations.
     pub retained_target: Option<RetainedPolicyFile>,
+    /// What the same file holds for the 2.0 endpoints.
+    pub document: DocumentObservation,
 }
 
 /// Context accumulated while observation fails partway through, for building the most
@@ -1287,10 +1294,11 @@ fn paths_component_matches_case_insensitive(a: &OsStr, b: &OsStr) -> bool {
 /// deterministic way a submitted draft is (item 30): a committed file is never activated
 /// on structural parseability alone.
 ///
-/// A configured path whose shape/extension is unsupported (item 18/22) -- relative,
-/// empty/non-file leaf, trailing separator, `.`/`..` component, or an extension other
-/// than `.json` -- is reported with the shared contract's dedicated
-/// [`PolicyReadOnlyReason::UnsupportedFormat`].
+/// A configured path of unsupported form -- relative, empty/non-file leaf, trailing
+/// separator, or `.`/`..` component -- is reported to the 1.x endpoints with
+/// [`PolicyReadOnlyReason::UnsafePath`], and a path with an extension other than `.json`
+/// with [`PolicyReadOnlyReason::UnsupportedFormat`].
+/// The 2.0 endpoints get [`ReadOnlyReason::UnsupportedPath`] for both.
 pub(super) fn observe(
     source: PolicyConfigurationSource,
     configured_path: &Path,
@@ -1328,13 +1336,21 @@ fn observe_impl(
                 PolicyReadOnlyReason::UnsupportedFormat,
             ),
         };
-        return invalid_observation(
+        let mut observation = invalid_observation(
             configured_path,
             failure,
             InvalidContext::default(),
             PolicyWriteCapability::Unsupported,
             Some(read_only_reason),
         );
+        // The 1.x management state reports a path of unsupported form as failing the storage security checks.
+        // The 2.0 management state keeps those reasons for a path or location that fails the checks, and has one
+        // reason for a path whose form or extension the broker does not read or write.
+        observation.document = DocumentObservation {
+            content: FileContent::Unusable(InvalidReason::UnsupportedPath),
+            read_only_reason: Some(ReadOnlyReason::UnsupportedPath),
+        };
+        return observation;
     }
 
     let dir = configured_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1536,6 +1552,10 @@ fn observe_impl(
                 canonical_path,
                 hosting_dir,
                 retained_target: None,
+                document: DocumentObservation {
+                    content: FileContent::Missing,
+                    read_only_reason: document::read_only_reason(base_read_only_reason),
+                },
             };
         }
         Err(error) => {
@@ -1801,8 +1821,35 @@ fn observation_from_parts(
 
     let content_digest = sha256_digest(content);
 
+    let document_read_only_reason = document::read_only_reason(read_only_reason);
+    let (accepted, is_format_2) = match AcceptedPolicy::from_bytes(content) {
+        Ok(policy) => (FileContent::Accepted(std::sync::Arc::new(policy)), true),
+        Err(errors) => {
+            let is_format_2 = format_1::is_format_2(content, &errors);
+            (FileContent::Invalid(errors), is_format_2)
+        }
+    };
+    // A valid 2.x document is not a file that failed, so the refusal of its bytes by the 1.x reader is not logged.
+    // The refusal of any other file is, because nothing else logs that the file was refused.
+    let log_format_1_refusal = !matches!(accepted, FileContent::Accepted(_));
+    // What the 2.0 endpoints read from a file the 1.x reader does not accept.
+    let unread_by_format_1 = DocumentObservation {
+        content: accepted,
+        read_only_reason: document_read_only_reason,
+    };
+    // A file in format 2.x belongs to the 2.0 endpoints, whether or not it is valid.
+    // The 1.x reader reports it as invalid, and a 1.x write would otherwise repair it by overwriting it.
+    let (write_capability, read_only_reason) = if is_format_2 && write_capability == PolicyWriteCapability::Writable {
+        (
+            PolicyWriteCapability::Unsupported,
+            Some(PolicyReadOnlyReason::UnsupportedFormat),
+        )
+    } else {
+        (write_capability, read_only_reason)
+    };
+
     let mut retained_target = retained_target;
-    let mut invalid_with = |reason: validation::DiskFailureReason, hosting_dir| DiskObservation {
+    let mut invalid_with = |reason: validation::DiskFailureReason, hosting_dir, document| DiskObservation {
         state: PolicyManagementState::Invalid,
         policy: None,
         invalid_diagnostics: Some(InvalidPolicyDiagnostics {
@@ -1824,6 +1871,7 @@ fn observation_from_parts(
         canonical_path: path.to_owned(),
         hosting_dir,
         retained_target: retained_target.take(),
+        document,
     };
 
     let policy = match serde_json::from_slice::<PolicyDocument>(content) {
@@ -1833,8 +1881,14 @@ fn observation_from_parts(
             // API: it is heuristically derived from attacker/corruption-controlled bytes
             // and could otherwise leak content fragments to any authenticated (but not
             // necessarily elevated) caller of `GET /v1/policy/management`.
-            tracing::warn!(%parse_error, "Configured policy file content failed to parse");
-            return invalid_with(validation::DiskFailureReason::MalformedContent, hosting_dir);
+            if log_format_1_refusal {
+                tracing::warn!(%parse_error, "Configured policy file content failed to parse");
+            }
+            return invalid_with(
+                validation::DiskFailureReason::MalformedContent,
+                hosting_dir,
+                unread_by_format_1,
+            );
         }
     };
 
@@ -1844,11 +1898,17 @@ fn observation_from_parts(
         // not exposed: they are derived from the committed file's own content, which
         // `GET /v1/policy/management` exposes to any authenticated (but not necessarily
         // elevated/Administrator, and not necessarily the file's author) caller.
-        tracing::warn!(
-            findings = ?committed_validation.findings,
-            "Configured policy file failed authoritative semantic validation"
+        if log_format_1_refusal {
+            tracing::warn!(
+                findings = ?committed_validation.findings,
+                "Configured policy file failed authoritative semantic validation"
+            );
+        }
+        return invalid_with(
+            validation::DiskFailureReason::FailedSemanticValidation,
+            hosting_dir,
+            unread_by_format_1,
         );
-        return invalid_with(validation::DiskFailureReason::FailedSemanticValidation, hosting_dir);
     }
 
     DiskObservation {
@@ -1868,6 +1928,11 @@ fn observation_from_parts(
         canonical_path: path.to_owned(),
         hosting_dir,
         retained_target,
+        document: DocumentObservation {
+            // The 1.x reader accepted the bytes, so they are UTF-8 and the text is theirs exactly.
+            content: FileContent::Format1(String::from_utf8_lossy(content).into_owned()),
+            read_only_reason: document_read_only_reason,
+        },
     }
 }
 
@@ -1894,14 +1959,25 @@ fn observe_leaf_under_unverifiable_directory(
             canonical_path: configured_path.to_owned(),
             hosting_dir: None,
             retained_target: None,
+            document: DocumentObservation {
+                content: FileContent::Missing,
+                read_only_reason: document::read_only_reason(Some(read_only_reason)),
+            },
         },
-        Ok(_) | Err(_) => invalid_observation(
-            configured_path,
-            validation::DiskFailureReason::Unreadable,
-            InvalidContext::default(),
-            write_capability,
-            Some(read_only_reason),
-        ),
+        Ok(_) | Err(_) => {
+            let mut observation = invalid_observation(
+                configured_path,
+                validation::DiskFailureReason::Unreadable,
+                InvalidContext::default(),
+                write_capability,
+                Some(read_only_reason),
+            );
+            // The 1.x management state reports an entry under a directory that failed verification as unreadable.
+            // The storage never tried to open it, so the 2.0 management state reports its location as failing the
+            // storage security checks.
+            observation.document.content = FileContent::Unusable(InvalidReason::InsecureStorage);
+            observation
+        }
     }
 }
 
@@ -1937,6 +2013,7 @@ fn invalid_observation(
         canonical_path: path.to_owned(),
         hosting_dir: None,
         retained_target: None,
+        document: DocumentObservation::of_storage_failure(reason, read_only_reason),
     }
 }
 
@@ -1984,13 +2061,64 @@ pub(super) fn atomic_replace(
     final_path: &Path,
     bytes: &[u8],
 ) -> Result<PersistedPolicy, WriteFailure> {
+    replace_verified(
+        hosting_dir,
+        observed_target,
+        expected_fingerprint,
+        final_path,
+        bytes,
+        |published| verify_persisted_handle(hosting_dir, published, final_path, bytes),
+    )
+}
+
+/// Conditionally persists `bytes`, the text of a 2.x policy document, as [`atomic_replace`] persists a 1.x policy.
+///
+/// The published file is verified to hold exactly `bytes`.
+/// Whether they are a valid document is for the caller's next observation to tell.
+//
+// UNTESTED: this publication goes through the same transaction as `atomic_replace`, so a file that changed since the
+// observation is never written over and an interruption stays recoverable.
+// No test runs it, because it needs a directory secured for the broker.
+// When changing it, check that it still differs from `atomic_replace` only in how the published file is verified.
+pub(super) fn atomic_replace_document(
+    hosting_dir: &VerifiedHostingDirectory,
+    observed_target: Option<RetainedPolicyFile>,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), WriteFailure> {
+    replace_verified(
+        hosting_dir,
+        observed_target,
+        expected_fingerprint,
+        final_path,
+        bytes,
+        |published| verify_published_bytes(hosting_dir, published, final_path, bytes).map(drop),
+    )
+}
+
+fn replace_verified<T>(
+    hosting_dir: &VerifiedHostingDirectory,
+    observed_target: Option<RetainedPolicyFile>,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+    verify_published: impl FnOnce(&File) -> anyhow::Result<T>,
+) -> Result<T, WriteFailure> {
     let observed_target = observed_target
         .context("replacement observation did not retain the target handle")
         .map_err(WriteFailure::ConcurrentChange)?;
     verify_replacement_evidence(hosting_dir, &observed_target, expected_fingerprint)
         .map_err(WriteFailure::ConcurrentChange)?;
 
-    conditional_replace(hosting_dir, observed_target, expected_fingerprint, final_path, bytes)
+    conditional_replace(
+        hosting_dir,
+        observed_target,
+        expected_fingerprint,
+        final_path,
+        bytes,
+        verify_published,
+    )
 }
 
 fn verify_replacement_evidence(
@@ -2161,13 +2289,14 @@ impl TransactionMarker {
     }
 }
 
-fn conditional_replace(
+fn conditional_replace<T>(
     hosting_dir: &VerifiedHostingDirectory,
     observed_target: RetainedPolicyFile,
     expected_fingerprint: &DiskFingerprint,
     final_path: &Path,
     bytes: &[u8],
-) -> Result<PersistedPolicy, WriteFailure> {
+    verify_published: impl FnOnce(&File) -> anyhow::Result<T>,
+) -> Result<T, WriteFailure> {
     use std::io::Write as _;
 
     let dir_handle = hosting_dir
@@ -2262,8 +2391,7 @@ fn conditional_replace(
         || Ok(()),
     )?;
 
-    let persisted =
-        verify_persisted_handle(hosting_dir, &temp_file, final_path, bytes).map_err(WriteFailure::PostPublication)?;
+    let persisted = verify_published(&temp_file).map_err(WriteFailure::PostPublication)?;
     delete_file_handle(observed_target.handle()).map_err(WriteFailure::PostPublication)?;
     drop(observed_target);
     delete_file_handle(&marker_file).map_err(WriteFailure::PostPublication)?;
@@ -2962,15 +3090,27 @@ fn verify_recovery_final(
         marker.new_security_digest,
     )
     .context("transaction final policy is not the prepared replacement")?;
-    let content = read_file_from_start(file)?;
-    let policy = serde_json::from_slice::<PolicyDocument>(&content)
+    verify_replacement_content(&read_file_from_start(file)?)?;
+    Ok(RecoveryFinalState::PublishedReplacement)
+}
+
+/// Checks that `content`, the bytes of a published replacement, is what a transaction publishes: a valid 2.x document
+/// or a valid 1.x policy.
+fn verify_replacement_content(content: &[u8]) -> anyhow::Result<()> {
+    // A replacement that is a valid 2.x document is recovered like one that is a valid 1.x policy.
+    // Otherwise an interruption between publishing a 2.x document and deleting the transaction marker leaves remnants
+    // that fail every later observation.
+    if policy_2::validate(content).is_empty() {
+        return Ok(());
+    }
+    let policy = serde_json::from_slice::<PolicyDocument>(content)
         .context("transaction final replacement is not a policy document")?;
     let validation = validation::validate_committed_policy(&policy);
     ensure!(
         validation.is_valid,
         "transaction final replacement failed committed-policy validation"
     );
-    Ok(RecoveryFinalState::PublishedReplacement)
+    Ok(())
 }
 
 fn open_optional_final_policy(path: &Path) -> anyhow::Result<Option<File>> {
@@ -3072,6 +3212,37 @@ pub(super) fn atomic_create(
     final_path: &Path,
     bytes: &[u8],
 ) -> Result<PersistedPolicy, WriteFailure> {
+    create_verified(hosting_dir, expected_fingerprint, final_path, bytes, |published| {
+        verify_persisted_handle(hosting_dir, published, final_path, bytes)
+    })
+}
+
+/// Atomically persists `bytes`, the text of a 2.x policy document, as [`atomic_create`] persists a 1.x policy.
+///
+/// The published file is verified to hold exactly `bytes`.
+/// Whether they are a valid document is for the caller's next observation to tell.
+//
+// UNTESTED: this publication never overwrites an existing destination, exactly as `atomic_create`.
+// No test runs it, because it needs a directory secured for the broker.
+// When changing it, check that it still differs from `atomic_create` only in how the published file is verified.
+pub(super) fn atomic_create_document(
+    hosting_dir: &VerifiedHostingDirectory,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), WriteFailure> {
+    create_verified(hosting_dir, expected_fingerprint, final_path, bytes, |published| {
+        verify_published_bytes(hosting_dir, published, final_path, bytes).map(drop)
+    })
+}
+
+fn create_verified<T>(
+    hosting_dir: &VerifiedHostingDirectory,
+    expected_fingerprint: &DiskFingerprint,
+    final_path: &Path,
+    bytes: &[u8],
+    verify_published: impl FnOnce(&File) -> anyhow::Result<T>,
+) -> Result<T, WriteFailure> {
     use std::io::Write as _;
 
     verify_directory_evidence(hosting_dir, expected_fingerprint).map_err(WriteFailure::ConcurrentChange)?;
@@ -3116,7 +3287,7 @@ pub(super) fn atomic_create(
             (failure, _) => failure,
         });
     }
-    verify_persisted_handle(hosting_dir, &temp_file, final_path, bytes).map_err(WriteFailure::PostPublication)
+    verify_published(&temp_file).map_err(WriteFailure::PostPublication)
 }
 
 fn publish_created_file(
@@ -3148,6 +3319,36 @@ fn verify_persisted_handle(
     final_path: &Path,
     expected_bytes: &[u8],
 ) -> anyhow::Result<PersistedPolicy> {
+    let fingerprint = verify_published_bytes(hosting_dir, final_file, final_path, expected_bytes)?;
+
+    let policy = serde_json::from_slice::<PolicyDocument>(expected_bytes)
+        .context("failed to reparse the freshly persisted policy file")?;
+
+    let committed_validation = validation::validate_committed_policy(&policy);
+    ensure!(
+        committed_validation.is_valid,
+        "freshly persisted policy file failed authoritative semantic validation: {:?}",
+        committed_validation.findings
+    );
+
+    Ok(PersistedPolicy {
+        policy,
+        fingerprint,
+        write_capability: PolicyWriteCapability::Writable,
+        read_only_reason: None,
+        canonical_path: final_path.to_owned(),
+    })
+}
+
+/// Verifies the published handle, directory, ancestor chain and exact bytes, whatever policy format the bytes are in.
+///
+/// Returns the fingerprint an observation gives the file when it holds a policy the 1.x reader accepts.
+fn verify_published_bytes(
+    hosting_dir: &VerifiedHostingDirectory,
+    final_file: &File,
+    final_path: &Path,
+    expected_bytes: &[u8],
+) -> anyhow::Result<DiskFingerprint> {
     let dir_security_digest = hosting_dir
         .verify_unchanged()
         .context("held policy directory changed during replacement")?;
@@ -3176,31 +3377,15 @@ fn verify_persisted_handle(
         bail!("persisted policy file content does not match what was written");
     }
 
-    let policy = serde_json::from_slice::<PolicyDocument>(&persisted)
-        .context("failed to reparse the freshly persisted policy file")?;
-
-    let committed_validation = validation::validate_committed_policy(&policy);
-    ensure!(
-        committed_validation.is_valid,
-        "freshly persisted policy file failed authoritative semantic validation: {:?}",
-        committed_validation.findings
-    );
-
     let content_digest = sha256_digest(&persisted);
 
-    Ok(PersistedPolicy {
-        policy,
-        fingerprint: DiskFingerprint::Active {
-            parent,
-            target,
-            content_digest,
-            security_digest,
-            dir_security_digest,
-            ancestor_security_digest,
-        },
-        write_capability: PolicyWriteCapability::Writable,
-        read_only_reason: None,
-        canonical_path: final_path.to_owned(),
+    Ok(DiskFingerprint::Active {
+        parent,
+        target,
+        content_digest,
+        security_digest,
+        dir_security_digest,
+        ancestor_security_digest,
     })
 }
 
@@ -3211,6 +3396,86 @@ fn move_replace(from: &Path, to: &Path) -> anyhow::Result<()> {
     // SAFETY: Both paths are valid, NUL-terminated UTF-16 strings live for the call.
     unsafe { MoveFileExW(from.as_pcwstr(), to.as_pcwstr(), MOVEFILE_REPLACE_EXISTING) }
         .context("MoveFileExW replacement failed")
+}
+
+/// Observes `content` as the policy file of a fake storage, exactly as the content of a real file is read.
+///
+/// `target_generation` stands in for the identity of the file, and `read_only` makes the storage refuse writes.
+#[cfg(test)]
+pub(super) fn test_file_observation(
+    content: &[u8],
+    target_generation: u32,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    observation_from_parts(
+        Path::new(r"C:\policy.json"),
+        content,
+        VerifiedIdentity {
+            parent: test_identity(1),
+            dir_security_digest: test_security_digest(1),
+            ancestor_security_digest: test_security_digest(1),
+            target: test_identity(target_generation),
+            security_digest: test_security_digest(1),
+        },
+        write_capability,
+        read_only_reason,
+        read_only.is_none().then(test_hosting_directory),
+        None,
+    )
+}
+
+/// Observes a fake storage that holds no policy file.
+#[cfg(test)]
+pub(super) fn test_missing_file_observation(
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    DiskObservation {
+        state: PolicyManagementState::Missing,
+        policy: None,
+        invalid_diagnostics: None,
+        fingerprint: DiskFingerprint::test_missing(1, 1),
+        write_capability,
+        read_only_reason,
+        canonical_path: PathBuf::from(r"C:\policy.json"),
+        hosting_dir: read_only.is_none().then(test_hosting_directory),
+        retained_target: None,
+        document: DocumentObservation {
+            content: FileContent::Missing,
+            read_only_reason: document::read_only_reason(read_only_reason),
+        },
+    }
+}
+
+/// Observes a fake storage that fails on its policy file for `reason`, before it reads any content.
+#[cfg(test)]
+pub(super) fn test_failed_observation(
+    reason: validation::DiskFailureReason,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+) -> DiskObservation {
+    let (write_capability, read_only_reason) = match read_only {
+        Some((capability, reason)) => (capability, Some(reason)),
+        None => (PolicyWriteCapability::Writable, None),
+    };
+    invalid_observation(
+        Path::new(r"C:\policy.json"),
+        reason,
+        InvalidContext::default(),
+        write_capability,
+        read_only_reason,
+    )
+}
+
+#[cfg(test)]
+fn test_hosting_directory() -> VerifiedHostingDirectory {
+    VerifiedHostingDirectory::for_fake_storage(PathBuf::from(r"C:\"), test_identity(1), test_security_digest(1))
 }
 
 #[cfg(test)]
@@ -4055,6 +4320,89 @@ mod tests {
         assert!(!marker_path.exists());
     }
 
+    // oracle: mutant recovery refuses a published replacement in one of the two formats, or accepts an invalid one
+    #[test]
+    fn published_replacement_is_a_valid_policy_of_either_format() {
+        let mut without_publisher: serde_json::Value = serde_json::from_slice(&valid_committed_policy_bytes()).unwrap();
+        without_publisher["Metadata"]["Publisher"] = serde_json::json!("");
+
+        let cases = [
+            (
+                "2.x document",
+                crate::v2::policy::tests::document("corp-baseline", 3).into_bytes(),
+                None,
+            ),
+            ("1.x policy", valid_committed_policy_bytes(), None),
+            (
+                "1.x policy with an empty publisher",
+                serde_json::to_vec(&without_publisher).unwrap(),
+                Some("transaction final replacement failed committed-policy validation"),
+            ),
+            (
+                "JSON object that is no policy",
+                b"{}".to_vec(),
+                Some("transaction final replacement is not a policy document"),
+            ),
+        ];
+
+        for (name, content, refusal) in cases {
+            let refused = verify_replacement_content(&content)
+                .err()
+                .map(|error| error.to_string());
+
+            assert_eq!(refused.as_deref(), refusal, "{name}");
+        }
+    }
+
+    // oracle: mutant recovery refuses a published replacement that is a valid 2.x document, and keeps its remnants
+    #[test]
+    fn recovery_accepts_the_exact_prepared_document_after_genuine_rename() {
+        use std::io::Write as _;
+
+        let dir = temp_dir();
+        let dir_file = open_directory_no_reparse(dir.path()).unwrap();
+        let final_path = dir.path().join("policy.json");
+        let prepared_path = dir.path().join("prepared");
+        let marker_path = dir.path().join("marker");
+        let old_path = dir.path().join("old");
+        let mut prepared = match create_secure_transaction_file(&prepared_path) {
+            Ok(file) => file,
+            Err(_) => return,
+        };
+        let bytes = crate::v2::policy::tests::document("corp-baseline", 3).into_bytes();
+        prepared.write_all(&bytes).unwrap();
+        prepared.sync_all().unwrap();
+        let marker = TransactionMarker {
+            id: uuid::Uuid::new_v4(),
+            final_leaf: "policy.json".to_owned(),
+            old_identity: test_identity(1),
+            old_content_digest: sha256_digest(b"verified-old"),
+            old_security_digest: test_security_digest(1),
+            new_identity: policy_security::file_identity(&prepared).unwrap(),
+            new_content_digest: sha256_digest(&bytes),
+            new_security_digest: policy_security::security_state_digest(&prepared).unwrap(),
+        };
+        rename_file_handle(&prepared, &dir_file, final_path.file_name().unwrap()).unwrap();
+        drop(prepared);
+        let marker_file = open_deletable_test_file(&marker_path, b"marker");
+        let old_file = open_deletable_test_file(&old_path, b"verified-old");
+
+        recover_verified_transaction_with_evidence(
+            &dir_file,
+            dir.path(),
+            final_path.file_name().unwrap(),
+            &marker,
+            marker_file,
+            Some(old_file),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&final_path).unwrap(), bytes);
+        assert!(!old_path.exists());
+        assert!(!marker_path.exists());
+    }
+
     #[test]
     fn recovery_accepts_exact_warning_bearing_replacement() {
         use std::io::Write as _;
@@ -4618,6 +4966,13 @@ mod tests {
         assert!(error.to_string().contains("'..'"), "{error}");
     }
 
+    // oracle: mutant a path that names no file is accepted, or refused by the rule for another form
+    #[test]
+    fn path_that_names_no_file_is_rejected() {
+        let error = validate_configured_path_shape(Path::new(r"\\server\share")).unwrap_err();
+        assert!(error.to_string().contains("name a file"), "{error}");
+    }
+
     #[test]
     fn yaml_extension_is_rejected() {
         let error = validate_configured_path_shape(Path::new(r"C:\ProgramData\Devolutions\policy.yaml")).unwrap_err();
@@ -4696,6 +5051,74 @@ mod tests {
     #[test]
     fn other_extension_is_reported_invalid_end_to_end() {
         assert_unsupported_format_is_reported_invalid_end_to_end("policy.txt");
+    }
+
+    /// Paths of a form the broker does not read, one for each rule that refuses a form.
+    const PATHS_OF_UNSUPPORTED_FORM: [(&str, &str); 5] = [
+        ("relative path", r"relative\policy.json"),
+        ("path ending with a separator", r"C:\ProgramData\Devolutions\"),
+        ("path with a `.` component", r"C:\ProgramData\.\policy.json"),
+        ("path with a `..` component", r"C:\ProgramData\..\policy.json"),
+        ("path that names no file", r"\\server\share"),
+    ];
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
+    #[test]
+    fn path_of_a_form_or_extension_the_broker_does_not_read_is_an_unsupported_path_for_the_2_0_endpoints() {
+        let paths_of_unsupported_extension = [
+            ("path with another extension", r"C:\ProgramData\Devolutions\policy.yaml"),
+            ("path without an extension", r"C:\ProgramData\Devolutions\policy"),
+        ];
+
+        for (case, path) in PATHS_OF_UNSUPPORTED_FORM
+            .into_iter()
+            .chain(paths_of_unsupported_extension)
+        {
+            let observation = observe(
+                PolicyConfigurationSource::ConfiguredPath,
+                Path::new(path),
+                &AtomicityProbeCache::new(),
+            );
+
+            assert!(
+                matches!(
+                    observation.document.content,
+                    FileContent::Unusable(InvalidReason::UnsupportedPath)
+                ),
+                "{case}"
+            );
+            assert_eq!(
+                observation.document.read_only_reason,
+                Some(ReadOnlyReason::UnsupportedPath),
+                "{case}"
+            );
+        }
+    }
+
+    // oracle: mutant the 1.x endpoints report a path of unsupported form with another state, capability or reason
+    #[test]
+    fn path_of_a_form_the_broker_does_not_read_is_an_unsafe_path_for_the_1_x_endpoints() {
+        for (case, path) in PATHS_OF_UNSUPPORTED_FORM {
+            let observation = observe(
+                PolicyConfigurationSource::ConfiguredPath,
+                Path::new(path),
+                &AtomicityProbeCache::new(),
+            );
+
+            assert_eq!(
+                (
+                    observation.state,
+                    observation.write_capability,
+                    observation.read_only_reason
+                ),
+                (
+                    PolicyManagementState::Invalid,
+                    PolicyWriteCapability::Unsupported,
+                    Some(PolicyReadOnlyReason::UnsafePath)
+                ),
+                "{case}"
+            );
+        }
     }
 
     // ─── Strict policy ancestor walk: reparse rejection (item 16) ─────────────
@@ -4854,6 +5277,14 @@ mod tests {
         assert!(format!("{error:#}").contains("reparse point"));
     }
 
+    /// The reason the 2.0 state gives for a file the storage does not rely on.
+    fn unusable_reason(observation: &DiskObservation) -> Option<InvalidReason> {
+        match observation.document.content {
+            FileContent::Unusable(reason) => Some(reason),
+            FileContent::Missing | FileContent::Accepted(_) | FileContent::Format1(_) | FileContent::Invalid(_) => None,
+        }
+    }
+
     #[test]
     fn unverifiable_directory_classifies_dangling_reparse_as_invalid() {
         let dir = temp_dir();
@@ -4869,6 +5300,13 @@ mod tests {
         assert_eq!(observation.state, PolicyManagementState::Invalid);
         assert_eq!(observation.write_capability, PolicyWriteCapability::ReadOnly);
         assert_eq!(observation.read_only_reason, Some(PolicyReadOnlyReason::UnsafePath));
+        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §management-state
+        assert_eq!(unusable_reason(&observation), Some(InvalidReason::InsecureStorage));
+        // oracle: mutant the finding the 1.x endpoints report changes with the reason of the 2.0 state
+        assert_eq!(
+            observation.invalid_diagnostics.expect("invalid diagnostics").findings[0].message,
+            "the configured policy file could not be opened or read"
+        );
     }
 
     #[test]
@@ -4886,6 +5324,13 @@ mod tests {
         assert_eq!(observation.state, PolicyManagementState::Invalid);
         assert_eq!(observation.write_capability, PolicyWriteCapability::ReadOnly);
         assert_eq!(observation.read_only_reason, Some(PolicyReadOnlyReason::UnsafePath));
+        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §management-state
+        assert_eq!(unusable_reason(&observation), Some(InvalidReason::InsecureStorage));
+        // oracle: mutant the finding the 1.x endpoints report changes with the reason of the 2.0 state
+        assert_eq!(
+            observation.invalid_diagnostics.expect("invalid diagnostics").findings[0].message,
+            "the configured policy file could not be opened or read"
+        );
     }
 
     #[test]

@@ -187,6 +187,19 @@ impl FailureReason {
     }
 }
 
+/// The request a policy replacement of the 2.0 encoding arrives as.
+const DOCUMENT_INTENT: &str = "POST /v2/policy";
+
+/// The operation recorded for a policy replacement of the 2.0 encoding, which has no operation of its own.
+const DOCUMENT_OPERATION: &str = "replace";
+
+/// Whether a policy replacement of the 2.0 encoding writes a policy file where none exists or changes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DocumentWrite {
+    Create,
+    Change,
+}
+
 /// Which class an audit entry belongs to.
 ///
 /// Both classes share one queue, so entries reach the sink in the order they were recorded. The
@@ -650,6 +663,71 @@ impl WriteAudit {
                     outcome,
                 )
             }
+        });
+    }
+
+    /// Records that a policy replacement of the 2.0 encoding did not replace the policy.
+    pub(crate) fn document_failed_at(&self, path: &Path, write: DocumentWrite, reason: FailureReason) {
+        let path = bounded_path(path);
+        let outcome = if reason == FailureReason::StaleStoreToken {
+            "stale_conflict"
+        } else {
+            "failed"
+        };
+        let (event_code, message) = match write {
+            DocumentWrite::Create => (policy_events::POLICY_CREATE_FAILED, "Policy creation failed"),
+            DocumentWrite::Change => (policy_events::POLICY_CHANGE_FAILED, "Policy change failed"),
+        };
+        self.finish(EntryClass::Outcome, |state| {
+            policy_events::policy_write_failed(
+                event_code,
+                message,
+                &state.actor_sid,
+                &state.actor_exe,
+                DOCUMENT_INTENT,
+                path,
+                DOCUMENT_OPERATION,
+                outcome,
+                reason.as_str(),
+            )
+        });
+    }
+
+    /// Records that a policy replacement of the 2.0 encoding replaced the policy.
+    ///
+    /// `old` is the id and revision of the policy the replacement took the place of: the accepted policy, or the 1.x
+    /// policy the 1.x endpoints enforced from a file the 2.0 endpoints held no accepted policy for.
+    pub(crate) fn document_succeeded_at(
+        &self,
+        path: &Path,
+        old: Option<(&str, u32)>,
+        new_id: &str,
+        new_revision: u32,
+        write: DocumentWrite,
+    ) {
+        let path = bounded_path(path);
+        let old_id = bounded(old.map_or("<none>", |(id, _)| id).to_owned(), MAX_POLICY_ID_BYTES);
+        let old_revision = old.map_or_else(|| "none".to_owned(), |(_, revision)| revision.to_string());
+        let new_id = bounded(new_id.to_owned(), MAX_POLICY_ID_BYTES);
+        let (event_code, message) = match write {
+            DocumentWrite::Create => (policy_events::POLICY_CREATE_SUCCEEDED, "Policy creation succeeded"),
+            DocumentWrite::Change => (policy_events::POLICY_CHANGE_SUCCEEDED, "Policy change succeeded"),
+        };
+        self.finish(EntryClass::Outcome, |state| {
+            policy_events::policy_write_succeeded(
+                event_code,
+                message,
+                &state.actor_sid,
+                &state.actor_exe,
+                path,
+                old_id,
+                old_revision,
+                new_id,
+                new_revision,
+                DOCUMENT_INTENT,
+                DOCUMENT_OPERATION,
+                "applied",
+            )
         });
     }
 

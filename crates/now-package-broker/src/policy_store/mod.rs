@@ -5,15 +5,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use anyhow::Context as _;
 use chrono::Utc;
 use now_policy::PolicyDocument;
 use now_policy_api::{
     API_VERSION_STR, ErrorCode, ErrorResponse, ErrorResponseKind, InvalidPolicyDiagnostics, PolicyConfigurationSource,
     PolicyConflictHandling, PolicyManagementSnapshot, PolicyManagementState, PolicyReadOnlyReason,
     PolicyReplacementOperation, PolicyReplacementRequest, PolicyStoreToken, PolicyValidationResult,
-    PolicyWriteCapability, ServerContext, Transport,
+    PolicyWriteCapability, ServerContext, Transport, v2,
 };
 
+use self::document::{DocumentObservation, DocumentState, DocumentView, FileContent};
+use crate::v2::policy::AcceptedPolicy;
+
+mod document;
+#[cfg(test)]
+mod document_tests;
+mod format_1;
 mod receipt;
 mod validation;
 mod windows;
@@ -47,6 +55,15 @@ trait PolicyStorage: Send + Sync {
         observation: &mut Observation,
         bytes: &[u8],
     ) -> Result<PersistedPolicy, WriteFailure>;
+    /// Writes `bytes`, the text of a 2.x policy document, as the whole policy file, only while the file is as
+    /// `observation` saw it, and returns the observation of what the file then holds.
+    fn write_document(
+        &self,
+        source: PolicyConfigurationSource,
+        configured_path: &Path,
+        observation: &mut Observation,
+        bytes: &[u8],
+    ) -> Result<Observation, WriteFailure>;
 }
 
 struct FilePolicyStorage {
@@ -110,6 +127,44 @@ impl PolicyStorage for FilePolicyStorage {
         )?;
         self.authoritative_reobserve(configured_path, bytes)
     }
+
+    // UNTESTED: a missing file is created without ever replacing one that appeared since, any other file is replaced
+    // through the handle its observation retained, and the returned observation is read after the write, with the
+    // configuration source of the store, which decides how the directory of the file is verified.
+    // No test runs it, because writing needs a directory secured for the broker, and the storage doubles ignore the
+    // source.
+    // When changing it, check the first three against how `create` and `replace` write a 1.x policy, and that the
+    // source reaches `windows::observe` unchanged.
+    fn write_document(
+        &self,
+        source: PolicyConfigurationSource,
+        configured_path: &Path,
+        observation: &mut Observation,
+        bytes: &[u8],
+    ) -> Result<Observation, WriteFailure> {
+        let hosting_dir = observation
+            .hosting_dir
+            .as_ref()
+            .context("observation retained no hosting directory")
+            .map_err(WriteFailure::PrePublication)?;
+        if matches!(observation.document.content, FileContent::Missing) {
+            windows::atomic_create_document(
+                hosting_dir,
+                &observation.fingerprint,
+                &observation.canonical_path,
+                bytes,
+            )?;
+        } else {
+            windows::atomic_replace_document(
+                hosting_dir,
+                observation.retained_target.take(),
+                &observation.fingerprint,
+                &observation.canonical_path,
+                bytes,
+            )?;
+        }
+        Ok(windows::observe(source, configured_path, &self.probe_cache))
+    }
 }
 
 impl FilePolicyStorage {
@@ -150,8 +205,11 @@ struct Snapshot {
     write_capability: PolicyWriteCapability,
     read_only_reason: Option<PolicyReadOnlyReason>,
     configured_path: PathBuf,
+    /// INVARIANT: A hyphenated UUID: 36 ASCII hexadecimal digits and hyphens, the first of them a hexadecimal digit.
     store_token: PolicyStoreToken,
     fingerprint: DiskFingerprint,
+    /// What the same observation holds for the 2.0 endpoints.
+    document: DocumentView,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,13 +226,37 @@ pub struct ReplaceSuccess {
     pub management: PolicyManagementSnapshot,
 }
 
+/// The outcome of a policy replacement of the 2.0 encoding, in the order the wire contract decides them.
+///
+/// An outcome carries the policy management state after the request when its response does.
+#[derive(Debug)]
+pub enum DocumentReplacement {
+    StaleStoreToken(v2::PolicyManagement),
+    PolicyNotWritable(v2::PolicyManagement),
+    /// The document is not valid, for these errors, of which there is at least one.
+    InvalidPolicy(Vec<v2::PolicyError>),
+    RevisionNotHigher(v2::PolicyManagement),
+    PersistenceFailed,
+    ActivationFailed(v2::PolicyManagement),
+    Replaced(v2::PolicyManagement),
+}
+
 pub struct PolicyStore {
     configured_path: PathBuf,
     source: PolicyConfigurationSource,
     snapshot: RwLock<Arc<Snapshot>>,
     writer: tokio::sync::Mutex<Monitoring>,
+    /// Whether the store watches the policy file for changes, which is when `writer` holds [`Monitoring::Available`].
+    ///
+    /// Written only while `writer` is locked, and kept apart from it so reading the management state never waits for
+    /// a write.
+    watched: std::sync::atomic::AtomicBool,
     storage: Arc<dyn PolicyStorage>,
     receipt_key: receipt::ReceiptKey,
+    /// The path of the policy file as a policy management state carries it, or why no state can carry it.
+    document_path: Result<v2::PolicyPath, v2::ValueError>,
+    /// Converts the policy of a 1.x policy file for the 2.0 endpoints.
+    converter: format_1::Converter,
 }
 
 impl PolicyStore {
@@ -191,6 +273,15 @@ impl PolicyStore {
         storage: Arc<dyn PolicyStorage>,
         monitoring: Monitoring,
     ) -> Arc<Self> {
+        Self::load_with_converter(configured_path, storage, monitoring, format_1::convert)
+    }
+
+    fn load_with_converter(
+        configured_path: Option<PathBuf>,
+        storage: Arc<dyn PolicyStorage>,
+        monitoring: Monitoring,
+        converter: format_1::Converter,
+    ) -> Arc<Self> {
         let (configured_path, source) = match configured_path {
             Some(path) => (path, PolicyConfigurationSource::ConfiguredPath),
             None => (
@@ -199,14 +290,17 @@ impl PolicyStore {
             ),
         };
         let observation = storage.observe(source, &configured_path);
-        let snapshot = Arc::new(snapshot_from_observation(observation, random_store_token()));
+        let snapshot = Arc::new(snapshot_from_observation(observation, random_store_token(), converter));
         Arc::new(Self {
+            document_path: v2::PolicyPath::parse(&configured_path.display().to_string()),
             configured_path,
             source,
             snapshot: RwLock::new(snapshot),
             writer: tokio::sync::Mutex::new(monitoring),
+            watched: std::sync::atomic::AtomicBool::new(monitoring == Monitoring::Available),
             storage,
             receipt_key: receipt::ReceiptKey::generate(),
+            converter,
         })
     }
 
@@ -221,6 +315,31 @@ impl PolicyStore {
     pub fn management_snapshot(&self) -> PolicyManagementSnapshot {
         let snapshot = self.snapshot();
         management_from_snapshot(&snapshot, self.source)
+    }
+
+    /// Returns the accepted policy the 2.0 endpoints evaluate requests against, which the store holds exactly when
+    /// the state of [`Self::policy_management`] is `Active`.
+    pub fn accepted_policy(&self) -> Option<Arc<AcceptedPolicy>> {
+        self.snapshot().document.accepted().cloned()
+    }
+
+    /// Returns the policy management state the 2.0 endpoints report.
+    ///
+    /// Fails when the path of the policy file is empty or longer than the wire contract lets a path be, because no
+    /// policy management state can carry it.
+    pub fn policy_management(&self) -> Result<v2::PolicyManagement, v2::ValueError> {
+        Ok(self.management_of(&self.snapshot(), self.document_path.clone()?))
+    }
+
+    fn management_of(&self, snapshot: &Snapshot, path: v2::PolicyPath) -> v2::PolicyManagement {
+        // The store token of a snapshot is a hyphenated UUID, which has the length and the characters of a store token.
+        let store_token =
+            v2::StoreToken::parse(snapshot.store_token.as_ref()).expect("a hyphenated UUID is a store token");
+        snapshot.document.management(
+            path,
+            store_token,
+            self.watched.load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     fn observe_storage(&self, retain_for_write: bool) -> (PathBuf, Observation) {
@@ -270,12 +389,14 @@ impl PolicyStore {
         let (_, observation) = self.observe_storage(false);
         let management = self.publish_external_observation(observation);
         *monitoring = Monitoring::Available;
+        self.watched.store(true, std::sync::atomic::Ordering::Release);
         management
     }
 
     pub(crate) async fn mark_watcher_unavailable(&self) {
         let mut monitoring = self.writer.lock().await;
         *monitoring = Monitoring::Unavailable;
+        self.watched.store(false, std::sync::atomic::Ordering::Release);
         let previous = self.snapshot();
         let observation = Observation {
             state: PolicyManagementState::Invalid,
@@ -292,6 +413,10 @@ impl PolicyStore {
             fingerprint: windows::unavailable_fingerprint(previous.configured_path.clone()),
             hosting_dir: None,
             retained_target: None,
+            document: DocumentObservation::of_storage_failure(
+                validation::DiskFailureReason::WatcherUnavailable,
+                Some(PolicyReadOnlyReason::ManagementDisabled),
+            ),
         };
         self.publish_observation(observation);
     }
@@ -521,6 +646,7 @@ impl PolicyStore {
             configured_path: persisted.canonical_path,
             store_token: token,
             fingerprint: persisted.fingerprint,
+            document: self.format_1_view(&persisted.policy, &bytes, persisted.read_only_reason),
         });
         *self.snapshot.write().expect("policy store snapshot lock poisoned") = snapshot;
 
@@ -541,16 +667,194 @@ impl PolicyStore {
         })
     }
 
+    /// Replaces the policy file with `document`, the text of a 2.x policy document, when `expected_store_token` is the
+    /// current store token.
+    ///
+    /// `begin_audit` records the attempt and returns the audit that the outcome is recorded in.
+    ///
+    /// Fails when [`Self::policy_management`] does, before it calls `begin_audit` and before it reads or writes the
+    /// policy file, because most outcomes carry a policy management state.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no endpoint of the 2.0 encoding replaces the policy yet")
+    )]
+    pub(crate) async fn replace_document(
+        &self,
+        expected_store_token: &v2::StoreToken,
+        document: &str,
+        begin_audit: impl FnOnce() -> crate::audit::WriteAudit,
+    ) -> Result<DocumentReplacement, v2::ValueError> {
+        use crate::audit::{DocumentWrite, FailureReason};
+
+        let document_path = self.document_path.clone()?;
+        let management_of = |snapshot: &Snapshot| self.management_of(snapshot, document_path.clone());
+        let audit = begin_audit();
+
+        let monitoring = self.writer.lock().await;
+        let previous = self.snapshot();
+
+        if *monitoring != Monitoring::Available {
+            // The store does not rely on a file it does not watch, so the published state is the current one.
+            let management = management_of(&previous);
+            let write = if matches!(previous.document.state, DocumentState::Missing) {
+                DocumentWrite::Create
+            } else {
+                DocumentWrite::Change
+            };
+            if management.store_token != *expected_store_token {
+                audit.document_failed_at(&previous.configured_path, write, FailureReason::StaleStoreToken);
+                return Ok(DocumentReplacement::StaleStoreToken(management));
+            }
+            audit.document_failed_at(&previous.configured_path, write, FailureReason::MonitoringUnavailable);
+            return Ok(DocumentReplacement::PolicyNotWritable(management));
+        }
+
+        let (write_configured_path, mut observation) = self.observe_storage(true);
+        let write = if matches!(observation.document.content, FileContent::Missing) {
+            DocumentWrite::Create
+        } else {
+            DocumentWrite::Change
+        };
+        let path = observation.canonical_path.clone();
+
+        if token_for(&previous, &observation.fingerprint).as_ref() != expected_store_token.as_str() {
+            self.publish_external_observation(observation);
+            audit.document_failed_at(&path, write, FailureReason::StaleStoreToken);
+            return Ok(DocumentReplacement::StaleStoreToken(management_of(&self.snapshot())));
+        }
+
+        if observation.document.read_only_reason.is_some() {
+            self.publish_observation(observation);
+            audit.document_failed_at(&path, write, FailureReason::PathNotWritable);
+            return Ok(DocumentReplacement::PolicyNotWritable(management_of(&self.snapshot())));
+        }
+
+        let candidate = match AcceptedPolicy::from_bytes(document.as_bytes()) {
+            Ok(candidate) => candidate,
+            Err(errors) => {
+                // Whether the file can be written is no part of its fingerprint, so the published state may still give
+                // a reason the storage no longer has, although the store token matched.
+                // Publishing the observation makes the state read after this request the one it was decided on.
+                self.publish_observation(observation);
+                audit.document_failed_at(&path, write, FailureReason::InvalidPolicy);
+                return Ok(DocumentReplacement::InvalidPolicy(errors));
+            }
+        };
+
+        // The observation has the fingerprint of the published state, so the policy that state holds is the one the
+        // file holds now.
+        let held = previous.document.accepted();
+        if held.is_some_and(|held| held.refuses_revision_of(&candidate)) {
+            // The answer carries the state after the request, which is that of the observation, as for an invalid
+            // document.
+            self.publish_observation(observation);
+            audit.document_failed_at(&path, write, FailureReason::RevisionConflict);
+            return Ok(DocumentReplacement::RevisionNotHigher(management_of(&self.snapshot())));
+        }
+
+        let written = self.storage.write_document(
+            self.source,
+            &write_configured_path,
+            &mut observation,
+            document.as_bytes(),
+        );
+        let reobserved = match written {
+            Ok(reobserved) => reobserved,
+            Err(failure @ (WriteFailure::PrePublication(_) | WriteFailure::ConcurrentChange(_))) => {
+                let (error, unchanged_reason) = match failure {
+                    WriteFailure::ConcurrentChange(error) => (error, FailureReason::ConditionalPublicationFailed),
+                    WriteFailure::PrePublication(error) | WriteFailure::PostPublication(error) => {
+                        (error, FailureReason::PersistenceFailed)
+                    }
+                };
+                tracing::warn!(error = format!("{error:#}"), "Policy document persistence failed");
+                // Nothing was written, so a file that differs from the observation was changed by someone else,
+                // and the store token the request expected is no longer the current one.
+                let (_, current) = self.observe_storage(false);
+                if current.fingerprint != observation.fingerprint {
+                    let path = current.canonical_path.clone();
+                    self.publish_external_observation(current);
+                    audit.document_failed_at(&path, write, FailureReason::StaleStoreToken);
+                    return Ok(DocumentReplacement::StaleStoreToken(management_of(&self.snapshot())));
+                }
+                // The file is the one the request was decided on, and whether it can be written is no part of its
+                // fingerprint, so the published state may still give a reason the storage no longer has.
+                self.publish_observation(current);
+                audit.document_failed_at(&path, write, unchanged_reason);
+                return Ok(DocumentReplacement::PersistenceFailed);
+            }
+            Err(WriteFailure::PostPublication(error)) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "Published policy document failed verification"
+                );
+                // What the file holds now decides the outcome, whatever failed after the publication.
+                self.observe_storage(false).1
+            }
+        };
+
+        let path = reobserved.canonical_path.clone();
+        let holds_document = matches!(
+            &reobserved.document.content,
+            FileContent::Accepted(accepted) if accepted.document() == document
+        );
+        if !holds_document {
+            // The file no longer holds the document this request published, or the store cannot rely on it, so what it
+            // holds instead is published as any other change of the file.
+            self.publish_external_observation(reobserved);
+            audit.document_failed_at(&path, write, FailureReason::ActivationFailed);
+            return Ok(DocumentReplacement::ActivationFailed(management_of(&self.snapshot())));
+        }
+
+        // The file changed, so its store token does, even when a storage gives the new file the fingerprint of the old.
+        let snapshot = Arc::new(snapshot_from_observation(
+            reobserved,
+            random_store_token(),
+            self.converter,
+        ));
+        *self.snapshot.write().expect("policy store snapshot lock poisoned") = snapshot;
+
+        // A file the 1.x reader accepted held a policy the 1.x endpoints enforced, even when the 2.0 endpoints held
+        // none.
+        let replaced = held.map(|held| (held.id(), held.revision().get())).or_else(|| {
+            previous
+                .policy
+                .as_deref()
+                .map(|policy| (policy.metadata.id.0.as_str(), policy.metadata.revision))
+        });
+        audit.document_succeeded_at(&path, replaced, candidate.id(), candidate.revision().get(), write);
+
+        Ok(DocumentReplacement::Replaced(management_of(&self.snapshot())))
+    }
+
+    /// Builds the 2.0 view of a 1.x policy the store holds, from the bytes of its file.
+    fn format_1_view(
+        &self,
+        policy: &PolicyDocument,
+        bytes: &[u8],
+        read_only_reason: Option<PolicyReadOnlyReason>,
+    ) -> DocumentView {
+        DocumentView::from_observation(
+            DocumentObservation {
+                content: FileContent::Format1(String::from_utf8_lossy(bytes).into_owned()),
+                read_only_reason: document::read_only_reason(read_only_reason),
+            },
+            Some(policy),
+            self.converter,
+        )
+    }
+
     fn publish_observation(&self, observation: Observation) -> PolicyManagementSnapshot {
         let previous = self.snapshot();
         if previous.fingerprint == observation.fingerprint
             && previous.write_capability == observation.write_capability
             && previous.read_only_reason == observation.read_only_reason
+            && previous.document.read_only_reason == observation.document.read_only_reason
         {
             return management_from_snapshot(&previous, self.source);
         }
         let token = token_for(&previous, &observation.fingerprint);
-        let snapshot = Arc::new(snapshot_from_observation(observation, token));
+        let snapshot = Arc::new(snapshot_from_observation(observation, token, self.converter));
         let management = management_from_snapshot(&snapshot, self.source);
         *self.snapshot.write().expect("policy store snapshot lock poisoned") = snapshot;
         management
@@ -566,7 +870,14 @@ impl PolicyStore {
                     crate::audit::external_change_applied(path, &policy.metadata.id.0, policy.metadata.revision);
                 }
                 (PolicyManagementState::Missing | PolicyManagementState::Invalid, _) => {
-                    crate::audit::external_change_rejected(path, management.state);
+                    // A file the 1.x reader refuses is still an applied change when it holds the accepted policy of
+                    // the 2.0 endpoints.
+                    match self.accepted_policy() {
+                        Some(accepted) => {
+                            crate::audit::external_change_applied(path, accepted.id(), accepted.revision().get());
+                        }
+                        None => crate::audit::external_change_rejected(path, management.state),
+                    }
                 }
                 (PolicyManagementState::Active, None) => {
                     crate::audit::external_change_rejected(path, PolicyManagementState::Invalid);
@@ -597,13 +908,14 @@ impl PolicyStore {
         let fingerprint = DiskFingerprint::test_active(&bytes, 1, 1, 1, 1);
         let snapshot = Arc::new(Snapshot {
             state: PolicyManagementState::Active,
-            policy: Some(policy),
             invalid_diagnostics: None,
             write_capability: PolicyWriteCapability::Writable,
             read_only_reason: None,
             configured_path: previous.configured_path.clone(),
             store_token: token_for(&previous, &fingerprint),
             fingerprint,
+            document: self.format_1_view(&policy, &bytes, None),
+            policy: Some(policy),
         });
         *self.snapshot.write().expect("policy store snapshot lock poisoned") = snapshot;
     }
@@ -642,8 +954,13 @@ fn plan_revision(
     }
 }
 
-fn snapshot_from_observation(observation: Observation, store_token: PolicyStoreToken) -> Snapshot {
+fn snapshot_from_observation(
+    observation: Observation,
+    store_token: PolicyStoreToken,
+    converter: format_1::Converter,
+) -> Snapshot {
     Snapshot {
+        document: DocumentView::from_observation(observation.document, observation.policy.as_ref(), converter),
         state: observation.state,
         policy: observation.policy.map(Arc::new),
         invalid_diagnostics: observation.invalid_diagnostics,
@@ -848,6 +1165,18 @@ impl PolicyStorage for TestStorage {
             .map_err(WriteFailure::ConcurrentChange)?;
         self.persist(observation, bytes)
     }
+
+    fn write_document(
+        &self,
+        _source: PolicyConfigurationSource,
+        _configured_path: &Path,
+        _observation: &mut Observation,
+        _bytes: &[u8],
+    ) -> Result<Observation, WriteFailure> {
+        Err(WriteFailure::PrePublication(anyhow::anyhow!(
+            "this storage double only holds 1.x policies"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -922,6 +1251,19 @@ fn test_observation(policy: Option<PolicyDocument>, invalid: bool, marker: u8) -
         .as_ref()
         .map(|policy| serde_json::to_vec(policy).expect("test policy serializes"))
         .unwrap_or_default();
+    let document = match state {
+        PolicyManagementState::Active => DocumentObservation {
+            content: FileContent::Format1(String::from_utf8_lossy(&bytes).into_owned()),
+            read_only_reason: None,
+        },
+        PolicyManagementState::Missing => DocumentObservation {
+            content: FileContent::Missing,
+            read_only_reason: None,
+        },
+        PolicyManagementState::Invalid => {
+            DocumentObservation::of_storage_failure(validation::DiskFailureReason::MalformedContent, None)
+        }
+    };
     let fingerprint = match state {
         PolicyManagementState::Active => DiskFingerprint::test_active(&bytes, marker.into(), 1, 1, 1),
         PolicyManagementState::Missing => DiskFingerprint::test_missing(marker.into(), 1),
@@ -946,6 +1288,7 @@ fn test_observation(policy: Option<PolicyDocument>, invalid: bool, marker: u8) -
             windows::test_security_digest(1),
         )),
         retained_target: None,
+        document,
     }
 }
 
@@ -965,6 +1308,10 @@ fn clone_observation(observation: &Observation) -> Observation {
             windows::test_security_digest(1),
         )),
         retained_target: None,
+        document: DocumentObservation {
+            content: observation.document.content.clone(),
+            read_only_reason: observation.document.read_only_reason,
+        },
     }
 }
 
