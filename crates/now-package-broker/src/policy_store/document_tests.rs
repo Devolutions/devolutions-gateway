@@ -422,10 +422,14 @@ fn convert_to_invalid_document(_policy: &PolicyDocument) -> Result<format_1::Con
     })
 }
 
-/// Counts the warnings logged by the code that builds the 2.0 view of the policy file.
-struct ViewWarnings(Arc<AtomicUsize>);
+/// Counts the warnings logged by one module of the policy store.
+struct ModuleWarnings {
+    /// The end of the target of the module, which starts with the name of the crate.
+    module: &'static str,
+    count: Arc<AtomicUsize>,
+}
 
-impl tracing::Subscriber for ViewWarnings {
+impl tracing::Subscriber for ModuleWarnings {
     fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
         true
     }
@@ -440,8 +444,8 @@ impl tracing::Subscriber for ViewWarnings {
 
     fn event(&self, event: &tracing::Event<'_>) {
         let metadata = event.metadata();
-        if *metadata.level() == tracing::Level::WARN && metadata.target().ends_with("policy_store::document") {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        if *metadata.level() == tracing::Level::WARN && metadata.target().ends_with(self.module) {
+            self.count.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -451,14 +455,28 @@ impl tracing::Subscriber for ViewWarnings {
 }
 
 /// Counts, until the returned guard drops, the warnings the current thread logs while it builds the 2.0 view.
+fn count_view_warnings() -> (Arc<AtomicUsize>, impl Sized) {
+    count_warnings_of("policy_store::document")
+}
+
+/// Counts, until the returned guard drops, the warnings the current thread logs while it observes the policy file.
+fn count_observation_warnings() -> (Arc<AtomicUsize>, impl Sized) {
+    count_warnings_of("policy_store::windows")
+}
+
+/// Counts, until the returned guard drops, the warnings the current thread logs from the module whose target ends with
+/// `module`.
 ///
 /// While the process has a single subscriber, `tracing` asks only the thread that first reaches a log statement
 /// whether its subscriber listens to it, and keeps the answer for every thread.
 /// Tests on other threads reach the same statements without a subscriber, so the guard holds a second one: with more
 /// than one, `tracing` asks each of them.
-fn count_view_warnings() -> (Arc<AtomicUsize>, impl Sized) {
+fn count_warnings_of(module: &'static str) -> (Arc<AtomicUsize>, impl Sized) {
     let warnings = Arc::new(AtomicUsize::new(0));
-    let counting = tracing::subscriber::set_default(ViewWarnings(Arc::clone(&warnings)));
+    let counting = tracing::subscriber::set_default(ModuleWarnings {
+        module,
+        count: Arc::clone(&warnings),
+    });
     let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     (warnings, (counting, second))
 }
@@ -558,6 +576,38 @@ async fn refused_format_1_policy_is_reported_when_the_file_is_read_and_when_it_c
     store.reload_from_disk(ReloadCause::ExternalChange).await;
     // oracle: intent Devolutions/now-libraries@77307f5106d9:policies/INTENT.legacy.md §format-1
     assert_eq!(warnings.load(Ordering::SeqCst), 2);
+}
+
+// oracle: mutant a valid 2.x policy file logs a failure of the 1.x reader, or a file that reader refuses logs none
+#[test]
+fn failure_of_the_1x_reader_is_logged_only_for_a_file_that_is_no_valid_document() {
+    let cases = [
+        ("valid 2.x document", document("corp-baseline", 3), 0),
+        (
+            "2.x document that is not valid",
+            document_with_unknown_key("corp-baseline", 3),
+            1,
+        ),
+        ("file that is not JSON", "{".to_owned(), 1),
+        (
+            "1.x file with an empty publisher",
+            replacing(
+                &format_1_text("legacy", 2),
+                r#""Publisher": "Test""#,
+                r#""Publisher": """#,
+            ),
+            1,
+        ),
+    ];
+    let (warnings, _counting) = count_observation_warnings();
+
+    for (name, text, expected) in cases {
+        let before = warnings.load(Ordering::SeqCst);
+
+        store(&FileDouble::holding(Some(&text)));
+
+        assert_eq!(warnings.load(Ordering::SeqCst) - before, expected, "{name}");
+    }
 }
 
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
