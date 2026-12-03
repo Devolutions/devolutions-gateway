@@ -3892,6 +3892,57 @@ async fn a_bypass_request_that_fails_before_the_broker_holds_its_operation_keeps
     assert_eq!(broker.runs().await, 1);
 }
 
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §bypass
+// A token authorizes no request from 60 seconds after the Agent gave it, and an unused one starts no operation later.
+#[tokio::test]
+async fn a_bypass_request_whose_token_becomes_60_seconds_old_before_its_operation_starts_is_bypass_token_rejected() {
+    /// How long before the end of its 60 seconds the request finds the token.
+    const REMAINING: Duration = Duration::from_millis(300);
+
+    thread_local! {
+        /// The time 60 seconds after the token of this test was given.
+        static SIXTY_SECONDS_AFTER: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    // The broker reads the product code once it found that the token authorizes the request, and before it starts
+    // the operation.
+    // The read returns once the 60 seconds have passed, however long the test took to get there.
+    let agent_product_code: AgentProductCode = || {
+        let sixty_seconds_after = SIXTY_SECONDS_AFTER.get().expect("the test gave the token");
+        loop {
+            let remaining = sixty_seconds_after.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining);
+        }
+    };
+    let broker = Broker::from_state(BrokerState {
+        agent_product_code,
+        ..state()
+    });
+    let client = client();
+    // The broker reads the product code for a request that removes a package through WinGet.
+    let request = bypass_uninstall("Winget", "Git.Git");
+    let given = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(60) - REMAINING)
+        .expect("the machine started more than a minute ago");
+    SIXTY_SECONDS_AFTER.set(Some(given + Duration::from_secs(60)));
+    let held =
+        broker
+            .state
+            .operations
+            .give_bypass_token_at(&broker.state, TOKEN, &request, client.user_sid().clone(), given);
+    assert!(held, "the broker holds the token");
+
+    let reply = send(&broker.state, &client, post_bypass(&[TOKEN], &request)).await;
+    // The broker replays the response of an operation it holds, so it holds none when it answers this.
+    let again = send(&broker.state, &client, post_bypass(&[TOKEN], &request)).await;
+
+    reply.assert_error(403, "BypassTokenRejected");
+    again.assert_error(403, "BypassTokenRejected");
+    assert_eq!(broker.runs().await, 0);
+}
+
 /// Runs another executable as the user of the test process, which opens the event pipe `pipe` for reading, and
 /// returns how many of the first ten bytes of the channel it read before the channel closed the connection.
 async fn bytes_another_executable_reads(pipe: &str) -> usize {

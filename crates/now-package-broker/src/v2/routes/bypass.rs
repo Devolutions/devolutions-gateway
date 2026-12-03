@@ -81,6 +81,24 @@ impl Connection {
             Err(error) => return internal_error(&error),
         };
 
+        // The lifetime of the token may have ended since the tokens were locked: reading the product code of the
+        // installed Agent and reading the request take time.
+        // A token authorizes no request from 60 seconds after the Agent gave it, so the time is read again here,
+        // as late as this function can read it.
+        //
+        // UNTESTED: Once a token passed this check, its operation is held without a wait: the start plans the
+        // operation, which reads the product code of the installed Agent once more, locks its registry, and creates
+        // the event pipe, and does nothing else before its registry holds the operation.
+        // A token whose 60 seconds end during those steps starts an operation all the same, where the contract has an
+        // unused token start none, so every step added there lets a token start an operation later.
+        // No test makes those steps take time; when changing the start or this function, keep what waits for another
+        // process, or reads what another process can hold, before this check, and nothing between the check and the
+        // start.
+        tokens.discard_expired();
+        if !tokens.holds(&token) {
+            return token_rejected();
+        }
+
         let start = registries
             .bypasses
             .start(&caller, &token_name, request.clone(), &package_request, ());

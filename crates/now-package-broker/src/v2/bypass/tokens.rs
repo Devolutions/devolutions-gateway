@@ -115,10 +115,19 @@ impl BypassTokens {
         self.hold_at(Instant::now(), token, request, user_sid)
     }
 
-    fn hold_at(&self, now: Instant, token: &str, request: v2::BypassRequest, user_sid: Sid) -> Result<(), HoldError> {
+    /// Holds `token` like [`BypassTokens::hold`], as a token the Agent gave at `now`.
+    pub(crate) fn hold_at(
+        &self,
+        now: Instant,
+        token: &str,
+        request: v2::BypassRequest,
+        user_sid: Sid,
+    ) -> Result<(), HoldError> {
         let token = v2::BypassToken::parse(token).map_err(|_| HoldError::NotAToken)?;
         let digest = TokenDigest::of(token.as_str().as_bytes());
 
+        // `now` may be earlier than the time the tokens are locked at, so the lifetime of the token ends no later.
+        // A token whose lifetime ended in between still counts here, and is forgotten when the tokens are next locked.
         let mut given = self.lock_at(now).given;
         if given.contains_key(&digest) {
             return Err(HoldError::AlreadyHeld);
@@ -148,14 +157,23 @@ impl BypassTokens {
     ///
     /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
     pub(crate) fn lock(&self) -> HeldTokens<'_> {
-        self.lock_at(Instant::now())
+        self.lock_with(Instant::now)
     }
 
     fn lock_at(&self, now: Instant) -> HeldTokens<'_> {
-        let mut given = self.given.lock();
-        given.retain(|_, token| now < token.expires_at);
+        self.lock_with(|| now)
+    }
 
-        HeldTokens { given }
+    /// Locks the tokens like [`BypassTokens::lock`], and reads the time from `clock` once they are locked.
+    fn lock_with(&self, clock: impl FnOnce() -> Instant) -> HeldTokens<'_> {
+        let mut held = HeldTokens {
+            given: self.given.lock(),
+        };
+        // The time is read once the tokens are locked, however long that took: a request that waited for them past
+        // the end of the lifetime of its token finds no token.
+        held.discard_expired_at(clock());
+
+        held
     }
 }
 
@@ -184,6 +202,20 @@ impl HeldTokens<'_> {
             .get(token)
             .and_then(|given| given.bound.as_ref())
             .is_some_and(|bound| bound.user_sid == *owner_sid && bound.request == *request)
+    }
+
+    /// Forgets the tokens whose lifetime has ended since the tokens were locked, used up or not.
+    ///
+    /// A request that kept the tokens locked while it did something that takes time calls this before it lets a token
+    /// start an operation ([§bypass]).
+    ///
+    /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
+    pub(crate) fn discard_expired(&mut self) {
+        self.discard_expired_at(Instant::now());
+    }
+
+    fn discard_expired_at(&mut self, now: Instant) {
+        self.given.retain(|_, token| now < token.expires_at);
     }
 
     /// Uses up the token `token`, which never authorizes a request again.
@@ -375,6 +407,24 @@ mod tests {
             !tokens
                 .lock_at(sixty_seconds_after)
                 .authorizes(&digest(TOKEN), &user(), &bound)
+        );
+    }
+
+    // oracle: mutant reading the time before it waits for the tokens, which lets a token authorize a request that waited for them past the end of its lifetime
+    #[test]
+    fn the_time_that_ends_the_lifetime_of_a_token_is_read_once_the_tokens_are_locked() {
+        let tokens = holding();
+        let locked_when_read = std::cell::Cell::new(false);
+
+        let held = tokens.lock_with(|| {
+            locked_when_read.set(tokens.given.is_locked());
+            Instant::now()
+        });
+        drop(held);
+
+        assert!(
+            locked_when_read.get(),
+            "the time was read before the tokens were locked"
         );
     }
 

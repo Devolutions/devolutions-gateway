@@ -136,8 +136,24 @@ impl HeldOperations {
         request: &serde_json::Value,
         user_sid: win_api_wrappers::identity::sid::Sid,
     ) -> bool {
+        self.give_bypass_token_at(state, token, request, user_sid, std::time::Instant::now())
+    }
+
+    /// Gives the broker of `state` a bypass token like [`HeldOperations::give_bypass_token`], as Devolutions Agent
+    /// did at `given`.
+    pub(crate) fn give_bypass_token_at(
+        &self,
+        state: &BrokerState,
+        token: &str,
+        request: &serde_json::Value,
+        user_sid: win_api_wrappers::identity::sid::Sid,
+        given: std::time::Instant,
+    ) -> bool {
         let request = crate::v2::wire::read_bypass_request(request.to_string().as_bytes()).expect("a bypass request");
 
-        self.of(state).bypass_tokens.hold(token, request, user_sid).is_ok()
+        self.of(state)
+            .bypass_tokens
+            .hold_at(given, token, request, user_sid)
+            .is_ok()
     }
 }
