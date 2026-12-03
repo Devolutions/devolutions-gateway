@@ -13,7 +13,7 @@ use tracing::{info, trace, warn};
 use uuid::Uuid;
 
 use super::owner::Owner;
-use super::plan::plan_protecting_agent;
+use super::plan::{AgentProductCode, plan_protecting_agent};
 use crate::event_channel::{Audience, ChannelPipe, ChannelVersion, OperationEventSink, open_operation_channel_serving};
 use crate::executor::{
     CommandExecutor, ExecutionContext, KillProcessNames, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
@@ -146,7 +146,7 @@ impl EventAudience {
 struct Inner<K, C> {
     executor: Arc<dyn CommandExecutor>,
     /// Reads the MSI product code of the installed Devolutions Agent.
-    agent_product_code: fn() -> anyhow::Result<Option<Uuid>>,
+    agent_product_code: AgentProductCode,
     event_audience: EventAudience,
     state: Mutex<State<K, C>>,
 }
@@ -278,10 +278,7 @@ where
     ///
     /// The event channel of an operation sends its frames on the first connection to its pipe, whatever process it
     /// is from.
-    pub fn protecting_agent(
-        executor: Arc<dyn CommandExecutor>,
-        agent_product_code: fn() -> anyhow::Result<Option<Uuid>>,
-    ) -> Self {
+    pub fn protecting_agent(executor: Arc<dyn CommandExecutor>, agent_product_code: AgentProductCode) -> Self {
         Self::with_event_audience(executor, agent_product_code, EventAudience::FirstConnection)
     }
 
@@ -294,7 +291,7 @@ where
     /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
     pub fn protecting_agent_with_events_for_owner(
         executor: Arc<dyn CommandExecutor>,
-        agent_product_code: fn() -> anyhow::Result<Option<Uuid>>,
+        agent_product_code: AgentProductCode,
         identify: IdentifyPipeClient,
     ) -> Self {
         Self::with_event_audience(executor, agent_product_code, EventAudience::Owner(identify))
@@ -302,7 +299,7 @@ where
 
     fn with_event_audience(
         executor: Arc<dyn CommandExecutor>,
-        agent_product_code: fn() -> anyhow::Result<Option<Uuid>>,
+        agent_product_code: AgentProductCode,
         event_audience: EventAudience,
     ) -> Self {
         Self {
