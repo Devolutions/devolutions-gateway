@@ -408,7 +408,9 @@ pub(super) fn mask(access: Access, kind: Kind) -> u32 {
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD).0
         }
         (Access::AddOnly, _) => (FILE_ADD_FILE | SYNCHRONIZE).0,
-        (Access::Read, _) => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0,
+        // Without FILE_GENERIC_EXECUTE, so that a read grant never lets a file run; traversing a directory needs no
+        // FILE_TRAVERSE for an account holding SeChangeNotifyPrivilege, which Windows gives Everyone by default.
+        (Access::Read, _) => FILE_GENERIC_READ.0,
     }
 }
 
