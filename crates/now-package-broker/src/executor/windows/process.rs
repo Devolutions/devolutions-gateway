@@ -378,10 +378,6 @@ const STRICT_CAPTURE_COMPLETION_TRUSTED: bool = false;
 /// Concurrent capturing spawns cannot inherit each other's ends anyway, because each passes a handle list.
 static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
-/// Threads that entered `CaptureSpawn::begin`, recorded just before it takes `CAPTURE_SPAWN_LOCK`, so a test can act while one of them waits on it.
-#[cfg(test)]
-static CAPTURE_LOCK_WAITERS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
-
 /// The pipes of one captured child: the broker's read ends and the child's ends.
 ///
 /// Every end is non-inheritable.
@@ -429,7 +425,7 @@ struct CaptureSpawn {
 impl CaptureSpawn {
     fn begin(handles: [&Handle; 3], startup_info: &mut StartupInfo) -> anyhow::Result<Self> {
         #[cfg(test)]
-        CAPTURE_LOCK_WAITERS
+        tests::CAPTURE_LOCK_WAITERS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(std::thread::current().id());
@@ -875,6 +871,9 @@ mod tests {
     use super::*;
     use crate::impersonation::tests::current_process_token;
 
+    /// Threads that entered `CaptureSpawn::begin`, recorded just before it takes `CAPTURE_SPAWN_LOCK`, so a test can act while one of them waits on it.
+    pub(super) static CAPTURE_LOCK_WAITERS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn reader_treats_closed_write_end_as_complete_end_of_stream() {
@@ -1099,7 +1098,7 @@ mod tests {
                 }
                 panic!("the spawn returned before reaching the capture lock");
             }
-            if Instant::now() >= deadline {
+            if deadline <= Instant::now() {
                 // Canceling first keeps the worker from launching the command once the panic releases the lock.
                 cancel.cancel();
                 panic!("the spawn did not reach the capture lock within 30 seconds");
