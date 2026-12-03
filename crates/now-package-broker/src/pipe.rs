@@ -584,7 +584,7 @@ where
 /// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this interrupts.
 /// A capture that also waited on something else, such as an event or a lock, would not end when it must: it would keep its thread, and its grant slot when it holds one.
 /// Check the waits of `PipeClient::from_connected_pipe` when changing it.
-fn spawn_cancellable_capture<T>(
+pub(crate) fn spawn_cancellable_capture<T>(
     deadline: std::time::Instant,
     cancelled: CancellationToken,
     capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
