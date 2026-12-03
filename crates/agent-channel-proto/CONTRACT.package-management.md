@@ -318,6 +318,7 @@ A trusted machine entry is a key `<key>` under `HKLM\Software\Microsoft\Windows\
   When the subkeys of `UserData`, of a SID key below it or of that SID's `Products` key change between that listing and the end of the Agent's checks, including when a `Products` key is created, no row is `MACHINE`.
 - The Agent reads `DisplayName`, `DisplayVersion`, `WindowsInstaller` and `InstallLocation` again after the ownership check, and they are unchanged.
 
+A trusted per-user product is a key that meets every condition of a trusted machine entry except that its braced product code is registered under the target user's SID alone, which Windows Installer writes as SYSTEM.
 A user entry is a key `<key>` under `Software\Microsoft\Windows\CurrentVersion\Uninstall` in the target user's loaded hive with a `REG_SZ` `DisplayVersion`.
 
 A row names an installation through its `installedEntry`, when the Agent considers it, and through its package ID when that ID is WinGet's local ID for an installation: `ARP\Machine\<architecture>\<key>` a machine entry, `ARP\User\<architecture>\<key>` a user entry and `MSIX\<package full name>` an MSIX package.
@@ -328,12 +329,12 @@ A row that names an installation another row of the same manager also names is `
 
 A row with an `installedEntry` the Agent considers is classified from it alone:
 
-- `Arp` with `hive` `Machine`: `MACHINE` when `key`, in the 64-bit view for `Registry64` and the 32-bit view for `Registry32`, is a trusted machine entry whose `DisplayVersion` equals the row's `version`.
+- `Arp` with `hive` `Machine`: `MACHINE` when `key`, in the 64-bit view for `Registry64` and the 32-bit view for `Registry32`, is a trusted machine entry whose `DisplayVersion` equals the row's `version`, and `USER` when it is such a trusted per-user product instead.
 - `Arp` with `hive` `User`: `USER` when `key` is a user entry whose `DisplayVersion` equals the row's `version`, whatever the `view`.
 - `Msix`: `USER` when the package `packageFullName`, of family `packageFamilyName`, is registered for the target user, and the version field of `packageFullName` equals the row's `version`; a package an administrator provisioned for every user is registered per user, so it is `USER` too.
 
-A WinGet row without an `installedEntry` is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that key is a trusted machine entry whose `DisplayName` and `DisplayVersion` equal the row's `name` and `version`.
-That is the ID WinGet gives a machine-wide uninstall entry it does not link to a catalog package.
+A WinGet row without an `installedEntry` is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that key is a trusted machine entry whose `DisplayName` and `DisplayVersion` equal the row's `name` and `version`, and `USER` when that key is such a trusted per-user product instead.
+That is the ID WinGet gives an uninstall entry under `HKLM` it does not link to a catalog package, including one Windows Installer wrote for a product installed for one user.
 Every other row is `UNKNOWN`, including any row whose evidence disagrees with what the Agent reads.
 
 Names and versions compare exactly, including case.
