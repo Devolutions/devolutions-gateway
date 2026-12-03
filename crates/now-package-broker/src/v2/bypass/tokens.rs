@@ -124,7 +124,7 @@ impl BypassTokens {
         user_sid: Sid,
     ) -> Result<(), HoldError> {
         let token = v2::BypassToken::parse(token).map_err(|_| HoldError::NotAToken)?;
-        let digest = TokenDigest::of(token.as_str().as_bytes());
+        let digest = TokenDigest::of(token.expose().as_bytes());
 
         // `now` may be earlier than the time the tokens are locked at, so the lifetime of the token ends no later.
         // A token whose lifetime ended in between still counts here, and is forgotten when the tokens are next locked.
