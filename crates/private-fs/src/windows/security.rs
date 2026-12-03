@@ -45,6 +45,7 @@ pub(super) struct Accounts {
     pub(super) user: Sid,
     system: Sid,
     administrators: Sid,
+    users: Sid,
     owner_rights: Sid,
     trusted_installer: Sid,
 }
@@ -65,6 +66,7 @@ impl Accounts {
                 .sid,
             system: well_known(Security::WinLocalSystemSid)?,
             administrators: well_known(Security::WinBuiltinAdministratorsSid)?,
+            users: well_known(Security::WinBuiltinUsersSid)?,
             owner_rights: well_known(Security::WinCreatorOwnerRightsSid)?,
             trusted_installer,
         })
@@ -75,6 +77,7 @@ impl Accounts {
             Account::CurrentUser => &self.user,
             Account::System => &self.system,
             Account::Administrators => &self.administrators,
+            Account::Users => &self.users,
         }
     }
 }
@@ -113,7 +116,11 @@ impl Policy {
             };
             let sid = accounts.sid(grant.account);
             match grants.iter_mut().find(|(existing, _)| existing == sid) {
-                Some((_, merged)) => *merged = union(*merged, access),
+                Some((_, merged)) => {
+                    *merged = merged
+                        .union(access)
+                        .ok_or_else(|| Error::unsupported(path, grant.account, access))?;
+                }
                 None => grants.push((sid.clone(), access)),
             }
         }
@@ -387,16 +394,6 @@ fn supported(access: Access, kind: Kind) -> bool {
     !(access == Access::AddOnly && kind == Kind::File)
 }
 
-/// Returns the union of two kinds of access, whose masks nest: add-only within read and write within full.
-fn union(left: Access, right: Access) -> Access {
-    let rank = |access| match access {
-        Access::AddOnly => 0,
-        Access::ReadWrite => 1,
-        Access::Full => 2,
-    };
-    if rank(left) < rank(right) { right } else { left }
-}
-
 pub(super) fn mask(access: Access, kind: Kind) -> u32 {
     match (access, kind) {
         (Access::Full, _) => FILE_ALL_ACCESS.0,
@@ -405,13 +402,14 @@ pub(super) fn mask(access: Access, kind: Kind) -> u32 {
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD).0
         }
         (Access::AddOnly, _) => (FILE_ADD_FILE | SYNCHRONIZE).0,
+        (Access::Read, _) => (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0,
     }
 }
 
-/// Returns the ACE flags of a grant: full and read-write entries of a directory are inherited by what it holds.
+/// Returns the ACE flags of a grant: full, read-write and read entries of a directory are inherited by what it holds.
 fn inheritance(access: Access, kind: Kind) -> u8 {
     match (access, kind) {
-        (Access::Full | Access::ReadWrite, Kind::Directory) => {
+        (Access::Full | Access::ReadWrite | Access::Read, Kind::Directory) => {
             u8::try_from((CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE).0).expect("ACE flags are one byte")
         }
         (Access::AddOnly, _) | (_, Kind::File) => 0,
