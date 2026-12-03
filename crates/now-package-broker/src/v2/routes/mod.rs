@@ -598,10 +598,7 @@ impl<F: Future<Output = Response>> Future for CatchPanic<F> {
             Ok(poll) => poll,
             Err(_) => {
                 error!("Answering a package broker request panicked");
-                Poll::Ready(error_response(
-                    v2::ErrorCode::InternalError,
-                    "the broker failed to answer the request",
-                ))
+                Poll::Ready(internal_error_response())
             }
         }
     }
