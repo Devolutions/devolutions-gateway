@@ -589,6 +589,12 @@ impl ClipNormalizer {
         if self.source_frames_processed != processed_before {
             return Ok(());
         }
+        // UNTESTED: output the viewer has not taken yet answers its request, so no key frame is made on top of it.
+        // A source frame queued just before the request would otherwise be followed by a key frame nobody waits for.
+        // When changing this, check that a request handled while output is still queued makes no key frame.
+        if self.sender.capacity() < self.sender.max_capacity() {
+            return Ok(());
+        }
 
         if last_synthetic_key_frame.is_some_and(|previous| Instant::now() < previous.next_allowed_at()) {
             return Ok(());
