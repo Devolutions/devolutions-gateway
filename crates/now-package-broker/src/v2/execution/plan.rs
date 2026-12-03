@@ -147,15 +147,22 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     };
 
     // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
-    // Such a name has a path, drive or stream separator, a quote or a control character.
+    // Such a name has a path, drive or stream separator, a quote or a control character, or starts with `-`, which
+    // `taskkill` reads as one of its switches.
     // Nothing is attempted for it: it is left out of the plan, so the other steps still run, as they do after a
-    // process could not be stopped, and it is returned beside the plan for the caller to log.
-    let (kill_processes, skipped_kill_processes) = opt_ins
+    // process could not be stopped, and it is returned beside the plan, as the request spells it, for the caller to
+    // log.
+    let (kill_processes, skipped_kill_processes): (Vec<String>, Vec<String>) = opt_ins
         .kill_before_operation
         .iter()
         .flat_map(|kill| &kill.processes)
         .cloned()
         .partition(|name| KillProcessNames::Literal.accepts(name));
+    // A name without `.` stands for the executable of that name, so it is stopped as that name with `.exe`.
+    let kill_processes = kill_processes
+        .into_iter()
+        .map(|name| crate::evaluator::normalize_kill_process_name(&name).into_owned())
+        .collect();
 
     Ok(Plan {
         kill_processes,
@@ -907,12 +914,30 @@ pub(super) mod tests {
     fn the_plan_stops_processes_whose_image_name_does_not_end_in_exe() {
         let mut request = winget_install();
         request.opt_ins.kill_before_operation = Some(KillBeforeOperation {
-            processes: vec!["Mystify.scr".to_owned(), "helper.com".to_owned(), "notepad".to_owned()],
+            processes: vec!["Mystify.scr".to_owned(), "helper.com".to_owned(), "chrome.".to_owned()],
         });
 
         let plan = plan(&request).expect("plan");
 
-        assert_eq!(plan.kill_processes, ["Mystify.scr", "helper.com", "notepad"]);
+        assert_eq!(plan.kill_processes, ["Mystify.scr", "helper.com", "chrome."]);
+        assert_eq!(plan.skipped_kill_processes, [""; 0]);
+    }
+
+    // oracle: mutant handing `taskkill /IM` a name without `.` as the request spells it, which stops no process of the executable it stands for
+    #[test]
+    fn the_plan_stops_a_name_without_a_dot_as_that_name_with_the_exe_extension() {
+        let mut request = winget_install();
+        request.opt_ins.kill_before_operation = Some(KillBeforeOperation {
+            processes: vec![
+                "notepad".to_owned(),
+                "Contoso Tool".to_owned(),
+                "notepad.exe".to_owned(),
+            ],
+        });
+
+        let plan = plan(&request).expect("plan");
+
+        assert_eq!(plan.kill_processes, ["notepad.exe", "Contoso Tool.exe", "notepad.exe"]);
         assert_eq!(plan.skipped_kill_processes, [""; 0]);
     }
 
@@ -926,6 +951,10 @@ pub(super) mod tests {
             "\"tool.exe\"",
             "to'ol.exe",
             "tool\n.exe",
+            // `taskkill` reads an argument that starts with `-` as one of its switches.
+            "-T",
+            "-tool.exe",
+            "-tool",
         ];
         let mut request = winget_install();
         request.opt_ins.kill_before_operation = Some(KillBeforeOperation {

@@ -63,8 +63,8 @@ pub(super) fn references_product_code(manager: ManagerName, value: &str, product
 /// Kill-before-operation entry as passed to `taskkill /IM`: `.exe` is appended to a name without
 /// an extension, as clients may send bare process names (`chrome`).
 ///
-/// Other names are returned unchanged; [`is_acceptable_kill_process_name`] rejects any other
-/// extension.
+/// Other names are returned unchanged; where only executables are stopped,
+/// [`is_acceptable_kill_process_name`] rejects any other extension.
 pub(crate) fn normalize_kill_process_name(name: &str) -> Cow<'_, str> {
     if name.is_empty() || name.contains('.') {
         Cow::Borrowed(name)
@@ -86,13 +86,19 @@ pub(crate) fn is_acceptable_kill_process_name(name: &str) -> bool {
             .get(name.len() - EXTENSION.len()..)
             .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION));
 
-    has_executable_extension && is_literal_kill_process_name(name)
+    has_executable_extension && has_only_literal_characters(name)
 }
 
 /// Whether `name` is an image name that `taskkill /IM` matches literally, whatever its extension.
 ///
-/// It is [`is_acceptable_kill_process_name`] without the `.exe` requirement.
+/// It is [`is_acceptable_kill_process_name`] without the `.exe` requirement, and it refuses a name that starts with
+/// `-`, which `taskkill` reads as one of its switches.
 pub(crate) fn is_literal_kill_process_name(name: &str) -> bool {
+    has_only_literal_characters(name) && !name.starts_with('-')
+}
+
+/// Whether `name` is not empty and has no wildcard, path, drive or stream separator, quote or control character.
+fn has_only_literal_characters(name: &str) -> bool {
     !name.is_empty()
         && !name
             .chars()
@@ -165,6 +171,26 @@ mod tests {
         ] {
             assert!(!is_literal_kill_process_name(name), "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_name_that_starts_with_a_hyphen_is_no_literal_kill_target() {
+        // oracle: mutant Allowing as a literal kill target a name that `taskkill` reads as one of its switches.
+        for name in ["-T", "-t", "-IM", "-tool.exe", "-"] {
+            assert!(!is_literal_kill_process_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_hyphen_after_the_first_character_keeps_a_literal_kill_target() {
+        // oracle: mutant Refusing a literal kill target for a hyphen after its first character.
+        assert!(is_literal_kill_process_name("my-tool.exe"));
+    }
+
+    #[test]
+    fn a_name_that_starts_with_a_hyphen_stays_acceptable_where_only_executables_are_stopped() {
+        // oracle: mutant Changing which names that end in `.exe` are acceptable where only executables are stopped.
+        assert!(is_acceptable_kill_process_name("-tool.exe"));
     }
 
     #[test]

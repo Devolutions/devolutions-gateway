@@ -48,7 +48,7 @@ pub enum TokenElevationCheck {
 pub enum KillProcessNames {
     /// Names that end in `.exe`.
     Executables,
-    /// Names with any extension, or none.
+    /// Names with any extension, or none, that do not start with `-`, which `taskkill` reads as one of its switches.
     Literal,
 }
 
