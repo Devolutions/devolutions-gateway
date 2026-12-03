@@ -1161,12 +1161,14 @@ async fn run_capture_operation(
         frames.first().is_some_and(|frame| frame.kind == EVENT_FRAME_KIND_HELLO),
         "the first event frame is not Hello"
     );
+    // PowerShell wraps error records at the console width, which can split the module id across lines.
     let output: String = frames
         .iter()
         .filter(|frame| matches!(frame.kind, EVENT_FRAME_KIND_STDOUT | EVENT_FRAME_KIND_STDERR))
         .map(EventFrame::text)
-        .collect();
-    // oracle: reference Windows PowerShell 5.1 Uninstall-Module not-found error, which names the module
+        .collect::<String>()
+        .replace(['\r', '\n'], "");
+    // oracle: reference Windows PowerShell 5.1 Get-InstalledModule not-found error, which names the module
     ensure!(
         output.contains(CAPTURE_MODULE_ID),
         "no captured output mentions the module id; the child did not run or its output was not captured"
