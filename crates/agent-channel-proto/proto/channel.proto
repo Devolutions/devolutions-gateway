@@ -126,7 +126,7 @@ message UniGetUiInstance {
 }
 
 // Inventory pages share a report ID and page count. Only the final index has last = true.
-// The first page carries the managers and sources.
+// The first page carries the managers and sources, which replace the previous lists as a whole.
 // A complete inventory replaces the previous rows only of each manager whose installed_scan is COMPLETED.
 message InventoryReport {
   reserved 6, 11, 12;
@@ -182,7 +182,7 @@ message PackageManager {
   ManagerScanState installed_scan = 5;
   // Completion time of that scan, not the report time; present exactly when installed_scan is COMPLETED.
   google.protobuf.Timestamp installed_scan_completed_at = 6;
-  // Completion time of the manager's update scan; present only when installed_scan is COMPLETED and that update scan completed.
+  // Completion time of the manager's update scan; present only when installed_scan is COMPLETED and that update scan listed the manager without failure.
   google.protobuf.Timestamp update_scan_completed_at = 7;
 }
 

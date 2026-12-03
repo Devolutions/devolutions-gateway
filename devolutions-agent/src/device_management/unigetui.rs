@@ -178,7 +178,7 @@ fn merge_updates(packages: &mut [InstalledPackage], updates: Vec<ParsedPackage>)
         let (Some((index, package)), None) = (candidates.next(), candidates.next()) else {
             continue;
         };
-        // An update listed for another version predates a change to the installation.
+        // The two scans saw different installations, so the update may not apply.
         if package.version != update.0.version {
             continue;
         }

@@ -195,7 +195,7 @@ In each, `lastSuccessUtc`, `lastFailureUtc`, `lastFailureReason`, `failureStreak
 `installedScan` is `Completed`, `Failed`, `TimedOut`, `NotScanned`, `Disabled` or `NotInstalled`, the manager's installed-scan state defined in `CONTRACT.package-management.md §inventory`.
 The Agent reports any other string value of `installedScan` as `UNSPECIFIED`, and reports inventory unavailable when `installedScan` is missing or not a string.
 `installedCompletedAt` is a string when `installedScan` is `Completed`, and null otherwise.
-`updatesCompletedAt` is a string or null, and is null whenever `installedScan` is not `Completed`.
+`updatesCompletedAt` is the completion time of the last completed update scan when that scan listed the manager without failure and `installedScan` is `Completed`, and null otherwise.
 UniGetUI sends no other manager member, so executable paths, arguments and captured health output never reach the Agent.
 
 The `sources`, `installedPackages` and `updates` arrays use the item shapes of `GET /uniget/v1/sources`, `GET /uniget/v1/packages/installed` and `GET /uniget/v1/packages/updates`, respectively.
@@ -248,7 +248,7 @@ Each package entry contains its manager, source, package ID, name, installed ver
 `source` is a display label; `source_name` is the canonical Broker `Source.Name` or empty when that identity cannot be safely reported.
 UniGetUI supplies the canonical name as `sourceName`; the Agent does not derive it from the display label.
 Source names, URLs and labels containing credentials or local paths are not sent to the Authority.
-An inventory response reports, for each manager, the outcome of UniGetUI's last completed installed-package scan, the latest one that finished whether or not each manager's listing succeeded, and copies the packages that scan listed for the manager when it completed, which may be stale.
+An inventory response reports, for each manager, the outcome of UniGetUI's last completed installed-package scan, the latest one that finished whether or not each manager's listing succeeded, and, for each `COMPLETED` manager, copies the packages that scan listed for it, which may be stale.
 An inventory request does not start a package-manager scan, launch a package manager, change its state or log raw source details.
 UniGetUI does not use unclassified local tasks unless their isolation is established.
 It may copy already-finished local scan values without invoking, joining or inspecting those tasks during the request.
@@ -258,20 +258,21 @@ Each manager's `installed_scan` state is one of the following, or `UNSPECIFIED` 
 | State | Meaning |
 | --- | --- |
 | `COMPLETED` | The last completed scan listed the manager without failure, and UniGetUI can establish that distinct reported scopes survived it. |
-| `FAILED` | The manager's listing failed in the last completed scan, or UniGetUI cannot establish that distinct reported scopes survived it. |
+| `FAILED` | The manager's listing failed in the last completed scan, or it succeeded but UniGetUI cannot establish that distinct reported scopes survived it. |
 | `TIMED_OUT` | The manager's listing timed out in the last completed scan. |
 | `NOT_SCANNED` | No scan has completed, or the last completed scan did not list the manager, for example because it was not ready. |
 | `DISABLED` | The manager is disabled. |
 | `NOT_INSTALLED` | The manager is enabled but not installed. |
 
-A disabled manager is `DISABLED`, and an enabled manager that is not installed is `NOT_INSTALLED`, whatever the outcome of its last scan.
+A disabled manager is `DISABLED`, and an enabled manager that UniGetUI has established is not installed is `NOT_INSTALLED`, whatever the outcome of its last scan.
+While UniGetUI has not established whether an enabled manager is installed, the manager is `NOT_SCANNED` unless the last completed scan listed it.
 A report contains packages only of `COMPLETED` managers, so a manager that failed or timed out never withholds the packages of another.
 The installed list of each `COMPLETED` manager is a consistent copy of that manager's listing in the copied scan.
 Safe source information may be omitted when unavailable; an omitted source does not prove that the source is absent.
 Update information is advisory and may come from an independently completed update scan.
 `available_version` is empty for every package of a manager without `update_scan_completed_at`.
 An empty `available_version` never proves that a package is up to date, because the Agent also leaves it empty when it cannot attribute an update to exactly one installation at its installed version.
-The Agent sets `available_version` only from an update whose installed version equals the package's `version`, since an update listed for another version predates a change to the installation.
+The Agent sets `available_version` only from an update whose installed version equals the package's `version`, since otherwise the two scans saw different installations and the update may not apply.
 The Authority does not treat an available version as proof or authorization.
 Every inventory request includes the target user UUID, as do install, update and uninstall requests.
 The ownership `scope` is `USER`, `MACHINE` or `UNKNOWN`.
@@ -297,7 +298,7 @@ Only page 0 carries the `managers` and `sources` lists; later pages leave both l
 `installed_scan_completed_at` is `PackageManager` field 6, a `google.protobuf.Timestamp` that is present and valid exactly when `installed_scan` is `COMPLETED`.
 It is the completion time of the copied scan, not the time the Agent reads or sends the snapshot.
 `update_scan_completed_at` is `PackageManager` field 7, an optional `google.protobuf.Timestamp` containing the completion time of the manager's update scan.
-It is present only for a `COMPLETED` manager whose update scan completed.
+It is present only for a `COMPLETED` manager that the last completed update scan listed without failure.
 `InventoryReport` fields 11 and 12 are reserved: a report covering managers whose scans have different outcomes has no single scan time.
 The Agent carries every completion time from UniGetUI unchanged.
 If a timestamp violates `CONTRACT.package-management.md §registration` or the `google.protobuf.Timestamp` range, the Agent reports inventory unavailable without rounding or adjusting it.
@@ -312,6 +313,7 @@ Once all indexes for that collection are present and the pending request, genera
 It keeps the observations of every other manager, including a manager the report does not list, and shows them as out of date with the manager's reported state as the reason, or as not reported.
 It maps `UNSPECIFIED` and unrecognized states to an unknown reason, never to `COMPLETED`.
 A `COMPLETED` manager without packages has no observations after the collection is applied.
+The `managers` and `sources` lists of page 0 replace the target's previous lists as a whole, whatever each manager's state.
 When staging is lost after restart or failover, the Authority abandons the incomplete attempt, ignores later pages from it and preserves the last completed inventory.
 
 The Agent sends `InventoryUnavailable` as `DeviceManagementReport.inventory_unavailable` field 6, with `target_user_uuid` field 3, `registry_epoch` field 4 and `reason` field 2.
@@ -336,11 +338,11 @@ Omission from a snapshot does not prove that a package was uninstalled.
 
 `RescanInventory` is a registration command with empty `arguments`.
 On `RescanInventory`, UniGetUI reloads its installed-package list and its available-update list.
-It answers `ok` true with an empty object as `result` only after both scans completed and `GetInventorySnapshot` returns their results.
+It answers `ok` true with an empty object as `result` only after both scans completed, each listed every enabled and installed manager without failure, and `GetInventorySnapshot` returns their results.
 The scans that answer a `RescanInventory` start after UniGetUI received that request.
 When a scan is running at that time, UniGetUI waits for it to end and then starts the new scans.
 Requests received while scans are waiting to start share those scans, so UniGetUI has at most one rescan waiting to start.
-When a scan cannot start, or the listing of any enabled and installed manager fails or times out in either scan, UniGetUI answers with an error, and the Agent treats every error code alike.
+When a scan cannot start, or either scan does not list an enabled and installed manager without failure, including a manager that was not ready, UniGetUI answers with an error, and the Agent treats every error code alike.
 Besides listing installed packages and available updates, a rescan only refreshes package indexes: because of it, UniGetUI runs no repair or recovery action and installs, updates or uninstalls nothing.
 A Reload is the reload of the package lists that the UniGetUI user requests.
 The package-index refresh a Reload performs runs only for managers whose refresh updates a catalogue and nothing else, and is skipped for any manager whose refresh updates the manager itself or a working tree.
