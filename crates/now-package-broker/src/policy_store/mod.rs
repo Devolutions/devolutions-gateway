@@ -768,7 +768,7 @@ impl PolicyStore {
                     }
                 };
                 tracing::warn!(error = format!("{error:#}"), "Policy document persistence failed");
-                // Nothing was published, so a file that differs from the observation was changed by someone else,
+                // Nothing was written, so a file that differs from the observation was changed by someone else,
                 // and the store token the request expected is no longer the current one.
                 let (_, current) = self.observe_storage(false);
                 if current.fingerprint != observation.fingerprint {
