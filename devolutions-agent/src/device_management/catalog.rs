@@ -57,8 +57,11 @@ impl Rules {
     /// SYSTEM and Administrators own and change the catalog directory and file, and every user reads them, as UniGetUI
     /// does unelevated; only SYSTEM owns and accesses the state.
     ///
+    /// The catalog rule is exact, so that an existing directory missing a grant, such as one where SYSTEM can only
+    /// read, is created again rather than kept, since the Agent could not write in it.
     /// An account other than SYSTEM cannot create what these rules describe, so synchronization fails there.
-    // UNTESTED: these rules hold for the files the Agent service writes. Tests run as an ordinary user with test rules.
+    // UNTESTED: these rules hold for the files the Agent service writes.
+    // Tests run as an ordinary user with test rules.
     // Check, as SYSTEM, that the catalog directory and file grant exactly SYSTEM and Administrators full access and
     // Users read access, that the state directory and files grant only SYSTEM, and that an ordinary user can read the
     // catalog but neither add, change nor remove an entry of the catalog directory.
@@ -69,7 +72,8 @@ impl Rules {
                 .owner(Account::Administrators)
                 .grant(Account::System, Access::Full)
                 .grant(Account::Administrators, Access::Full)
-                .grant(Account::Users, Access::Read),
+                .grant(Account::Users, Access::Read)
+                .exact(),
             state: Rule::new().owner(Account::System).grant(Account::System, Access::Full),
         }
     }
@@ -263,8 +267,12 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
             .filter(|value| !value.chars().all(char::is_whitespace))
     }
 
-    /// Maps each character to its single-character uppercase, as .NET's `OrdinalIgnoreCase` and `ToUpperInvariant`
-    /// compare, which leave a character whose uppercase is several characters as it is.
+    /// Maps each character to its simple uppercase, as .NET's `OrdinalIgnoreCase` and `ToUpperInvariant` compare.
+    ///
+    /// Rust's uppercase is the full mapping, which differs from the simple one only where SpecialCasing.txt expands a
+    /// character to several.
+    /// Of those, only the Greek letters with ypogegrammeni have a simple uppercase in UnicodeData.txt, the
+    /// corresponding letter with prosgegrammeni; every other one is its own simple uppercase.
     fn fold_case(value: &str) -> String {
         value
             .chars()
@@ -272,7 +280,16 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
                 let mut upper = character.to_uppercase();
                 match (upper.next(), upper.next()) {
                     (Some(upper), None) => upper,
-                    _ => character,
+                    _ => match u32::from(character) {
+                        // U+1F80..U+1F87, U+1F90..U+1F97 and U+1FA0..U+1FA7 map to U+1F88..U+1F8F, U+1F98..U+1F9F and
+                        // U+1FA8..U+1FAF.
+                        code @ (0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7) => {
+                            char::from_u32(code + 8).unwrap_or(character)
+                        }
+                        // U+1FB3, U+1FC3 and U+1FF3 map to U+1FBC, U+1FCC and U+1FFC.
+                        code @ (0x1FB3 | 0x1FC3 | 0x1FF3) => char::from_u32(code + 9).unwrap_or(character),
+                        _ => character,
+                    },
                 }
             })
             .collect()
@@ -374,8 +391,9 @@ fn write_catalog(parent: &Dir, rule: &Rule, state: &State) -> anyhow::Result<()>
                 // replaced, so it is installed again once that destination is set aside; any other failure leaves the
                 // destination in place, so that UniGetUI keeps a catalog.
                 // UNTESTED: a persist failure other than a refused rename, such as a failed flush, leaves the destination
-                // in place. Tests can't make a flush fail; when changing this, keep `is_refused_rename` matching only the
-                // rename step.
+                // in place.
+                // Tests can't make a flush fail; when changing this, keep `is_refused_rename` matching only the rename
+                // step.
                 Err(error) if is_refused_rename(&error) => {
                     if let Err(set_aside_error) = set_aside(&dir, CATALOG_NAME) {
                         return Err(anyhow::Error::new(error).context(format!(
@@ -819,18 +837,58 @@ mod tests {
 
     // oracle: regression DGW-523
     #[test]
-    fn a_directory_planted_under_the_catalog_name_does_not_block_publishing_or_deleting() {
+    fn a_directory_planted_under_the_catalog_names_does_not_block_publishing_or_deleting() {
         let machine = Machine::new();
-        std::fs::create_dir_all(machine.catalog_path()).expect("plant directory");
+        machine.publish(1, &document("a")).expect("publish revision 1");
+        std::fs::remove_file(machine.catalog_path()).expect("remove catalog");
+        std::fs::create_dir(machine.catalog_path()).expect("plant directory under the catalog name");
+        std::fs::create_dir(machine.catalog_dir().join("SOFTWARECATALOG.JSON.AGENT.TMP"))
+            .expect("plant directory under the temporary name");
+
+        machine.publish(2, &document("b")).expect("publish revision 2");
+        assert_eq!(machine.catalog(), Some(document("b")));
+        std::fs::remove_file(machine.catalog_path()).expect("remove catalog");
+        std::fs::create_dir(machine.catalog_path()).expect("plant directory under the catalog name again");
+        machine.delete(3).expect("delete at revision 3");
+        assert!(std::fs::symlink_metadata(machine.catalog_path()).is_err());
+    }
+
+    // oracle: regression DGW-523
+    #[test]
+    fn a_catalog_directory_the_agent_cannot_write_in_is_replaced() {
+        let machine = Machine::new();
+        std::fs::create_dir_all(machine.catalog_dir()).expect("create catalog directory");
+        // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE, for the current user standing in for SYSTEM.
+        set_dacl(
+            &machine.catalog_dir(),
+            &[(current_user(), 0x0012_00A9, INHERITED_BY_CHILDREN)],
+        );
 
         machine.publish(1, &document("a")).expect("publish revision 1");
         assert_eq!(machine.catalog(), Some(document("a")));
-        std::fs::create_dir_all(machine.catalog_dir().join("SOFTWARECATALOG.JSON.AGENT.TMP"))
-            .expect("plant directory under the temporary name");
-        machine.publish(2, &document("b")).expect("publish revision 2");
-        assert_eq!(machine.catalog(), Some(document("b")));
-        machine.delete(3).expect("delete at revision 3");
-        assert_eq!(machine.catalog(), None);
+        assert_read_only_for_users(&machine.catalog_dir());
+    }
+
+    // oracle: regression DGW-523
+    #[test]
+    fn other_content_at_the_applied_revision_is_refused_and_leaves_the_catalog() {
+        let machine = Machine::new();
+        machine.publish(1, &document("a")).expect("publish revision 1");
+        assert!(machine.publish(1, &document("b")).is_err());
+        assert!(machine.delete(1).is_err());
+        assert_eq!(machine.catalog(), Some(document("a")));
+        machine.publish(1, &document("a")).expect("publish revision 1 again");
+        assert_eq!(machine.catalog(), Some(document("a")));
+    }
+
+    // .NET's OrdinalIgnoreCase and ToUpperInvariant use simple case mapping, which keeps ß and SS distinct.
+    // oracle: spec Unicode "UAX 44 Unicode Character Database" §Simple_Uppercase_Mapping
+    #[test]
+    fn package_ids_that_differ_only_under_full_case_mapping_are_distinct() {
+        let machine = Machine::new();
+        let document = r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"ß","Name":"x","Source":"s","ManagerName":"m"},{"Id":"SS","Name":"y","Source":"s","ManagerName":"m"}]}]}"#;
+        machine.publish(1, document).expect("publish revision 1");
+        assert_eq!(machine.catalog().as_deref(), Some(document));
     }
 
     // oracle: regression DGW-523
@@ -938,6 +996,11 @@ mod tests {
     )]
     #[case::one_package_twice_in_two_cases(
         r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"x","Name":"x","Source":"s","ManagerName":"m"},{"Id":"X","Name":"y","Source":"S","ManagerName":"M"}]}]}"#
+    )]
+    // U+1F80's simple uppercase is U+1F88, while its full uppercase is U+1F08 U+0399.
+    // oracle: spec Unicode "UAX 44 Unicode Character Database" §Simple_Uppercase_Mapping
+    #[case::one_package_twice_under_simple_case_mapping(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"ᾀ","Name":"x","Source":"s","ManagerName":"m"},{"Id":"ᾈ","Name":"y","Source":"s","ManagerName":"m"}]}]}"#
     )]
     fn a_document_unigetui_rejects_is_refused_and_leaves_its_revision_open(#[case] invalid: &str) {
         let machine = Machine::new();
