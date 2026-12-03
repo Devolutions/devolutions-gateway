@@ -41,9 +41,21 @@ fn manager_capability(capability: v1::ManagerCapability) -> v2::ManagerCapabilit
         capability.architectures.into_iter().map(architecture).collect()
     };
 
+    // The 1.x capability of Scoop offers no Update, because the 1.x route that evaluates the policy runs none.
+    // A 2.0 Update through Scoop is readable ([§manager-scoop]), and the broker runs one that leaves the source to
+    // Scoop, which only a bypass request does ([§bypass-reading]).
+    //
+    // [§manager-scoop]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#manager-scoop
+    // [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
+    let operations = if manager == v2::Manager::Scoop {
+        vec![v2::Operation::Install, v2::Operation::Update, v2::Operation::Uninstall]
+    } else {
+        capability.operations.into_iter().map(operation).collect()
+    };
+
     v2::ManagerCapability {
         manager,
-        operations: capability.operations.into_iter().map(operation).collect(),
+        operations,
         scopes: capability.scopes.into_iter().map(scope).collect(),
         architectures,
         opt_ins: opt_ins(manager).to_vec(),

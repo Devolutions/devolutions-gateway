@@ -1147,6 +1147,25 @@ async fn the_capability_of_vcpkg_names_no_architecture() {
     assert_eq!(strings(vcpkg, "Architectures"), [""; 0]);
 }
 
+// oracle: mutant offering no Update through Scoop, as the 1.x capabilities do, although a 2.0 operation runs one
+#[tokio::test]
+async fn the_capability_of_scoop_names_update() {
+    let state = Arc::new(BrokerState {
+        executor: Arc::new(ProbingExecutor(vec![now_policy_api::ManagerName::Scoop])),
+        ..state()
+    });
+
+    let reply = send(&state, &client(), get("/v2/capabilities")).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let managers = reply.body["Managers"].as_array().expect("Managers is a list");
+    let [scoop] = managers.as_slice() else {
+        panic!("the broker found one manager: {reply:?}");
+    };
+    assert_eq!(scoop["Manager"], "Scoop");
+    assert!(strings(scoop, "Operations").contains(&"Update"), "{reply:?}");
+}
+
 // oracle: mutant naming for PowerShell or PowerShell7 an opt-in its reading accepts although its command carries
 // nothing for it, or leaving out one the broker runs itself
 #[tokio::test]
@@ -3940,6 +3959,10 @@ async fn a_readable_bypass_request_without_source_whose_command_has_no_source_op
         (
             "an install through Scoop of an id that names one app",
             serde_json::json!({ "Manager": "Scoop", "Package": { "Id": "git" } }),
+        ),
+        (
+            "an update through Scoop of an id that names one app",
+            serde_json::json!({ "Operation": "Update", "Manager": "Scoop", "Package": { "Id": "git" } }),
         ),
         (
             "an install through Vcpkg of a port with a triplet",
