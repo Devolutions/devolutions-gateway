@@ -343,6 +343,14 @@ mod tests {
         assert_eq!(winget(&["--log", "--scope=machine"]).scopes, [None]);
         assert_eq!(winget(&["--silent", "--architecture", "x64"]).architectures, [None]);
         assert_eq!(winget(&["--log", "-l", r"C:\Tools"]).locations, [None]);
+        // An option that may be a value leaves the next element uncertain too: WinGet reads `--verbose-logs` as
+        // a flag, so `--version` takes `--scope` as its value and no scope is asked for.
+        // oracle: contract Devolutions/now-libraries@d9ae646ce28f:policies/CONTRACT.policy.md §manager-winget
+        assert_eq!(
+            winget(&["--verbose-logs", "--version", "--scope", "machine"]).scopes,
+            [None]
+        );
+        assert!(winget(&["--verbose-logs", "--version", "--source", "--ignore-security-hash"]).skip_hash_check);
         // `-r` is `--rename` on an install, so the next element may be its value.
         assert!(winget(&["-r", "--", "--source", "msstore"]).changes_source);
 
