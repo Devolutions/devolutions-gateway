@@ -935,3 +935,350 @@ fn an_uninstall_selects_the_agent_by_its_identifier_or_installed_product_code() 
     ));
     assert!(!selects(api::ManagerName::Winget, "Contoso.Tool", Some(product_code)));
 }
+
+fn managed_auto_elevate_update_rules() -> Vec<PolicyRule> {
+    let strict_constraints = now_policy::PolicyConstraints {
+        allow_interactive: false,
+        allow_skip_hash_check: false,
+        allow_pre_release: false,
+        allow_custom_install_location: false,
+        allow_custom_parameters: false,
+        allow_pre_post_commands: false,
+        allow_kill_before_operation: false,
+        allow_uninstall_previous: false,
+        allow_upgrade: false,
+        ..Default::default()
+    };
+
+    vec![
+        PolicyRule {
+            id: ResourceId::from("unigetui.auto-elevate-updates.winget"),
+            enabled: true,
+            priority: 1000,
+            decision: Decision::Allow,
+            reason: Some("Allow elevated WinGet updates.".to_owned()),
+            match_criteria: PolicyMatch {
+                managers: BTreeSet::from([now_policy::ManagerName::Winget]),
+                operations: BTreeSet::from([now_policy::Operation::Update]),
+                source_names: BTreeSet::from([SourceName::parse("winget").expect("valid source")]),
+                execution_elevation: BTreeSet::from([now_policy::Elevation::Elevated]),
+                ..Default::default()
+            },
+            constraints: Some(strict_constraints.clone()),
+        },
+        PolicyRule {
+            id: ResourceId::from("unigetui.auto-elevate-updates.chocolatey"),
+            enabled: true,
+            priority: 1000,
+            decision: Decision::Allow,
+            reason: Some("Allow elevated Chocolatey updates.".to_owned()),
+            match_criteria: PolicyMatch {
+                managers: BTreeSet::from([now_policy::ManagerName::Chocolatey]),
+                operations: BTreeSet::from([now_policy::Operation::Update]),
+                source_names: BTreeSet::from([
+                    SourceName::parse("community").expect("valid source"),
+                    SourceName::parse("chocolatey").expect("valid source"),
+                ]),
+                scopes: BTreeSet::from([now_policy::Scope::Machine]),
+                execution_elevation: BTreeSet::from([now_policy::Elevation::Elevated]),
+                ..Default::default()
+            },
+            constraints: Some(strict_constraints.clone()),
+        },
+        PolicyRule {
+            id: ResourceId::from("unigetui.auto-elevate-updates.powershell"),
+            enabled: true,
+            priority: 1000,
+            decision: Decision::Allow,
+            reason: Some("Allow elevated PowerShell updates.".to_owned()),
+            match_criteria: PolicyMatch {
+                managers: BTreeSet::from([
+                    now_policy::ManagerName::PowerShell,
+                    now_policy::ManagerName::PowerShell7,
+                ]),
+                operations: BTreeSet::from([now_policy::Operation::Update]),
+                source_names: BTreeSet::from([SourceName::parse("PSGallery").expect("valid source")]),
+                scopes: BTreeSet::from([now_policy::Scope::Machine]),
+                execution_elevation: BTreeSet::from([now_policy::Elevation::Elevated]),
+                ..Default::default()
+            },
+            constraints: Some(strict_constraints.clone()),
+        },
+        PolicyRule {
+            id: ResourceId::from("unigetui.auto-elevate-updates.dotnet"),
+            enabled: true,
+            priority: 1000,
+            decision: Decision::Allow,
+            reason: Some("Allow elevated .NET tool updates in admin-protected tool paths.".to_owned()),
+            match_criteria: PolicyMatch {
+                managers: BTreeSet::from([now_policy::ManagerName::Dotnet]),
+                operations: BTreeSet::from([now_policy::Operation::Update]),
+                source_names: BTreeSet::from([SourceName::parse("nuget.org").expect("valid source")]),
+                execution_elevation: BTreeSet::from([now_policy::Elevation::Elevated]),
+                ..Default::default()
+            },
+            // `.NET` tools have no machine-global store; elevated updates must target an
+            // admin-protected `--tool-path`, so the rule constrains custom install locations
+            // to Program Files while keeping every other risky option disabled.
+            constraints: Some(now_policy::PolicyConstraints {
+                allow_custom_install_location: true,
+                allowed_install_location_patterns: vec![now_policy::StringPattern(r"C:\Program Files\*".to_owned())],
+                ..strict_constraints
+            }),
+        },
+    ]
+}
+
+#[test]
+fn managed_auto_elevate_update_rules_allow_clean_trusted_elevated_updates() {
+    // oracle: mutant Breaking rule matching or command building for any of the 4 UniGetUI managed elevated-update rules.
+    let policy = make_policy(Decision::Deny, managed_auto_elevate_update_rules());
+
+    for (manager, source, scope, custom_location, expected_rule) in [
+        (
+            api::ManagerName::Winget,
+            "winget",
+            None,
+            None,
+            "unigetui.auto-elevate-updates.winget",
+        ),
+        (
+            api::ManagerName::Winget,
+            "winget",
+            Some(api::Scope::Machine),
+            None,
+            "unigetui.auto-elevate-updates.winget",
+        ),
+        (
+            api::ManagerName::Chocolatey,
+            "community",
+            Some(api::Scope::Machine),
+            None,
+            "unigetui.auto-elevate-updates.chocolatey",
+        ),
+        (
+            api::ManagerName::Chocolatey,
+            "chocolatey",
+            None,
+            None,
+            "unigetui.auto-elevate-updates.chocolatey",
+        ),
+        (
+            api::ManagerName::PowerShell,
+            "PSGallery",
+            Some(api::Scope::Machine),
+            None,
+            "unigetui.auto-elevate-updates.powershell",
+        ),
+        (
+            api::ManagerName::PowerShell7,
+            "PSGallery",
+            Some(api::Scope::Machine),
+            None,
+            "unigetui.auto-elevate-updates.powershell",
+        ),
+        (
+            api::ManagerName::Dotnet,
+            "nuget.org",
+            None,
+            Some(r"C:\Program Files\DotnetTools"),
+            "unigetui.auto-elevate-updates.dotnet",
+        ),
+    ] {
+        let mut request = make_request(api::Operation::Update, "Contoso.Tool");
+        request.manager = manager;
+        request.source.name = source.to_owned();
+        request.options.scope = scope;
+        request.options.custom_install_location = custom_location.map(str::to_owned);
+        request.client.requested_elevation = api::Elevation::Elevated;
+
+        let decision = evaluate(&policy, &request);
+        assert_eq!(
+            decision.decision,
+            Decision::Allow,
+            "{manager:?} {source} {scope:?}: {}",
+            decision.reason
+        );
+        assert_eq!(decision.rule_id, expected_rule);
+        // Every policy-allowed elevated update must also pass command construction end-to-end.
+        crate::command_builder::build_command(&request)
+            .unwrap_or_else(|error| panic!("{manager:?} {source} {scope:?} failed command build: {error:#}"));
+    }
+
+    // A .NET elevated update targeting a user-writable path is denied by the location pattern,
+    // and a .NET request with Scope::Machine is rejected by the command builder.
+    let mut user_tool_path = make_request(api::Operation::Update, "Contoso.Tool");
+    user_tool_path.manager = api::ManagerName::Dotnet;
+    user_tool_path.source.name = "nuget.org".to_owned();
+    user_tool_path.options.custom_install_location = Some(r"C:\Users\alice\tools".to_owned());
+    user_tool_path.client.requested_elevation = api::Elevation::Elevated;
+    assert_eq!(evaluate(&policy, &user_tool_path).decision, Decision::Deny);
+
+    let mut machine_dotnet = make_request(api::Operation::Update, "Contoso.Tool");
+    machine_dotnet.manager = api::ManagerName::Dotnet;
+    machine_dotnet.source.name = "nuget.org".to_owned();
+    machine_dotnet.options.scope = Some(api::Scope::Machine);
+    machine_dotnet.client.requested_elevation = api::Elevation::Elevated;
+    crate::command_builder::build_command(&machine_dotnet).expect_err("dotnet machine scope must be rejected");
+
+    // User-scope and implicit-user-scope updates do not match the elevated rules.
+    for (manager, source, scope) in [
+        (api::ManagerName::Winget, "winget", Some(api::Scope::User)),
+        (api::ManagerName::PowerShell, "PSGallery", Some(api::Scope::User)),
+        (api::ManagerName::PowerShell, "PSGallery", None),
+        (api::ManagerName::PowerShell7, "PSGallery", Some(api::Scope::User)),
+        (api::ManagerName::PowerShell7, "PSGallery", None),
+        (api::ManagerName::Dotnet, "nuget.org", Some(api::Scope::User)),
+        (api::ManagerName::Dotnet, "nuget.org", None),
+    ] {
+        let mut request = make_request(api::Operation::Update, "Contoso.Tool");
+        request.manager = manager;
+        request.source.name = source.to_owned();
+        request.options.scope = scope;
+        request.client.requested_elevation = api::Elevation::Elevated;
+
+        let decision = evaluate(&policy, &request);
+        assert_eq!(decision.decision, Decision::Deny, "{manager:?} {source} {scope:?}");
+        assert_eq!(decision.rule_id, "<default>");
+    }
+}
+
+#[test]
+fn managed_auto_elevate_update_rules_deny_install_uninstall_untrusted_sources_and_risky_options() {
+    // oracle: mutant Permitting installs, uninstalls, untrusted sources, or risky options under the 4 managed update rules.
+    let policy = make_policy(Decision::Deny, managed_auto_elevate_update_rules());
+
+    // Install and Uninstall must never be allowed.
+    for (manager, source, scope) in [
+        (api::ManagerName::Winget, "winget", None),
+        (api::ManagerName::Chocolatey, "community", Some(api::Scope::Machine)),
+        (api::ManagerName::PowerShell, "PSGallery", Some(api::Scope::Machine)),
+        (api::ManagerName::PowerShell7, "PSGallery", Some(api::Scope::Machine)),
+        (api::ManagerName::Dotnet, "nuget.org", Some(api::Scope::Machine)),
+    ] {
+        for operation in [api::Operation::Install, api::Operation::Uninstall] {
+            let mut request = make_request(operation, "Contoso.Tool");
+            request.manager = manager;
+            request.source.name = source.to_owned();
+            request.options.scope = scope;
+            let decision = evaluate(&policy, &request);
+            assert_eq!(decision.decision, Decision::Deny, "{manager:?} {operation:?}");
+        }
+    }
+
+    // Untrusted sources must be denied.
+    for (manager, source, scope) in [
+        (api::ManagerName::Winget, "msstore", None),
+        (api::ManagerName::Chocolatey, "internal-feed", Some(api::Scope::Machine)),
+        (
+            api::ManagerName::PowerShell,
+            "UntrustedGallery",
+            Some(api::Scope::Machine),
+        ),
+        (
+            api::ManagerName::PowerShell7,
+            "UntrustedGallery",
+            Some(api::Scope::Machine),
+        ),
+        (api::ManagerName::Dotnet, "private-nuget", Some(api::Scope::Machine)),
+    ] {
+        let mut request = make_request(api::Operation::Update, "Contoso.Tool");
+        request.manager = manager;
+        request.source.name = source.to_owned();
+        request.options.scope = scope;
+        assert_eq!(
+            evaluate(&policy, &request).decision,
+            Decision::Deny,
+            "{manager:?} {source}"
+        );
+    }
+
+    // Every strict constraint blocks risky options on an otherwise-matching WinGet elevated update.
+    let base = || {
+        let mut req = make_request(api::Operation::Update, "Mozilla.Firefox");
+        req.manager = api::ManagerName::Winget;
+        req.source.name = "winget".to_owned();
+        req.options.scope = None;
+        req.client.requested_elevation = api::Elevation::Elevated;
+        req
+    };
+
+    type RequestMutator = fn(&mut PackageRequest);
+    let cases: [(&str, RequestMutator); 10] = [
+        ("custom-parameters", |r| {
+            r.options.custom_parameters = vec![api::CustomParameterString("--override=/S".to_owned())]
+        }),
+        ("skip-hash-check", |r| r.options.skip_hash_check = true),
+        ("interactive", |r| r.options.interactive = true),
+        ("pre-release", |r| r.options.pre_release = true),
+        ("custom-install-location", |r| {
+            r.options.custom_install_location = Some(r"C:\Program Files\Firefox".to_owned())
+        }),
+        ("pre-operation-command", |r| {
+            r.options.pre_operation_command = Some("whoami".to_owned())
+        }),
+        ("post-operation-command", |r| {
+            r.options.post_operation_command = Some("whoami".to_owned())
+        }),
+        ("kill-before-operation", |r| {
+            r.options.kill_before_operation = vec![api::ProcessName("firefox.exe".to_owned())]
+        }),
+        ("uninstall-previous", |r| r.options.uninstall_previous = true),
+        ("no-upgrade", |r| r.options.no_upgrade = true),
+    ];
+
+    for (label, mutate) in cases {
+        let mut request = base();
+        mutate(&mut request);
+        assert_eq!(evaluate(&policy, &request).decision, Decision::Deny, "{label}");
+    }
+}
+
+#[test]
+fn admin_deny_rules_at_or_above_managed_priority_override_auto_elevate_updates() {
+    // oracle: mutant Letting low-precedence (priority 1000) managed Allow rules beat admin Deny rules at priority <= 1000.
+    for deny_priority in [100, 1000] {
+        let mut rules = managed_auto_elevate_update_rules();
+        rules.push(PolicyRule {
+            id: ResourceId::from("admin-deny-firefox"),
+            enabled: true,
+            priority: deny_priority,
+            decision: Decision::Deny,
+            reason: Some("Blocked by administrator.".to_owned()),
+            match_criteria: PolicyMatch {
+                managers: BTreeSet::from([now_policy::ManagerName::Winget]),
+                package_identifiers: Some(PackageIdentifierCondition::Exact(BTreeSet::from([
+                    PackageIdentifier::parse("Mozilla.Firefox").expect("valid id"),
+                ]))),
+                ..Default::default()
+            },
+            constraints: None,
+        });
+
+        let policy = make_policy(Decision::Deny, rules);
+        let request = make_request(api::Operation::Update, "Mozilla.Firefox");
+        let decision = evaluate(&policy, &request);
+        assert_eq!(decision.decision, Decision::Deny, "priority {deny_priority}");
+        assert_eq!(decision.rule_id, "admin-deny-firefox");
+    }
+
+    // Lower-precedence Deny (priority > 1000) yields to the managed Allow at priority 1000.
+    let mut rules = managed_auto_elevate_update_rules();
+    rules.push(PolicyRule {
+        id: ResourceId::from("low-priority-deny"),
+        enabled: true,
+        priority: 1001,
+        decision: Decision::Deny,
+        reason: None,
+        match_criteria: PolicyMatch {
+            managers: BTreeSet::from([now_policy::ManagerName::Winget]),
+            ..Default::default()
+        },
+        constraints: None,
+    });
+    let policy = make_policy(Decision::Deny, rules);
+    let request = make_request(api::Operation::Update, "Mozilla.Firefox");
+    let decision = evaluate(&policy, &request);
+    assert_eq!(decision.decision, Decision::Allow);
+    assert_eq!(decision.rule_id, "unigetui.auto-elevate-updates.winget");
+}

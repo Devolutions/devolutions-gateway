@@ -132,11 +132,11 @@ fn managers_match(manager: now_policy_api::ManagerName, allowed: &BTreeSet<Manag
 /// - A scope set through custom parameters applies only when the request leaves the scope unset;
 ///   otherwise the scope is ambiguous.
 /// - Otherwise, a requested scope is used as is.
-/// - npm, pip, Cargo, Scoop, Bun, vcpkg and `dotnet tool` always run per user.
+/// - npm, pip, Cargo, Scoop, Bun and vcpkg always run per user; `dotnet tool` runs per user when using `--global`.
 /// - PowerShell installs and updates default to `CurrentUser`.
 /// - Chocolatey always runs machine-wide.
 /// - WinGet leaves the scope to the installer.
-pub(super) fn effective_scope(request: &PackageRequest) -> Option<now_policy_api::Scope> {
+pub(crate) fn effective_scope(request: &PackageRequest) -> Option<now_policy_api::Scope> {
     use now_policy_api::{ManagerName as M, Operation as O, Scope as S};
 
     if matches!(request.manager, M::PowerShell | M::PowerShell7 | M::Pip) && request.operation == O::Uninstall {
@@ -151,9 +151,13 @@ pub(super) fn effective_scope(request: &PackageRequest) -> Option<now_policy_api
     }
 
     match request.manager {
-        M::Npm | M::Pip | M::Cargo | M::Scoop | M::Bun | M::Vcpkg | M::Dotnet | M::PowerShell | M::PowerShell7 => {
-            Some(S::User)
-        }
+        M::Npm | M::Pip | M::Cargo | M::Scoop | M::Bun | M::Vcpkg | M::PowerShell | M::PowerShell7 => Some(S::User),
+        M::Dotnet => request
+            .options
+            .custom_install_location
+            .as_deref()
+            .is_none_or(|location| location.trim().is_empty())
+            .then_some(S::User),
         M::Chocolatey => Some(S::Machine),
         _ => None,
     }

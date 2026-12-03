@@ -87,6 +87,37 @@ pub(super) fn create_process(
     process_started: Option<ProcessStartedCallback>,
     cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<ExecutionOutput> {
+    create_process_with_timeout(
+        token,
+        command,
+        session_id,
+        capture,
+        requires_elevation,
+        process_started,
+        cancel,
+        OperationTracker::operation_timeout(),
+    )
+}
+
+/// Like [`create_process`], but enforces `timeout` instead of the default operation timeout.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "Windows process exit codes are reported as i32 to match standard broker conventions"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper extending create_process with an explicit timeout for bounded pre-checks"
+)]
+pub(super) fn create_process_with_timeout(
+    token: &Token,
+    command: &[String],
+    session_id: u32,
+    capture: OutputCapture<'_>,
+    requires_elevation: bool,
+    process_started: Option<ProcessStartedCallback>,
+    cancel: Option<&CancellationToken>,
+    timeout: Duration,
+) -> anyhow::Result<ExecutionOutput> {
     // Reject an already-canceled token before any setup or spawn so a cancellation arriving between plan stages never launches the next command.
     // A cancellation arriving after this check is caught by the check just before the spawn, or else by the wait loop below.
     if let Some(cancel) = cancel
@@ -166,6 +197,12 @@ pub(super) fn create_process(
 
     debug!("Calling process::create_process_as_user");
 
+    let process_vars = if requires_elevation {
+        sanitize_elevated_environment(&user_vars)
+    } else {
+        user_vars
+    };
+
     // The ignored test `local_system_captures_a_child_spawned_into_a_user_session`, which CI runs as LocalSystem, covers a capturing spawn from session 0 into a user's session.
     // It spawns with the session token directly, so the token elevation checks in `run_plan` are not part of it.
     //
@@ -201,7 +238,7 @@ pub(super) fn create_process(
         // A handle list requires inheritance, and a capturing spawn always has one.
         capture_spawn.is_some(),
         creation_flags,
-        Some(&user_vars),
+        Some(&process_vars),
         None,
         &mut startup_info,
     );
@@ -276,7 +313,7 @@ pub(super) fn create_process(
         )
     });
 
-    let deadline = Instant::now() + OperationTracker::operation_timeout();
+    let deadline = Instant::now() + timeout;
     // Whenever the loop breaks, the process has exited (or was terminated). Readers then
     // reach EOF unless a descendant retains a write end; strict sinks bound that wait below.
     let outcome = loop {
@@ -332,10 +369,7 @@ pub(super) fn create_process(
 
     match outcome {
         WaitOutcome::Canceled => Err(anyhow::Error::new(OperationCanceled)),
-        WaitOutcome::TimedOut => bail!(
-            "operation timed out after {} seconds",
-            OperationTracker::operation_timeout().as_secs()
-        ),
+        WaitOutcome::TimedOut => bail!("operation timed out after {} seconds", timeout.as_secs()),
         WaitOutcome::Exited => {
             let exit_code = process_info
                 .process
@@ -833,6 +867,52 @@ fn send_ctrl_break(pid: u32) -> anyhow::Result<()> {
     }
 
     result
+}
+
+/// Remove user-controlled runtime startup, profiler, and module-discovery variables
+/// before spawning an elevated process.
+///
+/// The target user's environment block can define variables such as `DOTNET_STARTUP_HOOKS`,
+/// `COMPlus_*`, or `PSModulePath` that load arbitrary user-writable DLLs or modules into
+/// elevated `pwsh.exe`, `powershell.exe`, `dotnet.exe`, or `choco.exe` before any broker
+/// check runs.
+fn sanitize_elevated_environment(
+    vars: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    vars.iter()
+        .filter(|(key, _)| !is_blocked_elevated_env_var(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn is_blocked_elevated_env_var(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "DOTNET_STARTUP_HOOKS",
+        "DOTNET_ADDITIONAL_DEPS",
+        "DOTNET_SHARED_STORE",
+        "DOTNET_MULTILEVEL_LOOKUP",
+        "DOTNET_DIAGNOSTICPORTS",
+        "DOTNET_ENABLEDIAGNOSTICS",
+        "DOTNET_ROOT",
+        "DOTNET_ROOT(X86)",
+        "CORECLR_ENABLE_PROFILING",
+        "CORECLR_PROFILER",
+        "CORECLR_PROFILER_PATH",
+        "CORECLR_PROFILER_PATH_32",
+        "CORECLR_PROFILER_PATH_64",
+        "COR_ENABLE_PROFILING",
+        "COR_PROFILER",
+        "COR_PROFILER_PATH",
+        "COR_PROFILER_PATH_32",
+        "COR_PROFILER_PATH_64",
+        "DEVPATH",
+        "PSMODULEPATH",
+    ];
+    if EXACT.iter().any(|blocked| name.eq_ignore_ascii_case(blocked)) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("COMPLUS_") || upper.starts_with("DOTNET_ROOT_")
 }
 
 fn is_trusted_winget_path(candidate: &Path, env: &UserEnv<'_>) -> bool {
@@ -1438,5 +1518,32 @@ mod tests {
             resolve_executable(path, &UserEnv::without_impersonation(&env), false)
                 .expect_err("non-local executables must be rejected");
         }
+    }
+
+    #[test]
+    fn elevated_environment_strips_user_startup_hooks_profilers_and_psmodulepath() {
+        // oracle: mutant Forwarding user-controlled startup or module-discovery variables into elevated processes.
+        let vars = HashMap::from([
+            ("DOTNET_STARTUP_HOOKS".to_owned(), r"C:\Users\alice\evil.dll".to_owned()),
+            ("dotnet_additional_deps".to_owned(), r"C:\Users\alice\deps".to_owned()),
+            ("DOTNET_ROOT_X64".to_owned(), r"C:\Users\alice\dotnet".to_owned()),
+            ("CORECLR_ENABLE_PROFILING".to_owned(), "1".to_owned()),
+            ("COR_PROFILER_PATH_64".to_owned(), r"C:\Users\alice\prof.dll".to_owned()),
+            ("COMPlus_EnableDiagnostics".to_owned(), "1".to_owned()),
+            ("PSModulePath".to_owned(), r"C:\Users\alice\Modules".to_owned()),
+            ("DEVPATH".to_owned(), r"C:\Users\alice\bin".to_owned()),
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
+            ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
+        ]);
+
+        let sanitized = sanitize_elevated_environment(&vars);
+        assert_eq!(sanitized.len(), 3, "unexpected retained vars: {sanitized:?}");
+        assert_eq!(sanitized.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(
+            sanitized.get("ProgramFiles").map(String::as_str),
+            Some(r"C:\Program Files")
+        );
+        assert_eq!(sanitized.get("PATH").map(String::as_str), Some(r"C:\Windows\System32"));
     }
 }

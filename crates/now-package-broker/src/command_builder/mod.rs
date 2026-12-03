@@ -335,4 +335,72 @@ mod tests {
             validate_batch_arguments("test", &[format!("a{metacharacter}b")]).expect_err("metacharacter");
         }
     }
+
+    #[test]
+    fn user_only_managers_reject_machine_scope_and_cannot_elevate_updates() {
+        // oracle: mutant Permitting user-only managers to execute elevated or machine-scope updates.
+        use chrono::Utc;
+        use now_policy_api::*;
+
+        for (manager, source, package_id) in [
+            (ManagerName::Bun, "Bun", "typescript"),
+            (ManagerName::Cargo, "crates.io", "ripgrep"),
+            (ManagerName::Npm, "npm", "typescript"),
+            (ManagerName::Pip, "pip", "requests"),
+            (ManagerName::Scoop, "main", "git"),
+            (ManagerName::Vcpkg, "x64-windows", "zlib"),
+        ] {
+            let mut request = PackageRequest {
+                request_kind: PackageRequestKind,
+                request_version: API_VERSION_STR.into(),
+                request_id: ResourceId::from("req-user-only"),
+                created_at: Utc::now(),
+                operation: Operation::Update,
+                manager,
+                source: RequestSource {
+                    name: source.to_owned(),
+                    url: None,
+                },
+                package: RequestPackage {
+                    id: PackageIdentifier::from(package_id.to_owned()),
+                    version: None,
+                    architecture: None,
+                    channel: None,
+                },
+                options: RequestOptions {
+                    scope: Some(Scope::Machine),
+                    interactive: false,
+                    skip_hash_check: false,
+                    pre_release: false,
+                    custom_install_location: None,
+                    custom_parameters: Vec::new(),
+                    pre_operation_command: None,
+                    post_operation_command: None,
+                    kill_before_operation: Vec::new(),
+                    uninstall_previous: false,
+                    no_upgrade: false,
+                },
+                client: ClientContext {
+                    transport: Transport::HttpNamedPipe,
+                    requested_elevation: Elevation::Elevated,
+                    effective_user: "DOMAIN\\user".to_owned(),
+                    client_executable_path: "C:\\Program Files\\Devolutions\\Package Broker\\PackageBrokerClient.exe"
+                        .to_owned(),
+                    client_version: "1.0.0".to_owned(),
+                },
+                include_command_preview: false,
+                capture_output: false,
+            };
+
+            build_command(&request).expect_err(&format!("{manager} machine-scope update must fail"));
+
+            // With scope unset, implicit user scope demotes elevation to Standard.
+            request.options.scope = None;
+            assert_eq!(
+                crate::evaluator::effective_execution_elevation(&request),
+                Elevation::Standard,
+                "{manager} elevated update with unset scope must run standard"
+            );
+        }
+    }
 }

@@ -1,6 +1,7 @@
 //! WinGet command-line builder.
 
-use now_policy_api::{Architecture, Operation, PackageRequest, Scope};
+use anyhow::bail;
+use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
 use super::{
     set_if_specified, set_if_true, uses_default_source, validate_batch_arguments, validate_package_version,
@@ -11,6 +12,14 @@ use super::{
 ///
 /// Returns the command as a list of arguments (first element is the executable).
 pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+    if request.operation == Operation::Update
+        && request.client.requested_elevation == Elevation::Elevated
+        && (request.options.scope == Some(Scope::User)
+            || crate::evaluator::effective_scope(request) == Some(Scope::User))
+    {
+        bail!("elevated WinGet updates cannot target user scope");
+    }
+
     let source = if uses_default_source("WinGet", request)? {
         None
     } else {
@@ -60,12 +69,24 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
         }),
     );
 
+    let is_elevated_update = request.operation == Operation::Update
+        && crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated;
+    let has_custom_scope = request.options.custom_parameters.iter().any(|param| {
+        param.0.eq_ignore_ascii_case("--scope")
+            || param
+                .0
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("--scope="))
+    });
     set_if_specified(
         &mut command,
         "--scope",
         match request.options.scope {
             Some(Scope::User) => Some("user"),
             Some(Scope::Machine) => Some("machine"),
+            // Elevated WinGet upgrades must target machine scope so the upgrade cannot select a
+            // coexisting user-scope installation that differs from the machine-installed pre-check.
+            None if is_elevated_update && !has_custom_scope => Some("machine"),
             None => None,
         },
     );
@@ -91,6 +112,18 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     // `--uninstall-previous` applies to upgrade (remove the previous version).
     if matches!(request.operation, Operation::Update) {
         set_if_true(&mut command, "--uninstall-previous", request.options.uninstall_previous);
+    }
+
+    // Elevated updates skip dependency processing so missing packages cannot be installed
+    // unchecked alongside an approved update.
+    if is_elevated_update
+        && !request
+            .options
+            .custom_parameters
+            .iter()
+            .any(|param| param.0.eq_ignore_ascii_case("--skip-dependencies"))
+    {
+        command.push("--skip-dependencies".to_owned());
     }
 
     // Append any custom parameters.
@@ -289,6 +322,55 @@ mod tests {
             request.options.custom_install_location = Some(format!("C:\\Tools{metacharacter}"));
             build_winget_command(&request).expect_err("install location metacharacter must be rejected");
         }
+    }
+
+    #[test]
+    fn elevated_user_scope_update_is_rejected() {
+        // oracle: mutant Allowing an elevated WinGet update to target user scope.
+        let mut request = make_request();
+        request.operation = Operation::Update;
+        request.client.requested_elevation = Elevation::Elevated;
+        request.options.scope = Some(Scope::User);
+
+        let error = build_winget_command(&request).expect_err("elevated user-scope update must fail");
+        assert!(error.to_string().contains("user scope"), "{error:#}");
+
+        // Custom-parameter `--scope user` must also be rejected when elevated.
+        let mut via_param = make_request();
+        via_param.operation = Operation::Update;
+        via_param.client.requested_elevation = Elevation::Elevated;
+        via_param.options.custom_parameters = vec![CustomParameterString("--scope=user".to_owned())];
+        build_winget_command(&via_param).expect_err("elevated update with --scope=user must fail");
+
+        // Standard elevation user-scope updates remain allowed.
+        request.client.requested_elevation = Elevation::Standard;
+        let cmd = build_winget_command(&request).expect("standard user-scope update should succeed");
+        assert_eq!(cmd[1], "upgrade");
+        assert!(cmd.contains(&"--scope".to_owned()));
+        assert!(cmd.contains(&"user".to_owned()));
+
+        // Elevated machine-scope and unspecified-scope updates pin `--scope machine` and
+        // `--skip-dependencies` so the upgrade matches the machine-scope pre-check and cannot
+        // install unchecked missing dependencies.
+        for scope in [None, Some(Scope::Machine)] {
+            let mut elevated = make_request();
+            elevated.operation = Operation::Update;
+            elevated.client.requested_elevation = Elevation::Elevated;
+            elevated.options.scope = scope;
+            let cmd = build_winget_command(&elevated).expect("elevated update should build");
+            assert_eq!(cmd[1], "upgrade");
+            assert!(
+                cmd.windows(2).any(|pair| pair == ["--scope", "machine"]),
+                "scope={scope:?}: {cmd:?}"
+            );
+            assert!(
+                cmd.contains(&"--skip-dependencies".to_owned()),
+                "scope={scope:?}: {cmd:?}"
+            );
+        }
+
+        // Standard (non-elevated) user-scope updates do not force machine scope or skip dependencies.
+        assert!(!cmd.contains(&"--skip-dependencies".to_owned()));
     }
 
     #[test]
