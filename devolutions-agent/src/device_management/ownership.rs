@@ -3,7 +3,7 @@
 //! UniGetUI and the package managers run as the target user, so no value in a snapshot establishes ownership.
 //! Code running as that user can forge a row's reported scope, package ID, name, version or evidence.
 //! A row's evidence only names the installation to check; the Agent then reads that installation itself.
-//! `MACHINE` needs state that only administrators can write, and `USER` needs state in the target user's own profile.
+//! `MACHINE` needs state that only administrators can write, and `USER` needs state in the target user's own profile or Windows Installer's registration of a product for that user alone.
 //! Every row the Agent cannot prove keeps an unknown scope.
 //!
 //! The rules are in [CONTRACT.package-management.md §inventory "Inventory"][contract].
@@ -14,6 +14,8 @@ use std::collections::HashMap;
 
 use agent_channel_proto::InstalledPackage;
 use serde_json::Value;
+
+use super::windows_installer::EntryOwner;
 
 /// The ownership scope of a row that matches a proven machine-wide installation.
 const MACHINE_SCOPE: &str = "MACHINE";
@@ -50,10 +52,18 @@ pub(super) struct Evidence {
     pub(super) installed_entry: Option<InstalledEntry>,
 }
 
+/// An uninstall entry under `HKLM` that only trusted principals can change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MachineEntry {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) owner: EntryOwner,
+}
+
 /// Reads the installations rows name, from state the Agent trusts.
 pub(super) trait Installations {
-    /// Returns the display name and display version of a machine-wide uninstall entry that only trusted principals can change.
-    fn machine_entry(&mut self, view: View, key: &str) -> Option<(String, String)>;
+    /// Returns an uninstall entry under `HKLM` that only trusted principals can change.
+    fn machine_entry(&mut self, view: View, key: &str) -> Option<MachineEntry>;
 
     /// Returns the display version of an uninstall entry in the target user's hive.
     fn user_entry(&mut self, key: &str) -> Option<String>;
@@ -109,11 +119,13 @@ pub(super) fn parse_evidence(snapshot: &Value) -> Vec<Evidence> {
 ///
 /// `evidence` is aligned with `packages`; any other length counts as no evidence at all.
 /// A row with an installed entry is classified from that entry alone:
-/// a machine-wide uninstall entry with the row's version proves `MACHINE`, an uninstall entry of the target user with the row's version proves `USER`, and an MSIX package registered for the target user with the row's version proves `USER`.
-/// A WinGet row without an installed entry is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that entry has the row's name and version.
+/// an `HKLM` uninstall entry with the row's version proves the scope of its owner, an uninstall entry of the target user with the row's version proves `USER`, and an MSIX package registered for the target user with the row's version proves `USER`.
+/// A WinGet row without an installed entry proves the scope of the owner of the `HKLM` uninstall entry its package ID `ARP\Machine\<architecture>\<key>` names, when that entry has the row's name and version.
+/// An `HKLM` uninstall entry owned by the machine proves `MACHINE`, and one Windows Installer installed for the user `user_sid` alone proves `USER`.
 /// A row proves nothing when an installation it names, through its installed entry or package ID, is also named by another row of its manager, or when its installed entry and package ID name different installations.
 pub(super) fn classify_rows(
     installations: &mut dyn Installations,
+    user_sid: &str,
     packages: &mut [InstalledPackage],
     evidence: &[Evidence],
 ) {
@@ -174,8 +186,8 @@ pub(super) fn classify_rows(
             match claim {
                 Claim::Entry(InstalledEntry::MachineArp { view, key }) => installations
                     .machine_entry(*view, key)
-                    .is_some_and(|(_, version)| version == package.version)
-                    .then_some(MACHINE_SCOPE),
+                    .filter(|entry| entry.version == package.version)
+                    .and_then(|entry| owner_scope(&entry.owner, user_sid)),
                 Claim::Entry(InstalledEntry::UserArp { key }) => installations
                     .user_entry(key)
                     .is_some_and(|version| version == package.version)
@@ -186,10 +198,10 @@ pub(super) fn classify_rows(
                         && installations.msix_registered(family_name, full_name))
                     .then_some(USER_SCOPE)
                 }
-                Claim::PackageId(view, key) => {
-                    let (name, version) = installations.machine_entry(*view, key)?;
-                    (name == package.name && version == package.version).then_some(MACHINE_SCOPE)
-                }
+                Claim::PackageId(view, key) => installations
+                    .machine_entry(*view, key)
+                    .filter(|entry| entry.name == package.name && entry.version == package.version)
+                    .and_then(|entry| owner_scope(&entry.owner, user_sid)),
             }
         })
         .collect();
@@ -197,6 +209,15 @@ pub(super) fn classify_rows(
     for (package, scope) in packages.iter_mut().zip(scopes) {
         if let Some(scope) = scope {
             scope.clone_into(&mut package.scope);
+        }
+    }
+    return;
+
+    fn owner_scope(owner: &EntryOwner, user_sid: &str) -> Option<&'static str> {
+        match owner {
+            EntryOwner::Machine => Some(MACHINE_SCOPE),
+            EntryOwner::User(sid) if sid.eq_ignore_ascii_case(user_sid) => Some(USER_SCOPE),
+            EntryOwner::User(_) | EntryOwner::Unknown => None,
         }
     }
 }
@@ -299,7 +320,12 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
     let msix = windows::Management::Deployment::PackageManager::new()
         .inspect_err(|error| warn!(%error, "Cannot query MSIX packages; no MSIX package reports a user scope"))
         .ok();
-    classify_rows(&mut DeviceInstallations { trust, user_sid, msix }, packages, evidence);
+    classify_rows(
+        &mut DeviceInstallations { trust, user_sid, msix },
+        user_sid,
+        packages,
+        evidence,
+    );
 }
 
 #[cfg(windows)]
@@ -319,7 +345,7 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 // Check the paths and views against WinGet's `ARPHelper::GetARPKey` when changing this implementation.
 #[cfg(windows)]
 impl Installations for DeviceInstallations<'_> {
-    fn machine_entry(&mut self, view: View, key: &str) -> Option<(String, String)> {
+    fn machine_entry(&mut self, view: View, key: &str) -> Option<MachineEntry> {
         use windows::Win32::System::Registry::{HKEY, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 
         let trust = self.trust.as_ref()?;
@@ -327,18 +353,19 @@ impl Installations for DeviceInstallations<'_> {
             View::Wide => KEY_WOW64_64KEY.0,
             View::Narrow => KEY_WOW64_32KEY.0,
         };
-        let key = open_without_links(
+        let entry = open_without_links(
             windows_registry::LOCAL_MACHINE,
             &format!(r"{UNINSTALL_KEY}\{key}"),
             access,
         )?;
 
-        let name = reg_sz(&key, "DisplayName")?;
-        let version = reg_sz(&key, "DisplayVersion")?;
+        let name = reg_sz(&entry, "DisplayName")?;
+        let version = reg_sz(&entry, "DisplayVersion")?;
 
-        // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
-        unsafe { trust.verify_key(HKEY(key.as_raw()), "machine uninstall entry") }.ok()?;
-        Some((name, version))
+        // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
+        unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.ok()?;
+        let owner = super::windows_installer::read_entry_owner(trust, &entry, key);
+        Some(MachineEntry { name, version, owner })
     }
 
     fn user_entry(&mut self, key: &str) -> Option<String> {
@@ -453,23 +480,33 @@ mod tests {
     const KEY: &str = "{11111111-2222-3333-4444-555555555555}";
     const MSIX_FAMILY: &str = "Example.App_abcdefghijklm";
     const MSIX_FULL: &str = "Example.App_1.2.3.0_x64__abcdefghijklm";
+    const TARGET_SID: &str = "S-1-5-21-1-2-3-1001";
 
     /// Trusted installations, recording every lookup.
     #[derive(Default)]
     struct Fake {
         machine: Vec<(View, &'static str, &'static str, &'static str)>,
+        /// Owners of machine entries that do not belong to the machine.
+        owners: Vec<(&'static str, EntryOwner)>,
         user: Vec<(&'static str, &'static str)>,
         msix: Vec<(&'static str, &'static str)>,
         lookups: usize,
     }
 
     impl Installations for Fake {
-        fn machine_entry(&mut self, view: View, key: &str) -> Option<(String, String)> {
+        fn machine_entry(&mut self, view: View, key: &str) -> Option<MachineEntry> {
             self.lookups += 1;
-            self.machine
+            let entry = self.machine.iter().find(|entry| (entry.0, entry.1) == (view, key))?;
+            let owner = self
+                .owners
                 .iter()
-                .find(|entry| (entry.0, entry.1) == (view, key))
-                .map(|entry| (entry.2.to_owned(), entry.3.to_owned()))
+                .find(|owner| owner.0 == key)
+                .map_or(EntryOwner::Machine, |owner| owner.1.clone());
+            Some(MachineEntry {
+                name: entry.2.to_owned(),
+                version: entry.3.to_owned(),
+                owner,
+            })
         }
 
         fn user_entry(&mut self, key: &str) -> Option<String> {
@@ -519,12 +556,36 @@ mod tests {
 
     fn classify(installations: &mut Fake, rows: Vec<(InstalledPackage, Evidence)>) -> Vec<String> {
         let (mut packages, evidence): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        classify_rows(installations, &mut packages, &evidence);
+        classify_rows(installations, TARGET_SID, &mut packages, &evidence);
         packages.into_iter().map(|package| package.scope).collect()
     }
 
     fn no_evidence(rows: Vec<InstalledPackage>) -> Vec<(InstalledPackage, Evidence)> {
         rows.into_iter().map(|row| (row, Evidence::default())).collect()
+    }
+
+    #[test]
+    fn machine_entry_windows_installer_installed_for_one_user_proves_only_that_user() {
+        // oracle: reference a per-user Microsoft Teams Meeting Add-in has WinGet ID `ARP\Machine\X64\{A7AB73A3-CB10-4AA5-9D38-6AEFFBDE4C91}` and an administrator-only uninstall key under `HKLM`, registered under `Installer\UserData\<user SID>\Products`
+        for (owner, expected) in [
+            (EntryOwner::User(TARGET_SID.to_ascii_lowercase()), "USER"),
+            (EntryOwner::User("S-1-5-21-1-2-3-1002".to_owned()), "UNKNOWN"),
+            (EntryOwner::Unknown, "UNKNOWN"),
+        ] {
+            let mut installations = Fake {
+                machine: vec![(View::Wide, KEY, "Example App", "1.2.3")],
+                owners: vec![(KEY, owner.clone())],
+                ..Default::default()
+            };
+            let rows = [
+                (winget_row(KEY_ID, "Example App", "1.2.3"), Evidence::default()),
+                (winget_row("Example.App", "Example", "1.2.3"), with(machine_arp(KEY))),
+            ];
+
+            for row in rows {
+                assert_eq!(classify(&mut installations, vec![row]), [expected], "{owner:?}");
+            }
+        }
     }
 
     #[test]
@@ -911,7 +972,12 @@ mod tests {
             winget_row("Other", "Other", "1"),
         ];
 
-        classify_rows(&mut installations, &mut packages, &[with(machine_arp("Git_is1"))]);
+        classify_rows(
+            &mut installations,
+            TARGET_SID,
+            &mut packages,
+            &[with(machine_arp("Git_is1"))],
+        );
 
         assert!(packages.iter().all(|package| package.scope == "UNKNOWN"));
     }
