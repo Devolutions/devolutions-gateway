@@ -253,6 +253,9 @@ pub(crate) fn open_file(
     else {
         return Ok(None);
     };
+    if options.exact_name && !named_exactly(handle.as_handle(), path, name)? {
+        return Ok(None);
+    }
     check_item(handle.as_handle(), path, Kind::File, &policy)?;
     Ok(Some(File::from(handle)))
 }
@@ -343,6 +346,70 @@ pub(crate) fn remove_file(parent: &Dir, path: &Utf8Path, name: &str) -> Result<b
     };
     nt::delete(handle.as_handle()).map_err(|error| Error::io(path, "remove file", error))?;
     Ok(true)
+}
+
+pub(crate) fn rename_exact(parent: &Dir, path: &Utf8Path, from: &str, to: &str, replace: Replace) -> Result<bool> {
+    validate_name(path, from)?;
+    validate_name(path, to)?;
+    let Some(source) = open_exact_for_deletion(parent, path, from, OPEN_OPTIONS)? else {
+        return Ok(false);
+    };
+    nt::rename(source.as_handle(), parent.handle(), to, replace == Replace::Allow)
+        .map_err(|error| Error::io(path, "rename entry", error))?;
+    Ok(true)
+}
+
+pub(crate) fn remove_file_exact(parent: &Dir, path: &Utf8Path, name: &str) -> Result<bool> {
+    validate_name(path, name)?;
+    let options = NTCREATEFILE_CREATE_OPTIONS(
+        FILE_NON_DIRECTORY_FILE.0 | FILE_OPEN_REPARSE_POINT.0 | FILE_SYNCHRONOUS_IO_NONALERT.0,
+    );
+    let Some(handle) = open_exact_for_deletion(parent, path, name, options)? else {
+        return Ok(false);
+    };
+    nt::delete(handle.as_handle()).map_err(|error| Error::io(path, "remove file", error))?;
+    Ok(true)
+}
+
+/// Opens the entry `name` for renaming or removing it, or returns `None` when no entry is named exactly `name`.
+///
+/// The handle shares no deletion, so no other handle can rename the entry between the comparison of its name and the
+/// caller's rename or removal through this handle.
+fn open_exact_for_deletion(
+    parent: &Dir,
+    path: &Utf8Path,
+    name: &str,
+    options: NTCREATEFILE_CREATE_OPTIONS,
+) -> Result<Option<OwnedHandle>> {
+    let request = Request {
+        access: FILE_ACCESS_RIGHTS(DELETE.0 | SYNCHRONIZE.0),
+        share: FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0),
+        disposition: FILE_OPEN,
+        options,
+        attributes: FILE_FLAGS_AND_ATTRIBUTES(0),
+        descriptor: None,
+    };
+    let handle = match nt::create(parent.handle(), name, &request) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::io(path, "open entry", error)),
+    };
+    // UNTESTED: no other process can rename the entry between this comparison and the caller's rename or removal.
+    // A test can't schedule another process's rename between two calls; the handle's share mode, which leaves out
+    // FILE_SHARE_DELETE, refuses that rename.
+    // When changing this, keep deletion out of the share mode and act through this handle, never by name again.
+    if !named_exactly(handle.as_handle(), path, name)? {
+        return Ok(None);
+    }
+    Ok(Some(handle))
+}
+
+/// Reports whether the entry `handle` was opened through is named exactly `name`, as its directory stores it, and not
+/// with a name that differs in case alone, which NTFS resolves `name` to.
+fn named_exactly(handle: BorrowedHandle<'_>, path: &Utf8Path, name: &str) -> Result<bool> {
+    // The normalized path spells every component as the file system stores it, whatever name opened the handle.
+    let current = nt::path_in_volume(handle).map_err(|error| Error::io(path, "read file name", error))?;
+    Ok(current.rsplit('\\').next() == Some(name))
 }
 
 /// Removes `file` while it is still the entry `name` of this directory, through the file's own handle, and does

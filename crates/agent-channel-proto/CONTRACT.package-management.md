@@ -612,11 +612,16 @@ Messages and details contain no grant value, captured output, command preview or
 | Conflicting request or operation identity | 409 | `Conflict` |
 | Grant route not implemented by a rebuilt Broker | 501 | `UnsupportedEndpoint` |
 | Grant route absent on an older Broker | 404 | No structured body is required. |
-| Broker over its connection limit, overall or for the caller's user | 503 | `BrokerPaused` |
+| Broker over its connection limit, overall or for the caller's user, and not serving the request in a grant slot as described below | 503 | `BrokerBusy` |
 
-The Broker chooses the busy reply when it admits the connection, before routing the request, so a busy reply never consumes a grant.
-When its busy replies are also at their limit, the Broker closes the connection without a response, which likewise consumes no grant.
-The Agent never runs more concurrent package operations than the Broker's per-user connection limit, so its own grants alone never exceed that limit for one target user.
+The Broker classifies a connection over its connection limit from its request line and headers, before routing the request.
+A `POST /v1/package-operations/execute-grant` request with exactly one grant header naming a pending grant, one that is issued, unexpired, unconsumed and not revoked, is served instead of refused, unless 8 such connections are already being served or another one presents the same grant.
+A connection stops counting against these 8 when its grant expires, even while the Broker is still serving it, and the Broker never consumes an expired grant.
+A request over the limit that is not served this way gets the busy reply, which therefore never consumes a grant.
+The Broker sends `BrokerBusy` only in the busy reply, so a client tells that reply from any other 503 by its code, without reading headers.
+The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its grants once, before it expires, and no other connection presents them, the Broker never answers the Agent's grant requests busy, whatever other connections it has.
+A busy reply to a grant request therefore means that one of these conditions did not hold; like any other rejection, it does not establish the operation's outcome.
+While the Broker is already reading or answering 16 connections over its limit, not counting those served in grant slots, it closes a further one without reading its request or responding, which also consumes no grant.
 Each rejection starts no work for that request.
 It consumes no grant, except that a consumed grant may have been used by an earlier request.
 Another concurrent request may independently consume the same grant.

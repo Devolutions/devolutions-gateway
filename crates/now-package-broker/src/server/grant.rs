@@ -31,6 +31,20 @@ use crate::executor::{ExecutionContext, TokenElevationCheck};
 use crate::remote_grant::VerifiedCaller;
 
 pub(super) const GRANT_ROUTE: &str = "/v1/package-operations/execute-grant";
+
+/// The grant a request presents to the grant route: exactly one grant header on `POST` to that route.
+///
+/// This only classifies the request; the route validates the grant and everything else before consuming it.
+pub(crate) fn presented_grant<B>(request: &axum::http::Request<B>) -> Option<&str> {
+    if request.method() != Method::POST || request.uri().path() != GRANT_ROUTE {
+        return None;
+    }
+    let mut values = request.headers().get_all(api::PACKAGE_GRANT_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    }
+}
 const WINDOWS_MANAGERS: [ManagerName; 11] = [
     ManagerName::Winget,
     ManagerName::PowerShell,
@@ -97,12 +111,23 @@ pub(super) async fn execute_grant(
 ) -> Result<GrantExecutionResponse, Box<ErrorResponse>> {
     let received_at = Utc::now();
 
-    client
-        .validate_request(&request, state.skip_signature_validation)
-        .map_err(|error| {
-            warn!(error = format!("{error:#}"), "Rejected package broker grant request");
-            error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
-        })?;
+    // Resolving the request's account name may wait on a domain controller that nothing can interrupt.
+    // On a blocking thread, a stalled lookup holds neither a runtime worker nor, past the grant's expiry, a grant slot.
+    // A lookup still running when its connection ends is abandoned, and a lookup that returns after the grant expired finds it unconsumable.
+    // UNTESTED: authentication stays off the runtime's workers; no test can make the account lookup stall.
+    // Keep every call that may resolve an account name inside this blocking task when changing the checks before consumption.
+    let authentication = tokio::task::spawn_blocking({
+        let client = client.clone();
+        let request = request.clone();
+        let skip_signature_validation = state.skip_signature_validation;
+        move || client.validate_request(&request, skip_signature_validation)
+    })
+    .await
+    .unwrap_or_else(|error| Err(anyhow::Error::new(error).context("the authentication task failed")));
+    authentication.map_err(|error| {
+        warn!(error = format!("{error:#}"), "Rejected package broker grant request");
+        error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
+    })?;
 
     // The pipe's client security context and the connecting process must have the same SID.
     let caller_sid = identity
@@ -446,6 +471,48 @@ mod tests {
             ("accept", "application/json"),
             (GRANT_HEADER, grant),
         ]
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[test]
+    fn only_a_post_to_the_grant_route_with_one_grant_header_presents_a_grant() {
+        let request = |method: &str, path: &str, grants: &[&[u8]]| {
+            let mut builder = Request::builder().method(method).uri(path);
+            for grant in grants {
+                builder = builder.header(
+                    GRANT_HEADER,
+                    axum::http::HeaderValue::from_bytes(grant).expect("valid header value"),
+                );
+            }
+            builder.body(()).expect("valid test request")
+        };
+
+        assert_eq!(presented_grant(&request("POST", GRANT_ROUTE, &[b"abc"])), Some("abc"));
+        assert_eq!(
+            presented_grant(&request("GET", GRANT_ROUTE, &[b"abc"])),
+            None,
+            "another method"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", "/v1/package-operations/execute", &[b"abc"])),
+            None,
+            "another route"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", GRANT_ROUTE, &[])),
+            None,
+            "no grant header"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", GRANT_ROUTE, &[b"abc", b"abc"])),
+            None,
+            "two grant headers"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", GRANT_ROUTE, &[b"caf\xe9"])),
+            None,
+            "a grant header that is not visible ASCII"
+        );
     }
 
     async fn execute(
@@ -972,6 +1039,7 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[tokio::test]
     async fn agent_uninstall_is_rejected_without_spending_the_grant() {
         let state = state(true, 0);
@@ -999,6 +1067,7 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[tokio::test]
     async fn agent_uninstall_by_installed_product_code_is_rejected_without_spending_the_grant() {
         let mut state = state(true, 0);
