@@ -5264,7 +5264,7 @@ dependencies = [
 [[package]]
 name = "now-policy-eval"
 version = "0.0.0"
-source = "git+https://github.com/Devolutions/now-libraries?rev=11a2f1731b8bdba75617cfbe6567b6cb76e37be1#11a2f1731b8bdba75617cfbe6567b6cb76e37be1"
+source = "git+https://github.com/Devolutions/now-libraries?rev=1763e9655b912f754481c6e6ab424ed89299c0cb#1763e9655b912f754481c6e6ab424ed89299c0cb"
 
 [[package]]
 name = "now-policy-server-template"
