@@ -146,10 +146,10 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
         command
     };
 
-    // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name:
-    // a name with a path, drive or stream separator, a quote or a control character.
-    // Nothing is attempted for such a name: it is left out of the plan, so the other steps still run, as they do
-    // after a process could not be stopped, and it is returned beside the plan for the caller to log.
+    // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
+    // Such a name has a path, drive or stream separator, a quote or a control character.
+    // Nothing is attempted for it: it is left out of the plan, so the other steps still run, as they do after a
+    // process could not be stopped, and it is returned beside the plan for the caller to log.
     let (kill_processes, skipped_kill_processes) = opt_ins
         .kill_before_operation
         .iter()

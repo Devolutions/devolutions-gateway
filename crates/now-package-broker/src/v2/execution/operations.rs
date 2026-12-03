@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(context.session_id, 3);
         assert_eq!(context.elevation, now_policy_api::Elevation::Elevated);
         assert_eq!(context.token_elevation_check, TokenElevationCheck::Exact);
-        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §opt-ins
+        // oracle: mutant giving the executor the rule of the 1.x routes, under which it refuses a name the plan kept
         assert_eq!(context.kill_process_names, KillProcessNames::Literal);
         // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §frame-order
         assert!(context.capture_output && context.event_sink.is_some());

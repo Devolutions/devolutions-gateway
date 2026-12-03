@@ -41,12 +41,12 @@ pub enum TokenElevationCheck {
 
 /// Which image names the executor accepts for the kill-before-operation step of a plan.
 ///
-/// A name with a wildcard, a path, drive or stream separator, a quote or a control character is never accepted:
-/// `taskkill /IM` would not match it as one literal image name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The empty name, and a name with a wildcard, a path, drive or stream separator, a quote or a control character,
+/// are never accepted.
+/// `taskkill /IM` would not match such a name as one literal image name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillProcessNames {
     /// Names that end in `.exe`.
-    #[default]
     Executables,
     /// Names with any extension, or none.
     Literal,
