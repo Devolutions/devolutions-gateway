@@ -307,7 +307,7 @@ If a timestamp is in the Authority's future, the Authority reports that scan's a
 `page_count` is at least one, including for an empty inventory, and `page_index` is zero-based and less than `page_count`.
 `last` is true exactly when `page_index` is the final index.
 The Authority stages at most one collection for a request, bounds its staged page count and size, and accepts identical duplicate pages.
-It rejects conflicting duplicates, a package of a manager that page 0 does not list as `COMPLETED`, a nonempty `available_version` of a manager without `update_scan_completed_at`, and a manager whose completion times contradict its state.
+It rejects conflicting duplicates, a manager that page 0 lists twice, a package of a manager that page 0 does not list as `COMPLETED`, a nonempty `available_version` of a manager without `update_scan_completed_at`, and a manager whose completion times contradict its state.
 Once all indexes for that collection are present and the pending request, generation, active epoch and epoch revision still match, it atomically replaces, for that Agent Identity and target user, the observations of each `COMPLETED` manager with that manager's packages, and updates that target's last-successful sync.
 It keeps the observations of every other manager, including a manager the report does not list, and shows them as out of date with the manager's reported state as the reason, or as not reported.
 It maps `UNSPECIFIED` and unrecognized states to an unknown reason, never to `COMPLETED`.
