@@ -119,8 +119,7 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     //
     // UNTESTED: An Install or Update without a source runs no step for an elevated run under a manager other than
     // WinGet and Chocolatey, because such a request is unreadable.
-    // Nothing here refuses it: the builders refuse some of these requests, and a Windows PowerShell or .NET tool one
-    // gets a plan.
+    // Nothing here refuses it: the builders refuse most of these requests, and a .NET tool one gets a plan.
     // The refusal is the caller's, which has to read a request without a source as a bypass request before it plans
     // the operation, and the tests of this module make no such reading.
     // When changing how a request gets here, check that one without a source was read that way first.
@@ -1296,6 +1295,14 @@ pub(super) mod tests {
                     request.operation.as_str()
                 );
             }
+        }
+    }
+
+    // oracle: mutant building an elevated Windows PowerShell command that names no repository, which leaves the choice among the registered repositories to PowerShellGet
+    #[test]
+    fn an_elevated_windows_powershell_install_or_update_without_a_source_gets_no_plan() {
+        for request in elevated_without_source(Manager::PowerShell, "Pester") {
+            assert!(plan(&request).is_err(), "{}", request.operation.as_str());
         }
     }
 
