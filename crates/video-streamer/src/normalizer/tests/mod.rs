@@ -603,3 +603,18 @@ fn a_synthetic_key_frame_holds_the_next_one_back_by_its_size() {
 
     assert_eq!(key_frame.next_allowed_at(), sent_at + Duration::from_millis(500));
 }
+
+// oracle: intent devolutions-gateway/src/streaming.intent.md §synthetic-key-frames
+#[test]
+fn a_small_synthetic_key_frame_still_holds_the_next_one_back() {
+    let sent_at = Instant::now();
+    let spacing_ms = |bytes| {
+        let key_frame = SyntheticKeyFrame { sent_at, bytes };
+        key_frame.next_allowed_at().duration_since(sent_at).as_millis()
+    };
+
+    assert_eq!(spacing_ms(1), 1);
+    assert_eq!(spacing_ms(300), 1);
+    assert_eq!(spacing_ms(301), 2);
+    assert_eq!(spacing_ms(599), 2);
+}

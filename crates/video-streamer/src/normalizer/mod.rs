@@ -521,7 +521,11 @@ struct SyntheticKeyFrame {
 
 impl SyntheticKeyFrame {
     fn next_allowed_at(self) -> Instant {
-        let spacing_ms = self.bytes.saturating_mul(1000) / SYNTHETIC_KEY_FRAME_BYTES_PER_SECOND;
+        // Rounding down would let small key frames through faster than the budget allows.
+        let spacing_ms = self
+            .bytes
+            .saturating_mul(1000)
+            .div_ceil(SYNTHETIC_KEY_FRAME_BYTES_PER_SECOND);
         self.sent_at + Duration::from_millis(spacing_ms)
     }
 }
