@@ -117,6 +117,22 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
         None => SourceChoice::Manager,
     };
     let command = build_command_as(&builder_request, source, elevation, installer_arguments)?;
+    // "No command the broker builds limits an uninstall to packages installed from `Source.Name`" ([§managers]).
+    // The script that the PowerShell builders make for an uninstall that names its source fails unless the module
+    // was installed from that source, so the command of such an uninstall is the one of a request that leaves the
+    // source to its manager.
+    // Neither cmdlet takes a repository, so that choice changes nothing else in the script.
+    // The command above is built first all the same, so that the plan refuses the source names the builders refuse.
+    //
+    // [§managers]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#managers
+    let command = if source == SourceChoice::Request
+        && request.operation == Operation::Uninstall
+        && matches!(request.manager, Manager::PowerShell | Manager::PowerShell7)
+    {
+        build_command_as(&builder_request, SourceChoice::Manager, elevation, installer_arguments)?
+    } else {
+        command
+    };
 
     // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
     // Nothing is attempted for such a name: it is left out of the plan, so the other steps still run, as they do
@@ -1193,6 +1209,33 @@ pub(super) mod tests {
                 "{case}: {words:?}"
             );
             assert!(!words.iter().any(|word| word == "-Repository"), "{case}: {words:?}");
+        }
+    }
+
+    // "No command the broker builds limits an uninstall to packages installed from `Source.Name`".
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §managers
+    #[test]
+    fn a_powershell_uninstall_from_a_source_does_not_check_the_repository_recorded_for_its_module() {
+        for manager in [Manager::PowerShell, Manager::PowerShell7] {
+            let request = from_source(without_source(Operation::Uninstall, manager, "Pester"), "PSGallery");
+
+            let command = command_of(&request);
+
+            // PowerShell reads names ignoring case.
+            let script = command.last().expect("script").to_ascii_lowercase();
+            // oracle: reference PowerShellGet and PSResourceGet on Microsoft Learn, the objects that Get-InstalledModule and Get-InstalledPSResource return, whose property `Repository` is the repository a module was installed from
+            assert!(!script.contains(".repository"), "{}: {script}", manager.as_str());
+            assert!(!script.contains("throw"), "{}: {script}", manager.as_str());
+        }
+    }
+
+    // oracle: mutant building the command of an uninstall for a source name that the PowerShell builders refuse
+    #[test]
+    fn a_powershell_uninstall_from_a_source_name_that_its_builder_refuses_gets_no_plan() {
+        for manager in [Manager::PowerShell, Manager::PowerShell7] {
+            let request = from_source(without_source(Operation::Uninstall, manager, "Pester"), "PS;Gallery");
+
+            assert!(plan(&request).is_err(), "{}", manager.as_str());
         }
     }
 
