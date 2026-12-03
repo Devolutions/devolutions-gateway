@@ -54,6 +54,13 @@ pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec
     )
 }
 
+/// Build a Windows PowerShell 5.x command for a remote grant, which runs with the requested elevation.
+///
+/// The caller must enforce the grant's target-user token and requested elevation.
+pub(super) fn build_powershell5_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+    build_powershell5_command_as(request, SourceChoice::Request, request.client.requested_elevation)
+}
+
 /// Build the Windows PowerShell command of a run whose token has the elevation `elevation`, on the source that
 /// `source` chooses.
 pub(crate) fn build_powershell5_command_as(
@@ -166,7 +173,8 @@ pub(super) fn build_powershell7_remote_grant_command(request: &PackageRequest) -
         SourceChoice::Request,
         true,
         UninstallScope::OfRequest,
-        crate::evaluator::effective_execution_elevation(request),
+        // A remote grant runs with the requested elevation, even with a machine scope.
+        request.client.requested_elevation,
     )
 }
 
@@ -249,6 +257,7 @@ fn build_powershell7(
     ])
 }
 
+/// Validate a request that runs with `elevation`, on the source that `source` chooses.
 fn validate_powershell_request(
     request: &PackageRequest,
     source: SourceChoice,
@@ -270,7 +279,9 @@ fn validate_powershell_request(
     // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
     // Both modules resolve repository names only through registrations in the user's profile.
     // The executor points an elevated Windows PowerShell run at an empty store, where PowerShellGet registers
-    // only its built-in PSGallery; PSResourceGet's store can't be moved.
+    // only its built-in PSGallery.
+    // So an elevated update names PSGallery too, rather than the repository each installed version came from.
+    // PSResourceGet's store can't be moved.
     // Uninstall downloads nothing, so it resolves no repository.
     if request.operation != Operation::Uninstall && elevation == Elevation::Elevated {
         if request.manager == ManagerName::PowerShell7 {
@@ -279,9 +290,7 @@ fn validate_powershell_request(
                  because PSResourceGet resolves repository names only through the user's own registrations"
             );
         }
-        if let Some(repository) = repository
-            && !repository.eq_ignore_ascii_case(POWERSHELL_GALLERY)
-        {
+        if !repository.is_some_and(|repository| repository.eq_ignore_ascii_case(POWERSHELL_GALLERY)) {
             bail!(
                 "elevated PowerShell installs and updates only support the {POWERSHELL_GALLERY} repository, \
                  because PowerShellGet has no machine-wide repository registrations"
@@ -459,6 +468,8 @@ mod tests {
     #[test]
     fn remote_grant_allows_powershell7_default_source_update_only() {
         let mut request = make_request(ManagerName::PowerShell7);
+        // Remote grants elevate only WinGet.
+        request.client.requested_elevation = Elevation::Standard;
         request.operation = Operation::Update;
         request.source.name = String::new();
 
@@ -482,6 +493,7 @@ mod tests {
     #[test]
     fn remote_grant_named_source_update_is_unchanged() {
         let mut request = make_request(ManagerName::PowerShell7);
+        request.client.requested_elevation = Elevation::Standard;
         request.operation = Operation::Update;
 
         assert_eq!(
@@ -971,6 +983,7 @@ mod tests {
 
     // oracle: reference PowerShellGet v2 2.2.5.1 `Set-ModuleSourcesVariable`, which registers only the built-in
     // PSGallery in an empty store
+    // oracle: contract Devolutions/now-libraries@210344872b03:policies/CONTRACT.policy.md §manager-powershell
     #[test]
     fn elevated_powershell5_accepts_only_the_built_in_gallery() {
         for operation in [Operation::Install, Operation::Update] {
@@ -989,8 +1002,40 @@ mod tests {
             build_powershell5_command(&request).expect("a user-scope run is not elevated");
         }
 
+        let mut request = elevated_request(ManagerName::PowerShell, Operation::Update);
+        request.source.name = String::new();
+        let error = build_powershell5_command(&request).expect_err("an update without a repository");
+        assert!(error.to_string().contains("PSGallery"), "{error:#}");
+
         let mut request = elevated_request(ManagerName::PowerShell, Operation::Uninstall);
         request.source.name = "Internal".to_owned();
         build_powershell5_command(&request).expect("uninstall resolves no repository");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn standard_remote_grant_with_machine_scope_keeps_user_repositories() {
+        for operation in [Operation::Install, Operation::Update] {
+            let mut request = elevated_request(ManagerName::PowerShell, operation);
+            request.client.requested_elevation = Elevation::Standard;
+            request.source.name = "Internal".to_owned();
+            crate::command_builder::build_remote_grant_command(&request).expect("PowerShell 5 grant runs standard");
+
+            let mut request = elevated_request(ManagerName::PowerShell7, operation);
+            request.client.requested_elevation = Elevation::Standard;
+            crate::command_builder::build_remote_grant_command(&request).expect("PowerShell 7 grant runs standard");
+
+            request.source.name = "PSGallery".to_owned();
+            crate::command_builder::build_remote_grant_command(&request).expect("PSGallery grant");
+
+            request.client.requested_elevation = Elevation::Elevated;
+            crate::command_builder::build_remote_grant_command(&request)
+                .expect_err("an elevated PowerShell 7 grant resolves the user's repositories");
+        }
+
+        let mut request = elevated_request(ManagerName::PowerShell7, Operation::Update);
+        request.client.requested_elevation = Elevation::Standard;
+        request.source.name = String::new();
+        crate::command_builder::build_remote_grant_command(&request).expect("default-source PowerShell 7 grant");
     }
 }

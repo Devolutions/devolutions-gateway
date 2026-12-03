@@ -564,7 +564,10 @@ pub(super) mod tests {
                     .unwrap_or_else(|| panic!("{case}: {command:?}"));
                 assert_eq!(command[scope_at + 1], "machine", "{case}: {command:?}");
                 // The custom parameters are the last elements of the command.
-                assert!(scope_at + 1 < command.len() - parameters.len(), "{case}: {command:?}");
+                let own_options = &command[..command.len() - parameters.len()];
+                assert!(scope_at + 1 < own_options.len(), "{case}: {command:?}");
+                // "The broker passes `--scope` and `machine` as two elements", so its own options name the scope once.
+                assert_eq!(scope_options(own_options), 1, "{case}: {command:?}");
             }
         }
     }
@@ -663,7 +666,6 @@ pub(super) mod tests {
                 without_source(Operation::Install, Manager::PowerShell, "Pester"),
                 "PSGallery",
             ),
-            without_source(Operation::Update, Manager::PowerShell, "Pester"),
             without_source(Operation::Uninstall, Manager::PowerShell7, "Pester"),
         ] {
             let request = Request {
@@ -679,6 +681,23 @@ pub(super) mod tests {
                 request.operation.as_str()
             );
         }
+    }
+
+    // An elevated Update under `PowerShell` gets no plan: without `Source` it is unreadable, and with one the broker
+    // has not read the recorded source.
+    // So this checks only that the broker would make its command machine-wide, as it does the one of an Install.
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-powershell
+    #[test]
+    fn an_elevated_windows_powershell_update_without_scope_is_made_machine_wide() {
+        let mut request = from_source(
+            without_source(Operation::Update, Manager::PowerShell, "Pester"),
+            "PSGallery",
+        );
+        request.elevation = Elevation::Elevated;
+
+        let builder_request = builder_request(&request, v1::Elevation::Elevated);
+
+        assert!(is_made_machine_wide(&request, &builder_request));
     }
 
     // "Under `PowerShell7`, when `Scope` is present, the broker passes `-Scope AllUsers` for `Machine` or
