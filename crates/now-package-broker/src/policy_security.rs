@@ -128,8 +128,7 @@ enum TrustedWriters {
     /// the installer creates; `CREATOR OWNER` is accepted on inherit-only ACEs because the
     /// administrator token creates those objects.
     InstallLocation,
-    /// SYSTEM, the built-in Administrators group, `NT SERVICE\TrustedInstaller` and `TERMINAL SERVER USER`, for
-    /// a machine software registry key once [`MachineRegistryTrust`] shows no token carries that last group.
+    /// SYSTEM, the built-in Administrators group, `NT SERVICE\TrustedInstaller` and `TERMINAL SERVER USER`, for a machine software registry key once [`MachineRegistryTrust`] shows Windows no longer adds that last group to new logon tokens.
     MachineRegistry,
 }
 
@@ -1449,25 +1448,22 @@ fn dos_path_from_wide(wide: &[u16]) -> PathBuf {
     }
 }
 
-/// Access rights that allow changing a registry key's values or its security descriptor.
+/// Access rights that allow changing a registry key's values or its security descriptor, or deleting it.
 ///
 /// Rights that only add subkeys, such as the `KEY_CREATE_LINK` Windows Installer grants Everyone on its uninstall
 /// keys, cannot change the key's own values.
 const REGISTRY_KEY_WRITE_MASK: u32 =
     KEY_SET_VALUE.0 | DELETE.0 | WRITE_DAC.0 | WRITE_OWNER.0 | GENERIC_WRITE.0 | GENERIC_ALL.0;
 
-/// Proof that Windows does not add `TERMINAL SERVER USER` to the tokens of users who log on.
+/// Proof that Windows does not add `TERMINAL SERVER USER` to the tokens of users who log on from now.
 ///
-/// Windows grants that group write access to every key under `HKLM\SOFTWARE`, and adds it to Remote Desktop users'
-/// tokens only in legacy application compatibility mode, which the `TSUserEnabled` value turns on.
-/// Outside that mode, only SYSTEM, Administrators and `NT SERVICE\TrustedInstaller` can write such a key.
-/// A session that logged on while the mode was on keeps the group until it logs off, and what it wrote stays.
+/// Windows grants that group write access to every key under `HKLM\SOFTWARE`, and adds it to the tokens of Remote Desktop users who log on in legacy application compatibility mode, which the `TSUserEnabled` value turns on.
+/// This proof does not cover a session that logged on while the mode was on, which keeps the group until it logs off, nor what such a session wrote.
 pub struct MachineRegistryTrust(());
 
 impl MachineRegistryTrust {
     /// Fails when legacy application compatibility mode is on or its setting cannot be read.
-    // UNTESTED: A nonzero `TSUserEnabled` fails, because `TERMINAL SERVER USER` then lets Remote Desktop users write
-    // every machine software key and forge a machine-wide uninstall entry.
+    // UNTESTED: A nonzero `TSUserEnabled` fails, because `TERMINAL SERVER USER` then lets Remote Desktop users write every machine software key and forge a machine-wide uninstall entry.
     // Tests cannot turn the mode on; check the value name and the nonzero case when changing this function.
     pub fn establish() -> anyhow::Result<Self> {
         let mut value = 0u32;

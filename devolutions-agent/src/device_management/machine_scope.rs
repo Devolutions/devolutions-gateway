@@ -34,11 +34,11 @@ pub(super) fn mark_machine_rows(
 ) {
     let keys: Vec<Option<(View, &str)>> = packages
         .iter()
-        .map(|package| machine_arp_key(&package.id).filter(|_| is_winget(package)))
+        .map(|package| machine_arp_key(&package.id).filter(|_| package.manager.eq_ignore_ascii_case("winget")))
         .collect();
     let mut claims: HashMap<(View, String), usize> = HashMap::new();
     for (view, key) in keys.iter().flatten() {
-        *claims.entry((*view, key.to_uppercase())).or_default() += 1;
+        *claims.entry((*view, fold_key_case(key))).or_default() += 1;
     }
 
     let proven: Vec<usize> = packages
@@ -46,7 +46,7 @@ pub(super) fn mark_machine_rows(
         .zip(&keys)
         .enumerate()
         .filter(|(_, (package, key))| {
-            key.filter(|(view, key)| claims.get(&(*view, key.to_uppercase())) == Some(&1))
+            key.filter(|(view, key)| claims.get(&(*view, fold_key_case(key))) == Some(&1))
                 .and_then(|(view, key)| entry(view, key))
                 .is_some_and(|(name, version)| name == package.name && version == package.version)
         })
@@ -58,8 +58,17 @@ pub(super) fn mark_machine_rows(
     }
 }
 
-fn is_winget(package: &InstalledPackage) -> bool {
-    package.manager.eq_ignore_ascii_case("winget")
+/// Folds a registry key name's case as the registry compares names: each character to its single uppercase character, when it has one.
+fn fold_key_case(key: &str) -> String {
+    key.chars()
+        .map(|character| {
+            let mut upper = character.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(upper), None) => upper,
+                _ => character,
+            }
+        })
+        .collect()
 }
 
 /// Parses WinGet's package ID for a machine-wide uninstall entry, `ARP\Machine\<architecture>\<key>`.
@@ -76,6 +85,7 @@ fn machine_arp_key(id: &str) -> Option<(View, &str)> {
 }
 
 /// Marks the WinGet rows of `packages` that a machine-wide uninstall entry proves, leaving every row unknown when the registry cannot be trusted.
+// UNTESTED: When `MachineRegistryTrust::establish` fails, no row is marked; tests cannot turn on legacy application compatibility mode to reach that path.
 #[cfg(windows)]
 pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
     let trust = match now_package_broker::MachineRegistryTrust::establish() {
@@ -92,8 +102,8 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
 }
 
 /// Returns the display name and display version of a machine-wide uninstall entry that only trusted principals can change.
-// UNTESTED: The entry is read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view, requires `REG_SZ` values, and passes the trusted-writer check on the same handle it reads.
-// A different path or view, or a check on another handle, could let a row match an entry its user can write.
+// UNTESTED: The entry is read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view, without following a registry link, requires `REG_SZ` values, and passes the trusted-writer check on the same handle it reads.
+// A different path or view, a followed link, or a check on another handle could let a row match an entry its user can write.
 // Check the path and view against WinGet's `ARPHelper::GetARPKey` when changing this function.
 #[cfg(windows)]
 fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, key: &str) -> Option<(String, String)> {
@@ -104,17 +114,16 @@ fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, k
         View::Wide => KEY_WOW64_64KEY.0,
         View::Narrow => KEY_WOW64_32KEY.0,
     };
-    let key = LOCAL_MACHINE
-        .options()
-        .read()
-        .access(access)
-        .open(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{key}"))
-        .ok()?;
+    let key = open_without_links(
+        LOCAL_MACHINE,
+        &format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{key}"),
+        access,
+    )?;
 
     let name = string(&key, "DisplayName")?;
     let version = string(&key, "DisplayVersion")?;
 
-    // SAFETY: `key` is an open registry key handle, and `read()` includes `READ_CONTROL`.
+    // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
     unsafe { trust.verify_key(HKEY(key.as_raw()), "machine uninstall entry") }.ok()?;
     return Some((name, version));
 
@@ -124,6 +133,43 @@ fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, k
         }
         String::from_utf16(&key.get_hstring(name).ok()?).ok()
     }
+}
+
+/// Opens `path` below `root` one key at a time, failing when any key on the way is a registry link.
+///
+/// A link would make the checks that follow apply to the key it points to rather than to the key named.
+#[cfg(windows)]
+fn open_without_links(root: &windows_registry::Key, path: &str, access: u32) -> Option<windows_registry::Key> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegOpenKeyExW};
+    use windows::core::HSTRING;
+
+    let mut current: Option<windows_registry::Key> = None;
+    for name in path.split('\\') {
+        let parent = current.as_ref().unwrap_or(root);
+        let mut handle = HKEY::default();
+        // SAFETY: `parent` is an open registry key, `name` is a null-terminated string that outlives the call, and `handle` is a live out variable.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY(parent.as_raw()),
+                &HSTRING::from(name),
+                Some(REG_OPTION_OPEN_LINK.0),
+                REG_SAM_FLAGS(KEY_READ.0 | access),
+                &mut handle,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        // SAFETY: `handle` is an open registry key that nothing else owns.
+        let key = unsafe { windows_registry::Key::from_raw(handle.0) };
+        // A key opened with `REG_OPTION_OPEN_LINK` is a link exactly when it holds the link's target.
+        if key.get_type("SymbolicLinkValue").is_ok() {
+            return None;
+        }
+        current = Some(key);
+    }
+    current
 }
 
 #[cfg(test)]
@@ -209,12 +255,22 @@ mod tests {
     fn entry_with_another_name_or_version_stays_unknown() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let entries = [(View::Wide, KEY, "Example App", "1.2.3")];
-        let rows = vec![
-            winget_row(KEY_ID, "Example App", "1.2"),
-            winget_row(&KEY_ID.replace("X64", "Arm64"), "example app", "1.2.3"),
-        ];
 
-        assert_eq!(mark(&entries, rows).0, ["UNKNOWN"; 2]);
+        for row in [
+            winget_row(KEY_ID, "Example App", "1.2"),
+            winget_row(KEY_ID, "example app", "1.2.3"),
+        ] {
+            let (scopes, lookups) = mark(&entries, vec![row]);
+            assert_eq!(scopes, ["UNKNOWN"]);
+            assert_eq!(lookups, [(View::Wide, KEY.to_owned())]);
+        }
+    }
+
+    #[test]
+    fn key_case_folds_one_character_at_a_time() {
+        // oracle: mutant key identity uses full Unicode uppercasing, which merges `ß` with `SS`
+        assert_eq!(fold_key_case("Straße"), "STRAßE");
+        assert_eq!(fold_key_case("git_is1"), "GIT_IS1");
     }
 
     #[test]
