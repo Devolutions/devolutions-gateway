@@ -1830,7 +1830,7 @@ fn observation_from_parts(
         }
     };
     // A valid 2.x document is not a file that failed, so the refusal of its bytes by the 1.x reader is not logged.
-    // The refusal of any other file is, because nothing else logs why the file was refused.
+    // The refusal of any other file is, because nothing else logs that the file was refused.
     let log_format_1_refusal = !matches!(accepted, FileContent::Accepted(_));
     // What the 2.0 endpoints read from a file the 1.x reader does not accept.
     let unread_by_format_1 = DocumentObservation {
@@ -1974,7 +1974,7 @@ fn observe_leaf_under_unverifiable_directory(
             );
             // The 1.x management state reports an entry under a directory that failed verification as unreadable.
             // The storage never tried to open it, so the 2.0 management state reports its location as failing the
-            // storage security checks, which is also why it cannot be written.
+            // storage security checks.
             observation.document.content = FileContent::Unusable(InvalidReason::InsecureStorage);
             observation
         }

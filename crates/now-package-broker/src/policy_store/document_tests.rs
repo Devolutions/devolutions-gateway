@@ -991,7 +991,10 @@ async fn state_read_after_an_invalid_document_is_the_one_the_request_was_decided
     let outcome = replace(&store, &expected, &document_with_unknown_key("corp-baseline", 4)).await;
 
     assert_eq!(code(&outcome), "InvalidPolicy");
-    assert_eq!(management(&store).read_only_reason, None);
+    let after = management(&store);
+    assert_eq!(after.read_only_reason, None);
+    // oracle: mutant a refused replacement gives the unchanged file another store token
+    assert_eq!(after.store_token, expected);
 }
 
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
@@ -1171,6 +1174,7 @@ async fn only_one_of_two_replacements_with_the_same_store_token_succeeds() {
     let sent_second = document("corp-baseline", 5);
     let mut second = std::pin::pin!(replace(&store, &expected, &sent_second));
     let arrived = std::future::poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
+    // oracle: mutant the store lets a second replacement observe the storage while the first one is writing
     assert!(
         arrived.is_pending(),
         "the second replacement ended while the first was writing: {arrived:?}"
