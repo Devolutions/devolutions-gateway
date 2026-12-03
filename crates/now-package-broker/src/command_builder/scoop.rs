@@ -15,7 +15,21 @@ use super::{quote_powershell_literal, uses_default_source};
 /// can materialize it in a protected temporary `.ps1` file and replace the
 /// PowerShell host with a trusted system path.
 pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_scoop_request(request)?;
+    build_scoop(request, false)
+}
+
+/// Build a Scoop command for a remote grant.
+///
+/// Unlike [`build_scoop_command`], this accepts an update: a grant authorizes updating the installed app
+/// itself, without proof of the bucket it was installed from, so the bucket Scoop records at install is the
+/// one the grant expects.
+/// The caller must enforce the grant's target-user token and requested elevation.
+pub(super) fn build_scoop_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+    build_scoop(request, true)
+}
+
+fn build_scoop(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<Vec<String>> {
+    validate_scoop_request(request, remote_grant)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -75,13 +89,13 @@ pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
     ])
 }
 
-fn validate_scoop_request(request: &PackageRequest) -> anyhow::Result<()> {
-    // UNTESTED: refusing every update keeps Scoop from updating an app from a bucket other than the one the
-    // request names, until the broker reads the bucket recorded at install (`scoop-install.json` or
+fn validate_scoop_request(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<()> {
+    // UNTESTED: refusing every local update keeps Scoop from updating an app from a bucket other than the one
+    // the request names, until the broker reads the bucket recorded at install (`scoop-install.json` or
     // `install.json` in the app's current version directory).
     // Scoop resolves that directory from `SCOOP`, its `root_path` setting or its own location, so such a check
     // must resolve it the way the `scoop.ps1` the broker runs does.
-    if request.operation == Operation::Update {
+    if request.operation == Operation::Update && !remote_grant {
         bail!(
             "Scoop updates are not supported by the broker because Scoop updates an app from the bucket recorded at install, not from the requested bucket"
         );
@@ -175,7 +189,7 @@ fn scoop_package_ref(request: &PackageRequest) -> anyhow::Result<String> {
 }
 
 /// Whether Scoop reads `value` as a manifest URL or local path rather than as a bucket or app name.
-fn is_manifest_location(value: &str) -> bool {
+pub(crate) fn is_manifest_location(value: &str) -> bool {
     let unprefixed = value.trim_start_matches('/').to_ascii_lowercase();
     value.contains("...")
         || value.contains(":\\")
@@ -188,9 +202,11 @@ fn is_manifest_location(value: &str) -> bool {
 /// Accept only an HTTP(S) manifest URL that no other spelling of the same URL can stand in for.
 ///
 /// A percent-encoded character, a fragment, user information, an explicit port, an empty host, a trailing
-/// `.` on the host, a numeric host or a dot segment would let another text fetch the same manifest, which a
-/// policy naming the URL would not match.
+/// `.` on the host or on a path segment, or a numeric host would let another text fetch the same manifest,
+/// which a policy naming the URL would not match.
 /// Scoop may also split the text after an `@` off the URL as a version.
+/// .NET, which fetches the manifest, also reads `\` as `/` and maps a non-ASCII host to its ASCII
+/// spelling, so only printable ASCII other than `\` is accepted.
 fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
     let lower = url.to_ascii_lowercase();
     let Some(rest) = ["http://", "https://"]
@@ -199,6 +215,9 @@ fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
     else {
         bail!("Scoop manifest locations must be HTTP or HTTPS URLs: {url}");
     };
+    if !url.chars().all(|c| c.is_ascii_graphic() && c != '\\') {
+        bail!("Scoop manifest URLs must be printable ASCII without backslashes: {url}");
+    }
     if url.contains(['%', '#', '@']) {
         bail!("Scoop manifest URLs cannot contain percent signs, fragments or user information: {url}");
     }
@@ -214,8 +233,10 @@ fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
     if host_is_ambiguous {
         bail!("Scoop manifest URL host must be a domain name without a port or trailing period: {url}");
     }
-    if path.split('/').any(|segment| matches!(segment, "." | "..")) {
-        bail!("Scoop manifest URL path cannot contain dot segments: {url}");
+    // .NET Framework drops the trailing `.` of every path segment, so `app.json.` fetches `app.json` and
+    // `...` acts as `..`.
+    if path.split('/').any(|segment| segment.ends_with('.')) {
+        bail!("Scoop manifest URL path segments cannot end with a period: {url}");
     }
 
     Ok(())
@@ -407,6 +428,22 @@ mod tests {
         }
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn remote_grant_update_runs_scoop_update() {
+        for (source, package_ref) in [("main", "main/7zip"), ("", "7zip")] {
+            let mut request = make_request();
+            request.operation = Operation::Update;
+            request.source.name = source.to_owned();
+            request.source.url = None;
+            let cmd = crate::command_builder::build_remote_grant_command(&request).expect("remote grant update");
+            assert!(
+                script_of(&cmd).contains(&format!("& $scoop 'update' '{package_ref}';")),
+                "{source:?}"
+            );
+        }
+    }
+
     // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
     #[test]
     fn manifest_install_must_name_one_unambiguous_https_url() {
@@ -459,6 +496,16 @@ mod tests {
             "https://example.test/[1].json",
             "https://example.test/app.json?x=1",
             "https://example.test/*.json",
+            // .NET reads `\` as `/` and resolves the dot segment, so this fetches `https://example.test/app.json`.
+            r"https://example.test/x\..\app.json",
+            // IDNA maps the fullwidth letter to `e`.
+            "https://\u{ff45}xample.test/app.json",
+            "https://example.test/\u{e9}.json",
+            "https://example.test/a pp.json",
+            // .NET Framework drops a trailing `.` from each path segment.
+            "https://example.test/app.json.",
+            "https://example.test/x./app.json",
+            "https://example.test/.../app.json",
         ] {
             let mut request = make_request();
             request.source.name = url.to_owned();

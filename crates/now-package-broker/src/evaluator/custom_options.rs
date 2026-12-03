@@ -58,31 +58,46 @@ pub(crate) fn has_non_ascii_option_name(parameter: &str) -> bool {
 
 /// Parse WinGet options.
 ///
-/// An element that is exactly `--` ends the options.
+/// An element that is exactly `--` ends the options, unless it follows an option that WinGet may read as
+/// taking a value, because WinGet then takes `--` as that value and reads the elements after it as options.
 /// Before it, `--name` names a long option, matched ignoring ASCII case, and `-xy` names one short option
 /// for each character before its first `=`, matched exactly, so `-ei` names `-e` and `-i`.
+/// WinGet strips every leading `-` of a long option, so `---source` names `--source`.
 /// An option that takes a value takes one only when it is a long option or the only short option of its
 /// element: the text after the element's first `=`, or else the next element, which is then only that value.
 /// Values are kept exactly as WinGet receives them.
+/// Empty elements are skipped, because the command builder does not pass them.
 fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     let mut options = CustomOptions::default();
-    let mut parameters = parameters.iter().map(|parameter| parameter.0.as_str());
+    let mut parameters = parameters
+        .iter()
+        .map(|parameter| parameter.0.as_str())
+        .filter(|parameter| !parameter.is_empty());
+    // Whether the previous element named one option without a value, which WinGet may complete with
+    // the next element even when this reader does not know the option.
+    let mut next_may_be_a_value = false;
 
     while let Some(parameter) = parameters.next() {
         if parameter == "--" {
+            if next_may_be_a_value {
+                next_may_be_a_value = false;
+                continue;
+            }
             break;
         }
 
-        let (names, attached_value) = if let Some(long) = parameter.strip_prefix("--") {
-            let (name, value) = split_at_equals(long);
+        let (names, attached_value) = if parameter.starts_with("--") {
+            let (name, value) = split_at_equals(parameter.trim_start_matches('-'));
             (vec![WingetOption::Long(name)], value)
         } else if let Some(short) = parameter.strip_prefix('-').filter(|short| !short.is_empty()) {
             let (names, value) = split_at_equals(short);
             (names.chars().map(WingetOption::Short).collect(), value)
         } else {
+            next_may_be_a_value = false;
             continue;
         };
         let may_take_value = names.len() == 1;
+        next_may_be_a_value = may_take_value && attached_value.is_none();
 
         for option in names {
             let is = |long_name: &str, short_name: Option<char>| match option {
@@ -91,6 +106,7 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
             };
             let mut value = || {
                 if may_take_value {
+                    next_may_be_a_value = false;
                     attached_value.or_else(|| parameters.next())
                 } else {
                     None
@@ -266,6 +282,43 @@ mod tests {
             winget(&["--silent", "--log", r"C:\Temp\log.txt", "-h"]),
             CustomOptions::default()
         );
+    }
+
+    // oracle: reference winget-cli `ParseArgumentsStateMachine::StepInternal`, where a value-taking option takes the next element whatever it is
+    #[test]
+    fn winget_terminator_after_a_possible_value_is_read_as_that_value() {
+        for values in [
+            &["--log", "--", "--dependency-source=other"][..],
+            &["-o", "--", "--source", "msstore"],
+            &["--header", "--", "-s", "msstore"],
+        ] {
+            assert!(winget(values).changes_source, "{values:?}");
+        }
+        assert!(winget(&["--log", "--", "--ignore-security-hash"]).skip_hash_check);
+
+        // A known option has taken its value, and an option with an attached value takes no other.
+        for values in [
+            &["--scope", "user", "--", "--source"][..],
+            &[r"--log=C:\Temp\log.txt", "--", "--source"],
+            &["--log", r"C:\Temp\log.txt", "--", "--source"],
+        ] {
+            assert!(!winget(values).changes_source, "{values:?}");
+        }
+    }
+
+    // oracle: reference winget-cli `ParseArgumentsStateMachine::StepInternal`, which strips every leading `-` of a long option
+    #[test]
+    fn winget_long_options_ignore_surplus_hyphens() {
+        assert!(winget(&["---dependency-source=other"]).changes_source);
+        assert!(winget(&["----source", "msstore"]).changes_source);
+        assert!(winget(&["---ignore-security-hash"]).skip_hash_check);
+    }
+
+    // oracle: mutant reading an empty element as an option value although the command builder never passes it
+    #[test]
+    fn winget_empty_elements_are_skipped_like_the_command_builder_does() {
+        assert!(winget(&["--custom", "", "--", "--ignore-security-hash"]).skip_hash_check);
+        assert_eq!(winget(&["--scope", "", "machine"]).scopes, [Some(Scope::Machine)]);
     }
 
     // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
