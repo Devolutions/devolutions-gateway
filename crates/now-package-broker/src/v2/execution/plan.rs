@@ -530,7 +530,10 @@ pub(super) mod tests {
                     .unwrap_or_else(|| panic!("{case}: {command:?}"));
                 assert_eq!(command[scope_at + 1], "machine", "{case}: {command:?}");
                 // The custom parameters are the last elements of the command.
-                assert!(scope_at + 1 < command.len() - parameters.len(), "{case}: {command:?}");
+                let own_options = &command[..command.len() - parameters.len()];
+                assert!(scope_at + 1 < own_options.len(), "{case}: {command:?}");
+                // "The broker passes `--scope` and `machine` as two elements", so its own options name the scope once.
+                assert_eq!(scope_options(own_options), 1, "{case}: {command:?}");
             }
         }
     }
