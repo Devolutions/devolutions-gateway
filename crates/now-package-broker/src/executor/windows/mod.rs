@@ -1800,6 +1800,46 @@ mod tests {
         }
     }
 
+    // oracle: contract Devolutions/now-libraries@4fea10364e8227d26f26680f3095ef1d69b73f07:policies/CONTRACT.policy.md §manager-powershell
+    #[test]
+    fn elevated_powershell_module_path_lists_only_folders_users_cannot_change() {
+        use std::os::windows::process::CommandExt as _;
+
+        let user_modules = tempfile::tempdir().expect("create module folder");
+        let module_path = format!(
+            "{};{}",
+            user_modules.path().display(),
+            std::env::var("PSModulePath").unwrap_or_default()
+        );
+
+        for host in powershell_hosts() {
+            let command = powershell_under_restricted_policy(host, "Write-Output $env:PSModulePath; exit 0");
+            let temp_dir = tempfile::tempdir().expect("create temp dir");
+            let prepared = prepare_main_command_in(&command, Some(temp_dir.path()), None, true)
+                .expect("prepare PowerShell command");
+            let output = std::process::Command::new(&prepared.args()[0])
+                .raw_arg(win_api_wrappers::utils::CommandLine::new(prepared.args()[1..].to_vec()).to_command_line())
+                .env("PSModulePath", &module_path)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("run PowerShell");
+            assert_eq!(output.status.code(), Some(0), "{host}: {output:?}");
+
+            let elevated_path = String::from_utf8_lossy(&output.stdout);
+            for folder in elevated_path.trim().split(';').filter(|folder| !folder.is_empty()) {
+                // A user who can't change a folder's content can't create a missing module folder in it either.
+                let folder = Path::new(folder);
+                let checked = if folder.exists() {
+                    folder
+                } else {
+                    folder.parent().expect("module folder has a parent")
+                };
+                crate::policy_security::verify_elevated_cache_folder(checked, "module folder")
+                    .unwrap_or_else(|error| panic!("{host}: {error:#}"));
+            }
+        }
+    }
+
     /// Runs `script` as the executor prepares it, under a `Restricted` execution policy for this process only, as on a default Windows client.
     fn run_powershell_script(host: &str, script: &str) -> Option<i32> {
         super::run_prepared_for_test(&powershell_under_restricted_policy(host, script), None)
