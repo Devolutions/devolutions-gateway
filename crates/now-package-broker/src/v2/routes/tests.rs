@@ -3389,8 +3389,7 @@ async fn only_an_uninstall_that_may_be_of_devolutions_agent_is_protected_package
         start_bypass(&broker, TOKEN, &bypass_uninstall("Winget", "Git.Git")).await;
     }
 
-    // An uninstall through another manager, whose ids never hold the product code, even when the broker cannot
-    // read it.
+    // An uninstall through another manager, whose ids never hold the product code, even when the broker cannot read it.
     let broker = Broker::from_state(BrokerState {
         agent_product_code: UNREADABLE_PRODUCT_CODE,
         ..state()

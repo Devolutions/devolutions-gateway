@@ -71,10 +71,7 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
         );
     }
 
-    let elevation = match request.elevation {
-        Elevation::NonElevated => v1::Elevation::Standard,
-        Elevation::Elevated => v1::Elevation::Elevated,
-    };
+    let elevation = builder_elevation(request);
     let mut builder_request = builder_request(request, elevation);
     // SECURITY: A run as administrator that works for the user alone would write with administrator rights into
     // folders that the user's non-elevated processes can change.
@@ -180,11 +177,7 @@ pub(super) fn plan_protecting_agent(request: &Request, agent_product_code: Agent
     // No identifier of another manager holds it, so the code is read for WinGet only ([§protected-package]).
     //
     // [§protected-package]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#protected-package
-    let elevation = match request.elevation {
-        Elevation::NonElevated => v1::Elevation::Standard,
-        Elevation::Elevated => v1::Elevation::Elevated,
-    };
-    let builder_request = builder_request(request, elevation);
+    let builder_request = builder_request(request, builder_elevation(request));
     if crate::evaluator::removes_package(&builder_request) {
         let agent_product_code = if request.manager == Manager::Winget {
             agent_product_code()
@@ -198,6 +191,14 @@ pub(super) fn plan_protecting_agent(request: &Request, agent_product_code: Agent
     }
 
     plan(request)
+}
+
+/// Returns the elevation that the command builders know the one of `request` as.
+fn builder_elevation(request: &Request) -> v1::Elevation {
+    match request.elevation {
+        Elevation::NonElevated => v1::Elevation::Standard,
+        Elevation::Elevated => v1::Elevation::Elevated,
+    }
 }
 
 /// Whether the broker makes the command of `request` machine-wide ([§manager-winget], [§manager-powershell]).
