@@ -1001,6 +1001,31 @@ mod tests {
         );
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn chocolatey_source_type_name_is_rejected_without_spending_the_grant() {
+        let state = state(true, 0);
+        let client = client();
+        let spec = GrantSpec {
+            manager: ManagerName::Chocolatey,
+            source_name: "Python".to_owned(),
+            scope: Some(Scope::Machine),
+            no_upgrade: false,
+            ..spec(&client)
+        };
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+
+        let (status, response) = execute(&state, &client, &spec, &issued).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response["Code"], "ValidationFailed");
+        assert_eq!(
+            response["Message"],
+            "Chocolatey package source name 'Python' selects a Chocolatey source type, not a configured source"
+        );
+        assert_unspent(&state, &client, &spec, &issued);
+    }
+
     fn uninstall_spec(client: &PipeClient, package_id: &str) -> GrantSpec {
         GrantSpec {
             operation: Operation::Uninstall,
