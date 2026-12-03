@@ -276,7 +276,22 @@ The Agent sets `available_version` only from an update whose installed version e
 The Authority does not treat an available version as proof or authorization.
 Every inventory request includes the target user UUID, as do install, update and uninstall requests.
 The ownership `scope` is `USER`, `MACHINE` or `UNKNOWN`.
-The Agent reports `UNKNOWN` for every installation.
+The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name or version, establishes it alone.
+The Agent reports `MACHINE` for a row whose manager is WinGet when all of the following hold, and `UNKNOWN` for every other row:
+
+- The row's package ID is `ARP\Machine\<architecture>\<key>`, the ID WinGet gives a machine-wide uninstall entry that it does not link to a catalog package, where `<architecture>` is `X64`, `Arm64` or `X86` and `<key>` contains no backslash and no NUL.
+- No other WinGet row names the same key in the same view; keys compare ignoring case, as the registry compares them.
+- The key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 32-bit registry view for `X86` and the 64-bit view otherwise, has a `REG_SZ` `DisplayName` equal to the row's `name` and a `REG_SZ` `DisplayVersion` equal to its `version`.
+- Only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` own that key or are granted a right to change its values or security descriptor, apart from `TERMINAL SERVER USER`, which Windows adds to Remote Desktop users' tokens only while `TSUserEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` is nonzero.
+- `TSUserEnabled` is absent or zero.
+
+Names and versions compare exactly, including case.
+When the Agent cannot read `TSUserEnabled`, it reports `UNKNOWN` for every row.
+A key changed by a Remote Desktop user while `TSUserEnabled` was nonzero, or by a session that logged on then and has not logged off, can still prove a row.
+A catalog-linked WinGet row carries the catalog's package ID and name, so it is `UNKNOWN`.
+The Agent does not report `USER`.
+The Authority accepts `USER`, `MACHINE` and `UNKNOWN`, and rejects a collection containing any other scope value.
+An Authority that accepts only `UNKNOWN` rejects every collection that contains a `MACHINE` row, so the Agent requires an Authority that accepts all three values.
 `reported_scope` preserves UniGetUI's raw `reportedScope` value separately from ownership.
 When `reportedScope` is null or absent, `reported_scope` is empty.
 UniGetUI aliases `Global` to `Machine` and `Local` to `User`, but those labels do not establish ownership across managers.
@@ -321,7 +336,7 @@ The Agent sends `InventoryUnavailable` as `DeviceManagementReport.inventory_unav
 The Authority maps `UNSPECIFIED` and unrecognized reasons to generic unavailability, never success or authorization.
 It stores or displays only an allowlisted reason or a generic label, not raw diagnostics.
 An unavailable result discards only that request's staged pages and preserves the last completed inventory and last-successful sync.
-The Agent and Authority must both understand unavailable reports, complete-page validation and per-manager scan states; mixed versions are unsupported.
+The Agent and Authority must both understand unavailable reports, complete-page validation, per-manager scan states and `USER` and `MACHINE` ownership; mixed versions are unsupported.
 
 Any refresh after a package operation uses a new `SyncInventory` request with its own correlation and generation.
 Such a refresh neither determines the operation's outcome nor retries the write.
