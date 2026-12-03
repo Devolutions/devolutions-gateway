@@ -39,6 +39,29 @@ pub enum TokenElevationCheck {
     Exact,
 }
 
+/// Which image names the executor accepts for the kill-before-operation step of a plan.
+///
+/// A name with a wildcard, a path, drive or stream separator, a quote or a control character is never accepted:
+/// `taskkill /IM` would not match it as one literal image name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KillProcessNames {
+    /// Names that end in `.exe`.
+    #[default]
+    Executables,
+    /// Names with any extension, or none.
+    Literal,
+}
+
+impl KillProcessNames {
+    /// Whether a plan may name `name` in its kill-before-operation step.
+    pub fn accepts(self, name: &str) -> bool {
+        match self {
+            Self::Executables => crate::evaluator::is_acceptable_kill_process_name(name),
+            Self::Literal => crate::evaluator::is_literal_kill_process_name(name),
+        }
+    }
+}
+
 /// Execution context passed from the server to the executor.
 ///
 /// Describes the full ordered plan the broker runs on the user's behalf:
@@ -48,6 +71,8 @@ pub enum TokenElevationCheck {
 pub struct ExecutionContext {
     /// Process image names to terminate before the operation (best-effort).
     pub kill_processes: Vec<String>,
+    /// The image names `kill_processes` may hold; the executor refuses a plan that holds another.
+    pub kill_process_names: KillProcessNames,
     /// Optional shell command to run before the main command (`cmd.exe /S /C`).
     ///
     /// SECURITY: this is a raw command string whose content is not governed by the

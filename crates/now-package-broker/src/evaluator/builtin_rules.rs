@@ -86,7 +86,14 @@ pub(crate) fn is_acceptable_kill_process_name(name: &str) -> bool {
             .get(name.len() - EXTENSION.len()..)
             .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION));
 
-    has_executable_extension
+    has_executable_extension && is_literal_kill_process_name(name)
+}
+
+/// Whether `name` is an image name that `taskkill /IM` matches literally, whatever its extension.
+///
+/// It is [`is_acceptable_kill_process_name`] without the `.exe` requirement.
+pub(crate) fn is_literal_kill_process_name(name: &str) -> bool {
+    !name.is_empty()
         && !name
             .chars()
             .any(|character| character.is_control() || matches!(character, '*' | '?' | '\\' | '/' | ':' | '"' | '\''))
@@ -129,6 +136,34 @@ mod tests {
                 !is_acceptable_kill_process_name(&normalize_kill_process_name(name)),
                 "{name:?}"
             );
+        }
+    }
+
+    #[test]
+    fn literal_kill_targets_need_no_executable_extension() {
+        // oracle: mutant Requiring the `.exe` extension of a literal kill target.
+        for name in ["Mystify.scr", "helper.com", "notepad", "Code.exe", "chrome."] {
+            assert!(is_literal_kill_process_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn wildcard_path_and_malformed_names_are_no_literal_kill_targets() {
+        // oracle: mutant Allowing wildcard, path or quoted names as literal kill targets.
+        for name in [
+            "",
+            "*",
+            "*.scr",
+            "a?.scr",
+            r"C:\Windows\Mystify.scr",
+            "dir/Mystify.scr",
+            "C:Mystify.scr",
+            "\"Mystify.scr\"",
+            "Mysti'fy.scr",
+            "Mystify\n.scr",
+            "Mystify\u{0}.scr",
+        ] {
+            assert!(!is_literal_kill_process_name(name), "{name:?}");
         }
     }
 

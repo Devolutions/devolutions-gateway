@@ -27,7 +27,7 @@ use super::{
 use crate::auth::PipeClient;
 use crate::command_builder::build_remote_grant_command;
 use crate::evaluator;
-use crate::executor::{ExecutionContext, TokenElevationCheck};
+use crate::executor::{ExecutionContext, KillProcessNames, TokenElevationCheck};
 use crate::remote_grant::VerifiedCaller;
 
 pub(super) const GRANT_ROUTE: &str = "/v1/package-operations/execute-grant";
@@ -137,6 +137,7 @@ pub(super) async fn execute_grant(
 
     let mut context = ExecutionContext {
         kill_processes: Vec::new(),
+        kill_process_names: KillProcessNames::Executables,
         pre_command: None,
         command,
         post_command: None,
