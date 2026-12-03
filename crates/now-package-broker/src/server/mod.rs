@@ -33,7 +33,7 @@ use win_api_wrappers::identity::sid::Sid;
 use crate::auth::PipeClient;
 use crate::command_builder::build_command;
 use crate::evaluator;
-use crate::executor::{CommandExecutor, ExecutionContext, TokenElevationCheck};
+use crate::executor::{CommandExecutor, ExecutionContext, KillProcessNames, TokenElevationCheck};
 use crate::operation_tracker::OperationTracker;
 use crate::policy_store::PolicyStore;
 use crate::remote_grant::RemoteGrantStore;
@@ -820,6 +820,7 @@ impl BrokerState {
                     .iter()
                     .map(|process| process.0.clone())
                     .collect(),
+                kill_process_names: KillProcessNames::Executables,
                 pre_command: request.options.pre_operation_command.clone(),
                 command: evaluated.command.clone(),
                 post_command: request.options.post_operation_command.clone(),

@@ -16,7 +16,7 @@ use super::owner::Owner;
 use super::plan::plan_protecting_agent;
 use crate::event_channel::{Audience, ChannelPipe, ChannelVersion, OperationEventSink, open_operation_channel_serving};
 use crate::executor::{
-    CommandExecutor, ExecutionContext, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
+    CommandExecutor, ExecutionContext, KillProcessNames, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
 };
 
 /// How long the broker holds an operation after it ended ([§operations]).
@@ -369,6 +369,7 @@ where
             Ok(plan) => {
                 let execution = ExecutionContext {
                     kill_processes: plan.kill_processes,
+                    kill_process_names: KillProcessNames::Literal,
                     pre_command: plan.pre_command,
                     command: plan.command,
                     post_command: plan.post_command,
@@ -901,6 +902,8 @@ mod tests {
         assert_eq!(context.session_id, 3);
         assert_eq!(context.elevation, now_policy_api::Elevation::Elevated);
         assert_eq!(context.token_elevation_check, TokenElevationCheck::Exact);
+        // oracle: mutant giving the executor the rule of the 1.x routes, under which it refuses a name the plan kept
+        assert_eq!(context.kill_process_names, KillProcessNames::Literal);
         // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §frame-order
         assert!(context.capture_output && context.event_sink.is_some());
     }

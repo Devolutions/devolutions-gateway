@@ -385,14 +385,7 @@ fn run_plan(
         .context("failed to query execution token elevation")?;
     check_execution_token_elevation(ctx, token_is_elevated)?;
 
-    // Defense in depth: the server rejects these names before policy evaluation.
-    if let Some(process_name) = ctx
-        .kill_processes
-        .iter()
-        .find(|name| !crate::evaluator::is_acceptable_kill_process_name(name))
-    {
-        bail!("unacceptable kill-before-operation process name '{process_name}'");
-    }
+    check_kill_process_names(ctx)?;
 
     let vars = win_api_wrappers::utils::environment_block(Some(token), false)
         .context("failed to load user environment block")?;
@@ -596,10 +589,29 @@ fn prepare_main_command_in(
     Ok(PreparedCommand::raw(command))
 }
 
+/// Refuses a plan whose kill-before-operation step holds a name the plan may not hold.
+///
+/// Defense in depth: the server rejects, or leaves out of the plan, these names before the plan reaches the executor.
+fn check_kill_process_names(ctx: &ExecutionContext) -> anyhow::Result<()> {
+    if let Some(process_name) = ctx
+        .kill_processes
+        .iter()
+        .find(|name| !ctx.kill_process_names.accepts(name))
+    {
+        bail!("unacceptable kill-before-operation process name '{process_name}'");
+    }
+
+    Ok(())
+}
+
 /// `taskkill` command line terminating `process_name` in `session_id`, owned by `user` when given.
 ///
 /// `/IM` alone matches processes of every session and user the execution token can reach.
 fn kill_command(process_name: &str, session_id: u32, user: Option<&str>) -> Vec<String> {
+    // UNTESTED: No name a plan may hold makes `taskkill` stop processes other than those of that image name.
+    // A name that spells one of its switches, such as `-T`, is one a plan of literal names may hold, and it matters
+    // that `taskkill` then fails for a missing value of `/IM` and stops nothing, which only a run of `taskkill` shows.
+    // When changing the arguments below or the names `KillProcessNames` accepts, run `taskkill` with such names.
     let mut command = vec![
         trusted_system32_executable("taskkill.exe"),
         "/F".to_owned(),
@@ -1734,7 +1746,7 @@ mod tests {
         reject_unsupported_vcpkg_elevation, resolve_trusted_chocolatey_executable, resolve_winget_executable, run_plan,
         trusted_system32_executable, verify_token_elevation,
     };
-    use crate::executor::{CommandExecutor as _, ExecutionContext, TokenElevationCheck};
+    use crate::executor::{CommandExecutor as _, ExecutionContext, KillProcessNames, TokenElevationCheck};
 
     fn grant(permissions: u32, sid: Sid) -> ExplicitAccess {
         ExplicitAccess {
@@ -2855,6 +2867,7 @@ mod tests {
         // oracle: mutant Running an elevated vcpkg plan or rejecting its demoted user-scope plan.
         let mut ctx = ExecutionContext {
             kill_processes: Vec::new(),
+            kill_process_names: KillProcessNames::Executables,
             pre_command: None,
             command: vec![
                 "vcpkg.exe".to_owned(),
@@ -2926,6 +2939,7 @@ mod tests {
         // oracle: regression Devolutions/devolutions-gateway#1903
         let ctx = ExecutionContext {
             kill_processes: Vec::new(),
+            kill_process_names: KillProcessNames::Executables,
             pre_command: Some("echo before".to_owned()),
             command: vec!["winget.exe".to_owned(), "install".to_owned()],
             post_command: None,
@@ -2954,6 +2968,7 @@ mod tests {
         // oracle: regression Devolutions/devolutions-gateway#1892
         let ctx = ExecutionContext {
             kill_processes: Vec::new(),
+            kill_process_names: KillProcessNames::Executables,
             pre_command: None,
             command: vec![
                 r"C:\Windows\System32\cmd.exe".to_owned(),
@@ -2993,6 +3008,7 @@ mod tests {
     fn grant_elevation_is_independent_of_the_manager_scope() {
         let mut ctx = ExecutionContext {
             kill_processes: Vec::new(),
+            kill_process_names: KillProcessNames::Executables,
             pre_command: None,
             command: vec!["pwsh.exe".to_owned()],
             post_command: None,
@@ -3029,6 +3045,7 @@ mod tests {
         // Require the opposite of what the token is: the plan must fail before any process starts.
         let ctx = ExecutionContext {
             kill_processes: vec!["now-package-broker-test-never-running.exe".to_owned()],
+            kill_process_names: KillProcessNames::Executables,
             pre_command: None,
             command: vec![
                 r"C:\Windows\System32\cmd.exe".to_owned(),
@@ -3064,6 +3081,7 @@ mod tests {
             .expect("open current process token");
         let ctx = ExecutionContext {
             kill_processes: vec!["notepad.exe".to_owned()],
+            kill_process_names: KillProcessNames::Executables,
             pre_command: None,
             command: vec![
                 r"C:\Windows\System32\cmd.exe".to_owned(),
@@ -3095,6 +3113,7 @@ mod tests {
         // oracle: regression Devolutions/devolutions-gateway#2036 discussion_r4192110367
         let mut ctx = ExecutionContext {
             kill_processes: vec!["notepad.exe".to_owned()],
+            kill_process_names: KillProcessNames::Executables,
             pre_command: None,
             command: vec!["winget.exe".to_owned(), "install".to_owned()],
             post_command: None,
@@ -3128,6 +3147,38 @@ mod tests {
         ctx.pre_command = Some("echo before".to_owned());
         let error = super::check_execution_token_elevation(&ctx, true).expect_err("elevated pre-command");
         assert!(error.to_string().contains("non-elevated"), "{error:#}");
+    }
+
+    #[test]
+    fn a_plan_is_refused_for_a_kill_name_it_may_not_hold() {
+        // oracle: mutant Checking the kill names of every plan against one rule, whatever rule the plan names.
+        let mut ctx = ExecutionContext {
+            kill_processes: vec!["notepad.exe".to_owned(), "Mystify.scr".to_owned()],
+            kill_process_names: KillProcessNames::Executables,
+            pre_command: None,
+            command: vec!["winget.exe".to_owned(), "install".to_owned()],
+            post_command: None,
+            effective_user: "DOMAIN\\user".to_owned(),
+            user_sid: Sid::from_well_known(WinWorldSid, None).expect("well-known Everyone SID"),
+            session_id: 1,
+            elevation: Elevation::Standard,
+            scope: None,
+            token_elevation_check: TokenElevationCheck::Unchecked,
+            custom_install_location: None,
+            capture_output: false,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            event_sink: None,
+        };
+
+        let error = super::check_kill_process_names(&ctx).expect_err("a name without `.exe` among executables");
+        assert!(error.to_string().contains("'Mystify.scr'"), "{error:#}");
+
+        ctx.kill_process_names = KillProcessNames::Literal;
+        super::check_kill_process_names(&ctx).expect("a literal name without `.exe`");
+
+        ctx.kill_processes.push("*.scr".to_owned());
+        let error = super::check_kill_process_names(&ctx).expect_err("a wildcard among literal names");
+        assert!(error.to_string().contains("'*.scr'"), "{error:#}");
     }
 
     #[test]

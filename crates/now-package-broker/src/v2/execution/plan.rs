@@ -13,6 +13,7 @@ use now_policy_eval::{Architecture, Elevation, InstallerArgumentsMode, Manager, 
 
 use crate::command_builder::winget::InstallerArguments;
 use crate::command_builder::{SourceChoice, build_command_as};
+use crate::executor::KillProcessNames;
 
 /// The steps of an operation ([§operations]) and the token they run with.
 ///
@@ -143,14 +144,15 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     };
 
     // The executor refuses a whole plan for one name it cannot hand to `taskkill /IM` as one literal image name.
-    // Nothing is attempted for such a name: it is left out of the plan, so the other steps still run, as they do
-    // after a process could not be stopped, and it is returned beside the plan for the caller to log.
+    // Such a name has a path, drive or stream separator, a quote or a control character.
+    // Nothing is attempted for it: it is left out of the plan, so the other steps still run, as they do after a
+    // process could not be stopped, and it is returned beside the plan for the caller to log.
     let (kill_processes, skipped_kill_processes) = opt_ins
         .kill_before_operation
         .iter()
         .flat_map(|kill| &kill.processes)
         .cloned()
-        .partition(|name| crate::evaluator::is_acceptable_kill_process_name(name));
+        .partition(|name| KillProcessNames::Literal.accepts(name));
 
     Ok(Plan {
         kill_processes,
@@ -915,18 +917,43 @@ pub(super) mod tests {
         assert_eq!(plan.skipped_kill_processes, [""; 0]);
     }
 
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §opt-ins
+    #[test]
+    fn the_plan_stops_processes_whose_image_name_does_not_end_in_exe() {
+        let mut request = winget_install();
+        request.opt_ins.kill_before_operation = Some(KillBeforeOperation {
+            processes: vec!["Mystify.scr".to_owned(), "helper.com".to_owned(), "notepad".to_owned()],
+        });
+
+        let plan = plan(&request).expect("plan");
+
+        assert_eq!(plan.kill_processes, ["Mystify.scr", "helper.com", "notepad"]);
+        assert_eq!(plan.skipped_kill_processes, [""; 0]);
+    }
+
     // oracle: mutant handing the executor a name it refuses, which fails the plan before its first step
     #[test]
     fn a_name_the_executor_cannot_stop_is_left_out_of_the_plan() {
+        let unstoppable = [
+            r"C:\tool.exe",
+            "bin/tool.scr",
+            "tool.exe:stream",
+            "\"tool.exe\"",
+            "to'ol.exe",
+            "tool\n.exe",
+        ];
         let mut request = winget_install();
         request.opt_ins.kill_before_operation = Some(KillBeforeOperation {
-            processes: vec!["notepad".to_owned(), "tool.exe".to_owned(), r"C:\tool.exe".to_owned()],
+            processes: std::iter::once("tool.exe")
+                .chain(unstoppable)
+                .map(str::to_owned)
+                .collect(),
         });
 
         let plan = plan(&request).expect("plan");
 
         assert_eq!(plan.kill_processes, ["tool.exe"]);
-        assert_eq!(plan.skipped_kill_processes, ["notepad", r"C:\tool.exe"]);
+        assert_eq!(plan.skipped_kill_processes, unstoppable);
     }
 
     /// An operation on the version `version` of a module of the PowerShell Gallery.
