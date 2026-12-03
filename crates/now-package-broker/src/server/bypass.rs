@@ -111,12 +111,23 @@ pub(super) async fn execute_bypass(
 ) -> Result<GrantExecutionResponse, Box<ErrorResponse>> {
     let received_at = Utc::now();
 
-    client
-        .validate_request(&request, state.skip_signature_validation)
-        .map_err(|error| {
-            warn!(error = format!("{error:#}"), "Rejected package broker bypass request");
-            error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
-        })?;
+    // Resolving the request's account name may wait on a domain controller that nothing can interrupt.
+    // On a blocking thread, a stalled lookup holds neither a runtime worker nor, past the bypass token's expiry, a bypass slot.
+    // A lookup still running when its connection ends is abandoned, and a lookup that returns after the bypass token expired finds it unconsumable.
+    // UNTESTED: authentication stays off the runtime's workers; no test can make the account lookup stall.
+    // Keep every call that may resolve an account name inside this blocking task when changing the checks before consumption.
+    let authentication = tokio::task::spawn_blocking({
+        let client = client.clone();
+        let request = request.clone();
+        let skip_signature_validation = state.skip_signature_validation;
+        move || client.validate_request(&request, skip_signature_validation)
+    })
+    .await
+    .unwrap_or_else(|error| Err(anyhow::Error::new(error).context("the authentication task failed")));
+    authentication.map_err(|error| {
+        warn!(error = format!("{error:#}"), "Rejected package broker bypass request");
+        error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
+    })?;
 
     // The pipe's client security context and the connecting process must have the same SID.
     let caller_sid = identity

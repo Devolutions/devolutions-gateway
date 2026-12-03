@@ -41,6 +41,11 @@ const SUPPORTED_MANAGERS: [ManagerName; 10] = [
 
 const OUTCOME_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const START_WAIT: Duration = Duration::from_secs(60);
+// A bypass token is issued before its dispatch, so it expires before the start wait ends and the Broker has released its bypass slot.
+const _: () = assert!(
+    now_package_broker::bypass_token::BYPASS_TOKEN_LIFETIME.as_nanos() <= START_WAIT.as_nanos(),
+    "the Broker could still hold the bypass slot of an operation the Agent gave up on"
+);
 const OPERATION_WAIT: Duration = Duration::from_secs(30 * 60);
 const JOURNAL_WARNING_DELAY: Duration = Duration::from_secs(5);
 /// A validated request, in the Broker's vocabulary.
