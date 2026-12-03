@@ -777,6 +777,9 @@ impl PolicyStore {
                     audit.document_failed_at(&path, write, FailureReason::StaleStoreToken);
                     return Ok(DocumentReplacement::StaleStoreToken(management_of(&self.snapshot())));
                 }
+                // The file is the one the request was decided on, and whether it can be written is no part of its
+                // fingerprint, so the published state may still give a reason the storage no longer has.
+                self.publish_observation(current);
                 audit.document_failed_at(&path, write, unchanged_reason);
                 return Ok(DocumentReplacement::PersistenceFailed);
             }

@@ -997,6 +997,30 @@ async fn state_read_after_an_invalid_document_is_the_one_the_request_was_decided
     assert_eq!(after.store_token, expected);
 }
 
+// A request is `PersistenceFailed` only when it is not `PolicyNotWritable`, which it is "when the current state has a
+// `ReadOnlyReason`".
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn state_read_after_a_failed_write_has_no_reason_the_storage_no_longer_gives() {
+    let storage = FileDouble::read_only(
+        &document("corp-baseline", 3),
+        PolicyWriteCapability::ReadOnly,
+        PolicyReadOnlyReason::InsufficientPermissions,
+    );
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+
+    storage.allow_writes();
+    storage.fail_next_write(Fault::WriteFails);
+    let outcome = replace(&store, &expected, &document("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "PersistenceFailed");
+    let after = management(&store);
+    assert_eq!(after.read_only_reason, None);
+    // oracle: mutant a failed write gives the unchanged file another store token
+    assert_eq!(after.store_token, expected);
+}
+
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
 #[tokio::test]
 async fn accepted_replacement_holds_the_document_exactly_as_sent() {
