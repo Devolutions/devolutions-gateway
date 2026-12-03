@@ -58,9 +58,10 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, READ_CONTROL, VOLUME_NAME_GUID, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, READ_CONTROL, VOLUME_NAME_GUID, VOLUME_NAME_NT, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{PWSTR, w};
@@ -1080,6 +1081,182 @@ fn install_location_pin_options() -> OpenOptions {
     options
 }
 
+/// A directory opened with the caller's rights, and the final paths the system resolved it to.
+pub struct ResolvedDirectory {
+    /// The final path with its drive letter, after links and junctions.
+    pub path: PathBuf,
+    /// The same final path on the volume's GUID name, which a logon session cannot redefine for another account.
+    pub volume_path: PathBuf,
+}
+
+/// Opens the existing directory `path` with the caller's rights and returns its final paths.
+///
+/// Fails when `path` is not a directory on a local disk volume.
+pub fn resolve_directory(path: &Path) -> anyhow::Result<ResolvedDirectory> {
+    let handle = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .context("failed to open directory")?;
+    verify_local_volume_file(&handle)?;
+    if !handle.metadata().context("failed to inspect directory")?.is_dir() {
+        bail!("not a directory");
+    }
+    let volume_path = final_path_name(HANDLE(handle.as_raw_handle()), VOLUME_GUID_FINAL_PATH_FLAGS)
+        .context("failed to resolve the directory's volume path")?;
+    Ok(ResolvedDirectory {
+        path: final_path_from_handle(&handle)?,
+        volume_path: final_path_from_wide(&volume_path, true),
+    })
+}
+
+/// A directory that only SYSTEM, Administrators, `NT SERVICE\TrustedInstaller` and Windows process trust labels own or can change, held open with its ancestors so that none of them can be renamed or replaced.
+pub struct MachineDirectory {
+    path: PathBuf,
+    _handles: Vec<File>,
+}
+
+/// Opens `volume_path` from its volume root, one directory at a time without following a link, and verifies the directory and each ancestor.
+///
+/// `volume_path` must be a `\\?\Volume{GUID}\...` path, as [`resolve_directory`] returns.
+/// Only trusted principals may own a directory on the way or have a right to delete, rename or re-permission it or its entries.
+/// The directory itself must also give no one else a right to add entries.
+pub fn open_machine_directory(volume_path: &Path) -> anyhow::Result<MachineDirectory> {
+    let mut components = volume_path.components();
+    let mut path = PathBuf::new();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Prefix(prefix)), Some(std::path::Component::RootDir))
+            if is_volume_guid_prefix(prefix.kind()) =>
+        {
+            path.push(prefix.as_os_str());
+            path.push(std::path::Component::RootDir);
+        }
+        _ => bail!("not a volume GUID path"),
+    }
+    let names = components
+        .map(|component| match component {
+            std::path::Component::Normal(name) => Ok(name),
+            _ => Err(anyhow::anyhow!("volume path is not normalized")),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut handles = vec![open_trusted_directory(&path, names.is_empty())?];
+    for (index, name) in names.iter().enumerate() {
+        path.push(name);
+        handles.push(open_trusted_directory(&path, index + 1 == names.len())?);
+    }
+    Ok(MachineDirectory {
+        path,
+        _handles: handles,
+    })
+}
+
+impl MachineDirectory {
+    /// Returns whether `relative` names a file, or a directory when not `file`, below this directory, reached without following a link through directories that only trusted principals can add entries to, and that only trusted principals can change.
+    pub fn contains(&self, relative: &[&str], file: bool) -> bool {
+        self.open_below(relative, file, false).is_ok()
+    }
+
+    /// Reads the file `relative` below this directory when [`Self::contains`] accepts it, failing when it is larger than `limit` bytes.
+    pub fn read(&self, relative: &[&str], limit: u64) -> anyhow::Result<Vec<u8>> {
+        use std::io::Read as _;
+
+        let (file, _held) = self.open_below(relative, true, true)?;
+        let mut content = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut content)
+            .context("failed to read file")?;
+        if limit < u64::try_from(content.len()).unwrap_or(u64::MAX) {
+            bail!("file is larger than {limit} bytes");
+        }
+        Ok(content)
+    }
+
+    fn open_below(&self, relative: &[&str], file: bool, read: bool) -> anyhow::Result<(File, Vec<File>)> {
+        let Some((last, directories)) = relative.split_last() else {
+            bail!("no entry named");
+        };
+        let mut path = self.path.clone();
+        let mut held = Vec::new();
+        for name in directories {
+            ensure_entry_name(name)?;
+            path.push(name);
+            held.push(open_trusted_directory(&path, true)?);
+        }
+        ensure_entry_name(last)?;
+        path.push(last);
+        if !file {
+            return Ok((open_trusted_directory(&path, true)?, held));
+        }
+
+        let subject = format!("machine file '{}'", path.display());
+        let read_access = if read { FILE_READ_DATA.0 } else { 0 };
+        let handle = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | read_access)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&path)
+            .with_context(|| format!("failed to open {subject}"))?;
+        if is_reparse_point(&handle)? {
+            bail!("{subject} is a reparse point");
+        }
+        if !handle.metadata().context("failed to inspect file")?.is_file() {
+            bail!("{subject} is not a file");
+        }
+        verify_handle_security(
+            &handle,
+            &subject,
+            TrustedWriters::AdminOrTrustedInstaller,
+            WRITE_ACCESS_MASK,
+        )?;
+        Ok((handle, held))
+    }
+}
+
+/// Returns whether `prefix` is `\\?\Volume{...}`, a name the mount manager gives the volume, unlike a drive letter that a logon session can redefine.
+fn is_volume_guid_prefix(prefix: std::path::Prefix<'_>) -> bool {
+    let std::path::Prefix::Verbatim(name) = prefix else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    name.len() == "Volume{00000000-0000-0000-0000-000000000000}".len()
+        && name.is_char_boundary("Volume{".len())
+        && name[.."Volume{".len()].eq_ignore_ascii_case("Volume{")
+        && name.ends_with('}')
+}
+
+/// Opens the directory `path` without following a link, and verifies that only trusted principals own it or can change it, or add entries to it when `leaf`.
+fn open_trusted_directory(path: &Path, leaf: bool) -> anyhow::Result<File> {
+    let subject = format!("machine directory '{}'", path.display());
+    let handle = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .with_context(|| format!("failed to open {subject}"))?;
+    if is_reparse_point(&handle)? {
+        bail!("{subject} is a reparse point");
+    }
+    if !handle.metadata().context("failed to inspect directory")?.is_dir() {
+        bail!("{subject} is not a directory");
+    }
+    let mask = if leaf {
+        PARENT_DIRECTORY_TAMPER_MASK
+    } else {
+        DIRECTORY_TAMPER_MASK
+    };
+    verify_handle_security(&handle, &subject, TrustedWriters::AdminOrTrustedInstaller, mask)?;
+    Ok(handle)
+}
+
+/// Fails unless `name` names an entry of the directory it is joined to, and nothing else.
+fn ensure_entry_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':', '\0']) {
+        bail!("invalid entry name");
+    }
+    Ok(())
+}
 /// Verify that an elevated operation may install into `location`.
 ///
 /// The nearest existing folder, which is `location` itself when it exists, is opened through
@@ -3461,5 +3638,68 @@ mod tests {
             "final path must be in plain Win32 form: {}",
             guard.path().display()
         );
+    }
+
+    fn system32_volume_path() -> PathBuf {
+        let system32 = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap()
+            .join("System32");
+        resolve_directory(&system32).unwrap().volume_path
+    }
+
+    #[test]
+    fn resolving_a_missing_path_or_a_file_fails() {
+        // oracle: mutant a path that names no directory still resolves
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(resolve_directory(&dir.path().join("missing")).is_err());
+        assert!(resolve_directory(&file).is_err());
+        let resolved = resolve_directory(dir.path()).unwrap();
+        assert!(
+            resolved.volume_path.to_string_lossy().starts_with(r"\\?\Volume{"),
+            "{}",
+            resolved.volume_path.display()
+        );
+    }
+
+    // oracle: reference the DACLs Windows gives `%SystemRoot%\System32` and a user's temporary directory
+    #[test]
+    fn system32_is_a_machine_directory_but_a_user_directory_is_not() {
+        assert!(open_machine_directory(&system32_volume_path()).is_ok());
+        let system32 = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap()
+            .join("System32");
+        assert!(
+            open_machine_directory(&system32).is_err(),
+            "a drive-letter path is not a volume GUID path"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = resolve_directory(dir.path()).unwrap();
+        assert!(open_machine_directory(&resolved.volume_path).is_err());
+        assert!(
+            open_machine_directory(&resolved.path).is_err(),
+            "a drive-letter path is not a volume path"
+        );
+    }
+
+    // oracle: reference the DACLs Windows gives `%SystemRoot%\System32` and the files it holds
+    #[test]
+    fn machine_directory_entries_are_checked_by_kind_name_and_size() {
+        let system32 = open_machine_directory(&system32_volume_path()).unwrap();
+
+        assert!(system32.contains(&["kernel32.dll"], true));
+        assert!(!system32.contains(&["kernel32.dll"], false));
+        assert!(system32.contains(&["drivers"], false));
+        assert!(!system32.contains(&["drivers"], true));
+        assert!(!system32.contains(&["missing.dll"], true));
+        assert!(!system32.contains(&["..", "System32", "kernel32.dll"], true));
+        assert!(!system32.contains(&[r"drivers\etc"], false));
+        assert!(system32.read(&["kernel32.dll"], 16).is_err());
+        assert!(system32.read(&["drivers", "etc", "hosts"], 1 << 20).is_ok());
     }
 }

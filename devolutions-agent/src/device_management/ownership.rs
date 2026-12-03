@@ -51,6 +51,17 @@ pub(super) enum InstalledEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Evidence {
     pub(super) installed_entry: Option<InstalledEntry>,
+    /// The package's install directory, as a plain local drive path.
+    pub(super) install_location: Option<String>,
+}
+
+/// Whose an existing directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectoryOwner {
+    /// The directory is inside the target user's profile.
+    TargetUser,
+    /// The directory is outside every profile, and only trusted principals can change it or its ancestors.
+    Machine,
 }
 
 /// An uninstall entry under `HKLM` that only trusted principals can change.
@@ -71,6 +82,17 @@ pub(super) trait Installations {
 
     /// Returns whether the MSIX package `full_name` of family `family_name` is registered for the target user.
     fn msix_registered(&mut self, family_name: &str, full_name: &str) -> bool;
+
+    /// Opens the existing directory `path` and returns its owner and its final path, after links and junctions.
+    ///
+    /// The directory stays the one `contains` and `read` look below until the next call.
+    fn directory(&mut self, path: &str) -> Option<(DirectoryOwner, String)>;
+
+    /// Returns whether `relative`, below the last directory, names a file, or a directory when not `file`, that its owner's rules accept.
+    fn contains(&mut self, relative: &[&str], file: bool) -> bool;
+
+    /// Reads the file `relative` below the last directory, when `contains` accepts it.
+    fn read(&mut self, relative: &[&str]) -> Option<String>;
 }
 
 /// Reads each row's evidence from a UniGetUI `GetInventorySnapshot` result, in `installedPackages` order.
@@ -84,8 +106,23 @@ pub(super) fn parse_evidence(snapshot: &Value) -> Vec<Evidence> {
         .iter()
         .map(|item| Evidence {
             installed_entry: item.get("installedEntry").and_then(installed_entry),
+            install_location: item
+                .get("installLocation")
+                .and_then(Value::as_str)
+                .filter(|path| is_install_location_path(path))
+                .map(str::to_owned),
         })
         .collect();
+
+    /// Returns whether `path` is `<letter>:\...` with no other `:` and no NUL, as §registration requires of an install location.
+    fn is_install_location_path(path: &str) -> bool {
+        let bytes = path.as_bytes();
+        3 < bytes.len()
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+            && !path[2..].contains([':', '\0'])
+    }
 
     fn installed_entry(value: &Value) -> Option<InstalledEntry> {
         let text = |name: &str| value.get(name).and_then(Value::as_str);
@@ -124,7 +161,8 @@ pub(super) fn parse_evidence(snapshot: &Value) -> Vec<Evidence> {
 /// An `HKLM` uninstall entry with the row's version proves the scope of its owner, an uninstall entry of the target user with the row's version proves `USER`, and an MSIX package registered for the target user with the row's version proves `USER`.
 /// A WinGet row without an installed entry proves the scope of the owner of the `HKLM` uninstall entry its package ID `ARP\Machine\<architecture>\<key>` names, when that entry has the row's name and version.
 /// An `HKLM` uninstall entry owned by the machine proves `MACHINE`, and one Windows Installer installed for the user `user_sid` alone proves `USER`.
-/// A row proves nothing when an installation it names, through its installed entry or package ID, is also named by another row of its manager, or when its installed entry and package ID name different installations.
+/// A row of another manager is classified from its install location, once the directory's final path and contents show it holds this package and version: the target user's profile proves `USER`, and a directory outside every profile that only trusted principals can change proves `MACHINE`.
+/// A row proves nothing when an installation it names, through its installed entry, package ID or install location, is also named by another row of its manager, or when its installed entry and package ID name different installations.
 pub(super) fn classify_rows(
     installations: &mut dyn Installations,
     user_sid: &str,
@@ -175,7 +213,7 @@ pub(super) fn classify_rows(
         }
     }
 
-    let scopes: Vec<Option<&'static str>> = packages
+    let mut scopes: Vec<Option<&'static str>> = packages
         .iter()
         .zip(&rows)
         .map(|(package, (claim, targets))| {
@@ -210,6 +248,33 @@ pub(super) fn classify_rows(
             }
         })
         .collect();
+
+    // Rows the evidence above leaves alone are classified from their install location.
+    // Every row whose directory resolves counts toward its installation, whether or not its own checks pass.
+    let locations: Vec<Option<(Option<&'static str>, String)>> = packages
+        .iter()
+        .zip(&rows)
+        .zip(&evidence)
+        .map(|((package, (claim, _)), evidence)| match claim {
+            Some(_) => None,
+            None => install_location_scope(installations, package, evidence.install_location.as_deref()?),
+        })
+        .collect();
+    let mut location_counts: HashMap<(String, &str), usize> = HashMap::new();
+    for (package, location) in packages.iter().zip(&locations) {
+        if let Some((_, identity)) = location {
+            *location_counts
+                .entry((package.manager.to_ascii_lowercase(), identity.as_str()))
+                .or_default() += 1;
+        }
+    }
+    for ((package, location), scope) in packages.iter().zip(&locations).zip(&mut scopes) {
+        if let Some((Some(proven), identity)) = location
+            && location_counts.get(&(package.manager.to_ascii_lowercase(), identity.as_str())) == Some(&1)
+        {
+            *scope = Some(proven);
+        }
+    }
 
     for (package, scope) in packages.iter_mut().zip(scopes) {
         if let Some(scope) = scope {
@@ -315,6 +380,126 @@ impl InstalledEntry {
     }
 }
 
+/// Returns the installation the directory `location` names for `package`, and the scope it proves once the directory's final path and contents show it holds this package and version.
+///
+/// The installation is the directory's final path, and for `pip`, which shares one directory between packages, the package's name within it.
+fn install_location_scope(
+    installations: &mut dyn Installations,
+    package: &InstalledPackage,
+    location: &str,
+) -> Option<(Option<&'static str>, String)> {
+    let manager = package.manager.to_ascii_lowercase();
+    if !matches!(
+        manager.as_str(),
+        "scoop" | "chocolatey" | "uv" | "npm" | "bun" | "winps" | "pwsh" | "dotnet-tool" | "pip"
+    ) {
+        return None;
+    }
+
+    // Both values become path components below, so neither may name another directory.
+    let is_component =
+        |text: &str| !text.is_empty() && text != "." && text != ".." && !text.contains(['\\', '/', ':', '\0']);
+    let id_parts: Vec<&str> = package.id.split('/').collect();
+    // Only a scoped npm or Bun package, `@scope/name`, has a package ID of two components.
+    let id_shape = match id_parts.as_slice() {
+        [_] => true,
+        [scope, _] => matches!(manager.as_str(), "npm" | "bun") && scope.starts_with('@'),
+        _ => false,
+    };
+    if !(id_shape && id_parts.iter().all(|part| is_component(part)) && is_component(&package.version)) {
+        return None;
+    }
+
+    let (owner, final_path) = installations.directory(location)?;
+    let components: Vec<&str> = final_path.split('\\').filter(|part| !part.is_empty()).collect();
+    let ends_with = |expected: &[&str]| {
+        expected.len() <= components.len()
+            && components[components.len() - expected.len()..]
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+    };
+    let id = package.id.as_str();
+    let version = package.version.as_str();
+
+    let identity = match manager.as_str() {
+        "pip" => format!(r"{final_path}\{}", distribution_name(id)),
+        _ => final_path.clone(),
+    };
+    let belongs = match manager.as_str() {
+        // Scoop keeps each installed version in its own directory, next to the `current` link.
+        "scoop" => ends_with(&["apps", id]) && installations.contains(&[version, "manifest.json"], true),
+        "chocolatey" => {
+            ends_with(&["lib", id])
+                && installations
+                    .read(&[&format!("{id}.nuspec")])
+                    .is_some_and(|nuspec| nuspec.contains(&format!("<version>{version}</version>")))
+        }
+        // uv writes a receipt into each tool's environment, which holds the tool's package metadata.
+        "uv" => {
+            ends_with(&[id])
+                && installations.contains(&["uv-receipt.toml"], true)
+                && dist_info_names(id, version)
+                    .iter()
+                    .any(|name| installations.contains(&["Lib", "site-packages", name], false))
+        }
+        // A dependency of another package lives in a nested `node_modules`, so the path holds exactly one.
+        "npm" | "bun" => {
+            let mut expected = vec!["node_modules"];
+            expected.extend(&id_parts);
+            let nested = 1 < components
+                .iter()
+                .filter(|part| part.eq_ignore_ascii_case("node_modules"))
+                .count();
+            !nested
+                && ends_with(&expected)
+                && installations
+                    .read(&["package.json"])
+                    .and_then(|manifest| serde_json::from_str::<Value>(&manifest).ok())
+                    .is_some_and(|manifest| {
+                        manifest.get("name").and_then(Value::as_str) == Some(id)
+                            && manifest.get("version").and_then(Value::as_str) == Some(version)
+                    })
+        }
+        // A module version's directory holds the module's manifest.
+        "winps" | "pwsh" => ends_with(&[id, version]) && installations.contains(&[&format!("{id}.psd1")], true),
+        "dotnet-tool" => ends_with(&[".store", id, version]) && installations.contains(&[id, version], false),
+        "pip" => dist_info_names(id, version)
+            .iter()
+            .any(|name| installations.contains(&[name], false)),
+        _ => false,
+    };
+
+    let scope = match owner {
+        DirectoryOwner::TargetUser => USER_SCOPE,
+        DirectoryOwner::Machine => MACHINE_SCOPE,
+    };
+    Some((belongs.then_some(scope), fold_key_case(&identity)))
+}
+
+/// Returns the names an installer gives a Python distribution's metadata directory: after the normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase, or after the name with each `-` replaced by `_`.
+fn dist_info_names(id: &str, version: &str) -> [String; 2] {
+    [
+        format!("{}-{version}.dist-info", distribution_name(id)),
+        format!("{}-{version}.dist-info", id.replace('-', "_")),
+    ]
+}
+
+/// Returns a Python distribution's normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase.
+fn distribution_name(id: &str) -> String {
+    let mut normalized = String::new();
+    for character in id.chars() {
+        if matches!(character, '-' | '_' | '.') {
+            if !normalized.ends_with('_') {
+                normalized.push('_');
+            }
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    normalized
+}
+
 /// Folds a registry key name's case so that any two names the registry treats as one fold alike.
 ///
 /// The registry maps each character to a single uppercase character.
@@ -360,18 +545,23 @@ fn package_id_named(id: &str) -> Option<Named<'_>> {
     }
 }
 
-/// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid`.
+/// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid` logged on to session `session_id`.
 // UNTESTED: When `MachineRegistryTrust::establish` fails, no row is `MACHINE`, because legacy application compatibility mode lets Remote Desktop users write machine uninstall entries.
 // When the MSIX package manager cannot be created, no MSIX row is `USER`.
 // When the Windows Installer registrations change before every row is checked, no row keeps a proven scope.
 // Tests use a fake for these and cannot reach the failures; check that `machine_entry` and `msix_registered` still fail closed when changing this function.
 #[cfg(windows)]
-pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPackage], evidence: &[Evidence]) {
+pub(super) fn classify_device_rows(
+    user_sid: &win_api_wrappers::identity::sid::Sid,
+    session_id: u32,
+    packages: &mut [InstalledPackage],
+    evidence: &[Evidence],
+) {
     let trust = now_package_broker::MachineRegistryTrust::establish()
         .inspect_err(|error| {
             warn!(
                 error = format!("{error:#}"),
-                "Cannot trust machine uninstall entries; no package reports a machine scope"
+                "Cannot trust machine registry keys; no package reports a machine scope, and no install folder proves a scope"
             );
         })
         .ok();
@@ -388,14 +578,26 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
             "Cannot read Windows Installer registrations; no machine uninstall entry of a Windows Installer product reports a scope"
         );
     }
+    let session_user = now_package_broker::executor::SessionUser::new(session_id, user_sid)
+        .inspect_err(|error| {
+            warn!(
+                error = format!("{error:#}"),
+                "Cannot act as the target user; no install folder proves a scope"
+            );
+        })
+        .ok();
+    let user_sid = user_sid.to_string();
     let mut installations = DeviceInstallations {
         trust,
         registrations,
-        profiles: trust_profiles,
-        user_sid,
+        entry_profiles: trust_profiles,
+        user_sid: &user_sid,
         msix,
+        session_user,
+        profiles: None,
+        directory: None,
     };
-    classify_rows_if_unchanged(&mut installations, user_sid, packages, evidence, |installations| {
+    classify_rows_if_unchanged(&mut installations, &user_sid, packages, evidence, |installations| {
         // Legacy application compatibility mode turned on, or a registration added after the SIDs were listed, could have let a proof rest on state a user wrote or on a missed registration.
         if now_package_broker::MachineRegistryTrust::establish().is_err() {
             warn!("Machine registry keys are not trusted after the inventory; every package reports an unknown scope");
@@ -423,10 +625,125 @@ struct DeviceInstallations<'a> {
     trust: Option<now_package_broker::MachineRegistryTrust>,
     /// The accounts Windows Installer registers products for, or `None` when they could not be read.
     registrations: Option<super::windows_installer::Registrations>,
-    /// The profile directories install locations must lie outside, or `None` when they could not be read.
-    profiles: Option<super::windows_installer::Profiles>,
+    /// The profile directories install locations recorded in machine uninstall entries must lie outside, or `None` when they could not be read.
+    entry_profiles: Option<super::windows_installer::Profiles>,
     user_sid: &'a str,
     msix: Option<windows::Management::Deployment::PackageManager>,
+    /// Opens the paths UniGetUI names with the target user's rights, never the Agent's.
+    session_user: Option<now_package_broker::executor::SessionUser>,
+    /// The SID and profile directories of every profile, read on first use, or `Err` when any could not be read.
+    profiles: Option<Result<Profiles, ()>>,
+    /// The directory `contains` and `read` look below.
+    directory: Option<CheckedDirectory>,
+}
+
+/// The SID and directories of each profile.
+#[cfg(windows)]
+type Profiles = Vec<(String, Vec<String>)>;
+
+#[cfg(windows)]
+enum CheckedDirectory {
+    /// A directory in the target user's profile, opened by its final path with that user's rights.
+    User(std::path::PathBuf),
+    /// A verified machine directory, held open with its ancestors.
+    Machine(now_package_broker::MachineDirectory),
+}
+
+#[cfg(windows)]
+impl DeviceInstallations<'_> {
+    /// Reads the profile directory of every account from `ProfileList`, failing when any profile key cannot be read or trusted.
+    // UNTESTED: Every profile in `ProfileList` is listed, from keys reached without a link that only trusted principals can change, so a directory inside another account's profile is never classified as machine-wide or as the target's.
+    // A profile whose key has no `ProfileImagePath` has no directory and is skipped; any other failure withholds every directory classification.
+    // Check the key path, the trust check and the expansion of `ProfileImagePath` when changing this function.
+    fn profiles(&mut self) -> Result<&Profiles, ()> {
+        if self.profiles.is_none() {
+            let profiles = read_profiles(self.trust.as_ref().ok_or(())?);
+            if let Err(error) = &profiles {
+                warn!(
+                    error = format!("{error:#}"),
+                    "Cannot read the profile list; no install folder proves a scope"
+                );
+            }
+            self.profiles = Some(profiles.map_err(drop));
+        }
+        match &self.profiles {
+            Some(Ok(profiles)) => Ok(profiles),
+            _ => Err(()),
+        }
+    }
+
+    /// Runs `lookup` with the target user's rights, returning `None` when the Agent cannot act as that user.
+    fn as_user<T>(&self, mut lookup: impl FnMut() -> Option<T>) -> Option<T> {
+        let session_user = self.session_user.as_ref()?;
+        let mut found = None;
+        session_user.run(&mut || found = lookup()).ok()?;
+        found
+    }
+}
+
+/// Reads the SID and profile directory of every profile in `ProfileList`, both as expanded and as resolved through links and junctions when it can be.
+#[cfg(windows)]
+fn read_profiles(trust: &now_package_broker::MachineRegistryTrust) -> anyhow::Result<Profiles> {
+    use anyhow::Context as _;
+    use windows::Win32::System::Registry::{HKEY, KEY_WOW64_64KEY};
+
+    let list = open_without_links(
+        windows_registry::LOCAL_MACHINE,
+        r"Software\Microsoft\Windows NT\CurrentVersion\ProfileList",
+        KEY_WOW64_64KEY.0,
+    )
+    .context("open the profile list")?;
+    // SAFETY: `list` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
+    unsafe { trust.verify_key(HKEY(list.as_raw()), "profile list") }?;
+    let mut profiles = Vec::new();
+    for sid in list.keys().context("enumerate the profile list")? {
+        let key = open_without_links(&list, &sid, KEY_WOW64_64KEY.0).context("open a profile")?;
+        // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
+        unsafe { trust.verify_key(HKEY(key.as_raw()), "profile key") }?;
+        let image = match key.get_hstring("ProfileImagePath") {
+            Ok(image) => image,
+            Err(error) if error.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => continue,
+            Err(error) => return Err(error).context("read a profile directory"),
+        };
+        let image = expand_environment(&image)?;
+        // An administrator chose this path, so the Agent may follow its links; a profile that does not resolve is compared as written.
+        let resolved = now_package_broker::resolve_directory(std::path::Path::new(&image))
+            .ok()
+            .and_then(|resolved| resolved.path.to_str().map(str::to_owned));
+        profiles.push((sid, std::iter::once(image).chain(resolved).collect()));
+    }
+    Ok(profiles)
+}
+
+/// Expands environment references the way Windows expands a `REG_EXPAND_SZ` value, from the Agent's environment.
+#[cfg(windows)]
+fn expand_environment(text: &windows_registry::HSTRING) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::core::PCWSTR;
+
+    let source = PCWSTR(text.as_ptr());
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: `source` is a null-terminated string that outlives the call, and `buffer` is a live mutable slice.
+        let length = unsafe { ExpandEnvironmentStringsW(source, Some(&mut buffer)) };
+        let length = usize::try_from(length).expect("u32 fits in usize on Windows");
+        anyhow::ensure!(length != 0, "expand a profile directory");
+        if length <= buffer.len() {
+            buffer.truncate(length - 1);
+            return String::from_utf16(&buffer).context("decode a profile directory");
+        }
+        buffer.resize(length, 0);
+    }
+}
+
+/// Returns whether `path` is `directory` or inside it, ignoring case.
+#[cfg(windows)]
+fn is_within(path: &str, directory: &str) -> bool {
+    let path = fold_key_case(path);
+    let directory = fold_key_case(directory.trim_end_matches('\\'));
+    path.strip_prefix(&directory)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
 #[cfg(windows)]
@@ -435,6 +752,9 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 // UNTESTED: Machine entries are read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view and pass the trusted-writer check on the same handle they are read from.
 // User entries are read from the same path in the target user's hive, and MSIX packages from the registrations of the target user.
 // No registry link is followed at any level, because a link in the user's hive could lead to a machine entry or another user's hive.
+// A directory UniGetUI names is resolved only while impersonating the target user, because a link it crosses could lead to a remote share that would authenticate the machine account.
+// A machine directory is then verified as SYSTEM from its volume path, one directory at a time without following a link, with every directory held open so none can be swapped, and the files below it are read the same way.
+// Tests run without the SeTcb privilege impersonation needs, so they never reach the directory lookups.
 // A different path, view, hive, handle or a followed link could let a row match an entry its user can write, or another user's installation.
 // Check the paths and views against WinGet's `ARPHelper::GetARPKey` when changing this implementation.
 #[cfg(windows)]
@@ -474,7 +794,7 @@ impl Installations for DeviceInstallations<'_> {
         // Only an entry outside Windows Installer needs it, and the check opens every directory on the way.
         let outside_profiles = !windows_installer
             && install_location.as_deref().is_some_and(|location| {
-                self.profiles
+                self.entry_profiles
                     .as_ref()
                     .is_some_and(|profiles| profiles.exclude(location))
                     && super::windows_installer::plain_install_location(location).is_some_and(|location| {
@@ -528,6 +848,70 @@ impl Installations for DeviceInstallations<'_> {
                         && family.to_string_lossy().eq_ignore_ascii_case(family_name)
                 })
         })
+    }
+
+    fn directory(&mut self, path: &str) -> Option<(DirectoryOwner, String)> {
+        self.directory = None;
+        // A machine directory's trust and the profile list both rest on registry keys that legacy application compatibility mode lets users write.
+        self.trust.as_ref()?;
+        let resolved = self.as_user(|| now_package_broker::resolve_directory(std::path::Path::new(path)).ok())?;
+        let final_path = resolved.path.to_str()?.to_owned();
+
+        let user_sid = self.user_sid.to_owned();
+        let mut target = false;
+        for (sid, directories) in self.profiles().ok()? {
+            if directories.iter().any(|directory| is_within(&final_path, directory)) {
+                if !sid.eq_ignore_ascii_case(&user_sid) {
+                    return None;
+                }
+                target = true;
+            }
+        }
+        if target {
+            self.directory = Some(CheckedDirectory::User(resolved.path));
+            return Some((DirectoryOwner::TargetUser, final_path));
+        }
+
+        // The volume path holds no drive letter a user could redefine, and every directory on it is opened without following a link.
+        let machine = now_package_broker::open_machine_directory(&resolved.volume_path).ok()?;
+        self.directory = Some(CheckedDirectory::Machine(machine));
+        Some((DirectoryOwner::Machine, final_path))
+    }
+
+    fn contains(&mut self, relative: &[&str], file: bool) -> bool {
+        match &self.directory {
+            Some(CheckedDirectory::Machine(directory)) => directory.contains(relative, file),
+            Some(CheckedDirectory::User(directory)) => {
+                let path: std::path::PathBuf = relative.iter().fold(directory.clone(), |path, name| path.join(name));
+                self.as_user(|| {
+                    let metadata = std::fs::metadata(&path).ok()?;
+                    (if file { metadata.is_file() } else { metadata.is_dir() }).then_some(())
+                })
+                .is_some()
+            }
+            None => false,
+        }
+    }
+
+    fn read(&mut self, relative: &[&str]) -> Option<String> {
+        const MAX_METADATA_BYTES: u64 = 1 << 20;
+
+        let content = match &self.directory {
+            Some(CheckedDirectory::Machine(directory)) => directory.read(relative, MAX_METADATA_BYTES).ok()?,
+            Some(CheckedDirectory::User(directory)) => {
+                let path: std::path::PathBuf = relative.iter().fold(directory.clone(), |path, name| path.join(name));
+                self.as_user(|| {
+                    use std::io::Read as _;
+
+                    let file = std::fs::File::open(&path).ok()?;
+                    let mut content = Vec::new();
+                    file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut content).ok()?;
+                    (u64::try_from(content.len()).ok()? <= MAX_METADATA_BYTES).then_some(content)
+                })?
+            }
+            None => return None,
+        };
+        String::from_utf8(content).ok()
     }
 }
 
@@ -647,7 +1031,20 @@ mod tests {
         owners: Vec<(&'static str, EntryOwner)>,
         user: Vec<(&'static str, &'static str)>,
         msix: Vec<(&'static str, &'static str)>,
+        /// Directories by requested path: owner and final path.
+        directories: Vec<(&'static str, DirectoryOwner, &'static str)>,
+        /// Files below the directories, by full path, with their content.
+        files: Vec<(&'static str, &'static str)>,
+        /// Directories below the directories, by full path.
+        subdirectories: Vec<&'static str>,
+        current: Option<String>,
         lookups: usize,
+    }
+
+    impl Fake {
+        fn below(&self, relative: &[&str]) -> Option<String> {
+            Some(format!(r"{}\{}", self.current.as_ref()?, relative.join(r"\")))
+        }
     }
 
     impl Installations for Fake {
@@ -678,6 +1075,38 @@ mod tests {
             self.lookups += 1;
             self.msix.contains(&(family_name, full_name))
         }
+
+        fn directory(&mut self, path: &str) -> Option<(DirectoryOwner, String)> {
+            self.lookups += 1;
+            let found = self
+                .directories
+                .iter()
+                .find(|directory| directory.0 == path)
+                .map(|directory| (directory.1, directory.2.to_owned()));
+            self.current = found.as_ref().map(|(_, final_path)| final_path.clone());
+            found
+        }
+
+        fn contains(&mut self, relative: &[&str], file: bool) -> bool {
+            let Some(path) = self.below(relative) else {
+                return false;
+            };
+            if file {
+                self.files.iter().any(|entry| entry.0.eq_ignore_ascii_case(&path))
+            } else {
+                self.subdirectories
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(&path))
+            }
+        }
+
+        fn read(&mut self, relative: &[&str]) -> Option<String> {
+            let path = self.below(relative)?;
+            self.files
+                .iter()
+                .find(|entry| entry.0.eq_ignore_ascii_case(&path))
+                .map(|entry| entry.1.to_owned())
+        }
     }
 
     fn row(manager: &str, id: &str, name: &str, version: &str) -> InstalledPackage {
@@ -701,6 +1130,14 @@ mod tests {
     fn with(entry: InstalledEntry) -> Evidence {
         Evidence {
             installed_entry: Some(entry),
+            install_location: None,
+        }
+    }
+
+    fn at(location: &str) -> Evidence {
+        Evidence {
+            installed_entry: None,
+            install_location: Some(location.to_owned()),
         }
     }
 
@@ -1441,6 +1878,309 @@ mod tests {
                 None,
                 None,
                 None,
+            ]
+        );
+    }
+
+    const MACHINE: DirectoryOwner = DirectoryOwner::Machine;
+    const USER: DirectoryOwner = DirectoryOwner::TargetUser;
+
+    /// A fake whose every directory resolves to itself.
+    fn layout(
+        directories: &[(&'static str, DirectoryOwner)],
+        files: &[(&'static str, &'static str)],
+        subdirectories: &[&'static str],
+    ) -> Fake {
+        Fake {
+            directories: directories.iter().map(|(path, owner)| (*path, *owner, *path)).collect(),
+            files: files.to_vec(),
+            subdirectories: subdirectories.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn install_location_proves_the_scope_of_its_owner_once_it_holds_the_package_and_version() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = layout(
+            &[
+                (r"C:\Users\alice\scoop\apps\git", USER),
+                (r"C:\ProgramData\chocolatey\lib\git", MACHINE),
+                (r"C:\Program Files\nodejs\node_modules\npm", MACHINE),
+                (r"C:\Users\alice\AppData\Roaming\npm\node_modules\@scope\tool", USER),
+                (r"C:\Users\alice\AppData\Roaming\uv\tools\ruff", USER),
+                (r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1", MACHINE),
+                (r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0", USER),
+                (r"C:\Program Files\Python312\Lib\site-packages", MACHINE),
+            ],
+            &[
+                (r"C:\Users\alice\scoop\apps\git\2.47.0\manifest.json", "{}"),
+                (
+                    r"C:\ProgramData\chocolatey\lib\git\git.nuspec",
+                    "<package><metadata><version>2.47.0</version></metadata></package>",
+                ),
+                (
+                    r"C:\Program Files\nodejs\node_modules\npm\package.json",
+                    r#"{"name":"npm","version":"10.0.0"}"#,
+                ),
+                (
+                    r"C:\Users\alice\AppData\Roaming\npm\node_modules\@scope\tool\package.json",
+                    r#"{"name":"@scope/tool","version":"1.0.0"}"#,
+                ),
+                (r"C:\Users\alice\AppData\Roaming\uv\tools\ruff\uv-receipt.toml", ""),
+                (
+                    r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1\Pester.psd1",
+                    "",
+                ),
+            ],
+            &[
+                r"C:\Users\alice\AppData\Roaming\uv\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info",
+                r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0\dotnet-ef\9.0.0",
+                r"C:\Program Files\Python312\Lib\site-packages\zope_interface-6.0.dist-info",
+            ],
+        );
+        let rows = vec![
+            (
+                row("Scoop", "git", "git", "2.47.0"),
+                at(r"C:\Users\alice\scoop\apps\git"),
+            ),
+            (
+                row("chocolatey", "git", "git", "2.47.0"),
+                at(r"C:\ProgramData\chocolatey\lib\git"),
+            ),
+            (
+                row("npm", "npm", "npm", "10.0.0"),
+                at(r"C:\Program Files\nodejs\node_modules\npm"),
+            ),
+            (
+                row("bun", "@scope/tool", "tool", "1.0.0"),
+                at(r"C:\Users\alice\AppData\Roaming\npm\node_modules\@scope\tool"),
+            ),
+            (
+                row("uv", "ruff", "ruff", "0.6.0"),
+                at(r"C:\Users\alice\AppData\Roaming\uv\tools\ruff"),
+            ),
+            (
+                row("winps", "Pester", "Pester", "5.6.1"),
+                at(r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1"),
+            ),
+            (
+                row("dotnet-tool", "dotnet-ef", "dotnet-ef", "9.0.0"),
+                at(r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0"),
+            ),
+            (
+                row("pip", "zope.interface", "zope.interface", "6.0"),
+                at(r"C:\Program Files\Python312\Lib\site-packages"),
+            ),
+        ];
+
+        assert_eq!(
+            classify(&mut installations, rows),
+            [
+                "USER", "MACHINE", "MACHINE", "USER", "USER", "MACHINE", "USER", "MACHINE"
+            ]
+        );
+    }
+
+    #[test]
+    fn install_location_that_does_not_hold_the_package_and_version_stays_unknown() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = layout(
+            &[
+                (r"C:\Program Files\nodejs\node_modules\npm", MACHINE),
+                (r"C:\Program Files\nodejs\node_modules\npm\node_modules\semver", MACHINE),
+                (r"C:\Program Files\Python312\Lib\site-packages", MACHINE),
+                (r"C:\Program Files\Python312\Lib\email", MACHINE),
+                (r"C:\ProgramData\scoop\apps\7zip", MACHINE),
+                (r"C:\Windows", MACHINE),
+                (r"C:\Windows\System32", MACHINE),
+                (r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1", MACHINE),
+            ],
+            &[
+                (
+                    r"C:\Program Files\nodejs\node_modules\npm\package.json",
+                    r#"{"name":"npm","version":"10.0.0"}"#,
+                ),
+                (
+                    r"C:\Program Files\nodejs\node_modules\npm\node_modules\semver\package.json",
+                    r#"{"name":"semver","version":"7.6.0"}"#,
+                ),
+                (r"C:\ProgramData\scoop\apps\7zip\24.08\manifest.json", "{}"),
+                (
+                    r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1\Pester.psd1",
+                    "",
+                ),
+            ],
+            &[r"C:\Program Files\Python312\Lib\site-packages\requests-2.32.3.dist-info"],
+        );
+        let rows = vec![
+            // Another package's directory.
+            (
+                row("npm", "left-pad", "left-pad", "1.0.0"),
+                at(r"C:\Program Files\nodejs\node_modules\npm"),
+            ),
+            // Another version than the package's metadata records.
+            (
+                row("npm", "npm", "npm", "11.0.0"),
+                at(r"C:\Program Files\nodejs\node_modules\npm"),
+            ),
+            (
+                row("scoop", "7zip", "7zip", "25.00"),
+                at(r"C:\ProgramData\scoop\apps\7zip"),
+            ),
+            (
+                row("winps", "Pester", "Pester", "5.7.0"),
+                at(r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1"),
+            ),
+            // A dependency inside another package.
+            (
+                row("npm", "semver", "semver", "7.6.0"),
+                at(r"C:\Program Files\nodejs\node_modules\npm\node_modules\semver"),
+            ),
+            // A shared directory without the package's metadata.
+            (
+                row("pip", "urllib3", "urllib3", "2.32.3"),
+                at(r"C:\Program Files\Python312\Lib\site-packages"),
+            ),
+            // A package ID whose trailing separator would normalize away.
+            (
+                row("pip", "requests-", "requests-", "2.32.3"),
+                at(r"C:\Program Files\Python312\Lib\site-packages"),
+            ),
+            // Directories whose last components spell a row, without the manager's own files.
+            (
+                row("chocolatey", "email", "email", "1.0"),
+                at(r"C:\Program Files\Python312\Lib\email"),
+            ),
+            (row("uv", "Windows", "Windows", "1"), at(r"C:\Windows")),
+            (
+                row("winps", "Windows", "Windows", "System32"),
+                at(r"C:\Windows\System32"),
+            ),
+            // A directory the Agent cannot classify.
+            (row("scoop", "git", "git", "2.47.0"), at(r"C:\Users\bob\scoop\apps\git")),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 11]);
+    }
+
+    #[test]
+    fn shared_install_location_proves_nothing() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = layout(
+            &[(r"C:\ProgramData\chocolatey\lib\git", MACHINE)],
+            &[(
+                r"C:\ProgramData\chocolatey\lib\git\git.nuspec",
+                "<version>2.47.0</version>",
+            )],
+            &[],
+        );
+        let rows = vec![
+            (
+                row("chocolatey", "git", "git", "2.47.0"),
+                at(r"C:\ProgramData\chocolatey\lib\git"),
+            ),
+            (
+                row("chocolatey", "GIT", "git", "2.47.0"),
+                at(r"C:\ProgramData\chocolatey\lib\GIT"),
+            ),
+        ];
+        installations.directories.push((
+            r"C:\ProgramData\chocolatey\lib\GIT",
+            MACHINE,
+            r"C:\ProgramData\chocolatey\lib\git",
+        ));
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
+    }
+    #[test]
+    fn shared_install_location_proves_nothing_even_when_only_one_row_matches_it() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = layout(
+            &[(r"C:\ProgramData\chocolatey\lib\git", MACHINE)],
+            &[(
+                r"C:\ProgramData\chocolatey\lib\git\git.nuspec",
+                "<version>2.47.0</version>",
+            )],
+            &[],
+        );
+        let rows = vec![
+            (
+                row("chocolatey", "git", "git", "2.47.0"),
+                at(r"C:\ProgramData\chocolatey\lib\git"),
+            ),
+            (
+                row("chocolatey", "git", "git", "2.46.0"),
+                at(r"C:\ProgramData\chocolatey\lib\git"),
+            ),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
+    }
+
+    #[test]
+    fn unusable_install_locations_are_never_opened() {
+        // oracle: mutant a package ID or version that names another directory, or a manager with shared directories, still opens the location
+        let rows = vec![
+            (
+                row("pip", r"..\..\Windows", "x", "1"),
+                at(r"C:\Program Files\Python312\Lib\site-packages"),
+            ),
+            (
+                row("pip", "requests", "requests", r"1\..\..\x"),
+                at(r"C:\Program Files\Python312\Lib\site-packages"),
+            ),
+            (row("scoop", "..", "x", "1"), at(r"C:\ProgramData\scoop\apps")),
+            (
+                row("npm", "a/b/c", "x", "1"),
+                at(r"C:\Program Files\nodejs\node_modules\a\b\c"),
+            ),
+            (
+                row("scoop", "@scope/tool", "x", "1"),
+                at(r"C:\ProgramData\scoop\apps\tool"),
+            ),
+            (
+                row("cargo", "ripgrep", "ripgrep", "14.0.0"),
+                at(r"C:\Users\alice\.cargo\bin"),
+            ),
+            (row("winget", "Git.Git", "Git", "2.47.0"), at(r"C:\Program Files\Git")),
+        ];
+        let mut installations = Fake::default();
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 7]);
+        assert_eq!(installations.lookups, 0);
+    }
+
+    #[test]
+    fn install_location_must_be_a_plain_local_drive_path() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §registration
+        let snapshot = json!({
+            "installedPackages": [
+                { "installLocation": r"C:\Program Files\Git" },
+                { "installLocation": r"\\server\share\git" },
+                { "installLocation": r"\\?\C:\Program Files\Git" },
+                { "installLocation": "relative\\git" },
+                { "installLocation": r"C:\Program Files\Git:stream" },
+                { "installLocation": "C:" },
+                { "installLocation": 42 },
+            ]
+        });
+
+        let locations: Vec<_> = parse_evidence(&snapshot)
+            .into_iter()
+            .map(|evidence| evidence.install_location)
+            .collect();
+
+        assert_eq!(
+            locations,
+            [
+                Some(r"C:\Program Files\Git".to_owned()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
             ]
         );
     }
