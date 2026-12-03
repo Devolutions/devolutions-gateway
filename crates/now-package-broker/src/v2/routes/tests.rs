@@ -1127,6 +1127,26 @@ async fn the_capability_of_a_manager_names_the_opt_ins_its_reading_accepts() {
     assert_eq!(opt_ins, expected);
 }
 
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §manager-vcpkg
+// A Vcpkg request that has `Package.Architecture` is unreadable, whatever architecture it names.
+#[tokio::test]
+async fn the_capability_of_vcpkg_names_no_architecture() {
+    let state = Arc::new(BrokerState {
+        executor: Arc::new(ProbingExecutor(vec![now_policy_api::ManagerName::Vcpkg])),
+        ..state()
+    });
+
+    let reply = send(&state, &client(), get("/v2/capabilities")).await;
+
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let managers = reply.body["Managers"].as_array().expect("Managers is a list");
+    let [vcpkg] = managers.as_slice() else {
+        panic!("the broker found one manager: {reply:?}");
+    };
+    assert_eq!(vcpkg["Manager"], "Vcpkg");
+    assert_eq!(strings(vcpkg, "Architectures"), [""; 0]);
+}
+
 // oracle: mutant naming for PowerShell or PowerShell7 an opt-in its reading accepts although its command carries
 // nothing for it, or leaving out one the broker runs itself
 #[tokio::test]

@@ -31,12 +31,21 @@ pub(super) fn response(
 
 fn manager_capability(capability: v1::ManagerCapability) -> v2::ManagerCapability {
     let manager = manager(capability.manager);
+    // A Vcpkg request that has `Package.Architecture` is unreadable ([§manager-vcpkg]), so its capability offers a
+    // client no architecture to name.
+    //
+    // [§manager-vcpkg]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#manager-vcpkg
+    let architectures = if manager == v2::Manager::Vcpkg {
+        Vec::new()
+    } else {
+        capability.architectures.into_iter().map(architecture).collect()
+    };
 
     v2::ManagerCapability {
         manager,
         operations: capability.operations.into_iter().map(operation).collect(),
         scopes: capability.scopes.into_iter().map(scope).collect(),
-        architectures: capability.architectures.into_iter().map(architecture).collect(),
+        architectures,
         opt_ins: opt_ins(manager).to_vec(),
     }
 }
