@@ -40,8 +40,8 @@ const FORMAT_VERSION_POINTER: &str = "/PolicyFormatVersion";
 /// The 1.x management endpoints never write such a file: their reader reports it as invalid, and repairing it would
 /// overwrite a policy that belongs to the 2.0 endpoints.
 ///
-/// A file is in format 2.x when its `PolicyFormatVersion` is `"2.0.0"`, which the reader's errors tell in every case but
-/// one:
+/// A file is in format 2.x when its `PolicyFormatVersion` is `"2.0.0"`, which the reader's errors tell in every case
+/// but one:
 ///
 /// - No error, or only errors the reader reports once it read that format version: the file is in format 2.x.
 /// - `UnsupportedFormatVersion`, or `MissingKey` for the format version: it is not.

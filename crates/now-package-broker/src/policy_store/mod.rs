@@ -807,7 +807,8 @@ impl PolicyStore {
         ));
         *self.snapshot.write().expect("policy store snapshot lock poisoned") = snapshot;
 
-        // A file the 1.x reader accepted held a policy the 1.x endpoints enforced, even when the 2.0 endpoints held none.
+        // A file the 1.x reader accepted held a policy the 1.x endpoints enforced, even when the 2.0 endpoints held
+        // none.
         let replaced = held.map(|held| (held.id(), held.revision().get())).or_else(|| {
             previous
                 .policy

@@ -28,7 +28,8 @@ impl core::error::Error for UnknownEndpoint {}
 
 /// The path names no operation, because the characters at its `{OperationId}` are not an identifier ([§endpoints]).
 ///
-/// The broker holds no operation with such an id, so the request is `OperationNotFound` ([§status], [§cancel]) unless an earlier outcome of [§errors] applies to it.
+/// The broker holds no operation with such an id, so the request is `OperationNotFound` ([§status], [§cancel]) unless
+/// an earlier outcome of [§errors] applies to it.
 ///
 /// [§endpoints]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#endpoints
 /// [§status]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#status
@@ -69,7 +70,8 @@ pub fn route(method: &str, target: &str) -> Result<Route, UnknownEndpoint> {
         .ok_or(UnknownEndpoint)
 }
 
-/// Returns the characters of `path` at the `{OperationId}` of `template`, or `Some(None)` for a template without one, when the path matches the template.
+/// Returns the characters of `path` at the `{OperationId}` of `template`, or `Some(None)` for a template without one,
+/// when the path matches the template.
 fn match_path<'a>(template: &str, path: &'a str) -> Option<Option<&'a str>> {
     let Some((before, after)) = template.split_once("{OperationId}") else {
         return (template == path).then_some(None);
