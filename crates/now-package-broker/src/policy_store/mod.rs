@@ -205,6 +205,7 @@ struct Snapshot {
     write_capability: PolicyWriteCapability,
     read_only_reason: Option<PolicyReadOnlyReason>,
     configured_path: PathBuf,
+    /// INVARIANT: A hyphenated UUID: 36 ASCII hexadecimal digits and hyphens, the first of them a hexadecimal digit.
     store_token: PolicyStoreToken,
     fingerprint: DiskFingerprint,
     /// What the same observation holds for the 2.0 endpoints.
@@ -331,8 +332,7 @@ impl PolicyStore {
     }
 
     fn management_of(&self, snapshot: &Snapshot, path: v2::PolicyPath) -> v2::PolicyManagement {
-        // INVARIANT: The store mints every store token as a hyphenated UUID: 36 ASCII hexadecimal digits and hyphens,
-        // the first of them a hexadecimal digit.
+        // The store token of a snapshot is a hyphenated UUID, which has the length and the characters of a store token.
         let store_token =
             v2::StoreToken::parse(snapshot.store_token.as_ref()).expect("a hyphenated UUID is a store token");
         snapshot.document.management(
