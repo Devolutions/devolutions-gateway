@@ -96,7 +96,7 @@ fn parse_package(item: &Value) -> anyhow::Result<ParsedPackage> {
             name: required_nonempty_str(item, "name")?.to_owned(),
             version: required_str(item, "version")?.to_owned(),
             available_version: String::new(),
-            // UniGetUI data never establishes ownership; `machine_scope` proves machine-wide rows separately.
+            // UniGetUI data never establishes ownership; `ownership` proves it separately.
             scope: "UNKNOWN".to_owned(),
             source_name: source_name.unwrap_or_default().to_owned(),
             reported_scope: optional_str(item, "reportedScope")?.unwrap_or_default().to_owned(),

@@ -137,10 +137,10 @@ fn states(key: &windows_registry::Key, names: &[String], child: Option<&str>) ->
 
     let mut states = vec![Some(subkey_state(key)?)];
     for name in names {
-        let subkey = super::machine_scope::open_existing_without_links(key, name, KEY_WOW64_64KEY.0).ok()??;
+        let subkey = super::ownership::open_existing_without_links(key, name, KEY_WOW64_64KEY.0).ok()??;
         states.push(Some(subkey_state(&subkey)?));
         if let Some(child) = child {
-            let child = super::machine_scope::open_existing_without_links(&subkey, child, KEY_WOW64_64KEY.0).ok()?;
+            let child = super::ownership::open_existing_without_links(&subkey, child, KEY_WOW64_64KEY.0).ok()?;
             states.push(match child {
                 Some(child) => Some(subkey_state(&child)?),
                 None => None,
@@ -165,7 +165,7 @@ impl Registrations {
     fn read_at(root: &windows_registry::Key, path: &str) -> Option<Self> {
         use windows::Win32::System::Registry::KEY_WOW64_64KEY;
 
-        let user_data = super::machine_scope::open_without_links(root, path, KEY_WOW64_64KEY.0)?;
+        let user_data = super::ownership::open_without_links(root, path, KEY_WOW64_64KEY.0)?;
         Listing::read(user_data, Some("Products")).map(Self)
     }
 
@@ -192,7 +192,7 @@ impl Profiles {
         use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{HKEY, KEY_WOW64_64KEY};
 
-        let list = super::machine_scope::open_without_links(
+        let list = super::ownership::open_without_links(
             windows_registry::LOCAL_MACHINE,
             r"Software\Microsoft\Windows NT\CurrentVersion\ProfileList",
             KEY_WOW64_64KEY.0,
@@ -203,7 +203,7 @@ impl Profiles {
         let listing = Listing::read(list, None)?;
         let mut directories = vec![expand_environment(&listing.key.get_hstring("ProfilesDirectory").ok()?)?];
         for sid in &listing.names {
-            let key = super::machine_scope::open_without_links(&listing.key, sid, KEY_WOW64_64KEY.0)?;
+            let key = super::ownership::open_without_links(&listing.key, sid, KEY_WOW64_64KEY.0)?;
             // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
             unsafe { trust.verify_key(HKEY(key.as_raw()), "profile key") }.ok()?;
             match key.get_hstring("ProfileImagePath") {
@@ -311,7 +311,7 @@ pub(super) fn read_entry_owner(
     for sid in &registrations.0.names {
         let path = format!(r"{sid}\Products\{packed}");
         let registration =
-            match super::machine_scope::open_existing_without_links(&registrations.0.key, &path, KEY_WOW64_64KEY.0) {
+            match super::ownership::open_existing_without_links(&registrations.0.key, &path, KEY_WOW64_64KEY.0) {
                 Ok(Some(registration)) => registration,
                 Ok(None) => continue,
                 Err(()) => return EntryOwner::Unknown,
