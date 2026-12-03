@@ -167,8 +167,7 @@ pub(super) fn create_process(
 
     debug!("Calling process::create_process_as_user");
 
-    // The CI step `Run captured package operation through the LocalSystem Agent` (`crates/agent-policy-tester/run-capture.ps1`)
-    // covers a capturing spawn from session 0 into the client's session, which the unit tests, in one session, cannot.
+    // The CI step `Run captured package operation through the LocalSystem Agent` (`crates/agent-policy-tester/run-capture.ps1`) covers a capturing spawn from session 0 into the client's session, which the unit tests, in one session, cannot.
     //
     // Restrict inheritance to the child's three std handles, for as short a window as possible.
     // The guard is dropped, clearing the inherit flags, right after creation.
