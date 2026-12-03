@@ -13,8 +13,18 @@ use std::collections::HashMap;
 
 use agent_channel_proto::InstalledPackage;
 
+use super::windows_installer::EntryOwner;
+
 /// The ownership scope of a row that matches a proven machine-wide installation.
 const MACHINE_SCOPE: &str = "MACHINE";
+
+/// A machine uninstall entry that only trusted principals can change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MachineEntry {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) owner: EntryOwner,
+}
 
 /// The registry view of a machine-wide uninstall entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,12 +37,12 @@ pub(super) enum View {
 
 /// Sets the scope of each WinGet row that a machine-wide uninstall entry proves to `MACHINE`, leaving every other row as is.
 ///
-/// `entry` returns the display name and display version of the uninstall key named in a view, when only trusted principals can change it.
-/// A row is proven when its package ID is `ARP\Machine\<architecture>\<key>`, no other WinGet row names the same key, and that key's display name and display version equal the row's name and version.
+/// `entry` returns the uninstall key named in a view, when only trusted principals can change it.
+/// A row is proven when its package ID is `ARP\Machine\<architecture>\<key>`, no other WinGet row names the same key, that key's display name and display version equal the row's name and version, and the key belongs to the machine rather than to a user Windows Installer installed it for.
 /// The registry view is part of a key's identity, and a package ID that differs only in case names the same key.
 pub(super) fn mark_machine_rows(
     packages: &mut [InstalledPackage],
-    mut entry: impl FnMut(View, &str) -> Option<(String, String)>,
+    mut entry: impl FnMut(View, &str) -> Option<MachineEntry>,
 ) {
     let winget = |package: &InstalledPackage| package.manager.eq_ignore_ascii_case("winget");
     let keys: Vec<Option<(View, &str)>> = packages
@@ -53,7 +63,9 @@ pub(super) fn mark_machine_rows(
         .filter(|(_, (package, key))| {
             key.filter(|(view, key)| claims.get(&(*view, fold_key_case(key))) == Some(&1))
                 .and_then(|(view, key)| entry(view, key))
-                .is_some_and(|(name, version)| name == package.name && version == package.version)
+                .is_some_and(|entry| {
+                    entry.name == package.name && entry.version == package.version && entry.owner == EntryOwner::Machine
+                })
         })
         .map(|(index, _)| index)
         .collect();
@@ -117,12 +129,12 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
     mark_machine_rows(packages, |view, key| machine_entry(&trust, view, key));
 }
 
-/// Returns the display name and display version of a machine-wide uninstall entry that only trusted principals can change.
+/// Returns a machine uninstall entry that only trusted principals can change.
 // UNTESTED: The entry is read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view, without following a registry link, requires `REG_SZ` values, and passes the trusted-writer check on the same handle it reads.
 // A different path or view, a followed link, or a check on another handle could let a row match an entry its user can write.
 // Check the path and view against WinGet's `ARPHelper::GetARPKey` when changing this function.
 #[cfg(windows)]
-fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, key: &str) -> Option<(String, String)> {
+fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, key: &str) -> Option<MachineEntry> {
     use windows::Win32::System::Registry::{HKEY, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
     use windows_registry::{LOCAL_MACHINE, Type};
 
@@ -130,18 +142,19 @@ fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, k
         View::Wide => KEY_WOW64_64KEY.0,
         View::Narrow => KEY_WOW64_32KEY.0,
     };
-    let key = open_without_links(
+    let entry = open_without_links(
         LOCAL_MACHINE,
         &format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{key}"),
         access,
     )?;
 
-    let name = string(&key, "DisplayName")?;
-    let version = string(&key, "DisplayVersion")?;
+    let name = string(&entry, "DisplayName")?;
+    let version = string(&entry, "DisplayVersion")?;
 
-    // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
-    unsafe { trust.verify_key(HKEY(key.as_raw()), "machine uninstall entry") }.ok()?;
-    return Some((name, version));
+    // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
+    unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.ok()?;
+    let owner = super::windows_installer::read_entry_owner(trust, &entry, key);
+    return Some(MachineEntry { name, version, owner });
 
     fn string(key: &windows_registry::Key, name: &str) -> Option<String> {
         if key.get_type(name).ok()? != Type::String {
@@ -155,7 +168,11 @@ fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, k
 ///
 /// A link would make the checks that follow apply to the key it points to rather than to the key named.
 #[cfg(windows)]
-fn open_without_links(root: &windows_registry::Key, path: &str, access: u32) -> Option<windows_registry::Key> {
+pub(super) fn open_without_links(
+    root: &windows_registry::Key,
+    path: &str,
+    access: u32,
+) -> Option<windows_registry::Key> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         HKEY, KEY_READ, REG_LINK, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegOpenKeyExW,
@@ -222,9 +239,29 @@ mod tests {
             entries
                 .iter()
                 .find(|entry| (entry.0, entry.1) == (view, key))
-                .map(|entry| (entry.2.to_owned(), entry.3.to_owned()))
+                .map(|entry| MachineEntry {
+                    name: entry.2.to_owned(),
+                    version: entry.3.to_owned(),
+                    owner: EntryOwner::Machine,
+                })
         });
         (packages.into_iter().map(|package| package.scope).collect(), lookups)
+    }
+
+    #[test]
+    fn entry_windows_installer_installed_for_a_user_stays_unknown() {
+        // oracle: reference a per-user Microsoft Teams Meeting Add-in has WinGet ID `ARP\Machine\X64\{A7AB73A3-CB10-4AA5-9D38-6AEFFBDE4C91}` and an administrator-only uninstall key under `HKLM`, registered under `Installer\UserData\<user SID>\Products`
+        for owner in [EntryOwner::User("S-1-5-21-1-2-3-1001".to_owned()), EntryOwner::Unknown] {
+            let mut packages = vec![winget_row(KEY_ID, "Example App", "1.2.3")];
+            mark_machine_rows(&mut packages, |_, _| {
+                Some(MachineEntry {
+                    name: "Example App".to_owned(),
+                    version: "1.2.3".to_owned(),
+                    owner: owner.clone(),
+                })
+            });
+            assert_eq!(packages[0].scope, "UNKNOWN", "{owner:?}");
+        }
     }
 
     #[test]
