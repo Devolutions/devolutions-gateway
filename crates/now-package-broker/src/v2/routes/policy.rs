@@ -26,9 +26,9 @@ impl Connection {
 
     /// Replaces the policy file with the document of `request`, when nothing refuses it ([§replacement]).
     ///
-    /// [§replacement]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#replacement
-    ///
     /// The attempt is recorded once the store can decide the request, and the store records its result.
+    ///
+    /// [§replacement]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#replacement
     pub(super) async fn replace(&self, request: &v2::ReplacementRequest) -> Response {
         let replacement = self
             .state
