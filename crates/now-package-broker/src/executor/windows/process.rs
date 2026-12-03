@@ -167,10 +167,8 @@ pub(super) fn create_process(
 
     debug!("Calling process::create_process_as_user");
 
-    // UNTESTED: that a capturing spawn with a handle list works when the broker runs as the service in session 0 and the token targets a user's session.
-    // Microsoft documents that handles are not inherited across sessions, so the child's std handles may not reach it there.
-    // Nothing in CI runs the service.
-    // Check this on a service install when changing the handle list, the token used to spawn, or the session the child is created in.
+    // The CI step `Run captured package operation through the LocalSystem Agent` (`crates/agent-policy-tester/run-capture.ps1`)
+    // covers a capturing spawn from session 0 into the client's session, which the unit tests, in one session, cannot.
     //
     // Restrict inheritance to the child's three std handles, for as short a window as possible.
     // The guard is dropped, clearing the inherit flags, right after creation.
