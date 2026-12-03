@@ -1,0 +1,952 @@
+//! Proves the ownership scope of inventory rows from state the Agent reads itself.
+//!
+//! UniGetUI and the package managers run as the target user, so no value in a snapshot establishes ownership.
+//! Code running as that user can forge a row's reported scope, package ID, name, version or evidence.
+//! A row's evidence only names the installation to check; the Agent then reads that installation itself.
+//! `MACHINE` needs state that only administrators can write, and `USER` needs state in the target user's own profile.
+//! Every row the Agent cannot prove keeps an unknown scope.
+//!
+//! The rules are in `crates/agent-channel-proto/CONTRACT.package-management.md` §inventory.
+
+use std::collections::HashMap;
+
+use agent_channel_proto::InstalledPackage;
+use serde_json::Value;
+
+/// The ownership scope of a row that matches a proven machine-wide installation.
+const MACHINE_SCOPE: &str = "MACHINE";
+
+/// The ownership scope of a row that matches a proven installation of the target user.
+const USER_SCOPE: &str = "USER";
+
+/// Longest registry key name.
+const MAX_KEY_NAME_CHARS: usize = 255;
+
+/// The registry view of a machine-wide uninstall entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum View {
+    /// The 64-bit view: `Registry64` in an installed entry, or `X64` or `Arm64` in a WinGet package ID.
+    Wide,
+    /// The 32-bit view: `Registry32` in an installed entry, or `X86` in a WinGet package ID.
+    Narrow,
+}
+
+/// The installation a row names as its own, before the Agent has checked it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum InstalledEntry {
+    /// An uninstall entry under `HKLM`.
+    MachineArp { view: View, key: String },
+    /// An uninstall entry in the target user's hive.
+    UserArp { key: String },
+    /// An MSIX package.
+    Msix { family_name: String, full_name: String },
+}
+
+/// What UniGetUI claims about a row's installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Evidence {
+    pub(super) installed_entry: Option<InstalledEntry>,
+}
+
+/// Reads the installations rows name, from state the Agent trusts.
+pub(super) trait Installations {
+    /// Returns the display name and display version of a machine-wide uninstall entry that only trusted principals can change.
+    fn machine_entry(&mut self, view: View, key: &str) -> Option<(String, String)>;
+
+    /// Returns the display version of an uninstall entry in the target user's hive.
+    fn user_entry(&mut self, key: &str) -> Option<String>;
+
+    /// Returns whether the MSIX package `full_name` of family `family_name` is registered for the target user.
+    fn msix_registered(&mut self, family_name: &str, full_name: &str) -> bool;
+}
+
+/// Reads each row's evidence from a UniGetUI `GetInventorySnapshot` result, in `installedPackages` order.
+///
+/// Malformed or unknown evidence counts as absent and never fails the snapshot.
+pub(super) fn parse_evidence(snapshot: &Value) -> Vec<Evidence> {
+    let Some(items) = snapshot.get("installedPackages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    return items
+        .iter()
+        .map(|item| Evidence {
+            installed_entry: item.get("installedEntry").and_then(installed_entry),
+        })
+        .collect();
+
+    fn installed_entry(value: &Value) -> Option<InstalledEntry> {
+        let text = |name: &str| value.get(name).and_then(Value::as_str);
+        match text("kind")? {
+            "Arp" => {
+                let view = match text("view")? {
+                    "Registry64" => View::Wide,
+                    "Registry32" => View::Narrow,
+                    _ => return None,
+                };
+                let key = text("key").filter(|key| is_entry_key(key))?.to_owned();
+                match text("hive")? {
+                    "Machine" => Some(InstalledEntry::MachineArp { view, key }),
+                    "User" => Some(InstalledEntry::UserArp { key }),
+                    _ => None,
+                }
+            }
+            "Msix" => {
+                let family_name = text("packageFamilyName").filter(|name| is_plain(name))?;
+                let full_name = text("packageFullName").filter(|name| is_plain(name))?;
+                Some(InstalledEntry::Msix {
+                    family_name: family_name.to_owned(),
+                    full_name: full_name.to_owned(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Sets the scope of each row its evidence or package ID proves, leaving every other row as is.
+///
+/// `evidence` is aligned with `packages`; any other length counts as no evidence at all.
+/// A row with an installed entry is classified from that entry alone:
+/// a machine-wide uninstall entry with the row's version proves `MACHINE`, an uninstall entry of the target user with the row's version proves `USER`, and an MSIX package registered for the target user with the row's version proves `USER`.
+/// A WinGet row without an installed entry is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that entry has the row's name and version.
+/// A row proves nothing when an installation it names, through its installed entry or package ID, is also named by another row of its manager, or when its installed entry and package ID name different installations.
+pub(super) fn classify_rows(
+    installations: &mut dyn Installations,
+    packages: &mut [InstalledPackage],
+    evidence: &[Evidence],
+) {
+    let none = Evidence::default();
+    let evidence: Vec<&Evidence> = if evidence.len() == packages.len() {
+        evidence.iter().collect()
+    } else {
+        vec![&none; packages.len()]
+    };
+
+    // The installation each row is classified from, and every installation the row names.
+    let rows: Vec<(Option<Claim<'_>>, Vec<Target>)> = packages
+        .iter()
+        .zip(&evidence)
+        .map(|(package, evidence)| {
+            let winget = package.manager.eq_ignore_ascii_case("winget");
+            let entry = evidence
+                .installed_entry
+                .as_ref()
+                .filter(|_| winget || package.manager.eq_ignore_ascii_case("installer"));
+            let id_target = package_id_target(&package.id).filter(|_| winget);
+            let mut targets: Vec<Target> = entry.map(Target::of_entry).into_iter().chain(id_target).collect();
+            targets.dedup();
+            let claim = match entry {
+                // A local ID and an installed entry that name different installations contradict each other.
+                Some(_) if 1 < targets.len() => None,
+                Some(entry) => Some(Claim::Entry(entry)),
+                None => machine_arp_key(&package.id)
+                    .filter(|_| winget)
+                    .map(|(view, key)| Claim::PackageId(view, key)),
+            };
+            (claim, targets)
+        })
+        .collect();
+
+    let mut counts: HashMap<(String, &Target), usize> = HashMap::new();
+    for (package, (_, targets)) in packages.iter().zip(&rows) {
+        for target in targets {
+            *counts
+                .entry((package.manager.to_ascii_lowercase(), target))
+                .or_default() += 1;
+        }
+    }
+
+    let scopes: Vec<Option<&'static str>> = packages
+        .iter()
+        .zip(&rows)
+        .map(|(package, (claim, targets))| {
+            let claim = claim.as_ref()?;
+            let manager = package.manager.to_ascii_lowercase();
+            if !targets
+                .iter()
+                .all(|target| counts.get(&(manager.clone(), target)) == Some(&1))
+            {
+                return None;
+            }
+            // An installed entry is compared by version only, because a row linked to a catalog package carries the catalog's name.
+            match claim {
+                Claim::Entry(InstalledEntry::MachineArp { view, key }) => installations
+                    .machine_entry(*view, key)
+                    .is_some_and(|(_, version)| version == package.version)
+                    .then_some(MACHINE_SCOPE),
+                Claim::Entry(InstalledEntry::UserArp { key }) => installations
+                    .user_entry(key)
+                    .is_some_and(|version| version == package.version)
+                    .then_some(USER_SCOPE),
+                Claim::Entry(InstalledEntry::Msix { family_name, full_name }) => {
+                    // INVARIANT: A package full name is `<name>_<version>_<architecture>_<resource ID>_<publisher ID>`, and a package name has no underscore.
+                    (full_name.split('_').nth(1) == Some(package.version.as_str())
+                        && installations.msix_registered(family_name, full_name))
+                    .then_some(USER_SCOPE)
+                }
+                Claim::PackageId(view, key) => {
+                    let (name, version) = installations.machine_entry(*view, key)?;
+                    (name == package.name && version == package.version).then_some(MACHINE_SCOPE)
+                }
+            }
+        })
+        .collect();
+
+    for (package, scope) in packages.iter_mut().zip(scopes) {
+        if let Some(scope) = scope {
+            scope.clone_into(&mut package.scope);
+        }
+    }
+}
+
+/// The installation a row is classified from.
+enum Claim<'a> {
+    Entry(&'a InstalledEntry),
+    /// A machine-wide uninstall entry named by a WinGet package ID.
+    PackageId(View, &'a str),
+}
+
+/// An installation, with names folded by `fold_key_case`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Target {
+    Machine(View, String),
+    User(String),
+    Msix(String),
+}
+
+impl Target {
+    fn of_entry(entry: &InstalledEntry) -> Self {
+        match entry {
+            InstalledEntry::MachineArp { view, key } => Target::Machine(*view, fold_key_case(key)),
+            InstalledEntry::UserArp { key } => Target::User(fold_key_case(key)),
+            InstalledEntry::Msix { full_name, .. } => Target::Msix(fold_key_case(full_name)),
+        }
+    }
+}
+
+/// Folds a registry key name's case so that any two names the registry treats as one fold alike.
+///
+/// The registry maps each character to a single uppercase character.
+/// Full Unicode uppercasing maps every such pair alike too, and also merges a few names the registry keeps apart, such as `ß` and `SS`.
+/// Merging more names only turns a proven row unknown, while merging fewer could let two rows claim one installation.
+fn fold_key_case(key: &str) -> String {
+    key.to_uppercase()
+}
+
+/// Returns whether `name` is a nonempty name with no backslash and no NUL.
+fn is_plain(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['\\', '\0'])
+}
+
+/// Returns whether `key` can name an uninstall entry directly below the uninstall key.
+fn is_entry_key(key: &str) -> bool {
+    // A separator would name a key below the uninstall entry, and a NUL would end the key name early.
+    is_plain(key) && key.chars().count() <= MAX_KEY_NAME_CHARS
+}
+
+/// Parses WinGet's package ID for a machine-wide uninstall entry, `ARP\Machine\<architecture>\<key>`.
+fn machine_arp_key(id: &str) -> Option<(View, &str)> {
+    let (architecture, key) = id.strip_prefix(r"ARP\Machine\")?.split_once('\\')?;
+    let view = match architecture {
+        "X64" | "Arm64" => View::Wide,
+        "X86" => View::Narrow,
+        _ => return None,
+    };
+    is_entry_key(key).then_some((view, key))
+}
+
+/// Returns the installation a WinGet package ID names in any case, when it is WinGet's local ID for an uninstall entry or MSIX package.
+fn package_id_target(id: &str) -> Option<Target> {
+    let id = fold_key_case(id);
+    let view = |architecture: &str| match architecture {
+        "X64" | "ARM64" => Some(View::Wide),
+        "X86" => Some(View::Narrow),
+        _ => None,
+    };
+    if let Some((architecture, key)) = id.strip_prefix(r"ARP\MACHINE\").and_then(|rest| rest.split_once('\\')) {
+        return view(architecture)
+            .filter(|_| is_entry_key(key))
+            .map(|view| Target::Machine(view, key.to_owned()));
+    }
+    if let Some((architecture, key)) = id.strip_prefix(r"ARP\USER\").and_then(|rest| rest.split_once('\\')) {
+        return (view(architecture).is_some() && is_entry_key(key)).then(|| Target::User(key.to_owned()));
+    }
+    let full_name = id.strip_prefix(r"MSIX\")?;
+    is_plain(full_name).then(|| Target::Msix(full_name.to_owned()))
+}
+/// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid`.
+#[cfg(windows)]
+pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPackage], evidence: &[Evidence]) {
+    let trust = now_package_broker::MachineRegistryTrust::establish()
+        .inspect_err(|error| {
+            warn!(
+                error = format!("{error:#}"),
+                "Cannot trust machine uninstall entries; no package reports a machine scope"
+            );
+        })
+        .ok();
+    let msix = windows::Management::Deployment::PackageManager::new()
+        .inspect_err(|error| warn!(%error, "Cannot query MSIX packages; no MSIX package reports a user scope"))
+        .ok();
+    classify_rows(&mut DeviceInstallations { trust, user_sid, msix }, packages, evidence);
+}
+
+#[cfg(windows)]
+struct DeviceInstallations<'a> {
+    trust: Option<now_package_broker::MachineRegistryTrust>,
+    user_sid: &'a str,
+    msix: Option<windows::Management::Deployment::PackageManager>,
+}
+
+#[cfg(windows)]
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+// UNTESTED: Machine entries are read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view and pass the trusted-writer check on the same handle they are read from.
+// User entries are read from the same path in the target user's hive, and MSIX packages from the registrations of the target user.
+// No registry link is followed at any level, because a link in the user's hive could lead to a machine entry or another user's hive.
+// A different path, view, hive, handle or a followed link could let a row match an entry its user can write, or another user's installation.
+// Check the paths and views against WinGet's `ARPHelper::GetARPKey` when changing this implementation.
+#[cfg(windows)]
+impl Installations for DeviceInstallations<'_> {
+    fn machine_entry(&mut self, view: View, key: &str) -> Option<(String, String)> {
+        use windows::Win32::System::Registry::{HKEY, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+
+        let trust = self.trust.as_ref()?;
+        let access = match view {
+            View::Wide => KEY_WOW64_64KEY.0,
+            View::Narrow => KEY_WOW64_32KEY.0,
+        };
+        let key = open_without_links(
+            windows_registry::LOCAL_MACHINE,
+            &format!(r"{UNINSTALL_KEY}\{key}"),
+            access,
+        )?;
+
+        let name = reg_sz(&key, "DisplayName")?;
+        let version = reg_sz(&key, "DisplayVersion")?;
+
+        // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
+        unsafe { trust.verify_key(HKEY(key.as_raw()), "machine uninstall entry") }.ok()?;
+        Some((name, version))
+    }
+
+    fn user_entry(&mut self, key: &str) -> Option<String> {
+        use windows::Win32::System::Registry::KEY_WOW64_64KEY;
+
+        // The hive root is the loaded hive itself; a user can create links only below it.
+        let hive = windows_registry::USERS
+            .options()
+            .read()
+            .access(KEY_WOW64_64KEY.0)
+            .open(self.user_sid)
+            .ok()?;
+        let key = open_without_links(&hive, &format!(r"{UNINSTALL_KEY}\{key}"), KEY_WOW64_64KEY.0)?;
+        reg_sz(&key, "DisplayVersion")
+    }
+
+    fn msix_registered(&mut self, family_name: &str, full_name: &str) -> bool {
+        use windows::core::HSTRING;
+
+        let Some(msix) = &self.msix else {
+            return false;
+        };
+        let Ok(packages) = msix
+            .FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::from(self.user_sid), &HSTRING::from(family_name))
+        else {
+            return false;
+        };
+        let Ok(packages) = packages.First() else {
+            return false;
+        };
+        packages.into_iter().any(|package| {
+            package
+                .Id()
+                .and_then(|id| Ok((id.FullName()?, id.FamilyName()?)))
+                .is_ok_and(|(full, family)| {
+                    full.to_string_lossy().eq_ignore_ascii_case(full_name)
+                        && family.to_string_lossy().eq_ignore_ascii_case(family_name)
+                })
+        })
+    }
+}
+
+/// Opens `path` below `root` one key at a time, failing when any key on the way is a registry link.
+///
+/// A link would make the checks that follow apply to the key it points to rather than to the key named.
+#[cfg(windows)]
+pub(super) fn open_without_links(root: &windows_registry::Key, path: &str, access: u32) -> Option<windows_registry::Key> {
+    open_existing_without_links(root, path, access).ok().flatten()
+}
+
+/// Opens `path` below `root` like [`open_without_links`], returning `Ok(None)` only when a key on the way does not exist.
+///
+/// A link fails rather than counting as missing, even when its target does not exist.
+#[cfg(windows)]
+pub(super) fn open_existing_without_links(
+    root: &windows_registry::Key,
+    path: &str,
+    access: u32,
+) -> Result<Option<windows_registry::Key>, ()> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_READ, REG_LINK, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegOpenKeyExW,
+    };
+    use windows::core::HSTRING;
+
+    let mut current: Option<windows_registry::Key> = None;
+    for name in path.split('\\') {
+        let parent = current.as_ref().unwrap_or(root);
+        let mut handle = HKEY::default();
+        // SAFETY: `parent` is an open registry key, `name` is a null-terminated string that outlives the call, and `handle` is a live out variable.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY(parent.as_raw()),
+                &HSTRING::from(name),
+                Some(REG_OPTION_OPEN_LINK.0),
+                REG_SAM_FLAGS(KEY_READ.0 | access),
+                &mut handle,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(());
+        }
+        // SAFETY: `handle` is an open registry key that nothing else owns.
+        let key = unsafe { windows_registry::Key::from_raw(handle.0) };
+        // A key opened with `REG_OPTION_OPEN_LINK` is a link when it holds its target as a `REG_LINK` value.
+        if key.get_type("SymbolicLinkValue").ok() == Some(windows_registry::Type::Other(REG_LINK.0)) {
+            return Err(());
+        }
+        current = Some(key);
+    }
+    Ok(current)
+}
+/// Returns a `REG_SZ` value that is valid UTF-16.
+#[cfg(windows)]
+fn reg_sz(key: &windows_registry::Key, name: &str) -> Option<String> {
+    if key.get_type(name).ok()? != windows_registry::Type::String {
+        return None;
+    }
+    String::from_utf16(&key.get_hstring(name).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const KEY_ID: &str = r"ARP\Machine\X64\{11111111-2222-3333-4444-555555555555}";
+    const KEY: &str = "{11111111-2222-3333-4444-555555555555}";
+    const MSIX_FAMILY: &str = "Example.App_abcdefghijklm";
+    const MSIX_FULL: &str = "Example.App_1.2.3.0_x64__abcdefghijklm";
+
+    /// Trusted installations, recording every lookup.
+    #[derive(Default)]
+    struct Fake {
+        machine: Vec<(View, &'static str, &'static str, &'static str)>,
+        user: Vec<(&'static str, &'static str)>,
+        msix: Vec<(&'static str, &'static str)>,
+        lookups: usize,
+    }
+
+    impl Installations for Fake {
+        fn machine_entry(&mut self, view: View, key: &str) -> Option<(String, String)> {
+            self.lookups += 1;
+            self.machine
+                .iter()
+                .find(|entry| (entry.0, entry.1) == (view, key))
+                .map(|entry| (entry.2.to_owned(), entry.3.to_owned()))
+        }
+
+        fn user_entry(&mut self, key: &str) -> Option<String> {
+            self.lookups += 1;
+            self.user
+                .iter()
+                .find(|entry| entry.0 == key)
+                .map(|entry| entry.1.to_owned())
+        }
+
+        fn msix_registered(&mut self, family_name: &str, full_name: &str) -> bool {
+            self.lookups += 1;
+            self.msix.contains(&(family_name, full_name))
+        }
+    }
+
+    fn row(manager: &str, id: &str, name: &str, version: &str) -> InstalledPackage {
+        InstalledPackage {
+            manager: manager.to_owned(),
+            source: "winget".to_owned(),
+            source_name: String::new(),
+            id: id.to_owned(),
+            name: name.to_owned(),
+            version: version.to_owned(),
+            available_version: String::new(),
+            scope: "UNKNOWN".to_owned(),
+            reported_scope: String::new(),
+        }
+    }
+
+    fn winget_row(id: &str, name: &str, version: &str) -> InstalledPackage {
+        row("winget", id, name, version)
+    }
+
+    fn with(entry: InstalledEntry) -> Evidence {
+        Evidence {
+            installed_entry: Some(entry),
+        }
+    }
+
+    fn machine_arp(key: &str) -> InstalledEntry {
+        InstalledEntry::MachineArp {
+            view: View::Wide,
+            key: key.to_owned(),
+        }
+    }
+
+    fn classify(installations: &mut Fake, rows: Vec<(InstalledPackage, Evidence)>) -> Vec<String> {
+        let (mut packages, evidence): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        classify_rows(installations, &mut packages, &evidence);
+        packages.into_iter().map(|package| package.scope).collect()
+    }
+
+    fn no_evidence(rows: Vec<InstalledPackage>) -> Vec<(InstalledPackage, Evidence)> {
+        rows.into_iter().map(|row| (row, Evidence::default())).collect()
+    }
+
+    #[test]
+    fn matching_machine_entry_proves_machine_scope() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, KEY, "Example App", "1.2.3")],
+            ..Default::default()
+        };
+
+        let scopes = classify(
+            &mut installations,
+            no_evidence(vec![winget_row(KEY_ID, "Example App", "1.2.3")]),
+        );
+
+        assert_eq!(scopes, ["MACHINE"]);
+    }
+
+    #[test]
+    fn architectures_select_the_registry_view_winget_reads() {
+        // oracle: reference microsoft/winget-cli@05e9d6984607c27b283ba5972d361534d493e1ac:src/AppInstallerRepositoryCore/Microsoft/ARPHelper.cpp ARPHelper::GetARPKey opens X86 machine entries in the 32-bit view
+        let mut installations = Fake {
+            machine: vec![
+                (View::Narrow, "Narrow", "Narrow App", "1"),
+                (View::Wide, "Wide", "Wide App", "1"),
+            ],
+            ..Default::default()
+        };
+        let rows = vec![
+            winget_row(r"ARP\Machine\X86\Narrow", "Narrow App", "1"),
+            winget_row(r"ARP\Machine\Arm64\Wide", "Wide App", "1"),
+            winget_row(r"ARP\Machine\X64\Narrow", "Narrow App", "1"),
+        ];
+
+        assert_eq!(
+            classify(&mut installations, no_evidence(rows)),
+            ["MACHINE", "MACHINE", "UNKNOWN"]
+        );
+    }
+
+    #[test]
+    fn forged_scope_label_or_machine_id_without_a_machine_entry_stays_unknown() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let forged = InstalledPackage {
+            reported_scope: "Machine".to_owned(),
+            ..winget_row(KEY_ID, "Example App", "1.2.3")
+        };
+        let label_only = InstalledPackage {
+            reported_scope: "Machine".to_owned(),
+            ..winget_row("Example.App", "Example App", "1.2.3")
+        };
+
+        assert_eq!(
+            classify(&mut Fake::default(), no_evidence(vec![forged, label_only])),
+            ["UNKNOWN"; 2]
+        );
+    }
+
+    #[test]
+    fn entry_with_another_name_or_version_stays_unknown() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, KEY, "Example App", "1.2.3")],
+            ..Default::default()
+        };
+
+        for row in [
+            winget_row(KEY_ID, "Example App", "1.2"),
+            winget_row(KEY_ID, "example app", "1.2.3"),
+        ] {
+            installations.lookups = 0;
+            assert_eq!(classify(&mut installations, no_evidence(vec![row])), ["UNKNOWN"]);
+            assert_eq!(installations.lookups, 1);
+        }
+    }
+
+    #[test]
+    fn catalog_and_per_user_ids_without_evidence_are_never_looked_up() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let rows = vec![
+            winget_row("Example.App", "Example App", "1.2.3"),
+            winget_row(r"ARP\User\X64\Example", "Example App", "1.2.3"),
+            winget_row(r"MSIX\Example_1.2.3_x64__abcdefghijklm", "Example App", "1.2.3"),
+            winget_row(r"ARP\Machine\Arm\Example", "Example App", "1.2.3"),
+            winget_row(r"ARP\Machine\X64\Example\Nested", "Example App", "1.2.3"),
+            winget_row(r"ARP\Machine\X64\", "Example App", "1.2.3"),
+        ];
+        let mut installations = Fake::default();
+
+        assert_eq!(classify(&mut installations, no_evidence(rows)), ["UNKNOWN"; 6]);
+        assert_eq!(installations.lookups, 0);
+    }
+
+    #[test]
+    fn duplicated_package_id_or_other_manager_stays_unknown() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, KEY, "Example App", "1.2.3")],
+            ..Default::default()
+        };
+        let duplicates = vec![
+            winget_row(KEY_ID, "Example App", "1.2.3"),
+            winget_row(KEY_ID, "Example App", "1.2.3"),
+        ];
+        assert_eq!(classify(&mut installations, no_evidence(duplicates)), ["UNKNOWN"; 2]);
+
+        let other_manager = vec![row("chocolatey", KEY_ID, "Example App", "1.2.3")];
+        assert_eq!(classify(&mut installations, no_evidence(other_manager)), ["UNKNOWN"]);
+    }
+
+    #[test]
+    fn catalog_row_is_proven_from_its_installed_entry_by_version() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            user: vec![("{771F}_is1", "1.140.0")],
+            msix: vec![(MSIX_FAMILY, MSIX_FULL)],
+            ..Default::default()
+        };
+        let rows = vec![
+            (
+                winget_row("Git.Git", "Git for Windows", "2.47.0"),
+                with(machine_arp("Git_is1")),
+            ),
+            (
+                winget_row("Microsoft.VisualStudioCode", "Visual Studio Code", "1.140.0"),
+                with(InstalledEntry::UserArp {
+                    key: "{771F}_is1".to_owned(),
+                }),
+            ),
+            (
+                winget_row("9EXAMPLE", "Example App", "1.2.3.0"),
+                with(InstalledEntry::Msix {
+                    family_name: MSIX_FAMILY.to_owned(),
+                    full_name: MSIX_FULL.to_owned(),
+                }),
+            ),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["MACHINE", "USER", "USER"]);
+    }
+
+    #[test]
+    fn installed_entry_that_disagrees_with_the_device_stays_unknown() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            user: vec![("{771F}_is1", "1.140.0")],
+            msix: vec![(MSIX_FAMILY, MSIX_FULL)],
+            ..Default::default()
+        };
+        let rows = vec![
+            // Another version than the entry records.
+            (winget_row("Git.Git", "Git", "2.46.0"), with(machine_arp("Git_is1"))),
+            // A machine entry claimed in the user's hive.
+            (
+                winget_row("Git.Git.User", "Git", "2.47.0"),
+                with(InstalledEntry::UserArp {
+                    key: "Git_is1".to_owned(),
+                }),
+            ),
+            // A user entry claimed under HKLM.
+            (
+                winget_row("Microsoft.VisualStudioCode", "Visual Studio Code", "1.140.0"),
+                with(machine_arp("{771F}_is1")),
+            ),
+            // An MSIX package with another version than its full name.
+            (
+                winget_row("9EXAMPLE", "Example App", "1.2.4.0"),
+                with(InstalledEntry::Msix {
+                    family_name: MSIX_FAMILY.to_owned(),
+                    full_name: MSIX_FULL.to_owned(),
+                }),
+            ),
+            // An MSIX package not registered for the user.
+            (
+                winget_row("9OTHER", "Other App", "1.0.0.0"),
+                with(InstalledEntry::Msix {
+                    family_name: "Other.App_abcdefghijklm".to_owned(),
+                    full_name: "Other.App_1.0.0.0_x64__abcdefghijklm".to_owned(),
+                }),
+            ),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 5]);
+    }
+
+    #[test]
+    fn installed_entry_replaces_the_package_id_rule() {
+        // oracle: mutant a row with a failing installed entry falls back to its package ID
+        let mut installations = Fake {
+            machine: vec![(View::Wide, KEY, "Example App", "1.2.3")],
+            ..Default::default()
+        };
+        let rows = vec![(
+            winget_row(KEY_ID, "Example App", "1.2.3"),
+            with(InstalledEntry::UserArp { key: KEY.to_owned() }),
+        )];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"]);
+    }
+
+    #[test]
+    fn shared_installed_entry_or_other_manager_proves_nothing() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            ..Default::default()
+        };
+        let shared = vec![
+            (winget_row("Git.Git", "Git", "2.47.0"), with(machine_arp("Git_is1"))),
+            (winget_row("Other.Git", "Git", "2.47.0"), with(machine_arp("Git_is1"))),
+        ];
+        assert_eq!(classify(&mut installations, shared), ["UNKNOWN"; 2]);
+
+        let other_manager = vec![(row("pip", "git", "Git", "2.47.0"), with(machine_arp("Git_is1")))];
+        assert_eq!(classify(&mut installations, other_manager), ["UNKNOWN"]);
+
+        let installer = vec![(row("installer", "Git", "Git", "2.47.0"), with(machine_arp("Git_is1")))];
+        assert_eq!(classify(&mut installations, installer), ["MACHINE"]);
+    }
+
+    #[test]
+    fn rows_naming_one_installation_in_different_spellings_prove_nothing() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            ..Default::default()
+        };
+        let case_variants = vec![
+            (winget_row("Git.Git", "Git", "2.47.0"), with(machine_arp("Git_is1"))),
+            (winget_row("Other.Git", "Git", "2.47.0"), with(machine_arp("GIT_IS1"))),
+        ];
+        assert_eq!(classify(&mut installations, case_variants), ["UNKNOWN"; 2]);
+
+        let evidence_and_package_id = vec![
+            (winget_row("Git.Git", "Git", "2.47.0"), with(machine_arp("Git_is1"))),
+            (
+                winget_row(r"ARP\Machine\Arm64\Git_is1", "Git", "2.47.0"),
+                Evidence::default(),
+            ),
+        ];
+        assert_eq!(classify(&mut installations, evidence_and_package_id), ["UNKNOWN"; 2]);
+
+        let nul = vec![(
+            winget_row("ARP\\Machine\\X64\\Git_is1\0a", "Git", "2.47.0"),
+            Evidence::default(),
+        )];
+        installations.lookups = 0;
+        assert_eq!(classify(&mut installations, nul), ["UNKNOWN"]);
+        assert_eq!(installations.lookups, 0);
+    }
+
+    #[test]
+    fn package_id_names_an_installation_even_beside_an_installed_entry() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            user: vec![("Example", "1.0"), ("Other", "2.47.0")],
+            msix: vec![(MSIX_FAMILY, MSIX_FULL)],
+            ..Default::default()
+        };
+        let user_entry = InstalledEntry::UserArp {
+            key: "Example".to_owned(),
+        };
+        let msix = InstalledEntry::Msix {
+            family_name: MSIX_FAMILY.to_owned(),
+            full_name: MSIX_FULL.to_owned(),
+        };
+        let rows = vec![
+            // A row without evidence whose local ID names the user entry another row claims.
+            (winget_row("Example.App", "Example", "1.0"), with(user_entry)),
+            (
+                winget_row(r"ARP\User\X64\Example", "Example", "1.0"),
+                Evidence::default(),
+            ),
+            // A row whose local ID names the MSIX package another row claims.
+            (winget_row("9EXAMPLE", "Example App", "1.2.3.0"), with(msix)),
+            (
+                winget_row(&format!(r"MSIX\{MSIX_FULL}"), "Example App", "1.2.3.0"),
+                Evidence::default(),
+            ),
+            // A row whose installed entry hides a package ID naming the machine entry another row claims.
+            (winget_row("Git.Git", "Git", "2.47.0"), with(machine_arp("Git_is1"))),
+            (
+                winget_row(r"ARP\Machine\X64\GIT_IS1", "Git", "2.47.0"),
+                with(InstalledEntry::UserArp {
+                    key: "Other".to_owned(),
+                }),
+            ),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 6]);
+    }
+
+    #[test]
+    fn one_row_per_manager_may_name_an_installation() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            ..Default::default()
+        };
+        let rows = vec![
+            (winget_row("Git.Git", "Git", "2.47.0"), with(machine_arp("Git_is1"))),
+            (row("installer", "Git", "Git", "2.47.0"), with(machine_arp("Git_is1"))),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["MACHINE"; 2]);
+    }
+
+    #[test]
+    fn user_and_msix_installations_named_in_any_case_prove_nothing() {
+        // oracle: reference the registry maps `ᾀ` (U+1F80) and `ᾈ` (U+1F88) to one character, https://devblogs.microsoft.com/oldnewthing/20200804-00/?p=104040
+        let mut installations = Fake {
+            user: vec![("ᾀ", "1.0"), ("ᾈ", "1.0")],
+            msix: vec![(MSIX_FAMILY, MSIX_FULL)],
+            ..Default::default()
+        };
+        let user = |key: &str| with(InstalledEntry::UserArp { key: key.to_owned() });
+        let msix = |full_name: &str| {
+            with(InstalledEntry::Msix {
+                family_name: MSIX_FAMILY.to_owned(),
+                full_name: full_name.to_owned(),
+            })
+        };
+        let rows = vec![
+            (winget_row("A", "A", "1.0"), user("ᾀ")),
+            (winget_row("B", "B", "1.0"), user("ᾈ")),
+            (winget_row("C", "C", "1.2.3.0"), msix(MSIX_FULL)),
+            (winget_row("D", "D", "1.2.3.0"), msix(&MSIX_FULL.to_lowercase())),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 4]);
+    }
+
+    #[test]
+    fn installed_entry_that_contradicts_the_local_id_proves_nothing() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            ..Default::default()
+        };
+
+        let contradicting = vec![(
+            winget_row(r"ARP\User\X64\Example", "Git", "2.47.0"),
+            with(machine_arp("Git_is1")),
+        )];
+        assert_eq!(classify(&mut installations, contradicting), ["UNKNOWN"]);
+        let agreeing = vec![(
+            winget_row(r"ARP\Machine\X64\Git_is1", "Git", "2.47.0"),
+            with(machine_arp("Git_is1")),
+        )];
+        assert_eq!(classify(&mut installations, agreeing), ["MACHINE"]);
+    }
+
+    #[test]
+    fn misaligned_evidence_is_ignored() {
+        // oracle: mutant evidence is applied to the wrong rows when UniGetUI and the parser disagree on the row count
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            ..Default::default()
+        };
+        let mut packages = vec![
+            winget_row("Git.Git", "Git", "2.47.0"),
+            winget_row("Other", "Other", "1"),
+        ];
+
+        classify_rows(&mut installations, &mut packages, &[with(machine_arp("Git_is1"))]);
+
+        assert!(packages.iter().all(|package| package.scope == "UNKNOWN"));
+    }
+
+    #[test]
+    fn evidence_is_parsed_per_row_and_malformed_evidence_counts_as_absent() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §registration
+        let arp = |hive: &str, view: &str, key: &str| json!({ "installedEntry": { "kind": "Arp", "hive": hive, "view": view, "key": key } });
+        let snapshot = json!({
+            "installedPackages": [
+                arp("Machine", "Registry64", "Git_is1"),
+                arp("Machine", "Registry32", "Old"),
+                arp("User", "Registry64", "{771F}_is1"),
+                { "installedEntry": { "kind": "Msix", "packageFamilyName": MSIX_FAMILY, "packageFullName": MSIX_FULL } },
+                {},
+                { "installedEntry": null },
+                arp("Machine", "Registry64", r"Nested\Key"),
+                arp("Machine", "Registry64", ""),
+                arp("Machine", "Registry64", &"k".repeat(256)),
+                // A WinGet architecture label is not a view.
+                arp("Machine", "X64", "Key"),
+                arp("machine", "Registry64", "Key"),
+                arp("Machine", "Registry64", "Key\0Suffix"),
+                { "installedEntry": { "kind": "Msix", "packageFamilyName": r"Example\App", "packageFullName": MSIX_FULL } },
+                { "installedEntry": { "kind": "Msix", "packageFamilyName": MSIX_FAMILY, "packageFullName": "Example\u{0}App" } },
+                { "installedEntry": { "kind": "Arp", "hive": "Machine", "view": "Registry64" } },
+                { "installedEntry": { "kind": "Msix", "packageFamilyName": MSIX_FAMILY } },
+                { "installedEntry": { "kind": "Future" } },
+            ]
+        });
+
+        let entries: Vec<_> = parse_evidence(&snapshot)
+            .into_iter()
+            .map(|evidence| evidence.installed_entry)
+            .collect();
+
+        assert_eq!(
+            entries,
+            [
+                Some(machine_arp("Git_is1")),
+                Some(InstalledEntry::MachineArp {
+                    view: View::Narrow,
+                    key: "Old".to_owned()
+                }),
+                Some(InstalledEntry::UserArp {
+                    key: "{771F}_is1".to_owned()
+                }),
+                Some(InstalledEntry::Msix {
+                    family_name: MSIX_FAMILY.to_owned(),
+                    full_name: MSIX_FULL.to_owned()
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+}

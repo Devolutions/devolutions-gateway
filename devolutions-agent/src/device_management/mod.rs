@@ -1,12 +1,12 @@
 //! Handles device-management requests for UniGetUI discovery, package inventory and software catalogs.
 
 mod context;
-#[cfg(any(windows, test))]
-mod machine_scope;
 #[cfg(windows)]
 mod operation;
 #[cfg(any(windows, test))]
 mod operation_journal;
+#[cfg(any(windows, test))]
+mod ownership;
 #[cfg(any(windows, test))]
 mod rescan;
 #[cfg(any(windows, test))]
@@ -522,17 +522,19 @@ async fn collect_inventory(
         .request("GetInventorySnapshot", serde_json::json!({}))
         .await
         .context("safe UniGetUI inventory snapshot is unavailable")?;
+    let evidence = ownership::parse_evidence(&snapshot);
     let snapshot = unigetui::parse_snapshot(snapshot)?;
 
-    // UNTESTED: Every inventory reply passes through the machine-scope proof, and a row keeps the unknown scope `parse_snapshot` gave it unless the proof replaces it.
+    // UNTESTED: Every inventory reply passes through the ownership proof, and a row keeps the unknown scope `parse_snapshot` gave it unless the proof replaces it.
     // Tests reach neither UniGetUI nor the registry here; check that no other path builds an inventory reply when changing this function.
+    let user_sid = endpoint.user_sid().to_string();
     tokio::task::spawn_blocking(move || {
         let mut snapshot = snapshot;
-        machine_scope::prove_machine_rows(&mut snapshot.packages);
+        ownership::classify_device_rows(&user_sid, &mut snapshot.packages, &evidence);
         snapshot
     })
     .await
-    .context("machine-scope worker failed")
+    .context("ownership worker failed")
 }
 
 #[cfg(not(windows))]

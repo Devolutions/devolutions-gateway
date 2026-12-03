@@ -201,6 +201,23 @@ UniGetUI sends no other manager member, so executable paths, arguments and captu
 The `sources`, `installedPackages` and `updates` arrays use the item shapes of `GET /uniget/v1/sources`, `GET /uniget/v1/packages/installed` and `GET /uniget/v1/packages/updates`, respectively.
 The source-safety rules in `CONTRACT.package-management.md §inventory` apply.
 An installed-package item may omit `systemRestartPending` when no value was captured in memory.
+An installed-package item may carry an `installedEntry` member naming the installation the row describes, copied from the last completed installed scan.
+UniGetUI omits it when unknown, never sends it as null, and sends it on no `updates` item.
+It is evidence for the Agent only, which never forwards it to the Authority.
+
+| `kind` | Other members | Meaning |
+| --- | --- | --- |
+| `Arp` | `hive` (`Machine` or `User`), `view` (`Registry64` or `Registry32`), `key` (string) | The uninstall entry WinGet or the `installer` manager matched to the row, in the registry view that holds it. |
+| `Msix` | `packageFamilyName` (string), `packageFullName` (string) | The MSIX package WinGet matched to the row. |
+
+`view` is the registry view to open: WinGet's architecture `X64` or `Arm64` maps to `Registry64`, and `X86` to `Registry32`.
+WinGet lists no machine entry with the architecture `Arm` on a supported system, and UniGetUI sends no `installedEntry` for one.
+`key` is the uninstall subkey name, verbatim.
+UniGetUI sends `installedEntry` for every WinGet row whose matched installation it knows, including rows linked to a catalog package.
+When `installedEntry` members would make the response exceed the frame size in `CONTRACT.package-management.md §registration`, UniGetUI omits `installedEntry` from every row instead of failing.
+The Agent treats an `installedEntry` as absent for that row, without failing the snapshot, when it is not an object, its `kind` is neither `Arp` nor `Msix`, or a member its `kind` requires is missing, not a string, or not one of the values above.
+For `Arp`, `key` must also be 1 to 255 characters with no backslash and no NUL; for `Msix`, both names must be nonempty with no backslash and no NUL.
+Other members are ignored.
 `GetInventorySnapshot` returns scan timestamps as RFC 3339 strings with UTC offset zero, at most nine fractional digits and no leap seconds.
 `installedPackages` lists packages only of managers whose `installedScan` is `Completed`, and `updates` lists updates only of managers whose `updatesCompletedAt` is a string.
 When UniGetUI cannot report its managers and copy their scans as `CONTRACT.package-management.md §inventory` requires, it answers `Failed` or `UnsupportedCommand` without a snapshot.
@@ -276,13 +293,16 @@ The Agent sets `available_version` only from an update whose installed version e
 The Authority does not treat an available version as proof or authorization.
 Every inventory request includes the target user UUID, as do install, update and uninstall requests.
 The ownership `scope` is `USER`, `MACHINE` or `UNKNOWN`.
-The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name or version, establishes it alone.
-The Agent reports `MACHINE` for a row whose manager is WinGet when all of the following hold, and `UNKNOWN` for every other row:
+The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name, version or installed entry, establishes it alone.
 
-- The row's package ID is `ARP\Machine\<architecture>\<key>`, the ID WinGet gives a machine-wide uninstall entry that it does not link to a catalog package, where `<architecture>` is `X64`, `Arm64` or `X86` and `<key>` contains no backslash and no NUL.
-- No other WinGet row names the same key in the same view, in any case; the Agent compares package IDs after full Unicode uppercasing, which treats as one every pair of names the registry treats as one, and a few more, such as `ß` and `SS`.
-- The key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 32-bit registry view for `X86` and the 64-bit view otherwise, reached without following a registry link at any level, has a `REG_SZ` `DisplayName` equal to the row's `name` and a `REG_SZ` `DisplayVersion` equal to its `version`.
-- Only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` own that key or are granted a right to change its values or security descriptor or to delete it, apart from `TERMINAL SERVER USER`, which Windows adds to Remote Desktop users' tokens only while `TSUserEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` is nonzero.
+The Agent opens every registry key below without following a registry link at any level of its path.
+To tell whether two rows name the same installation, the Agent compares registry key names, MSIX package full names and package IDs after full Unicode uppercasing, which treats as one every pair of names the registry treats as one, and a few more, such as `ß` and `SS`.
+
+A trusted machine entry is a key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 64-bit or the 32-bit registry view, for which all of the following hold:
+
+- `<key>` contains no backslash and no NUL.
+- The key has a `REG_SZ` `DisplayName` and a `REG_SZ` `DisplayVersion`.
+- Only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` own the key or are granted a right to change its values or security descriptor or to delete it, apart from `TERMINAL SERVER USER`, which Windows adds to the tokens of Remote Desktop users who log on while `TSUserEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` is nonzero.
 - `TSUserEnabled` is absent or zero.
 - The key belongs to the machine rather than to one user.
   Windows Installer writes the uninstall key of a product installed for one user under `HKLM` too, with the same security, and registers the product under `HKLM\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\<SID>\Products\<packed code>` in the 64-bit view, with `S-1-5-18` for a machine-wide installation.
@@ -298,15 +318,35 @@ The Agent reports `MACHINE` for a row whose manager is WinGet when all of the fo
   When the subkeys of `UserData`, of a SID key below it or of that SID's `Products` key change between that listing and the end of the Agent's checks, including when a `Products` key is created, no row is `MACHINE`.
 - The Agent reads `DisplayName`, `DisplayVersion`, `WindowsInstaller` and `InstallLocation` again after the ownership check, and they are unchanged.
 
+A user entry is a key `<key>` under `Software\Microsoft\Windows\CurrentVersion\Uninstall` in the target user's loaded hive with a `REG_SZ` `DisplayVersion`.
+
+A row names an installation through its `installedEntry`, when the Agent considers it, and through its package ID when that ID is WinGet's local ID for an installation: `ARP\Machine\<architecture>\<key>` a machine entry, `ARP\User\<architecture>\<key>` a user entry and `MSIX\<package full name>` an MSIX package.
+In a package ID, the architecture `X64` or `Arm64` selects the 64-bit view and `X86` the 32-bit view; any other architecture, or a key containing a backslash or NUL, names nothing.
+A machine entry's view is part of its identity.
+The Agent considers the `installedEntry` of WinGet and `installer` rows only.
+A row that names an installation another row of the same manager also names is `UNKNOWN`, and so is a row whose `installedEntry` names another installation than its package ID does.
+
+A row with an `installedEntry` the Agent considers is classified from it alone:
+
+- `Arp` with `hive` `Machine`: `MACHINE` when `key`, in the 64-bit view for `Registry64` and the 32-bit view for `Registry32`, is a trusted machine entry whose `DisplayVersion` equals the row's `version`.
+- `Arp` with `hive` `User`: `USER` when `key` is a user entry whose `DisplayVersion` equals the row's `version`, whatever the `view`.
+- `Msix`: `USER` when the package `packageFullName`, of family `packageFamilyName`, is registered for the target user, and the version field of `packageFullName` equals the row's `version`; a package an administrator provisioned for every user is registered per user, so it is `USER` too.
+
+A WinGet row without an `installedEntry` is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that key is a trusted machine entry whose `DisplayName` and `DisplayVersion` equal the row's `name` and `version`.
+That is the ID WinGet gives a machine-wide uninstall entry it does not link to a catalog package.
+Every other row is `UNKNOWN`, including any row whose evidence disagrees with what the Agent reads.
+
 Names and versions compare exactly, including case.
-When the Agent cannot read `TSUserEnabled`, it reports `UNKNOWN` for every row.
+An `installedEntry` is compared by version only, because a row linked to a catalog package carries the catalog's name.
+Which entry a catalog-linked row names comes from WinGet's matching in the target user's session, so a forged `installedEntry` can name any trusted machine entry with the row's version that no other row of its manager names.
+A row describes the one installation its `installedEntry` names.
+When the same package and version are installed both machine-wide and for the target user, UniGetUI may report one row that names either entry; its scope is that of the entry it names, and it says nothing about the other installation.
+When the Agent cannot read `TSUserEnabled`, no row is `MACHINE`.
 The Agent reads `TSUserEnabled` again once it has checked every row, and reports `UNKNOWN` for every row unless it is still absent or zero.
 A key whose `SymbolicLinkValue` the Agent cannot query, other than because it is absent, counts as a registry link.
 A key changed by a Remote Desktop user while `TSUserEnabled` was nonzero, or by a session that logged on then and has not logged off, can still prove a row.
-A catalog-linked WinGet row carries the catalog's package ID and name, so it is `UNKNOWN`.
-The Agent does not report `USER`.
 The Authority accepts `USER`, `MACHINE` and `UNKNOWN`, and rejects a collection containing any other scope value.
-An Authority that accepts only `UNKNOWN` rejects every collection that contains a `MACHINE` row, so the Agent requires an Authority that accepts all three values.
+An Authority that accepts only `UNKNOWN` rejects every collection that contains a `MACHINE` or `USER` row, so the Agent requires an Authority that accepts all three values.
 `reported_scope` preserves UniGetUI's raw `reportedScope` value separately from ownership.
 When `reportedScope` is null or absent, `reported_scope` is empty.
 UniGetUI aliases `Global` to `Machine` and `Local` to `User`, but those labels do not establish ownership across managers.
