@@ -47,8 +47,9 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     // Without `--source`, WinGet searches its configured sources, or the installed package for uninstall.
     // UNTESTED: An elevated run resolves a source name only through configuration that administrators control.
     // WinGet defines sources only in its built-in list, machine Group Policy, and registrations that it verifies
-    // against a hash only administrators can write. If WinGet accepted a source the user defines, elevated runs
-    // would have to refuse named sources; check with `winget source add` from a non-elevated shell after an upgrade.
+    // against a hash only administrators can write.
+    // If WinGet accepted a source the user defines, elevated runs would have to refuse named sources.
+    // Check with `winget source add` from a non-elevated shell after an upgrade.
     if let Some(source) = source {
         command.splice(4..4, ["--source".to_owned(), source.to_owned()]);
     }
@@ -122,13 +123,18 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
 
 /// Reject custom parameters whose effect policy evaluation cannot see.
 fn validate_custom_parameters(request: &PackageRequest) -> anyhow::Result<()> {
-    if let Some(parameter) = request
-        .options
-        .custom_parameters
-        .iter()
-        .find(|parameter| crate::evaluator::has_non_ascii_option_name(&parameter.0))
-    {
-        bail!("WinGet custom option names must be ASCII: {}", parameter.0);
+    for parameter in &request.options.custom_parameters {
+        if crate::evaluator::has_non_ascii_option_name(&parameter.0) {
+            bail!("WinGet custom option names must be ASCII: {}", parameter.0);
+        }
+        // WinGet strips every leading `-` of a long option, so `---override` is `--override`, which a
+        // `DeniedCustomParameters` pattern written for `--override` does not match.
+        if parameter.0.starts_with("---") {
+            bail!(
+                "WinGet custom options must start with at most two hyphens: {}",
+                parameter.0
+            );
+        }
     }
 
     let custom = crate::evaluator::custom_options(ManagerName::Winget, &request.options.custom_parameters);
@@ -410,6 +416,21 @@ mod tests {
         let mut request = make_request();
         request.options.custom_parameters = custom_parameters(&["--log=C:\\Temp\\\u{e9}.txt"]);
         build_winget_command(&request).expect("a non-ASCII value is accepted");
+
+        // The contract reads every element that starts with `-` as naming an option, values included.
+        let mut request = make_request();
+        request.options.custom_parameters = custom_parameters(&["--custom", "-\u{e9}"]);
+        build_winget_command(&request).expect_err("an option-like value is checked too");
+    }
+
+    // oracle: reference winget-cli `ParseArgumentsStateMachine::StepInternal`, which strips every leading `-` of a long option
+    #[test]
+    fn long_options_with_surplus_hyphens_are_rejected() {
+        for value in ["---override=/DIR=C:\\Windows", "---source=msstore", "----silent"] {
+            let mut request = make_request();
+            request.options.custom_parameters = custom_parameters(&[value]);
+            build_winget_command(&request).expect_err(value);
+        }
     }
 
     fn custom_parameters(values: &[&str]) -> Vec<CustomParameterString> {

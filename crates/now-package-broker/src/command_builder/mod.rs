@@ -54,9 +54,12 @@ fn build_manager_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
 /// Build a command line for a remote grant.
 ///
 /// Unlike [`build_command`], this allows a PowerShell 7 update with an empty source and scopes its uninstalls.
+/// PowerShell requests are validated for the requested elevation the grant runs with, even with a machine scope.
 pub(crate) fn build_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     match request.manager {
+        ManagerName::PowerShell => powershell::build_powershell5_remote_grant_command(request),
         ManagerName::PowerShell7 => powershell::build_powershell7_remote_grant_command(request),
+        ManagerName::Scoop => scoop::build_scoop_remote_grant_command(request),
         _ => build_manager_command(request),
     }
 }

@@ -408,6 +408,24 @@ fn run_plan(
         _ => None,
     };
 
+    // A refusal of the main command, such as an elevated run whose configuration non-administrators can change,
+    // must come before any requested process is killed.
+    // Without a pre-operation command, nothing changes the user's environment before the main command, so it is
+    // prepared now and its guards are held through execution.
+    // UNTESTED: Tests can't run a plan with a real token, so none checks that preparation precedes the kills.
+    // Preparing after the kills would terminate the user's processes for a request that is then refused.
+    // Check with an elevated Chocolatey request that names a process to kill and a configuration file users can write.
+    let early_command = if ctx.pre_command.is_none() {
+        Some(prepare_main_command_in(
+            &ctx.command,
+            None,
+            Some(&user_env),
+            requires_elevation,
+        )?)
+    } else {
+        None
+    };
+
     // SECURITY: Every elevated process of the plan gets the machine environment, with profile folders that only
     // administrators can write; see `elevated_env`.
     // UNTESTED: Elevated plans pass this environment to every process they create. Tests can't obtain an elevated
@@ -471,12 +489,17 @@ fn run_plan(
         }
     }
 
-    // 3. Main package-manager command. The environment is reloaded because the pre-operation
-    //    command may have updated persisted variables such as `PATH`.
-    let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
-        .context("failed to load user environment block")?;
-    let main_env = UserEnv::for_user(&main_vars, token)?;
-    let command = prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?;
+    // 3. Main package-manager command. After a pre-operation command, the environment is reloaded
+    //    because that command may have updated persisted variables such as `PATH`.
+    let command = match early_command {
+        Some(command) => command,
+        None => {
+            let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
+                .context("failed to load user environment block")?;
+            let main_env = UserEnv::for_user(&main_vars, token)?;
+            prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?
+        }
+    };
     let output = create_process(
         token,
         command.args(),
@@ -674,13 +697,14 @@ fn prepare_powershell_script(
     let is_windows_powershell = executable_is(command, "powershell.exe");
 
     // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
-    // PowerShellGet reads repository registrations from `$env:LOCALAPPDATA`, which the user can edit, and has no
-    // machine-wide registrations. Pointed at an empty administrator-only folder, it registers only its built-in
-    // PSGallery there.
-    // UNTESTED: PowerShellGet 1.0.0.1 and 2.x read `$env:LOCALAPPDATA` when the module is imported, and create
-    // the built-in PSGallery in an empty store. If a PowerShellGet version reads the store from elsewhere, an elevated
-    // install could use the user's repositories again; check with an edited PSGallery `SourceLocation` in the user's
-    // `PSRepositories.xml`.
+    // PowerShellGet reads repository registrations from `$env:LOCALAPPDATA`, which the user can edit.
+    // It has no machine-wide registrations.
+    // Pointed at an empty administrator-only folder, it registers only its built-in PSGallery there.
+    // UNTESTED: PowerShellGet 1.0.0.1 and 2.x read `$env:LOCALAPPDATA` when the module is imported, and create the
+    // built-in PSGallery in an empty store.
+    // If a PowerShellGet version reads the store from elsewhere, an elevated install could use the user's
+    // repositories again.
+    // Check with an edited PSGallery `SourceLocation` in the user's `PSRepositories.xml`.
     let (script, store) = if is_windows_powershell && requires_elevation {
         let store = AdminOnlyTempDir::create(temp_dir)?;
         let path = store
@@ -837,29 +861,35 @@ fn prepare_chocolatey_script_in_with_default_install_root(
     append_batch_set_value(&mut script, "ChocolateyInstall", &install_root.display().to_string())?;
     script.push_str("\r\n");
     // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
-    // Chocolatey reads its sources from `config\chocolatey.config` under the install root, and reads a name that no
-    // configured source has as a folder relative to its current directory, such as the user-writable
-    // `System32\Tasks`. So that file must be administrator-only, and the run starts in its folder, where
-    // non-administrators cannot add entries.
-    // UNTESTED: The elevated script changes into the verified folder before it runs choco, and Chocolatey reads
-    // sources only from that file and resolves an unconfigured name against its current directory. Tests can't
-    // create administrator-owned files, so a script without the change of folder, or a Chocolatey with another
-    // source input, would let a user redirect elevated installs; check with a source name that no configured
-    // source has and a matching folder under `System32\Tasks`.
-    if requires_elevation {
+    // Chocolatey reads its sources from `config\chocolatey.config` under the install root.
+    // It reads a name that no configured source has as a folder relative to its current directory, such as the
+    // user-writable `System32\Tasks`.
+    // So that file must be administrator-only, and the run starts in an empty folder only administrators can write.
+    // A process the install leaves running keeps that folder as its current directory, so it may outlive the run.
+    // UNTESTED: Chocolatey reads sources only from that file, and resolves an unconfigured name against its current
+    // directory.
+    // Tests can't create administrator-owned files, so they don't build the elevated script.
+    // A script without the change of folder, or a Chocolatey with another source input, would let a user redirect
+    // elevated installs.
+    // Check with a source name that no configured source has and a matching folder under `System32\Tasks`.
+    let working_dir = if requires_elevation {
         let opener: &dyn policy_security::PathOpener = match user_env {
             Some(env) => env,
             None => &policy_security::ServiceOpener,
         };
-        let config_folder = policy_security::verify_elevated_configuration_file(
+        policy_security::verify_elevated_configuration_file(
             opener,
             &install_root.join("config").join("chocolatey.config"),
             "Chocolatey configuration file",
         )?;
-        append_batch_change_directory(&mut script, &config_folder.display().to_string())?;
+        let working_dir = AdminOnlyTempDir::create(temp_dir)?;
+        append_batch_change_directory(&mut script, &working_dir.path().display().to_string())?;
         script.push_str("\r\n");
         ensure_chocolatey_http_cache(&system_program_data_dir()?)?;
-    }
+        Some(working_dir)
+    } else {
+        None
+    };
     append_batch_executable(&mut script, &executable.display().to_string())?;
     for arg in args {
         script.push(' ');
@@ -889,7 +919,9 @@ fn prepare_chocolatey_script_in_with_default_install_root(
         temp_script.path_string(),
     ];
 
-    Ok(PreparedCommand::with_script(prepared, temp_script).with_exe_guard(exe_guard))
+    Ok(PreparedCommand::with_script(prepared, temp_script)
+        .with_exe_guard(exe_guard)
+        .with_temp_dir(working_dir))
 }
 
 /// Folder of the HTTP cache that elevated Chocolatey runs use, under `ProgramData`.
@@ -907,10 +939,11 @@ const CHOCOLATEY_HTTP_CACHE_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;
 /// names where each package is downloaded from.
 /// Users can create folders in `ProgramData`, so one could create this folder before Chocolatey does and plant
 /// responses that make an elevated run install a package of their choice.
-// UNTESTED: A folder the broker creates as SYSTEM, or the one Chocolatey created, passes the verification, and
-// elevated Chocolatey 2.x runs use this folder. Tests can't create SYSTEM-owned folders, so a verification that
-// refused the broker's own folder would block every elevated Chocolatey run; check an elevated Chocolatey install
-// on a machine without the folder, and one where Chocolatey already created it.
+// UNTESTED: A folder the broker creates as SYSTEM, or the one Chocolatey created, passes the verification with
+// the feed responses elevated Chocolatey runs wrote into it, and elevated Chocolatey 2.x runs use this folder.
+// Tests can't create SYSTEM-owned folders, so a verification that refused the broker's own folder or its entries
+// would block every elevated Chocolatey run; check two elevated Chocolatey installs in a row on a machine without
+// the folder, and one on a machine where Chocolatey already created it.
 fn ensure_chocolatey_http_cache(program_data: &Path) -> anyhow::Result<()> {
     let folder = program_data.join(CHOCOLATEY_HTTP_CACHE_FOLDER);
     let descriptor = OwnedSecurityDescriptor::from_sddl(CHOCOLATEY_HTTP_CACHE_DACL)
@@ -1211,6 +1244,13 @@ fn broker_temp_script(extension: &str, temp_dir: Option<&Path>) -> anyhow::Resul
 /// A folder created for one command with [`ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
 ///
 /// The broker runs elevated commands as SYSTEM, so the owner is SYSTEM or built-in Administrators.
+// UNTESTED: Non-administrators can't replace the folder, because they can't delete or rename entries of the
+// broker's temporary folder.
+// For SYSTEM, `std::env::temp_dir` calls `GetTempPath2W`, which returns `C:\Windows\SystemTemp`, a folder that
+// processes not running as SYSTEM can't open.
+// Without `GetTempPath2W`, it returns `C:\Windows\Temp`, where users can create entries but not delete them.
+// A temporary folder that let users delete entries would let them swap in a folder of their own.
+// Check the rights on the broker's temporary folder whenever the broker changes how it picks that folder.
 struct AdminOnlyTempDir {
     path: PathBuf,
 }
@@ -1714,7 +1754,7 @@ pub(crate) fn output_of_prepared_for_test(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use now_policy_api::{Elevation, Scope};
     use win_api_wrappers::identity::sid::Sid;
@@ -2252,6 +2292,44 @@ mod tests {
 
         append_batch_executable(&mut String::new(), "C:\\Tools\\\"x\".exe")
             .expect_err("a quoted executable path must be rejected");
+    }
+
+    // oracle: reference cmd.exe, which runs the generated line
+    #[test]
+    fn batch_change_directory_enters_the_folder_or_ends_the_script() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let folder = temp_dir.path().join("100%");
+        std::fs::create_dir(&folder).expect("create folder");
+        let run = |target: &Path| {
+            let mut script = String::new();
+            super::append_batch_change_directory(&mut script, &target.display().to_string())
+                .expect("append change directory");
+            script.push_str("\r\ncd\r\nexit /b 7\r\n");
+            let batch = temp_dir.path().join("change-directory.bat");
+            std::fs::write(&batch, script).expect("write script");
+            std::process::Command::new(trusted_system32_executable("cmd.exe"))
+                .args(["/D", "/Q", "/C"])
+                .arg(&batch)
+                .output()
+                .expect("run cmd.exe")
+        };
+
+        let output = run(&folder);
+        assert_eq!(output.status.code(), Some(7));
+        assert!(
+            crate::policy_security::windows_paths_equal(
+                Path::new(String::from_utf8_lossy(&output.stdout).trim()),
+                &folder
+            ),
+            "{output:?}"
+        );
+
+        let output = run(&temp_dir.path().join("missing"));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+
+        for path in ["C:\\Tools\\\"x\"", "C:\\Tools\r\nx", "C:\\Tools\0"] {
+            super::append_batch_change_directory(&mut String::new(), path).expect_err(path);
+        }
     }
 
     #[test]
@@ -3173,16 +3251,24 @@ mod tests {
     // oracle: regression DGW-509
     #[test]
     fn chocolatey_http_cache_created_by_a_user_is_refused() {
-        let program_data = tempfile::tempdir().expect("create temp dir");
-        std::fs::create_dir(program_data.path().join("ChocolateyHttpCache"))
-            .expect("create the cache folder as a user");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        // The long path, so the folder's resolved path matches and its own security is what gets checked.
+        let canonical = std::fs::canonicalize(temp_dir.path()).expect("resolve the temp dir");
+        let program_data = PathBuf::from(
+            canonical
+                .to_str()
+                .expect("temp dir path is valid Unicode")
+                .trim_start_matches(r"\\?\"),
+        );
+        std::fs::create_dir(program_data.join("ChocolateyHttpCache")).expect("create the cache folder as a user");
 
-        let error = super::ensure_chocolatey_http_cache(program_data.path())
+        let error = super::ensure_chocolatey_http_cache(&program_data)
             .expect_err("a cache folder a user created must be refused");
 
+        let message = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("Chocolatey HTTP cache folder"),
-            "{error:#}"
+            message.contains("Chocolatey HTTP cache folder") && message.contains("is writable by non-administrators"),
+            "{message}"
         );
     }
 

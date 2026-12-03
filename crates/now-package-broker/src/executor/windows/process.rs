@@ -1123,4 +1123,31 @@ mod tests {
             assert_ne!(received, Some(value), "the user's {name} reached the elevated process");
         }
     }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_processes_are_created_with_the_elevated_environment() {
+        let token = crate::impersonation::tests::current_process_token();
+        let session_id = token.session_id().expect("query the token session");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path())).expect("build the elevated environment");
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let cmd = format!(r"{system_root}\System32\cmd.exe");
+        // The output is decoded as UTF-8, so cmd switches to that code page first, as the broker's batch scripts do.
+        let command = [cmd.as_str(), "/d", "/c", "chcp 65001 > nul & echo %USERPROFILE%"].map(str::to_owned);
+
+        let output = create_process(
+            &token,
+            &command,
+            session_id,
+            OutputCapture::new(true, None),
+            ChildEnvironment::Elevated(&elevated),
+            None,
+            None,
+        )
+        .expect("run cmd.exe");
+
+        assert_eq!(output.exit_code, 0, "{}", output.stdout);
+        assert_eq!(output.stdout.trim(), elevated.profile().display().to_string());
+    }
 }

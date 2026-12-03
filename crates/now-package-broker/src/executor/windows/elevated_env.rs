@@ -277,9 +277,11 @@ mod tests {
         for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"] {
             let folder = Path::new(var(vars, name).unwrap_or_else(|| panic!("{name} is set")));
             assert!(folder.starts_with(elevated.profile()), "{name} is {}", folder.display());
+            // Protected DACL: SYSTEM and Administrators get full access to the folder and what it holds, and the
+            // folder's owner gets full access to the folder only.
             assert_eq!(
                 super::super::tests::read_file_dacl_sddl(folder),
-                ADMIN_ONLY_DIRECTORY_DACL,
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)",
                 "{name} folder"
             );
         }
