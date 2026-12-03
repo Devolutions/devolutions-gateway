@@ -90,11 +90,15 @@ struct State {
 ///
 /// Each identity has its own revisions, but there is one catalog file, so when several authorities publish a catalog,
 /// the one applied last is the one UniGetUI reads.
+/// Once the synchronizations of this process are serialized, `cancelled` is asked whether the identity is gone, and when
+/// it is, nothing changes, so that a request queued before an identity was replaced never overwrites what its
+/// successor applied.
 pub(super) fn sync(
     locations: &Locations,
     rules: &Rules,
     identity_id: Uuid,
     request: CatalogSync,
+    cancelled: &dyn Fn() -> bool,
 ) -> anyhow::Result<()> {
     ensure!(
         0 < request.revision,
@@ -118,6 +122,17 @@ pub(super) fn sync(
     };
 
     let _guard = SYNC.lock();
+    ensure!(!cancelled(), "software catalog synchronization was cancelled");
+    // The parent is shared with other Devolutions products, so it is never created here: creating it, or the Agent's
+    // state below it, under a private rule would keep other products and users from adding their own directories.
+    let parent = Dir::open_base(&locations.catalog_parent, &rules.catalog)
+        .context("open software catalog parent directory")?
+        .with_context(|| {
+            format!(
+                "software catalog parent directory {} does not exist",
+                locations.catalog_parent
+            )
+        })?;
     let state_dir =
         Dir::create_base(&locations.state, &rules.state).context("open software catalog state directory")?;
     state_dir
@@ -145,32 +160,134 @@ pub(super) fn sync(
                 "software catalog revision {} was applied with other content",
                 applied.revision
             );
-            write_catalog(locations, &rules.catalog, &applied)
+            write_catalog(&parent, &rules.catalog, &applied)
         }
         _ => {
             // INVARIANT: the state is durable before the catalog changes, so that after a crash in between, the newer
             // revision is the one a later request compares with and applies again.
             write_state(&state_dir, &rules.state, &state_name, &requested)?;
-            write_catalog(locations, &rules.catalog, &requested)
+            write_catalog(&parent, &rules.catalog, &requested)
         }
     }
 }
 
-/// Checks the shape UniGetUI requires before reading anything else of the catalog.
+/// Rejects a document that UniGetUI's `SoftwareCatalog.Parse` would reject, so that the Agent never records a revision
+/// whose catalog UniGetUI cannot load, and a corrected document at the same revision is still applied.
+///
+/// UniGetUI deserializes with System.Text.Json's defaults, whose property names are case-sensitive and whose nesting is
+/// limited to 64 levels, and then requires a `version` of 1 and a `catalogs` array, each catalog an object with a
+/// non-blank `id` unique ignoring case, a non-blank `name` and a `packages` array, and a `pkgFeed` that is absent, null
+/// or non-blank, and each package an object with a non-blank `Id`, `Name`, `Source` and `ManagerName`, unique together
+/// ignoring case within its catalog, and a `Version` that is absent or a string.
 fn validate_document(document: &str) -> anyhow::Result<()> {
-    let parsed: serde_json::Value = serde_json::from_str(document).context("software catalog is not JSON")?;
+    use serde_json::Value;
+
+    /// System.Text.Json's default `JsonSerializerOptions.MaxDepth`.
+    const MAX_DEPTH: usize = 64;
+
+    let parsed: Value = serde_json::from_str(document).context("software catalog is not JSON")?;
     ensure!(
-        parsed["version"].as_u64() == Some(1) && parsed["catalogs"].is_array(),
-        "software catalog is not a version 1 document with a catalogs array"
+        depth(&parsed) <= MAX_DEPTH,
+        "software catalog nests deeper than {MAX_DEPTH} levels"
     );
-    Ok(())
+    let root = parsed.as_object().context("software catalog is not a JSON object")?;
+    ensure!(
+        root.get("version").and_then(Value::as_i64) == Some(1),
+        "software catalog version is not 1"
+    );
+    let catalogs = root
+        .get("catalogs")
+        .and_then(Value::as_array)
+        .context("software catalog has no catalogs array")?;
+    let mut catalog_ids = std::collections::HashSet::new();
+    for (index, catalog) in catalogs.iter().enumerate() {
+        let catalog = catalog
+            .as_object()
+            .with_context(|| format!("software catalog {index} is not an object"))?;
+        let id = non_blank(catalog.get("id")).with_context(|| format!("software catalog {index} has no id"))?;
+        non_blank(catalog.get("name")).with_context(|| format!("software catalog {index} has no name"))?;
+        let packages = catalog
+            .get("packages")
+            .and_then(Value::as_array)
+            .with_context(|| format!("software catalog {index} has no packages array"))?;
+        ensure!(
+            catalog_ids.insert(fold_case(id)),
+            "software catalog {index} repeats the id of another catalog"
+        );
+        match catalog.get("pkgFeed") {
+            None | Some(Value::Null) => {}
+            feed => {
+                non_blank(feed).with_context(|| format!("software catalog {index} has an empty pkgFeed"))?;
+            }
+        }
+        ensure!(
+            matches!(
+                catalog.get("allowUnsignedPackages"),
+                None | Some(Value::Null | Value::Bool(_))
+            ),
+            "software catalog {index} has an allowUnsignedPackages that is not a boolean"
+        );
+
+        let mut identities = std::collections::HashSet::new();
+        for (entry_index, entry) in packages.iter().enumerate() {
+            let invalid = || format!("package {entry_index} of software catalog {index} is invalid");
+            let entry = entry.as_object().with_context(invalid)?;
+            let id = non_blank(entry.get("Id")).with_context(invalid)?;
+            non_blank(entry.get("Name")).with_context(invalid)?;
+            let source = non_blank(entry.get("Source")).with_context(invalid)?;
+            let manager = non_blank(entry.get("ManagerName")).with_context(invalid)?;
+            ensure!(
+                matches!(entry.get("Version"), None | Some(Value::String(_))),
+                "package {entry_index} of software catalog {index} has a version that is not a string"
+            );
+            ensure!(
+                identities.insert((fold_case(id), fold_case(manager), fold_case(source))),
+                "package {entry_index} of software catalog {index} repeats another package"
+            );
+        }
+    }
+    return Ok(());
+
+    /// Returns the string `value` holds when it is not blank, as .NET's `string.IsNullOrWhiteSpace` decides.
+    fn non_blank(value: Option<&Value>) -> Option<&str> {
+        value
+            .and_then(Value::as_str)
+            .filter(|value| !value.chars().all(char::is_whitespace))
+    }
+
+    /// Maps each character to its single-character uppercase, as .NET's `OrdinalIgnoreCase` and `ToUpperInvariant`
+    /// compare, which leave a character whose uppercase is several characters as it is.
+    fn fold_case(value: &str) -> String {
+        value
+            .chars()
+            .map(|character| {
+                let mut upper = character.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(upper), None) => upper,
+                    _ => character,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns how many arrays and objects nest at the deepest point of `value`, counting `value` itself.
+    fn depth(value: &Value) -> usize {
+        match value {
+            Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+            Value::Object(members) => 1 + members.values().map(depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
 }
 
-/// Makes the catalog file hold what `state` says, or removes it when `state` deleted it.
-fn write_catalog(locations: &Locations, rule: &Rule, state: &State) -> anyhow::Result<()> {
-    // The parent is shared with other Devolutions products: it is only checked, never changed.
-    let parent = Dir::create_base(&locations.catalog_parent, rule).context("open software catalog parent directory")?;
-    let dir = open_catalog_dir(&parent, rule)?;
+/// Makes the catalog file in `parent`'s UniGetUI directory hold what `state` says, or removes it when `state` deleted
+/// it.
+///
+/// A file at the catalog's name or its temporary name that can't be removed or replaced, being read-only without
+/// granting SYSTEM the access to clear that, or denying SYSTEM access, is renamed aside instead, which needs only the
+/// access SYSTEM holds on the directory and changes nothing about the file through another hard link.
+fn write_catalog(parent: &Dir, rule: &Rule, state: &State) -> anyhow::Result<()> {
+    let dir = open_catalog_dir(parent, rule)?;
     // Until its access was narrowed, any user could add entries here, such as a directory under a name the Agent writes,
     // which would make every later write or removal fail.
     for entry in dir.entries().context("list software catalog directory")? {
@@ -185,27 +302,48 @@ fn write_catalog(locations: &Locations, rule: &Rule, state: &State) -> anyhow::R
         }
     }
     let Some(document) = &state.document else {
-        dir.remove_file(CATALOG_NAME).context("remove software catalog")?;
+        remove_or_set_aside(&dir, CATALOG_NAME)?;
         dir.sync().context("flush software catalog directory")?;
         return Ok(());
     };
-    dir.remove_file(CATALOG_TEMP_NAME)
-        .context("remove abandoned temporary software catalog")?;
+    remove_or_set_aside(&dir, CATALOG_TEMP_NAME)?;
     let file = dir
         .create_file(CATALOG_TEMP_NAME, rule, FileOptions::new())
         .context("create temporary software catalog")?;
     let installed = (&file)
         .write_all(document.as_bytes())
         .context("write software catalog")
-        .and_then(|()| {
-            dir.persist(&file, CATALOG_TEMP_NAME, CATALOG_NAME, Replace::Allow)
-                .context("install software catalog")
-        });
+        .and_then(
+            |()| match dir.persist(&file, CATALOG_TEMP_NAME, CATALOG_NAME, Replace::Allow) {
+                Ok(()) => Ok(()),
+                // The file stays under its temporary name when the rename is refused, as for a destination that can't be
+                // replaced, so it is installed again once that destination is set aside.
+                Err(error) => {
+                    if let Err(set_aside_error) = set_aside(&dir, CATALOG_NAME) {
+                        return Err(anyhow::Error::new(error).context(format!(
+                            "install software catalog, and set aside the existing one: {set_aside_error:#}"
+                        )));
+                    }
+                    dir.persist(&file, CATALOG_TEMP_NAME, CATALOG_NAME, Replace::Refuse)
+                        .context("install software catalog")
+                }
+            },
+        );
     if let Err(error) = installed {
         let _ = dir.discard(&file, CATALOG_TEMP_NAME);
         return Err(error);
     }
     Ok(())
+}
+
+/// Removes the file `name` of `dir`, or renames it aside when it can't be removed, so that it is gone from that name.
+fn remove_or_set_aside(dir: &Dir, name: &str) -> anyhow::Result<()> {
+    match dir.remove_file(name) {
+        Ok(_) => Ok(()),
+        Err(error) => set_aside(dir, name).map_err(|set_aside_error| {
+            anyhow::Error::new(error).context(format!("remove {name}, and set it aside: {set_aside_error:#}"))
+        }),
+    }
 }
 
 /// Opens UniGetUI's global directory, creating it, or bringing its access into line through the handle opened on it.
@@ -358,6 +496,8 @@ mod tests {
                     .owner(Account::CurrentUser)
                     .grant(Account::CurrentUser, Access::Full),
             };
+            // The installer creates the shared directory.
+            std::fs::create_dir_all(path.join("Devolutions")).expect("create shared directory");
             Self {
                 locations: Locations {
                     catalog_parent: path.join("Devolutions"),
@@ -409,12 +549,16 @@ mod tests {
                     revision,
                     content: Some(content),
                 },
+                &|| false,
             )
         }
     }
 
+    /// A document UniGetUI loads, with one package whose version is left out, as UniGetUI's editor writes it.
     fn document(name: &str) -> String {
-        format!(r#"{{"version":1,"catalogs":[{{"id":"{name}","name":"{name}","packages":[]}}]}}"#)
+        format!(
+            r#"{{"version":1,"catalogs":[{{"id":"{name}","name":"{name}","pkgFeed":null,"packages":[{{"Id":"Git.Git","Name":"Git","Source":"winget","ManagerName":"WinGet"}}]}}]}}"#
+        )
     }
 
     fn users() -> Sid {
@@ -676,5 +820,116 @@ mod tests {
 
         machine.publish(1, &document("a")).expect("publish revision 1");
         assert_eq!(entries(&machine.locations.catalog_parent), before);
+    }
+
+    // oracle: reference Devolutions/UniGetUI@54196759d644:src/UniGetUI.Avalonia/Models/SoftwareCatalog.cs
+    #[rstest::rstest]
+    #[case::not_an_object("[]")]
+    #[case::version_2(r#"{"version":2,"catalogs":[]}"#)]
+    #[case::version_as_a_string(r#"{"version":"1","catalogs":[]}"#)]
+    #[case::version_with_a_fraction(r#"{"version":1.0,"catalogs":[]}"#)]
+    #[case::catalogs_in_another_case(r#"{"version":1,"Catalogs":[]}"#)]
+    #[case::catalog_without_fields(r#"{"version":1,"catalogs":[{}]}"#)]
+    #[case::catalog_with_a_null_entry(r#"{"version":1,"catalogs":[null]}"#)]
+    #[case::catalog_with_a_blank_name(r#"{"version":1,"catalogs":[{"id":"a","name":" ","packages":[]}]}"#)]
+    #[case::catalog_without_packages(r#"{"version":1,"catalogs":[{"id":"a","name":"a"}]}"#)]
+    #[case::catalog_with_a_blank_feed(r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[],"pkgFeed":""}]}"#)]
+    #[case::catalogs_with_one_id_in_two_cases(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[]},{"id":"A","name":"b","packages":[]}]}"#
+    )]
+    #[case::package_without_a_manager(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"x","Name":"x","Source":"s"}]}]}"#
+    )]
+    #[case::package_with_a_null_version(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"x","Name":"x","Source":"s","ManagerName":"m","Version":null}]}]}"#
+    )]
+    #[case::package_fields_in_another_case(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"id":"x","name":"x","source":"s","managerName":"m"}]}]}"#
+    )]
+    #[case::one_package_twice_in_two_cases(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"x","Name":"x","Source":"s","ManagerName":"m"},{"Id":"X","Name":"y","Source":"S","ManagerName":"M"}]}]}"#
+    )]
+    fn a_document_unigetui_rejects_is_refused_and_leaves_its_revision_open(#[case] invalid: &str) {
+        let machine = Machine::new();
+        assert!(machine.publish(1, invalid).is_err());
+        assert_eq!(machine.catalog(), None);
+        machine
+            .publish(1, &document("a"))
+            .expect("publish a corrected revision 1");
+        assert_eq!(machine.catalog(), Some(document("a")));
+    }
+
+    // System.Text.Json's default MaxDepth is 64.
+    // oracle: spec Microsoft Learn "JsonSerializerOptions.MaxDepth Property" §Remarks
+    #[test]
+    fn a_document_nested_deeper_than_unigetui_reads_is_refused() {
+        let machine = Machine::new();
+        let nested = format!("{}{}", "[".repeat(64), "]".repeat(64));
+        let deep = format!(r#"{{"version":1,"catalogs":[],"extra":{nested}}}"#);
+        assert!(machine.publish(1, &deep).is_err());
+        assert_eq!(machine.catalog(), None);
+    }
+
+    // oracle: regression DGW-523
+    #[test]
+    fn a_cancelled_synchronization_changes_nothing() {
+        let machine = Machine::new();
+        machine.publish(1, &document("a")).expect("publish revision 1");
+        let cancelled = sync(
+            &machine.locations,
+            &machine.rules,
+            IDENTITY,
+            CatalogSync {
+                revision: 2,
+                content: Some(catalog_sync::Content::Delete(true)),
+            },
+            &|| true,
+        );
+        assert!(cancelled.is_err());
+        assert_eq!(machine.catalog(), Some(document("a")));
+        machine.publish(2, &document("b")).expect("publish revision 2");
+        assert_eq!(machine.catalog(), Some(document("b")));
+    }
+
+    // oracle: regression DGW-523
+    #[test]
+    fn a_missing_shared_directory_is_not_created() {
+        let machine = Machine::new();
+        std::fs::remove_dir(&machine.locations.catalog_parent).expect("remove shared directory");
+        assert!(machine.publish(1, &document("a")).is_err());
+        assert!(!machine.locations.catalog_parent.exists());
+        assert!(!machine.locations.state.exists());
+    }
+
+    // Before the Agent narrowed the directory's access, any user could add files under the names the Agent writes.
+    // oracle: regression DGW-523
+    #[test]
+    fn read_only_files_that_deny_the_agent_access_do_not_block_publishing_or_deleting() {
+        let machine = Machine::new();
+        std::fs::create_dir_all(machine.catalog_dir()).expect("create catalog directory");
+        for name in ["SoftwareCatalog.json", "SoftwareCatalog.json.agent.tmp"] {
+            obstruct(&machine.catalog_dir().join(name));
+        }
+
+        machine.publish(1, &document("a")).expect("publish revision 1");
+        assert_eq!(machine.catalog(), Some(document("a")));
+        obstruct(&machine.catalog_path());
+        machine.delete(2).expect("delete at revision 2");
+        assert_eq!(machine.catalog(), None);
+    }
+
+    /// Plants a read-only file at `path` that gives its owner, the current user standing in for SYSTEM, nothing but
+    /// reading its attributes, without SYNCHRONIZE.
+    fn obstruct(path: &Utf8Path) {
+        if !path.exists() {
+            std::fs::write(path, "planted").expect("plant file");
+        }
+        let mut permissions = std::fs::metadata(path).expect("read metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).expect("make read-only");
+        let owner_rights =
+            Sid::from_well_known(Security::WinCreatorOwnerRightsSid, None).expect("make OWNER RIGHTS SID");
+        // FILE_READ_ATTRIBUTES.
+        set_dacl(path, &[(owner_rights, 0x80, 0)]);
     }
 }

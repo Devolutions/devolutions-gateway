@@ -101,7 +101,8 @@ pub(super) struct Policy {
     owners: Vec<Sid>,
     /// Whether an owner that is a member of BUILTIN\Administrators is allowed.
     administrator_members_own: bool,
-    /// The SIDs of every account the rule names, which the ancestor check allows besides the system accounts.
+    /// The SIDs of the accounts the rule allows to own, or grants full or read-write access, which the ancestor check
+    /// allows besides the system accounts.
     rule_sids: Vec<Sid>,
 }
 
@@ -109,19 +110,24 @@ impl Policy {
     /// Maps `rule` for an item of `kind`, applying the fallback of each grant this platform cannot enforce.
     pub(super) fn new(rule: &Rule, kind: Kind, path: &Utf8Path) -> Result<Self> {
         let accounts = Accounts::current().map_err(|error| Error::io(path, "read accounts", error))?;
-        let mut grants: Vec<(Sid, Access)> = Vec::new();
+        // Every grant to a SID is collected before any is merged, so that the result doesn't depend on grant order.
+        let mut granted: Vec<(Sid, Account, Vec<Access>)> = Vec::new();
         for grant in &rule.grants {
             let Some(access) = effective_access(grant, kind, path)? else {
                 continue;
             };
             let sid = accounts.sid(grant.account);
-            match grants.iter_mut().find(|(existing, _)| existing == sid) {
-                Some((_, merged)) => {
-                    *merged = merged
-                        .union(access)
-                        .ok_or_else(|| Error::unsupported(path, grant.account, access))?;
-                }
-                None => grants.push((sid.clone(), access)),
+            match granted.iter_mut().find(|(existing, ..)| existing == sid) {
+                Some((.., accesses)) => accesses.push(access),
+                None => granted.push((sid.clone(), grant.account, vec![access])),
+            }
+        }
+        let mut grants: Vec<(Sid, Access)> = Vec::new();
+        for (sid, account, accesses) in granted {
+            match Access::union(accesses) {
+                Ok(Some(access)) => grants.push((sid, access)),
+                Ok(None) => {}
+                Err(access) => return Err(Error::unsupported(path, account, access)),
             }
         }
         let mut owners: Vec<Sid> = Vec::new();
