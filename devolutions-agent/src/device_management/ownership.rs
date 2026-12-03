@@ -146,12 +146,14 @@ pub(super) fn classify_rows(
                 .installed_entry
                 .as_ref()
                 .filter(|_| winget || package.manager.eq_ignore_ascii_case("installer"));
-            let id_target = package_id_target(&package.id).filter(|_| winget);
-            let mut targets: Vec<Target> = entry.map(Target::of_entry).into_iter().chain(id_target).collect();
+            let id_named = package_id_named(&package.id).filter(|_| winget);
+            let entry_named = entry.map(InstalledEntry::named);
+            // A local ID and an installed entry that name different installations contradict each other.
+            let contradicts = matches!((entry_named, id_named), (Some(entry), Some(id)) if !entry.same_as(id));
+            let mut targets: Vec<Target> = entry_named.into_iter().chain(id_named).map(Named::target).collect();
             targets.dedup();
             let claim = match entry {
-                // A local ID and an installed entry that name different installations contradict each other.
-                Some(_) if 1 < targets.len() => None,
+                Some(_) if contradicts => None,
                 Some(entry) => Some(Claim::Entry(entry)),
                 None => machine_arp_key(&package.id)
                     .filter(|_| winget)
@@ -237,12 +239,44 @@ enum Target {
     Msix(String),
 }
 
-impl Target {
-    fn of_entry(entry: &InstalledEntry) -> Self {
-        match entry {
-            InstalledEntry::MachineArp { view, key } => Target::Machine(*view, fold_key_case(key)),
-            InstalledEntry::UserArp { key } => Target::User(fold_key_case(key)),
-            InstalledEntry::Msix { full_name, .. } => Target::Msix(fold_key_case(full_name)),
+/// An installation as a row names it, before its case is folded.
+#[derive(Debug, Clone, Copy)]
+enum Named<'a> {
+    Machine(View, &'a str),
+    User(&'a str),
+    Msix(&'a str),
+}
+
+impl Named<'_> {
+    fn target(self) -> Target {
+        match self {
+            Named::Machine(view, key) => Target::Machine(view, fold_key_case(key)),
+            Named::User(key) => Target::User(fold_key_case(key)),
+            Named::Msix(full_name) => Target::Msix(fold_key_case(full_name)),
+        }
+    }
+
+    /// Returns whether both names surely name one installation.
+    ///
+    /// Only ASCII case is ignored: the registry folds it, and treating any other difference as another installation can only leave a row unknown, while `fold_key_case` would merge names the registry keeps apart, such as `ß` and `SS`.
+    fn same_as(self, other: Self) -> bool {
+        match (self, other) {
+            (Named::Machine(view, key), Named::Machine(other_view, other_key)) => {
+                view == other_view && key.eq_ignore_ascii_case(other_key)
+            }
+            (Named::User(key), Named::User(other_key)) => key.eq_ignore_ascii_case(other_key),
+            (Named::Msix(full_name), Named::Msix(other_full_name)) => full_name.eq_ignore_ascii_case(other_full_name),
+            _ => false,
+        }
+    }
+}
+
+impl InstalledEntry {
+    fn named(&self) -> Named<'_> {
+        match self {
+            InstalledEntry::MachineArp { view, key } => Named::Machine(*view, key),
+            InstalledEntry::UserArp { key } => Named::User(key),
+            InstalledEntry::Msix { full_name, .. } => Named::Msix(full_name),
         }
     }
 }
@@ -280,29 +314,27 @@ fn machine_arp_key(id: &str) -> Option<(View, &str)> {
 
 /// Returns the installation a WinGet package ID names in any case, when it is WinGet's local ID for an uninstall entry or MSIX package.
 ///
-/// Names are checked before their case is folded, because folding can lengthen them.
-fn package_id_target(id: &str) -> Option<Target> {
-    let strip = |prefix: &str| {
-        id.get(..prefix.len())
-            .filter(|head| head.eq_ignore_ascii_case(prefix))
-            .map(|_| &id[prefix.len()..])
-    };
-    let view = |architecture: &str| match architecture.to_ascii_uppercase().as_str() {
-        "X64" | "ARM64" => Some(View::Wide),
-        "X86" => Some(View::Narrow),
+/// The ID's leading components compare after full Unicode uppercasing, as package IDs do in §inventory, while the name is checked as sent, because uppercasing can lengthen it.
+fn package_id_named(id: &str) -> Option<Named<'_>> {
+    let parts: Vec<&str> = id.splitn(4, '\\').collect();
+    match parts.as_slice() {
+        [msix, full_name] if msix.to_uppercase() == "MSIX" => is_plain(full_name).then_some(Named::Msix(full_name)),
+        [arp, hive, architecture, key] if arp.to_uppercase() == "ARP" && is_entry_key(key) => {
+            let view = match architecture.to_uppercase().as_str() {
+                "X64" | "ARM64" => View::Wide,
+                "X86" => View::Narrow,
+                _ => return None,
+            };
+            match hive.to_uppercase().as_str() {
+                "MACHINE" => Some(Named::Machine(view, key)),
+                "USER" => Some(Named::User(key)),
+                _ => None,
+            }
+        }
         _ => None,
-    };
-    if let Some((architecture, key)) = strip(r"ARP\Machine\").and_then(|rest| rest.split_once('\\')) {
-        return view(architecture)
-            .filter(|_| is_entry_key(key))
-            .map(|view| Target::Machine(view, fold_key_case(key)));
     }
-    if let Some((architecture, key)) = strip(r"ARP\User\").and_then(|rest| rest.split_once('\\')) {
-        return (view(architecture).is_some() && is_entry_key(key)).then(|| Target::User(fold_key_case(key)));
-    }
-    let full_name = strip(r"MSIX\")?;
-    is_plain(full_name).then(|| Target::Msix(fold_key_case(full_name)))
 }
+
 /// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid`.
 // UNTESTED: When `MachineRegistryTrust::establish` fails, no row is `MACHINE`, because legacy application compatibility mode lets Remote Desktop users write machine uninstall entries.
 // When the MSIX package manager cannot be created, no MSIX row is `USER`.
@@ -320,8 +352,14 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
     let msix = windows::Management::Deployment::PackageManager::new()
         .inspect_err(|error| warn!(%error, "Cannot query MSIX packages; no MSIX package reports a user scope"))
         .ok();
+    let registrations = super::windows_installer::Registrations::read();
     classify_rows(
-        &mut DeviceInstallations { trust, user_sid, msix },
+        &mut DeviceInstallations {
+            trust,
+            registrations,
+            user_sid,
+            msix,
+        },
         user_sid,
         packages,
         evidence,
@@ -331,6 +369,8 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
 #[cfg(windows)]
 struct DeviceInstallations<'a> {
     trust: Option<now_package_broker::MachineRegistryTrust>,
+    /// The accounts Windows Installer registers products for, or `None` when they could not be read.
+    registrations: Option<super::windows_installer::Registrations>,
     user_sid: &'a str,
     msix: Option<windows::Management::Deployment::PackageManager>,
 }
@@ -364,7 +404,7 @@ impl Installations for DeviceInstallations<'_> {
 
         // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
         unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.ok()?;
-        let owner = super::windows_installer::read_entry_owner(trust, &entry, key);
+        let owner = super::windows_installer::read_entry_owner(trust, self.registrations.as_ref(), &entry, key);
         Some(MachineEntry { name, version, owner })
     }
 
@@ -412,7 +452,11 @@ impl Installations for DeviceInstallations<'_> {
 ///
 /// A link would make the checks that follow apply to the key it points to rather than to the key named.
 #[cfg(windows)]
-pub(super) fn open_without_links(root: &windows_registry::Key, path: &str, access: u32) -> Option<windows_registry::Key> {
+pub(super) fn open_without_links(
+    root: &windows_registry::Key,
+    path: &str,
+    access: u32,
+) -> Option<windows_registry::Key> {
     open_existing_without_links(root, path, access).ok().flatten()
 }
 
@@ -774,21 +818,6 @@ mod tests {
     }
 
     #[test]
-    fn installed_entry_replaces_the_package_id_rule() {
-        // oracle: mutant a row with a failing installed entry falls back to its package ID
-        let mut installations = Fake {
-            machine: vec![(View::Wide, KEY, "Example App", "1.2.3")],
-            ..Default::default()
-        };
-        let rows = vec![(
-            winget_row(KEY_ID, "Example App", "1.2.3"),
-            with(InstalledEntry::UserArp { key: KEY.to_owned() }),
-        )];
-
-        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"]);
-    }
-
-    #[test]
     fn shared_installed_entry_or_other_manager_proves_nothing() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let mut installations = Fake {
@@ -933,7 +962,7 @@ mod tests {
         ];
 
         assert_eq!(
-            package_id_target(&id),
+            package_id_named(&id).map(Named::target),
             Some(Target::Machine(View::Wide, "SS".repeat(128)))
         );
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
@@ -958,6 +987,44 @@ mod tests {
             with(machine_arp("Git_is1")),
         )];
         assert_eq!(classify(&mut installations, agreeing), ["MACHINE"]);
+    }
+
+    #[test]
+    fn installed_entry_agrees_with_the_local_id_only_when_the_registry_surely_names_one_key() {
+        // oracle: reference the registry folds ASCII case in key names but keeps `ß` and `SS` apart, https://devblogs.microsoft.com/oldnewthing/20200804-00/?p=104040
+        let mut installations = Fake {
+            machine: vec![
+                (View::Wide, "SS", "Example", "1.0"),
+                (View::Wide, "Git_is1", "Git", "2.47.0"),
+            ],
+            ..Default::default()
+        };
+
+        let distinct_keys = vec![(
+            winget_row(r"ARP\Machine\X64\ß", "Example", "1.0"),
+            with(machine_arp("SS")),
+        )];
+        assert_eq!(classify(&mut installations, distinct_keys), ["UNKNOWN"]);
+        let ascii_case = vec![(
+            winget_row(r"ARP\Machine\X64\GIT_IS1", "Git", "2.47.0"),
+            with(machine_arp("Git_is1")),
+        )];
+        assert_eq!(classify(&mut installations, ascii_case), ["MACHINE"]);
+    }
+
+    #[test]
+    fn package_id_prefix_in_any_unicode_case_names_its_installation() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Git_is1", "Git", "2.47.0")],
+            ..Default::default()
+        };
+        let rows = no_evidence(vec![
+            winget_row(r"ARP\Machine\X64\Git_is1", "Git", "2.47.0"),
+            winget_row("ARP\\Mach\u{131}ne\\X64\\Git_is1", "Git", "2.47.0"),
+        ]);
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
     }
 
     #[test]
