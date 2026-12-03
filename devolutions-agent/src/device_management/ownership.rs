@@ -55,7 +55,7 @@ pub(super) struct Evidence {
     pub(super) install_location: Option<String>,
 }
 
-/// Whose an existing directory is.
+/// The owner of an existing directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DirectoryOwner {
     /// The directory is inside the target user's profile.
@@ -93,6 +93,9 @@ pub(super) trait Installations {
 
     /// Reads the file `relative` below the last directory, when `contains` accepts it.
     fn read(&mut self, relative: &[&str]) -> Option<String>;
+
+    /// Returns whether `directory` is a module directory PowerShell loads modules from for every user.
+    fn is_machine_module_root(&mut self, directory: &str) -> bool;
 }
 
 /// Reads each row's evidence from a UniGetUI `GetInventorySnapshot` result, in `installedPackages` order.
@@ -260,17 +263,34 @@ pub(super) fn classify_rows(
             None => install_location_scope(installations, package, evidence.install_location.as_deref()?),
         })
         .collect();
-    let mut location_counts: HashMap<(String, &str), usize> = HashMap::new();
-    for (package, location) in packages.iter().zip(&locations) {
+    let written: Vec<Option<String>> = packages
+        .iter()
+        .zip(&rows)
+        .zip(&evidence)
+        .map(|((package, (claim, _)), evidence)| match claim {
+            Some(_) => None,
+            None => written_location(package, evidence.install_location.as_deref()?),
+        })
+        .collect();
+    let mut location_counts: HashMap<(String, &str, bool), usize> = HashMap::new();
+    for ((package, location), written) in packages.iter().zip(&locations).zip(&written) {
+        let manager = package.manager.to_ascii_lowercase();
         if let Some((_, identity)) = location {
             *location_counts
-                .entry((package.manager.to_ascii_lowercase(), identity.as_str()))
+                .entry((manager.clone(), identity.as_str(), true))
                 .or_default() += 1;
         }
+        if let Some(written) = written {
+            *location_counts.entry((manager, written.as_str(), false)).or_default() += 1;
+        }
     }
-    for ((package, location), scope) in packages.iter().zip(&locations).zip(&mut scopes) {
+    for (((package, location), written), scope) in packages.iter().zip(&locations).zip(&written).zip(&mut scopes) {
+        let manager = package.manager.to_ascii_lowercase();
+        let unique =
+            |identity: &str, resolved: bool| location_counts.get(&(manager.clone(), identity, resolved)) == Some(&1);
         if let Some((Some(proven), identity)) = location
-            && location_counts.get(&(package.manager.to_ascii_lowercase(), identity.as_str())) == Some(&1)
+            && unique(identity, true)
+            && written.as_deref().is_none_or(|written| unique(written, false))
         {
             *scope = Some(proven);
         }
@@ -380,6 +400,19 @@ impl InstalledEntry {
     }
 }
 
+/// The managers whose rows are classified from their install location.
+const LOCATION_MANAGERS: [&str; 9] = [
+    "scoop",
+    "chocolatey",
+    "uv",
+    "npm",
+    "bun",
+    "winps",
+    "pwsh",
+    "dotnet-tool",
+    "pip",
+];
+
 /// Returns the installation the directory `location` names for `package`, and the scope it proves once the directory's final path and contents show it holds this package and version.
 ///
 /// The installation is the directory's final path, and for `pip`, which shares one directory between packages, the package's name within it.
@@ -389,10 +422,7 @@ fn install_location_scope(
     location: &str,
 ) -> Option<(Option<&'static str>, String)> {
     let manager = package.manager.to_ascii_lowercase();
-    if !matches!(
-        manager.as_str(),
-        "scoop" | "chocolatey" | "uv" | "npm" | "bun" | "winps" | "pwsh" | "dotnet-tool" | "pip"
-    ) {
+    if !LOCATION_MANAGERS.contains(&manager.as_str()) {
         return None;
     }
 
@@ -433,7 +463,7 @@ fn install_location_scope(
             ends_with(&["lib", id])
                 && installations
                     .read(&[&format!("{id}.nuspec")])
-                    .is_some_and(|nuspec| nuspec.contains(&format!("<version>{version}</version>")))
+                    .is_some_and(|nuspec| declares_version(&nuspec, version))
         }
         // uv writes a receipt into each tool's environment, which holds the tool's package metadata.
         "uv" => {
@@ -465,20 +495,53 @@ fn install_location_scope(
         "winps" | "pwsh" => {
             ends_with(&["Modules", id, version]) && installations.contains(&[&format!("{id}.psd1")], true)
         }
-        "dotnet-tool" => ends_with(&[".store", id, version]) && installations.contains(&[id, version], false),
+        // The tool store keeps the restored package, with its manifest, below the tool's version.
+        "dotnet-tool" => {
+            ends_with(&[".store", id, version])
+                && installations
+                    .read(&[id, version, &format!("{id}.nuspec")])
+                    .is_some_and(|nuspec| declares_version(&nuspec, version))
+        }
         "pip" => dist_info_names(id, version)
             .iter()
             .any(|name| installations.contains(&[name], false)),
         _ => false,
     };
 
+    // An application can ship its own `node_modules`, Python environment, tool directory or PowerShell modules, which hold the same layout without being a device-wide installation of the package.
+    // Only Scoop's and Chocolatey's layouts, and PowerShell modules in a module directory of every user, are a manager's shared installation.
+    let machine_wide = match manager.as_str() {
+        "scoop" | "chocolatey" => true,
+        "winps" | "pwsh" => {
+            belongs && installations.is_machine_module_root(&components[..components.len() - 2].join(r"\"))
+        }
+        _ => false,
+    };
     let scope = match owner {
         DirectoryOwner::TargetUser => Some(USER_SCOPE),
-        // An application can ship its own `node_modules` or Python environment, which holds the same layout without being a device-wide installation of the package.
-        DirectoryOwner::Machine if matches!(manager.as_str(), "npm" | "bun" | "pip") => None,
-        DirectoryOwner::Machine => Some(MACHINE_SCOPE),
+        DirectoryOwner::Machine => machine_wide.then_some(MACHINE_SCOPE),
     };
     Some((scope.filter(|_| belongs), fold_key_case(&identity)))
+}
+
+/// Returns whether a NuGet manifest declares `version`, and declares a version once only, so that release notes or a comment cannot supply another.
+fn declares_version(nuspec: &str, version: &str) -> bool {
+    nuspec.matches("<version>").count() == 1 && nuspec.contains(&format!("<version>{version}</version>"))
+}
+
+/// Returns the folded install location a row names, as written, for rows its install location classifies.
+///
+/// Rows that name one location in the same spelling share an installation even when a row's package ID or version keeps its location from being opened.
+fn written_location(package: &InstalledPackage, location: &str) -> Option<String> {
+    let manager = package.manager.to_ascii_lowercase();
+    if !LOCATION_MANAGERS.contains(&manager.as_str()) {
+        return None;
+    }
+    let location = location.trim_end_matches('\\');
+    Some(fold_key_case(&match manager.as_str() {
+        "pip" => format!(r"{location}\{}", distribution_name(&package.id)),
+        _ => location.to_owned(),
+    }))
 }
 
 /// Returns the names an installer gives a Python distribution's metadata directory: after the normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase, or after the name with each `-` replaced by `_`.
@@ -691,8 +754,11 @@ impl DeviceInstallations<'_> {
         }
     }
 
-    /// Runs `lookup` with the target user's rights, returning `None` when the Agent cannot act as that user.
+    /// Runs `lookup` with the target user's rights, returning `None` when the Agent cannot act as that user or the deadline has passed.
     fn as_user<T>(&self, mut lookup: impl FnMut() -> Option<T>) -> Option<T> {
+        if self.deadline <= std::time::Instant::now() {
+            return None;
+        }
         let session_user = self.session_user.as_ref()?;
         let mut found = None;
         session_user.run(&mut || found = lookup()).ok()?;
@@ -743,7 +809,9 @@ fn expand_environment(text: &windows_registry::HSTRING) -> anyhow::Result<String
         // SAFETY: `source` is a null-terminated string that outlives the call, and `buffer` is a live mutable slice.
         let length = unsafe { ExpandEnvironmentStringsW(source, Some(&mut buffer)) };
         let length = usize::try_from(length).expect("u32 fits in usize on Windows");
-        anyhow::ensure!(length != 0, "expand a profile directory");
+        if length == 0 {
+            return Err(windows::core::Error::from_win32()).context("expand a profile directory");
+        }
         if length <= buffer.len() {
             buffer.truncate(length - 1);
             return String::from_utf16(&buffer).context("decode a profile directory");
@@ -916,6 +984,23 @@ impl Installations for DeviceInstallations<'_> {
             None => return None,
         };
         String::from_utf8(content).ok()
+    }
+
+    fn is_machine_module_root(&mut self, directory: &str) -> bool {
+        // The module directories of every user that Windows PowerShell and PowerShell 7 search by default.
+        const ROOTS: [&str; 4] = [
+            r"%ProgramFiles%\WindowsPowerShell\Modules",
+            r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules",
+            r"%ProgramFiles%\PowerShell\Modules",
+            r"%ProgramFiles%\PowerShell\7\Modules",
+        ];
+        let directory = std::path::Path::new(directory);
+        ROOTS.iter().any(|root| {
+            expand_environment(&windows_registry::HSTRING::from(*root)).is_ok_and(|root| {
+                let root = std::path::Path::new(&root);
+                now_package_broker::path_within(directory, root) && now_package_broker::path_within(root, directory)
+            })
+        })
     }
 }
 
@@ -1115,6 +1200,10 @@ mod tests {
                 .iter()
                 .find(|entry| entry.0.eq_ignore_ascii_case(&path))
                 .map(|entry| entry.1.to_owned())
+        }
+
+        fn is_machine_module_root(&mut self, directory: &str) -> bool {
+            directory.eq_ignore_ascii_case(r"C:\Program Files\WindowsPowerShell\Modules")
         }
     }
 
@@ -1959,10 +2048,13 @@ mod tests {
                     r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1\Pester.psd1",
                     "",
                 ),
+                (
+                    r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0\dotnet-ef\9.0.0\dotnet-ef.nuspec",
+                    "<package><metadata><id>dotnet-ef</id><version>9.0.0</version></metadata></package>",
+                ),
             ],
             &[
                 r"C:\Users\alice\AppData\Roaming\uv\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info",
-                r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0\dotnet-ef\9.0.0",
                 r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\zope_interface-6.0.dist-info",
             ],
         );
@@ -2015,8 +2107,17 @@ mod tests {
                 (r"C:\Program Files\Acme\node_modules\left-pad", MACHINE),
                 (r"C:\Program Files\Acme\bun\node_modules\left-pad", MACHINE),
                 (r"C:\Program Files\Acme\python\Lib\site-packages", MACHINE),
+                (r"C:\Program Files\Acme\tools\ruff", MACHINE),
+                (r"C:\Program Files\Acme\tools\.store\dotnet-ef\9.0.0", MACHINE),
+                (r"C:\Program Files\Acme\Modules\Pester\5.6.1", MACHINE),
             ],
             &[
+                (r"C:\Program Files\Acme\tools\ruff\uv-receipt.toml", ""),
+                (
+                    r"C:\Program Files\Acme\tools\.store\dotnet-ef\9.0.0\dotnet-ef\9.0.0\dotnet-ef.nuspec",
+                    "<version>9.0.0</version>",
+                ),
+                (r"C:\Program Files\Acme\Modules\Pester\5.6.1\Pester.psd1", ""),
                 (
                     r"C:\Program Files\Acme\node_modules\left-pad\package.json",
                     r#"{"name":"left-pad","version":"1.3.0"}"#,
@@ -2026,7 +2127,10 @@ mod tests {
                     r#"{"name":"left-pad","version":"1.3.0"}"#,
                 ),
             ],
-            &[r"C:\Program Files\Acme\python\Lib\site-packages\requests-2.32.3.dist-info"],
+            &[
+                r"C:\Program Files\Acme\python\Lib\site-packages\requests-2.32.3.dist-info",
+                r"C:\Program Files\Acme\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info",
+            ],
         );
         let rows = vec![
             (
@@ -2041,9 +2145,22 @@ mod tests {
                 row("pip", "requests", "requests", "2.32.3"),
                 at(r"C:\Program Files\Acme\python\Lib\site-packages"),
             ),
+            (
+                row("uv", "ruff", "ruff", "0.6.0"),
+                at(r"C:\Program Files\Acme\tools\ruff"),
+            ),
+            (
+                row("dotnet-tool", "dotnet-ef", "dotnet-ef", "9.0.0"),
+                at(r"C:\Program Files\Acme\tools\.store\dotnet-ef\9.0.0"),
+            ),
+            // A module outside the module directories of every user.
+            (
+                row("winps", "Pester", "Pester", "5.6.1"),
+                at(r"C:\Program Files\Acme\Modules\Pester\5.6.1"),
+            ),
         ];
 
-        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 3]);
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 6]);
     }
 
     #[test]
@@ -2064,6 +2181,14 @@ mod tests {
                 (r"C:\Windows\System32", MACHINE),
                 (r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1", MACHINE),
                 (r"C:\Program Files\Acme\Pester\5.6.1", MACHINE),
+                (r"C:\ProgramData\chocolatey\lib\vlc", MACHINE),
+                (r"C:\ProgramData\chocolatey\lib\curl", MACHINE),
+                (r"C:\Users\alice\AppData\Roaming\uv\tools\black", USER),
+                (r"C:\Users\alice\.dotnet\tools\.store\dotnet-t4\3.0.0", USER),
+                (r"C:\Program Files\WindowsPowerShell\Modules\PSReadLine\2.3.5", MACHINE),
+                (r"C:\Users\alice\scoop\buckets\git", USER),
+                (r"C:\Users\alice\AppData\Roaming\npm\lib\chalk", USER),
+                (r"C:\Users\alice\.bun\install\global\chalk", USER),
             ],
             &[
                 (
@@ -2079,13 +2204,34 @@ mod tests {
                     r#"{"name":"semver","version":"7.6.0"}"#,
                 ),
                 (r"C:\Program Files\Acme\Pester\5.6.1\Pester.psd1", ""),
+                (
+                    r"C:\ProgramData\chocolatey\lib\vlc\vlc.nuspec",
+                    "<package><metadata><version>3.0.20</version></metadata></package>",
+                ),
+                (
+                    r"C:\ProgramData\chocolatey\lib\curl\curl.nuspec",
+                    "<package><metadata><version>8.0</version><releaseNotes><![CDATA[<version>7.0</version>]]></releaseNotes></metadata></package>",
+                ),
+                (r"C:\Users\alice\AppData\Roaming\uv\tools\black\uv-receipt.toml", ""),
+                (r"C:\Users\alice\scoop\buckets\git\2.47.0\manifest.json", "{}"),
+                (
+                    r"C:\Users\alice\AppData\Roaming\npm\lib\chalk\package.json",
+                    r#"{"name":"chalk","version":"5.0.0"}"#,
+                ),
+                (
+                    r"C:\Users\alice\.bun\install\global\chalk\package.json",
+                    r#"{"name":"chalk","version":"5.0.0"}"#,
+                ),
                 (r"C:\ProgramData\scoop\apps\7zip\24.08\manifest.json", "{}"),
                 (
                     r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1\Pester.psd1",
                     "",
                 ),
             ],
-            &[r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\requests-2.32.3.dist-info"],
+            &[
+                r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\requests-2.32.3.dist-info",
+                r"C:\Users\alice\.dotnet\tools\.store\dotnet-t4\3.0.0\dotnet-t4\3.0.0",
+            ],
         );
         let rows = vec![
             // Another package's metadata.
@@ -2136,11 +2282,48 @@ mod tests {
                 row("winps", "Windows", "Windows", "System32"),
                 at(r"C:\Windows\System32"),
             ),
+            // Another version than the Chocolatey manifest declares, or a manifest that declares a version twice.
+            (
+                row("chocolatey", "vlc", "vlc", "3.0.21"),
+                at(r"C:\ProgramData\chocolatey\lib\vlc"),
+            ),
+            (
+                row("chocolatey", "curl", "curl", "7.0"),
+                at(r"C:\ProgramData\chocolatey\lib\curl"),
+            ),
+            // A uv tool environment without the package's metadata.
+            (
+                row("uv", "black", "black", "24.0"),
+                at(r"C:\Users\alice\AppData\Roaming\uv\tools\black"),
+            ),
+            // A .NET tool store without the package's manifest.
+            (
+                row("dotnet-tool", "dotnet-t4", "dotnet-t4", "3.0.0"),
+                at(r"C:\Users\alice\.dotnet\tools\.store\dotnet-t4\3.0.0"),
+            ),
+            // A module version without its manifest.
+            (
+                row("winps", "PSReadLine", "PSReadLine", "2.3.5"),
+                at(r"C:\Program Files\WindowsPowerShell\Modules\PSReadLine\2.3.5"),
+            ),
+            // Matching contents in a directory with another path suffix.
+            (
+                row("scoop", "git", "git", "2.47.0"),
+                at(r"C:\Users\alice\scoop\buckets\git"),
+            ),
+            (
+                row("npm", "chalk", "chalk", "5.0.0"),
+                at(r"C:\Users\alice\AppData\Roaming\npm\lib\chalk"),
+            ),
+            (
+                row("bun", "chalk", "chalk", "5.0.0"),
+                at(r"C:\Users\alice\.bun\install\global\chalk"),
+            ),
             // A directory the Agent cannot classify.
             (row("scoop", "git", "git", "2.47.0"), at(r"C:\Users\bob\scoop\apps\git")),
         ];
 
-        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 12]);
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 20]);
     }
 
     #[test]
@@ -2170,6 +2353,19 @@ mod tests {
             r"C:\ProgramData\chocolatey\lib\git",
         ));
 
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
+
+        // A row whose version keeps its location from being opened still shares the location it names.
+        let rows = vec![
+            (
+                row("chocolatey", "git", "git", "2.47.0"),
+                at(r"C:\ProgramData\chocolatey\lib\git"),
+            ),
+            (
+                row("chocolatey", "git", "git", ""),
+                at(r"C:\ProgramData\chocolatey\lib\git\"),
+            ),
+        ];
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
     }
     #[test]

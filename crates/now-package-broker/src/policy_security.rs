@@ -3920,7 +3920,7 @@ mod tests {
 
     #[test]
     fn resolving_a_missing_path_or_a_file_fails() {
-        // oracle: mutant a path that names no directory still resolves
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file");
         std::fs::write(&file, b"x").unwrap();
