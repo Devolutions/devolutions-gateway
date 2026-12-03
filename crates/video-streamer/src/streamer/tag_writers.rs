@@ -24,6 +24,14 @@ const MAX_CONSECUTIVE_FRAME_SKIPS: u32 = 1;
 /// Periodic keyframes improve seekability and resilience to packet loss.
 const KEYFRAME_INTERVAL_MS: u64 = 10_000;
 
+struct InputDuration {
+    ts: usize,
+}
+
+struct OutputDuration {
+    ts: usize,
+}
+
 #[cfg(feature = "perf-diagnostics")]
 fn duration_as_millis_u64(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -96,11 +104,47 @@ enum CutBlockState {
     //                        offset between the two timelines
     //                        defined by the cut_block_absolute_time
     Met {
-        cut_block_absolute_time: u64,
+        cut_block_absolute_time: AbsoluteTime,
         // This is the cluster timestamp for the last cluster::timestamp we wrote
         // last_cluster_relative_time + cut_block_absolute_time = the absolute time of original video
-        last_cluster_relative_time: u64,
+        last_cluster_relative_time: RelativeTime,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RelativeTime {
+    time: u64,
+}
+
+impl From<RelativeTime> for u64 {
+    fn from(value: RelativeTime) -> Self {
+        value.time
+    }
+}
+
+impl RelativeTime {
+    fn new() -> Self {
+        Self { time: 0 }
+    }
+
+    fn saturating_sub(&self, t: RelativeTime) -> RelativeTime {
+        Self {
+            time: self.time.saturating_sub(t.time),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AbsoluteTime(u64);
+
+impl AbsoluteTime {
+    fn new() -> Self {
+        Self(0)
+    }
+
+    fn saturating_sub(&self, t: AbsoluteTime) -> AbsoluteTime {
+        Self(self.0.saturating_sub(t.0))
+    }
 }
 
 pub(crate) struct CutClusterWriter<T>
@@ -114,8 +158,8 @@ where
     decoder: VpxDecoder,
     codec: VpxCodec,
     cut_block_state: CutBlockState,
-    last_encoded_abs_time: Option<u64>,
-    last_keyframe_abs_time: Option<u64>,
+    last_encoded_abs_time: Option<AbsoluteTime>,
+    last_keyframe_abs_time: Option<AbsoluteTime>,
 
     // Adaptive frame skipping state
     #[cfg(feature = "perf-diagnostics")]
@@ -405,7 +449,7 @@ where
         }
     }
 
-    fn should_force_keyframe(&self, abs_time: u64) -> bool {
+    fn should_force_keyframe(&self, abs_time: AbsoluteTime) -> bool {
         match self.last_keyframe_abs_time {
             Some(last_kf_time) => abs_time.saturating_sub(last_kf_time) >= KEYFRAME_INTERVAL_MS,
             None => false,
@@ -425,7 +469,7 @@ where
     }
 
     #[cfg(feature = "perf-diagnostics")]
-    fn maybe_report_realtime_ratio(&mut self, current_block_absolute_time: u64, media_advanced_ms: u64) {
+    fn maybe_report_realtime_ratio(&mut self, current_block_absolute_time: AbsoluteTime, media_advanced_ms: u64) {
         self.last_ratio = self.current_realtime_ratio(media_advanced_ms);
 
         // Report at most once per second to keep logs readable.
@@ -480,18 +524,17 @@ where
                 let frame_size = frame.len();
                 perf_trace!(block_timestamp, frame_size, "Frame available from encoder");
 
-                let cut_block_absolute_time = abs_time;
                 perf_trace!(
                     block_timestamp,
-                    cut_block_absolute_time,
+                    abs_time,
                     "State AtCutBlock - starting new cluster at time 0"
                 );
                 self.start_new_cluster(0)?;
                 self.cut_block_state = CutBlockState::Met {
-                    cut_block_absolute_time,
+                    cut_block_absolute_time: abs_time,
                     last_cluster_relative_time: 0,
                 };
-                perf_trace!(cut_block_absolute_time, "State transition: AtCutBlock -> Met");
+                perf_trace!(abs_time, "State transition: AtCutBlock -> Met");
 
                 let block = SimpleBlock::new_uncheked(&frame, 1, 0, false, None, false, true);
                 perf_trace!(block_timestamp, "Writing block to output");
@@ -566,7 +609,7 @@ where
         Ok(())
     }
 
-    fn compute_encode_duration(&self, abs_time: u64) -> usize {
+    fn compute_encode_duration(&self, abs_time: AbsoluteTime) -> usize {
         let duration_ms = match self.last_encoded_abs_time {
             Some(last_abs_time) => abs_time.saturating_sub(last_abs_time).max(1),
             None => 30,
@@ -575,7 +618,11 @@ where
         usize::try_from(duration_ms).unwrap_or(usize::MAX)
     }
 
-    fn compute_met_timestamp(&mut self, cut_block_absolute_time: u64, abs_time: u64) -> anyhow::Result<i16> {
+    fn compute_met_timestamp(
+        &mut self,
+        cut_block_absolute_time: AbsoluteTime,
+        abs_time: AbsoluteTime,
+    ) -> anyhow::Result<i16> {
         let cluster_rel = abs_time - cut_block_absolute_time;
 
         self.maybe_report_realtime_ratio(abs_time, cluster_rel);
@@ -637,7 +684,7 @@ where
         Ok(())
     }
 
-    fn start_new_cluster(&mut self, time: u64) -> anyhow::Result<()> {
+    fn start_new_cluster(&mut self, time: RelativeTime) -> anyhow::Result<()> {
         perf_trace!(time, is_first_cluster = (time == 0), "start_new_cluster called");
 
         if time != 0 {
@@ -654,7 +701,7 @@ where
         Ok(())
     }
 
-    fn last_cluster_relative_time(&self) -> Option<u64> {
+    fn last_cluster_relative_time(&self) -> Option<RelativeTime> {
         if let CutBlockState::Met {
             last_cluster_relative_time,
             ..
@@ -666,7 +713,7 @@ where
         None
     }
 
-    fn update_cluster_time(&mut self, time: u64) {
+    fn update_cluster_time(&mut self, time: RelativeTime) {
         if let CutBlockState::Met {
             last_cluster_relative_time,
             ..
@@ -677,7 +724,7 @@ where
         }
     }
 
-    fn should_write_new_cluster(&self, block_absolute_time: u64) -> bool {
+    fn should_write_new_cluster(&self, block_absolute_time: AbsoluteTime) -> bool {
         // When i16 cannot fit the time difference anymore, we need to start a new cluster
         if let CutBlockState::Met {
             cut_block_absolute_time,

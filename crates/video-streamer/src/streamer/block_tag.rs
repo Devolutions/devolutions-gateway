@@ -83,14 +83,15 @@ impl VideoBlock {
         Ok(result)
     }
 
-    pub(crate) fn absolute_timestamp(&self) -> anyhow::Result<u64> {
+    pub(crate) fn absolute_timestamp(&self) -> anyhow::Result<i64> {
         let cluster_timestamp = self
             .cluster_timestamp
             .with_context(|| format!("Cluster timestamp not found for timestamp: {}", self.timestamp))?;
         let timestamp = i64::try_from(cluster_timestamp)?
             .checked_add(i64::from(self.timestamp))
             .context("block timestamp overflow")?;
-        u64::try_from(timestamp).context("negative absolute block timestamp")
+
+        Ok(timestamp)
     }
 
     pub(crate) fn get_frame(&self) -> anyhow::Result<Vec<u8>> {
