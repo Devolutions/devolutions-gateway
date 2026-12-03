@@ -1,7 +1,8 @@
 //! Requests and responses of the 2.0 encoding.
 //!
 //! The message types are those of [`now_policy_api::v2`].
-//! This module matches a request to its endpoint, reads request bodies into those types, converts between them and the evaluator's types, and builds error responses, so the routes only move values.
+//! This module matches a request to its endpoint, reads request bodies into those types, converts between them and the
+//! evaluator's types, and builds error responses, so the routes only move values.
 
 mod convert;
 mod error;

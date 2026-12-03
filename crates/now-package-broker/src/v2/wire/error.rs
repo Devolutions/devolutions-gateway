@@ -1,7 +1,8 @@
 //! Building error responses ([§errors]).
 //!
 //! A response built here is always one the contract allows.
-//! A member is written only with a code whose row has it, and a response whose code needs a member it was not given becomes `InternalError`, which may replace every code that has such a member.
+//! A member is written only with a code whose row has it, and a response whose code needs a member it was not given
+//! becomes `InternalError`, which may replace every code that has such a member.
 //!
 //! [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
 

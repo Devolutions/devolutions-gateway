@@ -1,6 +1,7 @@
 //! Conversions between the message types and the evaluator's types.
 //!
-//! Each closed set is mapped by a `match` without a wildcard arm, so a value added to the message types or to the evaluator does not compile until it is mapped.
+//! Each closed set is mapped by a `match` without a wildcard arm, so a value added to the message types or to the
+//! evaluator does not compile until it is mapped.
 
 use chrono::{DateTime, Utc};
 use now_policy_api::v2;
@@ -80,9 +81,11 @@ fn evaluator_opt_ins(opt_ins: &v2::OptIns) -> eval::OptIns {
     }
 }
 
-/// Returns the package request a bypass request is read as ([§bypass-reading]), or `None` when the request has no `Source.Name`.
+/// Returns the package request a bypass request is read as ([§bypass-reading]), or `None` when the request has no
+/// `Source.Name`.
 ///
-/// `listed_source` is the `Source.Name` that the list of that section gives a request without `Source`, when it gives one.
+/// `listed_source` is the `Source.Name` that the list of that section gives a request without `Source`, when it gives
+/// one.
 ///
 /// [§bypass-reading]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass-reading
 pub fn bypass_package_request(

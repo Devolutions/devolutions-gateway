@@ -309,7 +309,8 @@ mod tests {
             .set("NoUpgrade", "/OptIns/NoUpgrade", json!({}))
     }
 
-    /// Changes that keep a package request and an execution request well-formed, and that a bypass request does not allow.
+    /// Changes that keep a package request and an execution request well-formed, and that a bypass request does not
+    /// allow.
     fn accepted_in_a_full_package_request(mut cases: Cases) -> Cases {
         for architecture in ["X86", "X64", "Arm64", "Neutral"] {
             cases = cases.set(
