@@ -126,7 +126,10 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
             return;
         }
     };
-    mark_machine_rows(packages, |view, key| machine_entry(&trust, view, key));
+    let registrations = super::windows_installer::Registrations::read();
+    mark_machine_rows(packages, |view, key| {
+        machine_entry(&trust, registrations.as_ref(), view, key)
+    });
 }
 
 /// Returns a machine uninstall entry that only trusted principals can change.
@@ -134,7 +137,12 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
 // A different path or view, a followed link, or a check on another handle could let a row match an entry its user can write.
 // Check the path and view against WinGet's `ARPHelper::GetARPKey` when changing this function.
 #[cfg(windows)]
-fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, key: &str) -> Option<MachineEntry> {
+fn machine_entry(
+    trust: &now_package_broker::MachineRegistryTrust,
+    registrations: Option<&super::windows_installer::Registrations>,
+    view: View,
+    key: &str,
+) -> Option<MachineEntry> {
     use windows::Win32::System::Registry::{HKEY, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
     use windows_registry::{LOCAL_MACHINE, Type};
 
@@ -153,7 +161,7 @@ fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, k
 
     // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
     unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.ok()?;
-    let owner = super::windows_installer::read_entry_owner(trust, &entry, key);
+    let owner = super::windows_installer::read_entry_owner(trust, registrations, &entry, key);
     return Some(MachineEntry { name, version, owner });
 
     fn string(key: &windows_registry::Key, name: &str) -> Option<String> {
@@ -173,7 +181,19 @@ pub(super) fn open_without_links(
     path: &str,
     access: u32,
 ) -> Option<windows_registry::Key> {
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    open_existing_without_links(root, path, access).ok().flatten()
+}
+
+/// Opens `path` below `root` like [`open_without_links`], returning `Ok(None)` only when a key on the way does not exist.
+///
+/// A link fails rather than counting as missing, even when its target does not exist.
+#[cfg(windows)]
+pub(super) fn open_existing_without_links(
+    root: &windows_registry::Key,
+    path: &str,
+    access: u32,
+) -> Result<Option<windows_registry::Key>, ()> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
         HKEY, KEY_READ, REG_LINK, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegOpenKeyExW,
     };
@@ -193,18 +213,21 @@ pub(super) fn open_without_links(
                 &mut handle,
             )
         };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
         if status != ERROR_SUCCESS {
-            return None;
+            return Err(());
         }
         // SAFETY: `handle` is an open registry key that nothing else owns.
         let key = unsafe { windows_registry::Key::from_raw(handle.0) };
         // A key opened with `REG_OPTION_OPEN_LINK` is a link when it holds its target as a `REG_LINK` value.
         if key.get_type("SymbolicLinkValue").ok() == Some(windows_registry::Type::Other(REG_LINK.0)) {
-            return None;
+            return Err(());
         }
         current = Some(key);
     }
-    current
+    Ok(current)
 }
 
 #[cfg(test)]

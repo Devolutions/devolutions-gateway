@@ -67,52 +67,109 @@ pub(super) fn packed_product_code(key: &str) -> Option<String> {
     Some(packed.to_ascii_uppercase())
 }
 
+/// Where Windows Installer registers products for each account.
+#[cfg(windows)]
+const USER_DATA_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
+
+/// The accounts Windows Installer keeps product registrations for, read once per inventory.
+#[cfg(windows)]
+pub(super) struct Registrations {
+    user_data: windows_registry::Key,
+    sids: Vec<String>,
+}
+
+#[cfg(windows)]
+impl Registrations {
+    /// Lists the SIDs under `Installer\UserData`, failing when the list changes while it is read or cannot be read whole.
+    // UNTESTED: Enumeration goes by index, so a SID removed meanwhile can shift another past it, and a failed step can end it early.
+    // The subkey count and last write time must match before and after, and the SIDs read must match that count, or a missed registration could make a per-user product machine-wide.
+    // Tests cannot change `UserData`; check both comparisons when changing this function.
+    pub(super) fn read() -> Option<Self> {
+        use windows::Win32::System::Registry::KEY_WOW64_64KEY;
+
+        let user_data = super::machine_scope::open_without_links(
+            windows_registry::LOCAL_MACHINE,
+            USER_DATA_KEY,
+            KEY_WOW64_64KEY.0,
+        )?;
+        let before = subkey_state(&user_data)?;
+        let sids: Vec<String> = user_data.keys().ok()?.collect();
+        let complete = u32::try_from(sids.len()).ok() == Some(before.0);
+        return (complete && subkey_state(&user_data)? == before).then_some(Self { user_data, sids });
+
+        fn subkey_state(key: &windows_registry::Key) -> Option<(u32, u32, u32)> {
+            use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+            use windows::Win32::System::Registry::{HKEY, RegQueryInfoKeyW};
+
+            let mut count = 0u32;
+            let mut written = FILETIME::default();
+            // SAFETY: `key` is an open registry key, and `count` and `written` are live out variables.
+            let status = unsafe {
+                RegQueryInfoKeyW(
+                    HKEY(key.as_raw()),
+                    None,
+                    None,
+                    None,
+                    Some(&mut count),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&mut written),
+                )
+            };
+            (status == ERROR_SUCCESS).then_some((count, written.dwLowDateTime, written.dwHighDateTime))
+        }
+    }
+}
+
 /// Returns the owner of the machine uninstall entry `entry`, named `key`, from the Windows Installer registrations of its product.
+///
+/// `registrations` is `None` when they could not be read, which leaves every product unknown.
 // UNTESTED: A product counts as registered under a SID when `HKLM\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\<SID>\Products\<packed code>` exists in the 64-bit view, and every registration found must be reached without a registry link and pass the trusted-writer check.
-// Any lookup failure other than a missing key makes the owner unknown, so a registration the Agent cannot read never makes a per-user product machine-wide.
+// Any lookup failure other than a missing key or value, including a link whose target is missing, makes the owner unknown, so a registration the Agent cannot read never makes a per-user product machine-wide.
 // Tests cannot register Windows Installer products; check the path, the view and the fail-closed lookups when changing this function.
 #[cfg(windows)]
 pub(super) fn read_entry_owner(
     trust: &now_package_broker::MachineRegistryTrust,
+    registrations: Option<&Registrations>,
     entry: &windows_registry::Key,
     key: &str,
 ) -> EntryOwner {
     use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{HKEY, KEY_WOW64_64KEY};
 
-    use super::machine_scope::open_without_links;
-
-    const USER_DATA_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
-
-    let windows_installer = entry.get_type("WindowsInstaller").is_ok();
+    let windows_installer = match entry.get_type("WindowsInstaller") {
+        Ok(_) => true,
+        Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => false,
+        Err(_) => return EntryOwner::Unknown,
+    };
     let Some(packed) = packed_product_code(key) else {
         return entry_owner(windows_installer, &[]);
     };
-    let Some(user_data) = open_without_links(windows_registry::LOCAL_MACHINE, USER_DATA_KEY, KEY_WOW64_64KEY.0) else {
-        return EntryOwner::Unknown;
-    };
-    let Ok(sids) = user_data.keys() else {
+    let Some(registrations) = registrations else {
         return EntryOwner::Unknown;
     };
 
-    let mut registrations = Vec::new();
-    for sid in sids {
+    let mut found = Vec::new();
+    for sid in &registrations.sids {
         let path = format!(r"{sid}\Products\{packed}");
-        match user_data.options().read().access(KEY_WOW64_64KEY.0).open(&path) {
-            Ok(_) => {}
-            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => continue,
-            Err(_) => return EntryOwner::Unknown,
-        }
-        let Some(registration) = open_without_links(&user_data, &path, KEY_WOW64_64KEY.0) else {
-            return EntryOwner::Unknown;
-        };
+        let registration =
+            match super::machine_scope::open_existing_without_links(&registrations.user_data, &path, KEY_WOW64_64KEY.0)
+            {
+                Ok(Some(registration)) => registration,
+                Ok(None) => continue,
+                Err(()) => return EntryOwner::Unknown,
+            };
         // SAFETY: `registration` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
         if unsafe { trust.verify_key(HKEY(registration.as_raw()), "Windows Installer product registration") }.is_err() {
             return EntryOwner::Unknown;
         }
-        registrations.push(sid);
+        found.push(sid.clone());
     }
-    entry_owner(windows_installer, &registrations)
+    entry_owner(windows_installer, &found)
 }
 
 #[cfg(test)]

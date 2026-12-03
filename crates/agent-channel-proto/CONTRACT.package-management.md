@@ -289,7 +289,7 @@ The Agent reports `MACHINE` for a row whose manager is WinGet when all of the fo
   `<packed code>` is the product code with the digits of its first three groups reversed and the two digits of each byte of its last two groups swapped.
   When `<key>` is a braced product code registered under any SID, it must be registered under `S-1-5-18` alone, and each registration must be reached without following a registry link and pass the ownership check above.
   When `<key>` has a `WindowsInstaller` value, it must be such a product code.
-  A failure to read a registration other than its absence counts as a mismatch.
+  A failure to read the `WindowsInstaller` value or a registration other than its absence, a registry link on the way to a registration, even one whose target is missing, and a change to the subkeys of `UserData` while the Agent lists them each count as a mismatch.
 
 Names and versions compare exactly, including case.
 When the Agent cannot read `TSUserEnabled`, it reports `UNKNOWN` for every row.

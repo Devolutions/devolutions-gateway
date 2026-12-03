@@ -1584,8 +1584,7 @@ fn dos_path_from_wide(wide: &[u16]) -> PathBuf {
 
 /// Access rights that allow changing a registry key's values or its security descriptor, or deleting it.
 ///
-/// Rights that only add subkeys, such as the `KEY_CREATE_LINK` Windows Installer grants Everyone on its uninstall
-/// keys, cannot change the key's own values.
+/// Rights that only add subkeys, such as the `KEY_CREATE_LINK` Windows Installer grants Everyone on its uninstall keys, cannot change the key's own values.
 const REGISTRY_KEY_WRITE_MASK: u32 =
     KEY_SET_VALUE.0 | DELETE.0 | WRITE_DAC.0 | WRITE_OWNER.0 | GENERIC_WRITE.0 | GENERIC_ALL.0;
 
@@ -1630,8 +1629,7 @@ impl MachineRegistryTrust {
         }
     }
 
-    /// Verifies that only SYSTEM, the built-in Administrators group, `NT SERVICE\TrustedInstaller` and the inactive
-    /// `TERMINAL SERVER USER` group own `key` and can write it.
+    /// Verifies that only SYSTEM, the built-in Administrators group, `NT SERVICE\TrustedInstaller` and the inactive `TERMINAL SERVER USER` group own `key` and can change its values or security descriptor or delete it.
     ///
     /// # Safety
     ///
