@@ -251,6 +251,68 @@ fn the_first_live_frame_is_always_later_than_the_joined_picture() {
     assert_eq!(timeline.place(AbsoluteTime(500)), RelativeTime(1));
 }
 
+// oracle: intent devolutions-gateway/src/streaming.intent.md §synthetic-key-frames
+#[test]
+fn the_first_live_frame_follows_the_key_frames_sent_while_the_screen_was_still() {
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(31_300));
+
+    assert_eq!(timeline.place(AbsoluteTime(31_300)), RelativeTime(0));
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(340)),
+        RelativeTime(340)
+    );
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(3_300)),
+        RelativeTime(3_300)
+    );
+    assert_eq!(timeline.place(AbsoluteTime(58_600)), RelativeTime(3_330));
+    assert_eq!(timeline.place(AbsoluteTime(59_400)), RelativeTime(4_130));
+}
+
+// oracle: mutant a recorded frame keeping a place the synthetic key frames already passed
+#[test]
+fn a_recorded_frame_goes_after_the_key_frames_that_passed_its_place() {
+    let mut timeline = OutputTimeline::starting_at(AbsoluteTime(1_000));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000)), RelativeTime(0));
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(5_000)),
+        RelativeTime(5_000)
+    );
+    // Recorded 4.4 s after the first frame, but it arrived after the key frame at 5 s.
+    assert_eq!(timeline.place(AbsoluteTime(5_400)), RelativeTime(5_030));
+    assert_eq!(timeline.place(AbsoluteTime(5_500)), RelativeTime(5_130));
+}
+
+// oracle: mutant every recorded frame after a synthetic key frame losing its distance from the frame before
+#[test]
+fn a_recorded_frame_later_than_the_key_frames_keeps_its_place() {
+    let mut timeline = OutputTimeline::starting_at(AbsoluteTime(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0)), RelativeTime(0));
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(100)),
+        RelativeTime(100)
+    );
+    assert_eq!(timeline.place(AbsoluteTime(400)), RelativeTime(400));
+}
+
+// oracle: mutant two synthetic key frames sharing one output time
+#[test]
+fn synthetic_key_frames_never_share_an_output_time() {
+    let mut timeline = OutputTimeline::starting_at(AbsoluteTime(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0)), RelativeTime(0));
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(100)),
+        RelativeTime(100)
+    );
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(100)),
+        RelativeTime(101)
+    );
+}
+
 // oracle: mutant a replayed segment being cut anywhere but at its first frame
 #[test]
 fn a_segment_that_starts_with_a_recorded_frame_keeps_every_gap() {
