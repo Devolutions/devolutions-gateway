@@ -1,6 +1,7 @@
 //! The policy store as the 2.0 endpoints use it, over a storage double that holds the bytes of one policy file.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 
 use now_policy::PolicyDraftDocument;
 use now_policy_api::v2::{InvalidReason, PolicyError, PolicyErrorCode, PolicyManagement, PolicyState, ReadOnlyReason};
@@ -33,6 +34,14 @@ struct FakeFile {
     generation: u32,
 }
 
+/// Holds a document write between its entry into the storage and anything it does there.
+struct WriteGate {
+    /// Tells the test that the write entered the storage.
+    entered: tokio::sync::oneshot::Sender<()>,
+    /// Ends the wait when the test sends on it or drops its sender.
+    release: std::sync::mpsc::Receiver<()>,
+}
+
 /// A storage that holds the bytes of one policy file and reads them exactly as the content of a real file is read.
 struct FileDouble {
     file: parking_lot::Mutex<FakeFile>,
@@ -40,6 +49,7 @@ struct FileDouble {
     /// Why the storage fails on the file before it reads any content, when it does.
     failure: Option<DiskFailureReason>,
     fault: parking_lot::Mutex<Option<Fault>>,
+    gate: parking_lot::Mutex<Option<WriteGate>>,
     writes: AtomicUsize,
 }
 
@@ -74,6 +84,7 @@ impl FileDouble {
             read_only: parking_lot::Mutex::new(read_only),
             failure,
             fault: parking_lot::Mutex::new(None),
+            gate: parking_lot::Mutex::new(None),
             writes: AtomicUsize::new(0),
         })
     }
@@ -96,6 +107,16 @@ impl FileDouble {
 
     fn fail_next_write(&self, fault: Fault) {
         *self.fault.lock() = Some(fault);
+    }
+
+    /// Makes the next document write wait once it entered the storage, until the returned sender sends or drops.
+    ///
+    /// The returned receiver resolves when that write entered the storage.
+    fn hold_next_write(&self) -> (tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (opener, release) = std::sync::mpsc::channel();
+        *self.gate.lock() = Some(WriteGate { entered, release });
+        (entry, opener)
     }
 
     /// How many times the store wrote the file.
@@ -176,6 +197,14 @@ impl PolicyStorage for FileDouble {
         observation: &mut Observation,
         bytes: &[u8],
     ) -> Result<Observation, WriteFailure> {
+        let gate = self.gate.lock().take();
+        if let Some(gate) = gate {
+            // The write is synchronous, so it waits on a channel of the standard library, which parks the thread that
+            // runs it and no other.
+            // A dropped sender ends the wait too, so a test that fails before it releases the write still ends.
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
         let fault = self.fault.lock().take();
         match &fault {
             Some(Fault::WriteFails) => {
@@ -1023,21 +1052,41 @@ async fn written_document_the_broker_holds_is_replaced_whatever_failed_after_the
     assert_eq!(held(&store), Some(("corp-baseline".to_owned(), 4)));
 }
 
-// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
-#[tokio::test]
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §replacement
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_one_of_two_replacements_with_the_same_store_token_succeeds() {
     let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
     let store = store(&storage);
     let expected = management(&store).store_token;
-    let first = document("corp-baseline", 4);
-    let second = document("corp-baseline", 5);
+    let (entered, release) = storage.hold_next_write();
 
-    let (first_outcome, second_outcome) =
-        tokio::join!(replace(&store, &expected, &first), replace(&store, &expected, &second));
+    // The first replacement runs on a worker thread, which its write parks while the test body goes on here.
+    let mut first = tokio::spawn({
+        let store = Arc::clone(&store);
+        let expected = expected.clone();
+        async move { replace(&store, &expected, &document("corp-baseline", 4)).await }
+    });
+    tokio::select! {
+        entered = entered => entered.expect("the storage keeps the gate until a write enters it"),
+        outcome = &mut first => panic!("the first replacement ended before it wrote: {outcome:?}"),
+    }
 
-    let mut codes = [code(&first_outcome), code(&second_outcome)];
-    codes.sort_unstable();
-    assert_eq!(codes, ["Replaced", "StaleStoreToken"]);
+    // The second replacement arrives while the first is writing, and gets no further than the first lets it.
+    let sent_second = document("corp-baseline", 5);
+    let mut second = std::pin::pin!(replace(&store, &expected, &sent_second));
+    let arrived = std::future::poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
+    assert!(
+        arrived.is_pending(),
+        "the second replacement ended while the first was writing: {arrived:?}"
+    );
+    assert_eq!(storage.writes(), 0);
+
+    release.send(()).expect("the first replacement waits in its write");
+    let first_outcome = first.await.expect("the first replacement ends without a panic");
+    let second_outcome = second.await;
+
+    assert_eq!(code(&first_outcome), "Replaced");
+    assert_eq!(code(&second_outcome), "StaleStoreToken");
     assert_eq!(storage.writes(), 1);
 }
 
