@@ -939,10 +939,11 @@ const CHOCOLATEY_HTTP_CACHE_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;
 /// names where each package is downloaded from.
 /// Users can create folders in `ProgramData`, so one could create this folder before Chocolatey does and plant
 /// responses that make an elevated run install a package of their choice.
-// UNTESTED: A folder the broker creates as SYSTEM, or the one Chocolatey created, passes the verification, and
-// elevated Chocolatey 2.x runs use this folder. Tests can't create SYSTEM-owned folders, so a verification that
-// refused the broker's own folder would block every elevated Chocolatey run; check an elevated Chocolatey install
-// on a machine without the folder, and one where Chocolatey already created it.
+// UNTESTED: A folder the broker creates as SYSTEM, or the one Chocolatey created, passes the verification with
+// the feed responses elevated Chocolatey runs wrote into it, and elevated Chocolatey 2.x runs use this folder.
+// Tests can't create SYSTEM-owned folders, so a verification that refused the broker's own folder or its entries
+// would block every elevated Chocolatey run; check two elevated Chocolatey installs in a row on a machine without
+// the folder, and one on a machine where Chocolatey already created it.
 fn ensure_chocolatey_http_cache(program_data: &Path) -> anyhow::Result<()> {
     let folder = program_data.join(CHOCOLATEY_HTTP_CACHE_FOLDER);
     let descriptor = OwnedSecurityDescriptor::from_sddl(CHOCOLATEY_HTTP_CACHE_DACL)
@@ -1753,7 +1754,7 @@ pub(crate) fn output_of_prepared_for_test(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use now_policy_api::{Elevation, Scope};
     use win_api_wrappers::identity::sid::Sid;
@@ -3250,16 +3251,24 @@ mod tests {
     // oracle: regression DGW-509
     #[test]
     fn chocolatey_http_cache_created_by_a_user_is_refused() {
-        let program_data = tempfile::tempdir().expect("create temp dir");
-        std::fs::create_dir(program_data.path().join("ChocolateyHttpCache"))
-            .expect("create the cache folder as a user");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        // The long path, so the folder's resolved path matches and its own security is what gets checked.
+        let canonical = std::fs::canonicalize(temp_dir.path()).expect("resolve the temp dir");
+        let program_data = PathBuf::from(
+            canonical
+                .to_str()
+                .expect("temp dir path is valid Unicode")
+                .trim_start_matches(r"\\?\"),
+        );
+        std::fs::create_dir(program_data.join("ChocolateyHttpCache")).expect("create the cache folder as a user");
 
-        let error = super::ensure_chocolatey_http_cache(program_data.path())
+        let error = super::ensure_chocolatey_http_cache(&program_data)
             .expect_err("a cache folder a user created must be refused");
 
+        let message = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("Chocolatey HTTP cache folder"),
-            "{error:#}"
+            message.contains("Chocolatey HTTP cache folder") && message.contains("is writable by non-administrators"),
+            "{message}"
         );
     }
 
