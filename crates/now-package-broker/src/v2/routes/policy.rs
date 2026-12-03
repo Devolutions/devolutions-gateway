@@ -70,10 +70,12 @@ impl Connection {
                 json(StatusCode::OK, &v2::ReplacementResponse { management })
             }
             Err(error) => {
-                // UNTESTED: A replacement the policy store fails to decide names its client in the log.
-                // The store fails before the attempt is recorded, so this line is the only trace of who asked.
+                // UNTESTED: A replacement the policy store fails to decide names its client and the failure in the log.
+                // The store fails before the attempt is recorded, so this line is the only trace of who asked, and
+                // nothing else logs the error.
                 // When this changes, check that every failure of `replace_document` still comes before its attempt is
-                // recorded, and that the line keeps the SID and the executable of the client.
+                // recorded, and that the line keeps the SID and the executable of the client and the error of the
+                // store.
                 error!(
                     user_sid = %self.client.user_sid(),
                     executable = %self.client.executable_path().display(),

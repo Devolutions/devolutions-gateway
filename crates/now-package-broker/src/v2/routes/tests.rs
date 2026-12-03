@@ -3991,6 +3991,8 @@ async fn a_bypass_request_whose_token_becomes_60_seconds_old_before_its_operatio
             .give_bypass_token_at(&broker.state, TOKEN, &request, client.user_sid().clone(), given);
     assert!(held, "the broker holds the token");
 
+    // On a machine that takes longer than `REMAINING` to get from the gift of the token to the request, the broker
+    // finds no token at all, and the test passes without the check that precedes the start.
     let reply = send(&broker.state, &client, post_bypass(&[TOKEN], &request)).await;
     // The broker replays the response of an operation it holds, so it holds none when it answers this.
     let again = send(&broker.state, &client, post_bypass(&[TOKEN], &request)).await;

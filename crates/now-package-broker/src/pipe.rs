@@ -252,7 +252,8 @@ impl ConnectedClient {
 /// Reports the clients whose process the broker failed to identify, which any local process can be.
 ///
 /// It logs one of them at most in each [`REPEATED_LOG_REPORT_INTERVAL`], with the number of those it left out, so
-/// that connections of such clients cannot fill the log.
+/// that the failure to identify such clients cannot fill the log.
+/// A connection that fails or outlives its deadline is logged like that of any other client.
 #[derive(Default)]
 struct UnidentifiedClientLog(parking_lot::Mutex<LogRateLimit>);
 
@@ -301,7 +302,11 @@ async fn serve_client(
             unidentified.report(&user_sid, &error);
             // Any local process can connect as such a client as often as it likes, so the lines of each connection
             // are below `INFO`.
-            debug!(%user_sid, "Unidentified client connected to named pipe");
+            debug!(
+                error = format!("{error:#}"),
+                %user_sid,
+                "Unidentified client connected to named pipe"
+            );
             serve_unidentified_connection(server, state, user_sid).await;
             debug!("Unidentified client disconnected from named pipe");
         }
@@ -782,7 +787,7 @@ impl BypassAdmission {
                     }
                     // UNTESTED: A client whose process is not identified, and which is served over a connection limit
                     // for the bypass token it carries, is reported to the same log as the clients served within the
-                    // limits, and nothing else is logged for it above `DEBUG`.
+                    // limits, and this arm logs nothing else for it above `DEBUG`.
                     // A line for each such connection would let a process that has a held token fill the log for as
                     // long as the broker holds the token.
                     // The test of that log serves its clients within the limits; when changing this arm, check that
@@ -3519,10 +3524,30 @@ mod tests {
         anyhow::bail!("injected capture failure")
     }
 
-    /// Counts the warnings emitted on the thread it is the default subscriber of.
-    struct WarningCounter(Arc<std::sync::atomic::AtomicUsize>);
+    /// Counts the events at least as severe as a level that are emitted on the thread it is the default subscriber of.
+    struct EventCounter {
+        events: Arc<std::sync::atomic::AtomicUsize>,
+        least_severe: tracing::Level,
+    }
 
-    impl tracing::Subscriber for WarningCounter {
+    impl EventCounter {
+        fn of_warnings(events: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                events,
+                least_severe: tracing::Level::WARN,
+            }
+        }
+
+        /// Counts every event that a log at the level `INFO` holds.
+        fn above_debug(events: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                events,
+                least_severe: tracing::Level::INFO,
+            }
+        }
+    }
+
+    impl tracing::Subscriber for EventCounter {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -3536,8 +3561,9 @@ mod tests {
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
+            // A more severe level compares as the lesser one.
+            if *event.metadata().level() <= self.least_severe {
+                self.events.fetch_add(1, Ordering::SeqCst);
             }
         }
 
@@ -3550,7 +3576,7 @@ mod tests {
     #[tokio::test]
     async fn rejections_of_clients_whose_user_or_identity_cannot_be_captured_are_rate_limited_in_the_log() {
         let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&warnings)));
+        let _subscriber = tracing::subscriber::set_default(EventCounter::of_warnings(Arc::clone(&warnings)));
         let pipe_name = unique_pipe_name("unauthenticated");
         let connection_permits = Arc::new(Semaphore::new(1));
         let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants(), no_bypasses());
@@ -3592,21 +3618,21 @@ mod tests {
         );
     }
 
-    // oracle: mutant logging every client whose process the broker fails to identify, where it identifies them or where it serves them, which lets a local flood of such connections fill the log
+    // oracle: mutant logging every client whose process the broker fails to identify, where it identifies them or where it serves them, or logging its connection and its disconnection at `INFO`, which lets a local flood of such connections fill the log
     #[tokio::test]
     async fn clients_whose_process_is_not_identified_are_rate_limited_in_the_log() {
-        static WARNINGS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
+        static EVENTS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
             std::sync::LazyLock::new(Arc::default);
 
-        /// Identifies no client process, like [`capture_no_process`], and counts the warnings of the capture.
+        /// Identifies no client process, like [`capture_no_process`], and counts the events of the capture.
         ///
         /// The capture runs on another thread than the test, where the subscriber of the test counts nothing.
         fn capture(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
-            let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&WARNINGS)));
+            let _subscriber = tracing::subscriber::set_default(EventCounter::above_debug(Arc::clone(&EVENTS)));
             capture_no_process(server)
         }
 
-        let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&WARNINGS)));
+        let _subscriber = tracing::subscriber::set_default(EventCounter::above_debug(Arc::clone(&EVENTS)));
         let unidentified = Arc::new(UnidentifiedClientLog::default());
 
         for tag in ["unidentified-first", "unidentified-second"] {
@@ -3621,8 +3647,9 @@ mod tests {
             assert!(health.starts_with("HTTP/1.1 200"), "the client is served: {health}");
         }
 
+        // The lines of each connection are below `INFO`, so the warning for the first client is the only event counted.
         assert_eq!(
-            WARNINGS.load(Ordering::SeqCst),
+            EVENTS.load(Ordering::SeqCst),
             1,
             "only the first of the clients is logged"
         );

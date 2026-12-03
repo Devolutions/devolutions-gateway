@@ -157,6 +157,12 @@ impl BypassTokens {
     ///
     /// [§bypass]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#bypass
     pub(crate) fn lock(&self) -> HeldTokens<'_> {
+        // UNTESTED: The time is read by `lock_with`, once the tokens are locked, and never before this call waits for
+        // them.
+        // A time read before the wait lets a token authorize a request that waited for the tokens past the end of its
+        // 60 seconds.
+        // The test of `lock_with` gives it a clock of its own; when changing this function, check that it passes a
+        // function that reads the time, and not a time.
         self.lock_with(Instant::now)
     }
 

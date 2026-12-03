@@ -622,6 +622,12 @@ mod windows_channel {
     /// The channel abandons an identification at its deadline, and interrupts it then.
     /// An identification interrupted while its channel waits for it could answer like one that refuses its client, and
     /// the channel would listen again where it must close, so this is a time that never comes.
+    //
+    // UNTESTED: No identification is interrupted while its channel waits for it.
+    // One interrupted at the deadline of the channel, by a deadline of its own, races the channel closing, and the
+    // channel listens again when the interruption wins.
+    // No test tells that race from the channel closing first; when changing this value or the deadline given to the
+    // identification, check that the deadline comes long after the channel abandoned the identification.
     const UNABANDONED_INTERRUPTION_DELAY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
     /// The pipe of a channel, for the identification of the client connected to it.
