@@ -93,15 +93,13 @@ pub(crate) struct ChannelReporter {
 /// Serves one device management request, answering the request message `id` through `reporter`.
 pub(crate) fn handle(
     context: DeviceManagementContext,
-    identity_id: Uuid,
+    _identity_id: Uuid,
     authority_id: Uuid,
     id: String,
     request: DeviceManagementRequest,
     channel_reporter: ChannelReporter,
     shutdown: watch::Receiver<bool>,
 ) {
-    #[cfg(not(windows))]
-    let _ = identity_id;
     let ChannelReporter {
         reporter,
         #[cfg(windows)]
@@ -161,7 +159,7 @@ pub(crate) fn handle(
                 }
                 Request::CatalogSync(request) => {
                     #[cfg(windows)]
-                    let response = sync_catalog(identity_id, request, catalog_shutdown).await;
+                    let response = sync_catalog(authority_id, request, catalog_shutdown).await;
                     #[cfg(not(windows))]
                     let response = catalog_unavailable_report(request.revision);
                     reporter.send(Some(id), response);
@@ -235,14 +233,14 @@ fn report(report: Report) -> DeviceManagementReport {
 /// says the identity's workers are stopping, before it changes anything.
 #[cfg(windows)]
 async fn sync_catalog(
-    identity_id: Uuid,
+    authority_id: Uuid,
     request: agent_channel_proto::CatalogSync,
     shutdown: watch::Receiver<bool>,
 ) -> DeviceManagementReport {
     let revision = request.revision;
     let applied = tokio::task::spawn_blocking(move || {
         let locations = catalog::Locations::system()?;
-        catalog::sync(&locations, &catalog::Rules::system(), identity_id, request, &|| {
+        catalog::sync(&locations, &catalog::Rules::system(), authority_id, request, &|| {
             *shutdown.borrow()
         })
     })
