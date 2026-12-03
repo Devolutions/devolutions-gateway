@@ -221,6 +221,45 @@ fn adaptive_frame_skip_is_bounded() {
     assert!(!normalizer.should_skip_encode(AbsoluteTime(50)));
 }
 
+// oracle: intent devolutions-gateway/src/streaming.intent.md §the-normalizer "Each client begins at its own live edge."
+#[test]
+fn a_live_edge_viewer_gets_the_first_new_frame_right_after_the_picture_it_joined_on() {
+    // The screen was still for 27.3 s before the viewer joined.
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(31_300));
+
+    assert_eq!(timeline.place(AbsoluteTime(31_300)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(58_600)), RelativeTime(30));
+    assert_eq!(timeline.place(AbsoluteTime(59_400)), RelativeTime(830));
+}
+
+// oracle: intent devolutions-gateway/src/streaming.intent.md §the-normalizer "Each client begins at its own live edge."
+#[test]
+fn a_live_edge_viewer_on_a_moving_screen_keeps_the_source_spacing() {
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(57_790));
+
+    assert_eq!(timeline.place(AbsoluteTime(57_790)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(57_800)), RelativeTime(10));
+    assert_eq!(timeline.place(AbsoluteTime(57_833)), RelativeTime(43));
+}
+
+// oracle: mutant the first live frame landing on the output time of the picture before it
+#[test]
+fn the_first_live_frame_is_always_later_than_the_joined_picture() {
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(500));
+
+    assert_eq!(timeline.place(AbsoluteTime(500)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(500)), RelativeTime(1));
+}
+
+// oracle: mutant a replayed segment being cut anywhere but at its first frame
+#[test]
+fn a_segment_that_starts_with_a_recorded_frame_keeps_every_gap() {
+    let mut timeline = OutputTimeline::starting_at(AbsoluteTime(1_000));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(28_300)), RelativeTime(27_300));
+}
+
 fn empty_clip_bytes() -> Vec<u8> {
     let mut writer = WebmWriter::new(Vec::new());
     writer

@@ -28,6 +28,10 @@ const VPX_EFLAG_FORCE_KF: u32 = 0x0000_0001;
 const WEBM_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MAX_WEBM_BLOCK_TIMESTAMP: u64 = 32_767;
 const MAX_CONSECUTIVE_FRAME_SKIPS: u32 = 1;
+const FIRST_FRAME_DURATION_MS: u64 = 30;
+const MAX_FRAME_DURATION_MS: u64 = 1_000;
+// One frame at 30 fps: the first live frame shows right after the picture the viewer joined on.
+const MAX_FIRST_LIVE_FRAME_GAP_MS: u64 = 30;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SegmentInfo {
@@ -251,8 +255,10 @@ impl AbsoluteTime {
 }
 
 impl RelativeTime {
-    fn is_zero(self) -> bool {
-        self.0 == 0
+    const ZERO: Self = Self(0);
+
+    fn after(self, ms: u64) -> Self {
+        Self(self.0.saturating_add(ms))
     }
 
     fn ms_since(self, earlier: Self) -> u64 {
@@ -266,6 +272,74 @@ impl RelativeTime {
     fn as_u64(self) -> u64 {
         self.0
     }
+}
+
+/// How a segment's output times follow from the recording's times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentAnchor {
+    /// A live-edge viewer got the picture that was already on screen when it joined.
+    ///
+    /// That picture can be much older than the join: on a still screen its time says when it was drawn, not when
+    /// the viewer arrived. So the cut waits for the first frame recorded after it.
+    AwaitingFirstLiveFrame {
+        preview: AbsoluteTime,
+    },
+    Anchored {
+        cut: CutFrameTimestamp,
+        base: RelativeTime,
+    },
+}
+
+/// Places the frames of one output segment on the viewer's timeline.
+#[derive(Debug)]
+struct OutputTimeline {
+    anchor: SegmentAnchor,
+    last_output: Option<RelativeTime>,
+}
+
+impl OutputTimeline {
+    fn starting_at(first_frame: AbsoluteTime) -> Self {
+        Self {
+            anchor: SegmentAnchor::Anchored {
+                cut: first_frame.into_cut_frame_timestamp(),
+                base: RelativeTime::ZERO,
+            },
+            last_output: None,
+        }
+    }
+
+    fn previewing(picture: AbsoluteTime) -> Self {
+        Self {
+            anchor: SegmentAnchor::AwaitingFirstLiveFrame { preview: picture },
+            last_output: None,
+        }
+    }
+
+    fn place(&mut self, timestamp: AbsoluteTime) -> RelativeTime {
+        let output = match (self.anchor, self.last_output) {
+            (SegmentAnchor::Anchored { cut, base }, _) => base.after(timestamp.relative_to(cut).as_u64()),
+            (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
+            (SegmentAnchor::AwaitingFirstLiveFrame { preview }, Some(last_output)) => {
+                let gap = timestamp.ms_since(preview).clamp(1, MAX_FIRST_LIVE_FRAME_GAP_MS);
+                let base = last_output.after(gap);
+                self.anchor = SegmentAnchor::Anchored {
+                    cut: timestamp.into_cut_frame_timestamp(),
+                    base,
+                };
+                base
+            }
+        };
+        self.last_output = Some(output);
+        output
+    }
+}
+
+/// Where a frame handed to the output comes from.
+#[derive(Clone, Copy)]
+enum FrameOrigin {
+    Recorded,
+    /// The picture a live-edge viewer joins on: the last one recorded before it arrived.
+    LiveEdgePicture,
 }
 
 struct PendingFrame {
@@ -405,8 +479,8 @@ impl ClipNormalizer {
 
     fn caught_up(&mut self) -> anyhow::Result<()> {
         let mut decode_frame = Self::decode_frame;
-        let mut process_frame = Self::process_frame;
-        self.caught_up_with(&mut decode_frame, &mut process_frame)
+        let mut show_live_edge_picture = Self::show_live_edge_picture;
+        self.caught_up_with(&mut decode_frame, &mut show_live_edge_picture)
     }
 
     /// Ends the history phase.
@@ -637,14 +711,27 @@ impl ClipNormalizer {
     }
 
     fn process_frame(&mut self, frame: PendingFrame) -> anyhow::Result<()> {
+        self.process_frame_from(frame, FrameOrigin::Recorded)
+    }
+
+    fn show_live_edge_picture(&mut self, frame: PendingFrame) -> anyhow::Result<()> {
+        self.process_frame_from(frame, FrameOrigin::LiveEdgePicture)
+    }
+
+    fn process_frame_from(&mut self, frame: PendingFrame, origin: FrameOrigin) -> anyhow::Result<()> {
         let should_skip_encode = self.should_skip_encode(frame.timestamp);
         let processing_started = Instant::now();
-        let result = self.process_frame_with_skip(frame, should_skip_encode);
+        let result = self.process_frame_with_skip(frame, should_skip_encode, origin);
         self.processing_time += processing_started.elapsed();
         result
     }
 
-    fn process_frame_with_skip(&mut self, frame: PendingFrame, should_skip_encode: bool) -> anyhow::Result<()> {
+    fn process_frame_with_skip(
+        &mut self,
+        frame: PendingFrame,
+        should_skip_encode: bool,
+        origin: FrameOrigin,
+    ) -> anyhow::Result<()> {
         let input_decoder = self
             .input_decoder
             .get_or_insert_with(|| InputDecoder::new(frame.codec, self.config.encoder_threads));
@@ -671,12 +758,11 @@ impl ClipNormalizer {
         }
 
         if let Some(info) = new_segment {
-            self.output_segment = Some(OutputSegment::new(
-                self.sender.clone(),
-                info,
-                self.config,
-                frame.timestamp.into_cut_frame_timestamp(),
-            )?);
+            let timeline = match origin {
+                FrameOrigin::Recorded => OutputTimeline::starting_at(frame.timestamp),
+                FrameOrigin::LiveEdgePicture => OutputTimeline::previewing(frame.timestamp),
+            };
+            self.output_segment = Some(OutputSegment::new(self.sender.clone(), info, self.config, timeline)?);
             self.next_segment_sequence = self
                 .next_segment_sequence
                 .checked_add(1)
@@ -905,8 +991,7 @@ fn scale_timestamp(value: u64, timestamp_scale_ns: u64) -> anyhow::Result<Absolu
 struct OutputSegment {
     info: SegmentInfo,
     dimensions: Dimensions,
-    cut_frame_timestamp: CutFrameTimestamp,
-    previous_timestamp: Option<AbsoluteTime>,
+    timeline: OutputTimeline,
     cluster_timestamp: Option<RelativeTime>,
     encoder: VpxEncoder,
     writer: WebmWriter<EventWriter>,
@@ -917,7 +1002,7 @@ impl OutputSegment {
         sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
         info: SegmentInfo,
         config: SessionConfig,
-        cut_frame_timestamp: CutFrameTimestamp,
+        timeline: OutputTimeline,
     ) -> anyhow::Result<Self> {
         send_event(&sender, SegmentEvent::Begin(info))?;
 
@@ -940,8 +1025,7 @@ impl OutputSegment {
                 width: info.width,
                 height: info.height,
             },
-            cut_frame_timestamp,
-            previous_timestamp: None,
+            timeline,
             cluster_timestamp: None,
             encoder,
             writer,
@@ -949,17 +1033,18 @@ impl OutputSegment {
     }
 
     fn encode(&mut self, image: &VpxImage<'_>, timestamp: AbsoluteTime) -> anyhow::Result<()> {
-        let relative_timestamp = timestamp.relative_to(self.cut_frame_timestamp);
-        let duration = self
-            .previous_timestamp
-            .map_or(30, |previous| timestamp.ms_since(previous).max(1));
-        self.previous_timestamp = Some(timestamp);
+        let previous_output = self.timeline.last_output;
+        let relative_timestamp = self.timeline.place(timestamp);
+        // The encoder budgets bits by duration, so the idle time before a frame must not count as that frame's length.
+        let duration = previous_output.map_or(FIRST_FRAME_DURATION_MS, |previous| {
+            relative_timestamp.ms_since(previous).clamp(1, MAX_FRAME_DURATION_MS)
+        });
 
         let cluster_timestamp_expired = self
             .cluster_timestamp
             .is_some_and(|cluster_timestamp| MAX_WEBM_BLOCK_TIMESTAMP < relative_timestamp.ms_since(cluster_timestamp));
 
-        let flags = if relative_timestamp.is_zero() || cluster_timestamp_expired {
+        let flags = if self.cluster_timestamp.is_none() || cluster_timestamp_expired {
             VPX_EFLAG_FORCE_KF
         } else {
             0
