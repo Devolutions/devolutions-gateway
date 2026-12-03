@@ -16,6 +16,7 @@ use win_api_wrappers::process::Process;
 use win_api_wrappers::security::privilege;
 use win_api_wrappers::token::Token;
 use win_api_wrappers::utils::WideString;
+use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows::Win32::Security::TOKEN_ALL_ACCESS;
 
 use super::{
@@ -864,11 +865,26 @@ fn ensure_chocolatey_http_cache(program_data: &Path) -> anyhow::Result<()> {
         .context("failed to build the Chocolatey HTTP cache security descriptor")?;
 
     // An existing folder is left as it is, and the verification below decides whether it can be used.
-    if let Err(error) = elevated_env::create_directory_with_security_descriptor(&folder, &descriptor) {
-        debug!(error = format!("{error:#}"), folder = %folder.display(), "Did not create the Chocolatey HTTP cache folder");
+    match elevated_env::create_directory_with_security_descriptor(&folder, &descriptor) {
+        Ok(()) => {}
+        Err(error)
+            if error
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| error.code() == ERROR_ALREADY_EXISTS.to_hresult()) => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to create the Chocolatey HTTP cache folder '{}'",
+                    folder.display()
+                )
+            });
+        }
     }
 
-    policy_security::verify_elevated_cache_folder(&folder, "Chocolatey HTTP cache folder")
+    // The folder only caches feed responses, so removing it loses nothing the next run can't fetch again.
+    policy_security::verify_elevated_cache_folder(&folder, "Chocolatey HTTP cache folder").context(
+        "elevated Chocolatey runs can't use the Chocolatey HTTP cache folder until an administrator deletes it",
+    )
 }
 
 fn prepare_vcpkg_script(

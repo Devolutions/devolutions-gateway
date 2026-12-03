@@ -2865,16 +2865,38 @@ mod tests {
 
     // oracle: regression DGW-509
     #[test]
-    fn cache_folder_entry_a_user_can_change_is_refused() {
+    fn cache_folder_file_a_user_can_change_is_refused() {
         let temp = tempfile::tempdir().unwrap();
         let folder = canonical_dir(temp.path());
-        std::fs::create_dir(folder.join("feed")).unwrap();
-        std::fs::write(folder.join("feed").join("response.dat"), b"cached feed response").unwrap();
+        std::fs::write(folder.join("response.dat"), b"cached feed response").unwrap();
 
         let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
 
         let message = format!("{error:#}");
-        assert!(message.contains("entry"), "unexpected error: {message}");
+        assert!(
+            message.contains("entry") && message.contains("response.dat"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn cache_folder_subfolder_a_user_can_change_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        std::fs::create_dir(folder.join("feed")).unwrap();
+
+        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("entry") && message.contains("feed"),
+            "unexpected error: {message}"
+        );
         assert!(
             message.contains("is writable by non-administrators"),
             "unexpected error: {message}"
