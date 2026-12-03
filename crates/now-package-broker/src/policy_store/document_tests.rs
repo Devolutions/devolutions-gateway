@@ -1301,8 +1301,7 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             unwritable,
         ),
         // Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §json:
-        // "A policy document is one JSON value as RFC 8259 defines it", where an escape
-        // spells the character it names.
+        // "A policy document is one JSON value as RFC 8259 defines it", where an escape spells the character it names.
         // The reader reads the value as `2.0.0` and accepts the document.
         (
             "document that spells its format version with an escape",

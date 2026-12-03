@@ -331,8 +331,8 @@ impl PolicyStore {
     }
 
     fn management_of(&self, snapshot: &Snapshot, path: v2::PolicyPath) -> v2::PolicyManagement {
-        // The store mints every store token as a hyphenated UUID: 36 ASCII hexadecimal digits and hyphens, the first
-        // of them a digit.
+        // INVARIANT: The store mints every store token as a hyphenated UUID: 36 ASCII hexadecimal digits and hyphens,
+        // the first of them a hexadecimal digit.
         let store_token =
             v2::StoreToken::parse(snapshot.store_token.as_ref()).expect("a hyphenated UUID is a store token");
         snapshot.document.management(
