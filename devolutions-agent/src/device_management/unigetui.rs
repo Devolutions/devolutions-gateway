@@ -533,7 +533,7 @@ mod tests {
 
         let packages = parse_snapshot(value).expect("snapshot is valid").packages;
 
-        // oracle: capture UniGetUI v2026.3.6 GetInventorySnapshot listing each package in its updates array with newVersion
+        // oracle: reference Devolutions/UniGetUI@167a6150155206bd8073d2130eb83ab09c833c2b:src/UniGetUI.Interface.IpcApi/AgentRegistration/AgentRequestDispatcher.cs
         let versions: Vec<_> = packages.iter().map(|p| p.available_version.as_str()).collect();
         assert_eq!(versions, ["2.0", "3.0"]);
     }
