@@ -193,6 +193,7 @@ impl<K, C> Drop for EndOnDrop<K, C> {
         // Nothing here may panic: this runs while a panic of the task unwinds, where a second panic aborts the broker.
         // The registry lock is never poisoned, and the event sink takes a status update and a finish without
         // panicking, even on a queue whose lock a panic poisoned.
+        // The message is cut to a length that every text has as a message, so the cut does not panic either.
         let mut state = self.operations.inner.state.lock();
         if let Some(record) = state.operations.get_mut(&self.operation_id)
             && !record.state.status.is_terminal()
@@ -759,6 +760,12 @@ mod tests {
             .await;
         let message = failed.message.expect("message");
         assert!(message.as_str().len() <= 2048, "{} bytes", message.as_str().len());
+        // oracle: mutant an operation that ends with a long failure keeps no text, or a text that is not its start
+        assert!(
+            !message.as_str().is_empty() && "é".repeat(1500).starts_with(message.as_str()),
+            "{}",
+            message.as_str()
+        );
     }
 
     // oracle: mutant running the plan as another user, in another session, or with a token the request did not ask for
@@ -1182,6 +1189,36 @@ mod tests {
             [
                 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // HELLO, version 2.0.
                 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // STATUS_UPDATED, for `Running`.
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // STATUS_UPDATED, for `Completed`.
+                0x00, 0x00, 0x00, 0x00, 0x02, 0x00, // FINISH.
+            ]
+        );
+    }
+
+    // The channel closes "when no connection it serves has opened 60 seconds after the operation's status became
+    // terminal", so a connection that opens sooner is served.
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_client_that_connects_after_its_operation_ended_reads_the_frames_of_the_operation() {
+        let fixture = Fixture::new();
+        let caller = current_user();
+        let started = fixture.start(&caller, "request-1", &winget_install());
+        let pipe = started.event_pipe.as_deref().expect("event pipe");
+
+        fixture.step(Step::Exit(0));
+        fixture
+            .wait_for(&caller.owner, &started.operation_id, Status::Completed)
+            .await;
+        let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .write(false)
+            .open(format!(r"\\.\pipe\{pipe}"))
+            .expect("connect to the event channel pipe");
+
+        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §frame-order
+        assert_eq!(
+            read_frames(&mut client).await,
+            [
+                0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // HELLO, version 2.0.
                 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // STATUS_UPDATED, for `Completed`.
                 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, // FINISH.
             ]
