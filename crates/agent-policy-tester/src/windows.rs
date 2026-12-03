@@ -256,6 +256,7 @@ pub(crate) async fn run() -> anyhow::Result<()> {
             interrupted_malformed_repair(&agent_path).await?;
         }
         Mode::CaptureServer => {
+            verify_local_system()?;
             ensure_agent_path(&agent_path)?;
             let ready_path = next_path(&mut args, "ready path")?;
             let stop_path = next_path(&mut args, "stop path")?;
@@ -995,15 +996,16 @@ async fn capture_server(agent_path: &Path, ready_path: &Path, stop_path: &Path, 
 
     // The Agent log explains a spawn failure that the client can only see as a status message.
     if let Ok(logs) = agent.logs() {
-        let lines: Vec<&str> = logs.lines().collect();
-        let shown = &lines[lines.len().saturating_sub(200)..];
-        report(&format!("Agent log (last {} of {} lines):", shown.len(), lines.len()));
-        for line in shown {
+        let total = logs.lines().count();
+        let skipped = total.saturating_sub(200);
+        report(&format!("Agent log (last {} of {total} lines):", total - skipped));
+        for line in logs.lines().skip(skipped) {
             report(line);
         }
     }
-    agent.stop().await?;
-    result
+    // An Agent that already exited cannot be killed, and that must not hide the primary error.
+    let stopped = agent.stop().await;
+    result.and(stopped)
 }
 
 /// Print one diagnostic line; the CI step shows the tester output as its record of the run.
@@ -1043,15 +1045,14 @@ fn open_event_pipe(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
         .security_qos_flags(SECURITY_IDENTIFICATION.0)
         .open(format!(r"\\.\pipe\{pipe_name}"))?;
 
-    // SAFETY: The handle is a freshly opened overlapped named pipe client handle whose ownership
-    // is transferred to the returned client.
+    // SAFETY: The handle is a freshly opened overlapped named pipe client handle whose ownership is transferred to the returned client.
     unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
 }
 
 /// Read frames (`u32` LE body size, `u16` LE kind, body) until `Finish`.
 async fn read_event_frames(pipe: &mut NamedPipeClient, frames: &mut Vec<EventFrame>) -> anyhow::Result<()> {
     loop {
-        let mut header = [0u8; 6];
+        let mut header = [0u8; 4 /* frame_size */ + 2 /* frame_kind */];
         pipe.read_exact(&mut header)
             .await
             .context("event channel ended before a Finish frame")?;
@@ -1156,7 +1157,9 @@ async fn run_capture_operation(
         Err(_) => Err(anyhow::anyhow!("timed out waiting for the Finish frame")),
     };
 
-    // oracle: spec now-policy-api 0.7.1 event channel protocol §Wire format
+    // The channel's own failure explains a missing Hello or output better than the checks below.
+    finished?;
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     ensure!(
         frames.first().is_some_and(|frame| frame.kind == EVENT_FRAME_KIND_HELLO),
         "the first event frame is not Hello"
@@ -1173,7 +1176,6 @@ async fn run_capture_operation(
         output.contains(CAPTURE_MODULE_ID),
         "no captured output mentions the module id; the child did not run or its output was not captured"
     );
-    finished?;
 
     let status_request = json!({
         "RequestKind": "StatusRequest",
@@ -1195,10 +1197,11 @@ async fn run_capture_operation(
         String::from_utf8_lossy(&status.body)
     ));
     ensure!(status.status == 200, "status query failed");
-    // oracle: spec now-policy-api 0.7.1 status models §StatusResponse
+    // The probe's command fails because the module is not installed, so a process exit code that is not 0 shows the child ran and removed nothing.
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     ensure!(
-        status.json()?["ExitCode"].is_i64(),
-        "the operation reports no process exit code, so the child was not created"
+        status.json()?["ExitCode"].as_i64().is_some_and(|code| code != 0),
+        "the operation reports no nonzero process exit code, so the child did not run or failed to fail"
     );
     Ok(())
 }
