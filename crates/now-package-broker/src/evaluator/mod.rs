@@ -123,7 +123,7 @@ struct RequestFlags {
 
 impl RequestFlags {
     fn from_request(request: &PackageRequest) -> Self {
-        let custom = custom_options(request.manager, &request.options.custom_parameters);
+        let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
 
         let mut locations = request
             .options
@@ -216,7 +216,7 @@ pub(crate) fn has_unannounced_machine_scope(request: &PackageRequest) -> bool {
         return false;
     }
 
-    let custom = custom_options(request.manager, &request.options.custom_parameters);
+    let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
     let custom_scope_is_unknown = custom_options::resolve(request.options.scope, &custom.scopes) == Some(None);
 
     custom_scope_is_unknown || matching::effective_scope(request) == Some(Scope::Machine)

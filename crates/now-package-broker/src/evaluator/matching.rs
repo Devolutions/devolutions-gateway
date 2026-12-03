@@ -142,7 +142,7 @@ pub(super) fn effective_scope(request: &PackageRequest) -> Option<now_policy_api
     if matches!(request.manager, M::PowerShell | M::PowerShell7 | M::Pip) && request.operation == O::Uninstall {
         return None;
     }
-    let custom = custom_options(request.manager, &request.options.custom_parameters);
+    let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
     if let Some(scope) = resolve(request.options.scope, &custom.scopes) {
         return scope;
     }
@@ -177,7 +177,7 @@ fn effective_architecture(request: &PackageRequest) -> Option<now_policy_api::Ar
     if matches!(request.manager, M::PowerShell | M::PowerShell7) {
         return Some(A::Neutral);
     }
-    let custom = custom_options(request.manager, &request.options.custom_parameters);
+    let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
     if let Some(architecture) = resolve(request.package.architecture, &custom.architectures) {
         return architecture;
     }

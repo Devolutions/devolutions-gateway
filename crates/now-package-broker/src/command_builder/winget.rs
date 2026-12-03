@@ -132,7 +132,11 @@ fn validate_custom_parameters(request: &PackageRequest) -> anyhow::Result<()> {
         }
     }
 
-    let custom = crate::evaluator::custom_options(ManagerName::Winget, &request.options.custom_parameters);
+    let custom = crate::evaluator::custom_options(
+        ManagerName::Winget,
+        request.operation,
+        &request.options.custom_parameters,
+    );
     if custom.changes_source {
         bail!("WinGet custom parameters cannot change the package source");
     }

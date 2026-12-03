@@ -202,8 +202,8 @@ pub(crate) fn is_manifest_location(value: &str) -> bool {
 /// Accept only an HTTP(S) manifest URL that no other spelling of the same URL can stand in for.
 ///
 /// A percent-encoded character, a fragment, user information, an explicit port, an empty host, a trailing
-/// `.` on the host or on a path segment, or a numeric host would let another text fetch the same manifest,
-/// which a policy naming the URL would not match.
+/// `.` on the host or on a path segment, a numeric host, or an absent path, which URL rules read as `/`,
+/// would let another text fetch the same manifest, which a policy naming the URL would not match.
 /// Scoop may also split the text after an `@` off the URL as a version.
 /// .NET, which fetches the manifest, also reads `\` as `/` and maps a non-ASCII host to its ASCII
 /// spelling, so only printable ASCII other than `\` is accepted.
@@ -222,7 +222,10 @@ fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
         bail!("Scoop manifest URLs cannot contain percent signs, fragments or user information: {url}");
     }
 
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    // URL rules read an absent path as `/`, so `https://host` fetches what `https://host/` names.
+    let Some((host, path)) = rest.split_once('/') else {
+        bail!("Scoop manifest URLs must have a '/' after the host: {url}");
+    };
     let host_is_ambiguous = host.is_empty()
         || host.contains(':')
         || host.ends_with('.')
@@ -232,11 +235,6 @@ fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
             .is_some_and(|label| label.starts_with(|c: char| c.is_ascii_digit()));
     if host_is_ambiguous {
         bail!("Scoop manifest URL host must be a domain name without a port or trailing period: {url}");
-    }
-    // `https://host` and `https://host/` request the same resource, and Scoop names the app after the last
-    // path segment, so a manifest URL needs a path.
-    if path.is_empty() {
-        bail!("Scoop manifest URLs must name a path after the host: {url}");
     }
     // .NET Framework drops the trailing `.` of every path segment, so `app.json.` fetches `app.json` and
     // `...` acts as `..`.
@@ -449,10 +447,14 @@ mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-scoop
     #[test]
     fn manifest_install_must_name_one_unambiguous_https_url() {
-        for url in ["https://example.test/app.json", "HTTP://Example.Test/apps/app.json"] {
+        for url in [
+            "https://example.test/app.json",
+            "HTTP://Example.Test/apps/app.json",
+            "https://example.test/",
+        ] {
             let mut request = make_request();
             request.source.name = url.to_owned();
             request.package.id = PackageIdentifier::from(url.to_owned());
@@ -489,9 +491,8 @@ mod tests {
             "https://example.test/app.json#x",
             "https://example.test:443/app.json",
             "https:///app.json",
-            // Both request the host's root.
+            // URL rules read the absent path as `/`.
             "https://example.test",
-            "https://example.test/",
             "https://example.test./app.json",
             "https://10.0.0.5/app.json",
             "https://example.123/app.json",

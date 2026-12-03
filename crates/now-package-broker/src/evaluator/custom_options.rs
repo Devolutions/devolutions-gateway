@@ -7,7 +7,7 @@
 //! Both readers follow the option grammar that the policy contract states for WinGet and Scoop,
 //! so the broker evaluates and refuses the options the contract reads.
 
-use now_policy_api::{Architecture, CustomParameterString, ManagerName, Scope};
+use now_policy_api::{Architecture, CustomParameterString, ManagerName, Operation, Scope};
 
 /// Policy-relevant options found in custom parameters.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub(crate) struct CustomOptions<'a> {
     /// (`--source`, `-s`, `--manifest`, `-m` or `--dependency-source`).
     pub changes_source: bool,
     /// Whether an option makes a WinGet upgrade act on every installed package that has an update
-    /// (`--all`, `--recurse` or `-r`).
+    /// (`--all`, `--recurse` or `-r` on an Update).
     pub selects_all_packages: bool,
     /// Install location values; `None` when the value is missing.
     pub locations: Vec<Option<&'a str>>,
@@ -33,9 +33,13 @@ pub(crate) struct CustomOptions<'a> {
     pub architectures: Vec<Option<Architecture>>,
 }
 
-pub(crate) fn custom_options(manager: ManagerName, parameters: &[CustomParameterString]) -> CustomOptions<'_> {
+pub(crate) fn custom_options(
+    manager: ManagerName,
+    operation: Operation,
+    parameters: &[CustomParameterString],
+) -> CustomOptions<'_> {
     match manager {
-        ManagerName::Winget => winget_options(parameters),
+        ManagerName::Winget => winget_options(operation, parameters),
         ManagerName::Scoop => scoop_options(parameters),
         _ => CustomOptions::default(),
     }
@@ -56,22 +60,28 @@ pub(crate) fn has_non_ascii_option_name(parameter: &str) -> bool {
             .is_some_and(|name| !name.is_ascii())
 }
 
-/// Parse WinGet options.
+/// Parse WinGet options for `operation`.
 ///
-/// An element that is exactly `--` ends the options, unless it follows an option that WinGet may read as
-/// taking a value, because WinGet then takes `--` as that value and reads the elements after it as options.
-/// An option element in that place is read for its effects, takes no value, and leaves its value unknown,
-/// so `--log --version --source=x` changes the source and `--log --scope=machine` leaves the scope unknown.
-/// After a `--` read that way, every later scope, architecture and location is unknown, because WinGet may
-/// have read it as the end of the options.
+/// An element that is exactly `--` ends the options.
 /// Before it, `--name` names a long option, matched ignoring ASCII case, and `-xy` names one short option
 /// for each character before its first `=`, matched exactly, so `-ei` names `-e` and `-i`.
 /// WinGet strips every leading `-` of a long option, so `---source` names `--source`.
 /// An option that takes a value takes one only when it is a long option or the only short option of its
 /// element: the text after the element's first `=`, or else the next element, which is then only that value.
+///
+/// WinGet has value-taking options this reader does not know, such as `--log`, and gives such an option the
+/// next element whatever it is, so the element after an element that names one option without `=` is uncertain,
+/// unless that option is listed for `operation` and its element is not itself uncertain.
+/// An uncertain element is read both ways: its options have their effects, take no value, and leave their
+/// scope, architecture or location unknown, so `--log --version --source=x` changes the source and
+/// `--log --force --scope machine` leaves the scope unknown.
+/// An uncertain `--` does not end the options, but WinGet may have ended them there, so every later scope and
+/// architecture is unknown; a later location is still read, because WinGet uses it or no location at all.
+/// `--all`, `--recurse` and `-r` are flags on an Update only: on an Install, `-r` is `--rename`, which takes
+/// a value.
 /// Values are kept exactly as WinGet receives them.
 /// Empty elements are skipped, because the command builder does not pass them.
-fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
+fn winget_options(operation: Operation, parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     let mut options = CustomOptions::default();
     let mut parameters = parameters
         .iter()
@@ -81,7 +91,7 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     // the next element even when this reader does not know the option.
     let mut next_may_be_a_value = false;
     // Whether a `--` read as a possible value may instead have ended the options, so that WinGet reads every
-    // later element as a positional argument and no later scope, architecture or location applies.
+    // later element as a positional argument and no later scope or architecture applies.
     let mut options_may_have_ended = false;
 
     while let Some(parameter) = parameters.next() {
@@ -109,8 +119,8 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
         let may_be_a_value = next_may_be_a_value;
         let may_take_value = names.len() == 1;
         next_may_be_a_value = may_take_value && attached_value.is_none();
-        // A flag the table lists takes no value, so the next element is not one; `-r` is not among them
-        // because WinGet reads it as `--rename` on an install, which takes a value.
+        // A flag this reader knows for the operation takes no value, so the next element is not one, unless
+        // this element is itself uncertain.
         let mut is_listed_flag = false;
 
         for option in names {
@@ -121,9 +131,7 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
             let mut value = || {
                 if may_take_value && !may_be_a_value {
                     next_may_be_a_value = false;
-                    attached_value
-                        .or_else(|| parameters.next())
-                        .filter(|_| !options_may_have_ended)
+                    attached_value.or_else(|| parameters.next())
                 } else {
                     None
                 }
@@ -132,9 +140,11 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
             if is("location", Some('l')) {
                 options.locations.push(value());
             } else if is("scope", None) {
-                options.scopes.push(value().and_then(parse_scope));
+                let scope = value().filter(|_| !options_may_have_ended);
+                options.scopes.push(scope.and_then(parse_scope));
             } else if is("architecture", Some('a')) {
-                options.architectures.push(value().and_then(parse_architecture));
+                let architecture = value().filter(|_| !options_may_have_ended);
+                options.architectures.push(architecture.and_then(parse_architecture));
             } else if is("override", None) || is("custom", None) {
                 value();
                 options.installer_arguments = true;
@@ -155,11 +165,14 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
             } else if is("uninstall-previous", None) {
                 options.uninstall_previous = true;
                 is_listed_flag = true;
-            } else if is("all", None) || is("recurse", Some('r')) {
+            } else if is("silent", Some('h')) {
+                is_listed_flag = true;
+            } else if operation == Operation::Update && (is("all", None) || is("recurse", Some('r'))) {
                 options.selects_all_packages = true;
+                is_listed_flag = true;
             }
         }
-        if is_listed_flag {
+        if is_listed_flag && !may_be_a_value {
             next_may_be_a_value = false;
         }
     }
@@ -253,13 +266,17 @@ mod tests {
     }
 
     fn winget(values: &[&str]) -> CustomOptions<'static> {
+        winget_on(Operation::Install, values)
+    }
+
+    fn winget_on(operation: Operation, values: &[&str]) -> CustomOptions<'static> {
         let parameters = parameters(values).leak();
-        custom_options(ManagerName::Winget, parameters)
+        custom_options(ManagerName::Winget, operation, parameters)
     }
 
     fn scoop(values: &[&str]) -> CustomOptions<'static> {
         let parameters = parameters(values).leak();
-        custom_options(ManagerName::Scoop, parameters)
+        custom_options(ManagerName::Scoop, Operation::Install, parameters)
     }
 
     #[test]
@@ -336,25 +353,39 @@ mod tests {
         assert!(winget(&["--log", "--version", "--dependency-source=other"]).changes_source);
         assert!(winget(&["-o", "--scope", "--ignore-security-hash"]).skip_hash_check);
         assert_eq!(winget(&["--header", "-l", "--scope=machine"]).scopes, [None]);
-        // After a `--` that may have ended the options, a later scope may be a positional argument.
-        assert_eq!(winget(&["--log", "--", "--scope", "machine"]).scopes, [None]);
-        assert_eq!(winget(&["-o", "--", "-l", r"C:\Tools"]).locations, [None]);
         // An option that may be a value leaves its own value unknown.
         assert_eq!(winget(&["--log", "--scope=machine"]).scopes, [None]);
-        assert_eq!(winget(&["--silent", "--architecture", "x64"]).architectures, [None]);
         assert_eq!(winget(&["--log", "-l", r"C:\Tools"]).locations, [None]);
-        // An option that may be a value leaves the next element uncertain too: WinGet reads `--verbose-logs` as
-        // a flag, so `--version` takes `--scope` as its value and no scope is asked for.
-        // oracle: contract Devolutions/now-libraries@d9ae646ce28f:policies/CONTRACT.policy.md §manager-winget
+        // The reader does not know that WinGet reads `--verbose-logs` as a flag, so `--architecture` may be its
+        // value, and `--version` may take `--scope` as its value or not: either way the value is unknown.
+        // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-winget
+        assert_eq!(
+            winget(&["--verbose-logs", "--architecture", "x64"]).architectures,
+            [None]
+        );
         assert_eq!(
             winget(&["--verbose-logs", "--version", "--scope", "machine"]).scopes,
             [None]
         );
         assert!(winget(&["--verbose-logs", "--version", "--source", "--ignore-security-hash"]).skip_hash_check);
-        // `-r` is `--rename` on an install, so the next element may be its value.
-        assert!(winget(&["-r", "--", "--source", "msstore"]).changes_source);
+    }
 
-        // A flag the table lists takes no value, so the next option keeps its value.
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_terminator_that_may_be_a_value_leaves_later_scopes_unknown() {
+        assert_eq!(winget(&["--log", "--", "--scope", "machine"]).scopes, [None]);
+        assert_eq!(winget(&["-o", "--", "-a", "x64"]).architectures, [None]);
+        // A location is read either way, and the options it names still have their effects.
+        let options = winget(&["-o", "--", "-l", r"C:\Tools", "-i"]);
+        assert_eq!(options.locations, [Some(r"C:\Tools")]);
+        assert!(options.interactive);
+        // A later `--` that is not uncertain ends the options.
+        assert_eq!(winget(&["--log", "--", "--", "-i"]), CustomOptions::default());
+    }
+
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_known_flag_leaves_the_next_element_certain_unless_it_is_uncertain_itself() {
         for flag in [
             "-i",
             "--interactive",
@@ -362,13 +393,40 @@ mod tests {
             "--ignore-security-hash",
             "--no-upgrade",
             "--uninstall-previous",
+            "--silent",
+            "-h",
         ] {
             assert_eq!(
                 winget(&[flag, "--scope", "machine"]).scopes,
                 [Some(Scope::Machine)],
                 "{flag}"
             );
+            assert_eq!(winget(&["--log", flag, "--scope", "machine"]).scopes, [None], "{flag}");
         }
+        assert_eq!(
+            winget(&["--silent", "--architecture", "x64"]).architectures,
+            [Some(Architecture::X64)]
+        );
+    }
+
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_all_packages_flags_are_flags_on_update_only() {
+        for flag in ["--all", "--recurse", "-r"] {
+            assert_eq!(
+                winget_on(Operation::Update, &[flag, "--scope", "machine"]).scopes,
+                [Some(Scope::Machine)],
+                "{flag}"
+            );
+            for operation in [Operation::Install, Operation::Uninstall] {
+                let options = winget_on(operation, &[flag, "--scope", "machine"]);
+                assert_eq!(options.scopes, [None], "{flag} {operation:?}");
+                assert!(!options.selects_all_packages, "{flag} {operation:?}");
+            }
+        }
+        // `-r` is `--rename` on an Install, so `--` may be its value.
+        assert!(winget(&["-r", "--", "--source", "msstore"]).changes_source);
+        assert!(!winget_on(Operation::Update, &["-r", "--", "--source", "msstore"]).changes_source);
     }
 
     // oracle: reference winget-cli `ParseArgumentsStateMachine::StepInternal`, which strips every leading `-` of a long option
@@ -433,13 +491,13 @@ mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-winget
     #[test]
     fn winget_all_packages_options_are_detected() {
         for values in [&["--all"][..], &["--Recurse"], &["-r"], &["-er"]] {
-            assert!(winget(values).selects_all_packages, "{values:?}");
+            assert!(winget_on(Operation::Update, values).selects_all_packages, "{values:?}");
         }
-        assert!(!winget(&["-R"]).selects_all_packages);
+        assert!(!winget_on(Operation::Update, &["-R"]).selects_all_packages);
     }
 
     // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
@@ -494,7 +552,10 @@ mod tests {
     #[test]
     fn other_managers_ignore_custom_parameters() {
         let flags = parameters(&["--force", "--scope", "machine"]);
-        assert_eq!(custom_options(ManagerName::Npm, &flags), CustomOptions::default());
+        assert_eq!(
+            custom_options(ManagerName::Npm, Operation::Install, &flags),
+            CustomOptions::default()
+        );
     }
 
     #[test]
