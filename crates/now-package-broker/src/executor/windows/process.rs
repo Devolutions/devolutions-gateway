@@ -12,7 +12,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use win_api_wrappers::handle::Handle;
 use win_api_wrappers::process::{self, StartupInfo};
-use win_api_wrappers::security::attributes::SecurityAttributesInit;
 use win_api_wrappers::thread::{ThreadAttributeList, ThreadAttributeType};
 use win_api_wrappers::token::Token;
 use win_api_wrappers::utils::{self, CommandLine, Pipe, WideString};
@@ -134,35 +133,29 @@ pub(super) fn create_process(
     // Capture pipes are only set up when requested. They must be kept alive through
     // process creation, and the child's ends closed afterwards so the reader sees EOF.
     //
-    // Strict sinks create every end non-inheritable and later make only the child's own ends
-    // inheritable (see `StrictSpawn`), so the read ends can never be inherited by any child.
+    // Every end is created non-inheritable and later only the child's own ends are made
+    // inheritable (see `CaptureSpawn`), so no other child can inherit this operation's pipes.
     let strict_sink = event_sink.filter(|sink| sink.is_strict());
     let strict_capture = capture && strict_sink.is_some();
-    let inheritable = SecurityAttributesInit {
-        inherit_handle: true,
-        ..Default::default()
-    }
-    .init();
-    let pipe_attributes = if strict_capture { None } else { Some(&inheritable) };
     let (stdout_read, stderr_read, held_write_ends, held_stdin_read) = if capture {
-        let (out_read, out_write) =
-            Pipe::new_anonymous(pipe_attributes, 0).context("failed to create stdout capture pipe")?;
-        let (err_read, err_write) =
-            Pipe::new_anonymous(pipe_attributes, 0).context("failed to create stderr capture pipe")?;
-        // Empty stdin (write end closed immediately so the child reads EOF).
-        let (in_read, in_write) = Pipe::new_anonymous(pipe_attributes, 0).context("failed to create stdin pipe")?;
-        drop(in_write);
+        let CapturePipes {
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            stdin_read,
+        } = CapturePipes::new()?;
 
         startup_info.flags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        startup_info.std_input = in_read.handle.raw();
-        startup_info.std_output = out_write.handle.raw();
-        startup_info.std_error = err_write.handle.raw();
+        startup_info.std_input = stdin_read.handle.raw();
+        startup_info.std_output = stdout_write.handle.raw();
+        startup_info.std_error = stderr_write.handle.raw();
 
         (
-            Some(out_read),
-            Some(err_read),
-            Some((out_write, err_write)),
-            Some(in_read),
+            Some(stdout_read),
+            Some(stderr_read),
+            Some((stdout_write, stderr_write)),
+            Some(stdin_read),
         )
     } else {
         (None, None, None, None)
@@ -174,11 +167,17 @@ pub(super) fn create_process(
 
     debug!("Calling process::create_process_as_user");
 
-    // Strict capture: restrict inheritance to the child's three std handles, for as short
-    // a window as possible. Dropped (clearing the inherit flags) right after creation.
-    let strict_spawn = match (&held_write_ends, &held_stdin_read) {
-        (Some((out_write, err_write)), Some(in_read)) if strict_capture => Some(
-            StrictSpawn::begin(
+    // UNTESTED: that a capturing spawn with a handle list works when the broker runs as the
+    // service in session 0 and the token targets a user's session. Microsoft documents that
+    // handles are not inherited across sessions, so the child's std handles may not reach it
+    // there, and nothing in CI runs the service. Check this on a service install when changing
+    // the handle list, the token used to spawn, or the session the child is created in.
+    //
+    // Capturing: restrict inheritance to the child's three std handles, for as short a window
+    // as possible. Dropped (clearing the inherit flags) right after creation.
+    let capture_spawn = match (&held_write_ends, &held_stdin_read) {
+        (Some((out_write, err_write)), Some(in_read)) => Some(
+            CaptureSpawn::begin(
                 [&in_read.handle, &out_write.handle, &err_write.handle],
                 &mut startup_info,
             )
@@ -200,7 +199,7 @@ pub(super) fn create_process(
         None,
         &mut startup_info,
     );
-    drop(strict_spawn);
+    drop(capture_spawn);
 
     let process_info = match spawn_result {
         Ok(info) => info,
@@ -358,7 +357,7 @@ enum WaitOutcome {
 
 /// Whether strict output capture may report a stream as complete.
 ///
-/// `StrictSpawn` keeps the broker's read ends and unrelated handles out of the child, but
+/// `CaptureSpawn` keeps the broker's read ends and unrelated handles out of the child, but
 /// the child's own pipe ends are inheritable between `begin` and `Drop`, and the Agent
 /// process creates other children with unrestricted handle inheritance that no lock held
 /// here can exclude. Such a child could inherit a write end, inject output, or hold the pipe
@@ -366,15 +365,46 @@ enum WaitOutcome {
 /// captured output.
 const STRICT_CAPTURE_COMPLETION_TRUSTED: bool = false;
 
-/// Serializes the inheritable window of strict spawns against each other.
-static STRICT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes the inheritable window of capturing spawns against each other.
+static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
-/// Restricts a strict capture spawn to the child's three std handles.
+/// The pipes of one captured child: the broker's read ends and the child's ends.
+///
+/// Every end is non-inheritable; [`CaptureSpawn`] makes the child's ends inheritable for the
+/// spawn only. The stdin pipe's write end is closed at creation so the child reads EOF.
+struct CapturePipes {
+    stdout_read: Pipe,
+    stdout_write: Pipe,
+    stderr_read: Pipe,
+    stderr_write: Pipe,
+    stdin_read: Pipe,
+}
+
+impl CapturePipes {
+    fn new() -> anyhow::Result<Self> {
+        let (stdout_read, stdout_write) =
+            Pipe::new_anonymous(None, 0).context("failed to create stdout capture pipe")?;
+        let (stderr_read, stderr_write) =
+            Pipe::new_anonymous(None, 0).context("failed to create stderr capture pipe")?;
+        let (stdin_read, stdin_write) = Pipe::new_anonymous(None, 0).context("failed to create stdin pipe")?;
+        drop(stdin_write);
+
+        Ok(Self {
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            stdin_read,
+        })
+    }
+}
+
+/// Restricts a capturing spawn to the child's three std handles.
 ///
 /// The handles are made inheritable only for the lifetime of this value, and
 /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensures no other inheritable handle of the process
 /// reaches the child.
-struct StrictSpawn {
+struct CaptureSpawn {
     handles: [HANDLE; 3],
     // Owns the memory `startup_info.attribute_list` points into; must outlive the spawn.
     _attributes: ThreadAttributeList,
@@ -382,9 +412,17 @@ struct StrictSpawn {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-impl StrictSpawn {
+impl CaptureSpawn {
     fn begin(handles: [&Handle; 3], startup_info: &mut StartupInfo) -> anyhow::Result<Self> {
-        let lock = STRICT_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // UNTESTED: that no other child of the Agent inherits this spawn's child ends. Other
+        // Agent components create children with unrestricted handle inheritance (for example
+        // `std::process::Command`, which takes its own lock, not this one), and no lock here
+        // excludes those spawns. Between making the child's ends inheritable and clearing them,
+        // such a child can inherit this spawn's child ends (stdin read, stdout write, stderr
+        // write), never the broker's read ends, and could then write into, or hold open, the
+        // operation's output. Check every place the Agent creates processes when changing this
+        // window or what is inheritable inside it.
+        let lock = CAPTURE_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let handles = handles.map(Handle::raw);
 
         let handle_list = ThreadAttributeType::HandleList(handles.to_vec());
@@ -406,7 +444,7 @@ impl StrictSpawn {
     }
 }
 
-impl Drop for StrictSpawn {
+impl Drop for CaptureSpawn {
     fn drop(&mut self) {
         for handle in self.handles {
             if let Err(error) = set_inheritable(handle, false) {
@@ -806,13 +844,15 @@ mod tests {
 
     use now_policy_api::event_channel::EventFrame;
     use win_api_wrappers::identity::sid::Sid;
+    use win_api_wrappers::process::Process;
     use win_api_wrappers::security::acl::{
         Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee, set_named_security_info,
     };
+    use win_api_wrappers::security::attributes::SecurityAttributesInit;
     use win_api_wrappers::str::U16CString;
     use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::Security::Authorization::{GRANT_ACCESS, SE_FILE_OBJECT};
-    use windows::Win32::Security::{NO_INHERITANCE, WinWorldSid};
+    use windows::Win32::Security::{NO_INHERITANCE, TOKEN_ALL_ACCESS, WinWorldSid};
 
     use super::*;
 
@@ -915,9 +955,29 @@ mod tests {
         drop(retained_write);
     }
 
+    // oracle: mutant inheritable capture pipe end, which another child could inherit
+    #[test]
+    fn capture_pipes_are_created_non_inheritable() {
+        use windows::Win32::Foundation::GetHandleInformation;
+
+        let pipes = CapturePipes::new().expect("create capture pipes");
+        for (name, pipe) in [
+            ("stdout read", &pipes.stdout_read),
+            ("stdout write", &pipes.stdout_write),
+            ("stderr read", &pipes.stderr_read),
+            ("stderr write", &pipes.stderr_write),
+            ("stdin read", &pipes.stdin_read),
+        ] {
+            let mut flags = 0u32;
+            // SAFETY: `pipe` owns a valid handle and `flags` is a live out-pointer.
+            unsafe { GetHandleInformation(pipe.handle.raw(), &mut flags) }.expect("query handle flags");
+            assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0, "{name} end is inheritable");
+        }
+    }
+
     // oracle: mutant inherited read ends or leaked inheritable write ends after spawn
     #[test]
-    fn strict_spawn_makes_only_child_ends_inheritable_and_clears_them_on_drop() {
+    fn capture_spawn_makes_only_child_ends_inheritable_and_clears_them_on_drop() {
         use windows::Win32::Foundation::GetHandleInformation;
 
         fn is_inheritable(handle: &Handle) -> bool {
@@ -933,11 +993,11 @@ mod tests {
         assert!(!is_inheritable(&out_read.handle), "pipes start non-inheritable");
 
         let mut startup_info = StartupInfo::default();
-        let spawn = StrictSpawn::begin(
+        let spawn = CaptureSpawn::begin(
             [&in_read.handle, &out_write.handle, &err_write.handle],
             &mut startup_info,
         )
-        .expect("begin strict spawn");
+        .expect("begin capture spawn");
         assert!(startup_info.attribute_list.is_some());
         assert!(is_inheritable(&in_read.handle));
         assert!(is_inheritable(&out_write.handle));
@@ -958,15 +1018,125 @@ mod tests {
         assert!(!join_output_reader(handle).complete);
     }
 
-    // UNTESTED: that a real child created by `create_process` with a strict sink receives
-    // only its three std handles (the handle-list restriction) and that the broker's read
-    // ends are never inherited; only the inheritance flags are checked above. Also untested:
-    // anonymous-pipe EOF with real child processes, and the post-exit drain against a real
-    // descendant holding an inherited write end (only an in-process retained write end is
-    // exercised). Strict captured output is deliberately never completed
-    // (`STRICT_CAPTURE_COMPLETION_TRUSTED`); legacy sinks still block in `ReadFile` and wait
-    // for such a descendant until it exits or the operation times out. Check these when
-    // changing handle inheritance, the reader threads, or the spawn/drain in `create_process`.
+    // oracle: Win32 contract of `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`: a spawn with a handle list
+    // inherits exactly the listed handles; an inheritable handle of another operation is not
+    // among them
+    #[test]
+    fn capturing_child_does_not_inherit_unrelated_inheritable_handles() {
+        use windows::Win32::Foundation::{CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE};
+
+        // Stands for the read end of another operation's capture pipe, as `create_process`
+        // used to create them: inheritable for the whole life of the pipe.
+        let inheritable = SecurityAttributesInit {
+            inherit_handle: true,
+            ..Default::default()
+        }
+        .init();
+        let (foreign_read, _foreign_write) = Pipe::new_anonymous(Some(&inheritable), 0).expect("create pipe");
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let pid_file = dir.path().join("pid");
+        let release_file = dir.path().join("release");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             Write-Output $PID; \
+             Set-Content -Path '{pid}' -Value $PID; \
+             $limit = (Get-Date).AddSeconds(60); \
+             while (-not (Test-Path '{release}') -and (Get-Date) -lt $limit) {{ Start-Sleep -Milliseconds 50 }}",
+            pid = pid_file.display(),
+            release = release_file.display(),
+        );
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let command = vec![
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            script,
+        ];
+
+        let token = Process::current_process()
+            .token(TOKEN_ALL_ACCESS)
+            .expect("open current process token");
+        let session_id = token.session_id().expect("query token session id");
+        let spawned = std::thread::spawn(move || {
+            create_process(
+                &token,
+                &command,
+                session_id,
+                OutputCapture::new(true, None),
+                false,
+                None,
+                None,
+            )
+        });
+
+        // Never assert before the release file exists, so a failure cannot leave the child waiting.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let child_pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break Some(pid);
+            }
+            if spawned.is_finished() || Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        let child_holds_foreign_handle = child_pid.map(|pid| {
+            let child = Process::get_by_pid(pid, PROCESS_DUP_HANDLE).expect("open child process");
+            // SAFETY: `GetCurrentProcess` has no preconditions.
+            let current_process = unsafe { GetCurrentProcess() };
+            let mut duplicate = HANDLE::default();
+            // SAFETY: Both process handles are valid, and `duplicate` is a live out-pointer.
+            let duplicated = unsafe {
+                DuplicateHandle(
+                    child.handle.raw(),
+                    foreign_read.handle.raw(),
+                    current_process,
+                    &mut duplicate,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if duplicated.is_err() {
+                return false;
+            }
+            // SAFETY: Both handles are valid in this process.
+            let same_object = unsafe { CompareObjectHandles(duplicate, foreign_read.handle.raw()) }.as_bool();
+            // SAFETY: `duplicate` is a handle owned by this test.
+            unsafe { CloseHandle(duplicate) }.expect("close duplicated handle");
+            same_object
+        });
+
+        std::fs::write(&release_file, b"").expect("release the child");
+        let output = spawned.join().expect("spawn thread").expect("create_process");
+
+        let child_pid = child_pid.expect("the child never reported its PID");
+        assert_eq!(
+            child_holds_foreign_handle,
+            Some(false),
+            "the child inherited a handle that is not one of its three capture ends"
+        );
+        assert_eq!(output.exit_code, 0);
+        assert!(
+            output.stdout.contains(&child_pid.to_string()),
+            "captured output {:?} lacks the child PID {child_pid}",
+            output.stdout
+        );
+    }
+
+    // UNTESTED: the post-exit drain against a real descendant holding an inherited write end;
+    // only an in-process retained write end is exercised. Strict captured output is
+    // deliberately never completed (`STRICT_CAPTURE_COMPLETION_TRUSTED`), and non-strict sinks
+    // still block in `ReadFile`, so they wait for such a descendant until it exits or the
+    // operation times out. Check these when changing handle inheritance, the reader threads,
+    // or the spawn/drain in `create_process`.
 
     fn grant(permissions: u32, sid: Sid) -> ExplicitAccess {
         ExplicitAccess {
