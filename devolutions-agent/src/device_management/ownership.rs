@@ -1187,6 +1187,36 @@ mod tests {
     }
 
     #[test]
+    fn local_id_and_installed_entry_in_different_views_contradict_each_other() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            machine: vec![(View::Wide, "Example", "Example", "1.0")],
+            ..Default::default()
+        };
+        let rows = vec![(
+            winget_row(r"ARP\Machine\X86\Example", "Example", "1.0"),
+            with(machine_arp("Example")),
+        )];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"]);
+    }
+
+    #[test]
+    fn user_entry_with_another_version_stays_unknown() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = Fake {
+            user: vec![("Example", "1.140.0")],
+            ..Default::default()
+        };
+        let user_entry = InstalledEntry::UserArp {
+            key: "Example".to_owned(),
+        };
+        let rows = vec![(winget_row("Example.App", "Example", "1.139.0"), with(user_entry))];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"]);
+    }
+
+    #[test]
     fn package_id_prefix_in_any_unicode_case_names_its_installation() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let mut installations = Fake {
