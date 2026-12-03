@@ -60,6 +60,10 @@ pub(crate) fn has_non_ascii_option_name(parameter: &str) -> bool {
 ///
 /// An element that is exactly `--` ends the options, unless it follows an option that WinGet may read as
 /// taking a value, because WinGet then takes `--` as that value and reads the elements after it as options.
+/// An option element in that place is read for its effects, takes no value, and leaves its value unknown,
+/// so `--log --version --source=x` changes the source and `--log --scope=machine` leaves the scope unknown.
+/// After a `--` read that way, every later scope, architecture and location is unknown, because WinGet may
+/// have read it as the end of the options.
 /// Before it, `--name` names a long option, matched ignoring ASCII case, and `-xy` names one short option
 /// for each character before its first `=`, matched exactly, so `-ei` names `-e` and `-i`.
 /// WinGet strips every leading `-` of a long option, so `---source` names `--source`.
@@ -76,11 +80,15 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     // Whether the previous element named one option without a value, which WinGet may complete with
     // the next element even when this reader does not know the option.
     let mut next_may_be_a_value = false;
+    // Whether a `--` read as a possible value may instead have ended the options, so that WinGet reads every
+    // later element as a positional argument and no later scope, architecture or location applies.
+    let mut options_may_have_ended = false;
 
     while let Some(parameter) = parameters.next() {
         if parameter == "--" {
             if next_may_be_a_value {
                 next_may_be_a_value = false;
+                options_may_have_ended = true;
                 continue;
             }
             break;
@@ -96,8 +104,14 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
             next_may_be_a_value = false;
             continue;
         };
+        // WinGet may take this element as the previous option's value; reading it as an option still sees
+        // every effect it could have, but it then takes no value of its own and its value is unknown.
+        let may_be_a_value = next_may_be_a_value;
         let may_take_value = names.len() == 1;
         next_may_be_a_value = may_take_value && attached_value.is_none();
+        // A flag the table lists takes no value, so the next element is not one; `-r` is not among them
+        // because WinGet reads it as `--rename` on an install, which takes a value.
+        let mut is_listed_flag = false;
 
         for option in names {
             let is = |long_name: &str, short_name: Option<char>| match option {
@@ -105,9 +119,11 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
                 WingetOption::Short(name) => short_name == Some(name),
             };
             let mut value = || {
-                if may_take_value {
+                if may_take_value && !may_be_a_value {
                     next_may_be_a_value = false;
-                    attached_value.or_else(|| parameters.next())
+                    attached_value
+                        .or_else(|| parameters.next())
+                        .filter(|_| !options_may_have_ended)
                 } else {
                     None
                 }
@@ -129,15 +145,22 @@ fn winget_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
                 value();
             } else if is("interactive", Some('i')) {
                 options.interactive = true;
+                is_listed_flag = true;
             } else if is("ignore-security-hash", None) || is("force", None) {
                 options.skip_hash_check = true;
+                is_listed_flag = true;
             } else if is("no-upgrade", None) {
                 options.no_upgrade = true;
+                is_listed_flag = true;
             } else if is("uninstall-previous", None) {
                 options.uninstall_previous = true;
+                is_listed_flag = true;
             } else if is("all", None) || is("recurse", Some('r')) {
                 options.selects_all_packages = true;
             }
+        }
+        if is_listed_flag {
+            next_may_be_a_value = false;
         }
     }
 
@@ -303,6 +326,40 @@ mod tests {
             &["--log", r"C:\Temp\log.txt", "--", "--source"],
         ] {
             assert!(!winget(values).changes_source, "{values:?}");
+        }
+    }
+
+    // oracle: reference winget-cli `ParseArgumentsStateMachine::StepInternal`, where a value-taking option takes the next element whatever it is
+    #[test]
+    fn winget_option_after_a_possible_value_takes_no_value_of_its_own() {
+        // `--log` takes `--version` as its file name, and WinGet then reads the next element as an option.
+        assert!(winget(&["--log", "--version", "--dependency-source=other"]).changes_source);
+        assert!(winget(&["-o", "--scope", "--ignore-security-hash"]).skip_hash_check);
+        assert_eq!(winget(&["--header", "-l", "--scope=machine"]).scopes, [None]);
+        // After a `--` that may have ended the options, a later scope may be a positional argument.
+        assert_eq!(winget(&["--log", "--", "--scope", "machine"]).scopes, [None]);
+        assert_eq!(winget(&["-o", "--", "-l", r"C:\Tools"]).locations, [None]);
+        // An option that may be a value leaves its own value unknown.
+        assert_eq!(winget(&["--log", "--scope=machine"]).scopes, [None]);
+        assert_eq!(winget(&["--silent", "--architecture", "x64"]).architectures, [None]);
+        assert_eq!(winget(&["--log", "-l", r"C:\Tools"]).locations, [None]);
+        // `-r` is `--rename` on an install, so the next element may be its value.
+        assert!(winget(&["-r", "--", "--source", "msstore"]).changes_source);
+
+        // A flag the table lists takes no value, so the next option keeps its value.
+        for flag in [
+            "-i",
+            "--interactive",
+            "--force",
+            "--ignore-security-hash",
+            "--no-upgrade",
+            "--uninstall-previous",
+        ] {
+            assert_eq!(
+                winget(&[flag, "--scope", "machine"]).scopes,
+                [Some(Scope::Machine)],
+                "{flag}"
+            );
         }
     }
 

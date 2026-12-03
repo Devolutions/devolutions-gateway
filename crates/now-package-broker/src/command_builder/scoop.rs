@@ -233,6 +233,11 @@ fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
     if host_is_ambiguous {
         bail!("Scoop manifest URL host must be a domain name without a port or trailing period: {url}");
     }
+    // `https://host` and `https://host/` request the same resource, and Scoop names the app after the last
+    // path segment, so a manifest URL needs a path.
+    if path.is_empty() {
+        bail!("Scoop manifest URLs must name a path after the host: {url}");
+    }
     // .NET Framework drops the trailing `.` of every path segment, so `app.json.` fetches `app.json` and
     // `...` acts as `..`.
     if path.split('/').any(|segment| segment.ends_with('.')) {
@@ -447,11 +452,7 @@ mod tests {
     // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
     #[test]
     fn manifest_install_must_name_one_unambiguous_https_url() {
-        for url in [
-            "https://example.test/app.json",
-            "HTTP://Example.Test/apps/app.json",
-            "https://example.test",
-        ] {
+        for url in ["https://example.test/app.json", "HTTP://Example.Test/apps/app.json"] {
             let mut request = make_request();
             request.source.name = url.to_owned();
             request.package.id = PackageIdentifier::from(url.to_owned());
@@ -488,6 +489,9 @@ mod tests {
             "https://example.test/app.json#x",
             "https://example.test:443/app.json",
             "https:///app.json",
+            // Both request the host's root.
+            "https://example.test",
+            "https://example.test/",
             "https://example.test./app.json",
             "https://10.0.0.5/app.json",
             "https://example.123/app.json",
