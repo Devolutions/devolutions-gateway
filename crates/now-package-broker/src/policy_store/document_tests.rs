@@ -1,6 +1,7 @@
 //! The policy store as the 2.0 endpoints use it, over a storage double that holds the bytes of one policy file.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
 
 use now_policy::PolicyDraftDocument;
 use now_policy_api::v2::{InvalidReason, PolicyError, PolicyErrorCode, PolicyManagement, PolicyState, ReadOnlyReason};
@@ -33,6 +34,14 @@ struct FakeFile {
     generation: u32,
 }
 
+/// Holds a document write between its entry into the storage and anything it does there.
+struct WriteGate {
+    /// Tells the test that the write entered the storage.
+    entered: tokio::sync::oneshot::Sender<()>,
+    /// Ends the wait when the test sends on it or drops its sender.
+    release: std::sync::mpsc::Receiver<()>,
+}
+
 /// A storage that holds the bytes of one policy file and reads them exactly as the content of a real file is read.
 struct FileDouble {
     file: parking_lot::Mutex<FakeFile>,
@@ -40,6 +49,7 @@ struct FileDouble {
     /// Why the storage fails on the file before it reads any content, when it does.
     failure: Option<DiskFailureReason>,
     fault: parking_lot::Mutex<Option<Fault>>,
+    gate: parking_lot::Mutex<Option<WriteGate>>,
     writes: AtomicUsize,
 }
 
@@ -74,6 +84,7 @@ impl FileDouble {
             read_only: parking_lot::Mutex::new(read_only),
             failure,
             fault: parking_lot::Mutex::new(None),
+            gate: parking_lot::Mutex::new(None),
             writes: AtomicUsize::new(0),
         })
     }
@@ -94,8 +105,23 @@ impl FileDouble {
         *self.read_only.lock() = Some((capability, reason));
     }
 
+    /// Makes the storage accept writes from now on, without changing the file.
+    fn allow_writes(&self) {
+        *self.read_only.lock() = None;
+    }
+
     fn fail_next_write(&self, fault: Fault) {
         *self.fault.lock() = Some(fault);
+    }
+
+    /// Makes the next document write wait once it entered the storage, until the returned sender sends or drops.
+    ///
+    /// The returned receiver resolves when that write entered the storage.
+    fn hold_next_write(&self) -> (tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (opener, release) = std::sync::mpsc::channel();
+        *self.gate.lock() = Some(WriteGate { entered, release });
+        (entry, opener)
     }
 
     /// How many times the store wrote the file.
@@ -176,6 +202,14 @@ impl PolicyStorage for FileDouble {
         observation: &mut Observation,
         bytes: &[u8],
     ) -> Result<Observation, WriteFailure> {
+        let gate = self.gate.lock().take();
+        if let Some(gate) = gate {
+            // The write is synchronous, so it waits on a channel of the standard library, which parks the thread that
+            // runs it and no other.
+            // A dropped sender ends the wait too, so a test that fails before it releases the write still ends.
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
         let fault = self.fault.lock().take();
         match &fault {
             Some(Fault::WriteFails) => {
@@ -393,10 +427,14 @@ fn convert_to_invalid_document(_policy: &PolicyDocument) -> Result<format_1::Con
     })
 }
 
-/// Counts the warnings logged by the code that builds the 2.0 view of the policy file.
-struct ViewWarnings(Arc<AtomicUsize>);
+/// Counts the warnings logged by one module of the policy store.
+struct ModuleWarnings {
+    /// The end of the target of the module, which starts with the name of the crate.
+    module: &'static str,
+    count: Arc<AtomicUsize>,
+}
 
-impl tracing::Subscriber for ViewWarnings {
+impl tracing::Subscriber for ModuleWarnings {
     fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
         true
     }
@@ -411,8 +449,8 @@ impl tracing::Subscriber for ViewWarnings {
 
     fn event(&self, event: &tracing::Event<'_>) {
         let metadata = event.metadata();
-        if *metadata.level() == tracing::Level::WARN && metadata.target().ends_with("policy_store::document") {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        if *metadata.level() == tracing::Level::WARN && metadata.target().ends_with(self.module) {
+            self.count.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -422,14 +460,28 @@ impl tracing::Subscriber for ViewWarnings {
 }
 
 /// Counts, until the returned guard drops, the warnings the current thread logs while it builds the 2.0 view.
+fn count_view_warnings() -> (Arc<AtomicUsize>, impl Sized) {
+    count_warnings_of("policy_store::document")
+}
+
+/// Counts, until the returned guard drops, the warnings the current thread logs while it observes the policy file.
+fn count_observation_warnings() -> (Arc<AtomicUsize>, impl Sized) {
+    count_warnings_of("policy_store::windows")
+}
+
+/// Counts, until the returned guard drops, the warnings the current thread logs from the module whose target ends with
+/// `module`.
 ///
 /// While the process has a single subscriber, `tracing` asks only the thread that first reaches a log statement
 /// whether its subscriber listens to it, and keeps the answer for every thread.
 /// Tests on other threads reach the same statements without a subscriber, so the guard holds a second one: with more
 /// than one, `tracing` asks each of them.
-fn count_view_warnings() -> (Arc<AtomicUsize>, impl Sized) {
+fn count_warnings_of(module: &'static str) -> (Arc<AtomicUsize>, impl Sized) {
     let warnings = Arc::new(AtomicUsize::new(0));
-    let counting = tracing::subscriber::set_default(ViewWarnings(Arc::clone(&warnings)));
+    let counting = tracing::subscriber::set_default(ModuleWarnings {
+        module,
+        count: Arc::clone(&warnings),
+    });
     let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     (warnings, (counting, second))
 }
@@ -529,6 +581,38 @@ async fn refused_format_1_policy_is_reported_when_the_file_is_read_and_when_it_c
     store.reload_from_disk(ReloadCause::ExternalChange).await;
     // oracle: intent Devolutions/now-libraries@77307f5106d9:policies/INTENT.legacy.md §format-1
     assert_eq!(warnings.load(Ordering::SeqCst), 2);
+}
+
+// oracle: mutant a valid 2.x policy file logs a failure of the 1.x reader, or a file that reader refuses logs none
+#[test]
+fn failure_of_the_1x_reader_is_logged_only_for_a_file_that_is_no_valid_document() {
+    let cases = [
+        ("valid 2.x document", document("corp-baseline", 3), 0),
+        (
+            "2.x document that is not valid",
+            document_with_unknown_key("corp-baseline", 3),
+            1,
+        ),
+        ("file that is not JSON", "{".to_owned(), 1),
+        (
+            "1.x file with an empty publisher",
+            replacing(
+                &format_1_text("legacy", 2),
+                r#""Publisher": "Test""#,
+                r#""Publisher": """#,
+            ),
+            1,
+        ),
+    ];
+    let (warnings, _counting) = count_observation_warnings();
+
+    for (name, text, expected) in cases {
+        let before = warnings.load(Ordering::SeqCst);
+
+        store(&FileDouble::holding(Some(&text)));
+
+        assert_eq!(warnings.load(Ordering::SeqCst) - before, expected, "{name}");
+    }
 }
 
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §management-state
@@ -869,6 +953,47 @@ async fn revision_that_is_not_higher_for_the_same_id_is_refused_before_writing()
     }
 }
 
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §errors
+#[tokio::test]
+async fn refused_revision_is_answered_with_the_state_after_the_request() {
+    let storage = FileDouble::read_only(
+        &document("corp-baseline", 3),
+        PolicyWriteCapability::ReadOnly,
+        PolicyReadOnlyReason::InsufficientPermissions,
+    );
+    let store = store(&storage);
+    let before = management(&store);
+
+    storage.allow_writes();
+    let outcome = replace(&store, &before.store_token, &document("corp-baseline", 3)).await;
+
+    assert_eq!(code(&outcome), "RevisionNotHigher");
+    let after = state_after(outcome).expect("a refused revision carries the state after the request");
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §replacement
+    assert_eq!(after.read_only_reason, None);
+    assert_eq!(after, management(&store));
+    // oracle: mutant a refused replacement gives the unchanged file another store token
+    assert_eq!(after.store_token, before.store_token);
+}
+
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §replacement
+#[tokio::test]
+async fn state_read_after_an_invalid_document_is_the_one_the_request_was_decided_on() {
+    let storage = FileDouble::read_only(
+        &document("corp-baseline", 3),
+        PolicyWriteCapability::ReadOnly,
+        PolicyReadOnlyReason::InsufficientPermissions,
+    );
+    let store = store(&storage);
+    let expected = management(&store).store_token;
+
+    storage.allow_writes();
+    let outcome = replace(&store, &expected, &document_with_unknown_key("corp-baseline", 4)).await;
+
+    assert_eq!(code(&outcome), "InvalidPolicy");
+    assert_eq!(management(&store).read_only_reason, None);
+}
+
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
 #[tokio::test]
 async fn accepted_replacement_holds_the_document_exactly_as_sent() {
@@ -1023,21 +1148,41 @@ async fn written_document_the_broker_holds_is_replaced_whatever_failed_after_the
     assert_eq!(held(&store), Some(("corp-baseline".to_owned(), 4)));
 }
 
-// oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §replacement
-#[tokio::test]
+// oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §replacement
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_one_of_two_replacements_with_the_same_store_token_succeeds() {
     let storage = FileDouble::holding(Some(&document("corp-baseline", 3)));
     let store = store(&storage);
     let expected = management(&store).store_token;
-    let first = document("corp-baseline", 4);
-    let second = document("corp-baseline", 5);
+    let (entered, release) = storage.hold_next_write();
 
-    let (first_outcome, second_outcome) =
-        tokio::join!(replace(&store, &expected, &first), replace(&store, &expected, &second));
+    // The first replacement runs on a worker thread, which its write parks while the test body goes on here.
+    let mut first = tokio::spawn({
+        let store = Arc::clone(&store);
+        let expected = expected.clone();
+        async move { replace(&store, &expected, &document("corp-baseline", 4)).await }
+    });
+    tokio::select! {
+        entered = entered => entered.expect("the storage keeps the gate until a write enters it"),
+        outcome = &mut first => panic!("the first replacement ended before it wrote: {outcome:?}"),
+    }
 
-    let mut codes = [code(&first_outcome), code(&second_outcome)];
-    codes.sort_unstable();
-    assert_eq!(codes, ["Replaced", "StaleStoreToken"]);
+    // The second replacement arrives while the first is writing, and gets no further than the first lets it.
+    let sent_second = document("corp-baseline", 5);
+    let mut second = std::pin::pin!(replace(&store, &expected, &sent_second));
+    let arrived = std::future::poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
+    assert!(
+        arrived.is_pending(),
+        "the second replacement ended while the first was writing: {arrived:?}"
+    );
+    assert_eq!(storage.writes(), 0);
+
+    release.send(()).expect("the first replacement waits in its write");
+    let first_outcome = first.await.expect("the first replacement ends without a panic");
+    let second_outcome = second.await;
+
+    assert_eq!(code(&first_outcome), "Replaced");
+    assert_eq!(code(&second_outcome), "StaleStoreToken");
     assert_eq!(storage.writes(), 1);
 }
 
@@ -1156,8 +1301,7 @@ fn earlier_endpoints_write_no_file_the_reader_tells_is_in_format_2() {
             unwritable,
         ),
         // Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.policy.md §json:
-        // "A policy document is one JSON value as RFC 8259 defines it", where an escape
-        // spells the character it names.
+        // "A policy document is one JSON value as RFC 8259 defines it", where an escape spells the character it names.
         // The reader reads the value as `2.0.0` and accepts the document.
         (
             "document that spells its format version with an escape",

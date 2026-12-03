@@ -331,8 +331,8 @@ impl PolicyStore {
     }
 
     fn management_of(&self, snapshot: &Snapshot, path: v2::PolicyPath) -> v2::PolicyManagement {
-        // The store mints every store token as a hyphenated UUID: 36 ASCII hexadecimal digits and hyphens, the first
-        // of them a digit.
+        // INVARIANT: The store mints every store token as a hyphenated UUID: 36 ASCII hexadecimal digits and hyphens,
+        // the first of them a hexadecimal digit.
         let store_token =
             v2::StoreToken::parse(snapshot.store_token.as_ref()).expect("a hyphenated UUID is a store token");
         snapshot.document.management(
@@ -732,6 +732,10 @@ impl PolicyStore {
         let candidate = match AcceptedPolicy::from_bytes(document.as_bytes()) {
             Ok(candidate) => candidate,
             Err(errors) => {
+                // Whether the file can be written is no part of its fingerprint, so the published state may still give
+                // a reason the storage no longer has, although the store token matched.
+                // Publishing the observation makes the state read after this request the one it was decided on.
+                self.publish_observation(observation);
                 audit.document_failed_at(&path, write, FailureReason::InvalidPolicy);
                 return Ok(DocumentReplacement::InvalidPolicy(errors));
             }
@@ -741,8 +745,11 @@ impl PolicyStore {
         // file holds now.
         let held = previous.document.accepted();
         if held.is_some_and(|held| held.refuses_revision_of(&candidate)) {
+            // The answer carries the state after the request, which is that of the observation, as for an invalid
+            // document.
+            self.publish_observation(observation);
             audit.document_failed_at(&path, write, FailureReason::RevisionConflict);
-            return Ok(DocumentReplacement::RevisionNotHigher(management_of(&previous)));
+            return Ok(DocumentReplacement::RevisionNotHigher(management_of(&self.snapshot())));
         }
 
         let written = self.storage.write_document(
