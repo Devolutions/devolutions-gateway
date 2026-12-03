@@ -5,7 +5,9 @@
 //! The Agent reads the machine-wide uninstall entry a row names itself and reports `MACHINE` only when that entry matches the row.
 //! Every other row keeps an unknown scope.
 //!
-//! The rule is in `crates/agent-channel-proto/CONTRACT.package-management.md` §inventory.
+//! The rule is in [CONTRACT.package-management.md §inventory "Inventory"][contract].
+//!
+//! [contract]: ../../../crates/agent-channel-proto/CONTRACT.package-management.md#inventory
 
 use std::collections::HashMap;
 
@@ -27,18 +29,21 @@ pub(super) enum View {
 ///
 /// `entry` returns the display name and display version of the uninstall key named in a view, when only trusted principals can change it.
 /// A row is proven when its package ID is `ARP\Machine\<architecture>\<key>`, no other WinGet row names the same key, and that key's display name and display version equal the row's name and version.
-/// Keys are compared ignoring case, as the registry compares them, and the registry view is part of a key's identity.
+/// The registry view is part of a key's identity, and a package ID that differs only in case names the same key.
 pub(super) fn mark_machine_rows(
     packages: &mut [InstalledPackage],
     mut entry: impl FnMut(View, &str) -> Option<(String, String)>,
 ) {
+    let winget = |package: &InstalledPackage| package.manager.eq_ignore_ascii_case("winget");
     let keys: Vec<Option<(View, &str)>> = packages
         .iter()
-        .map(|package| machine_arp_key(&package.id).filter(|_| package.manager.eq_ignore_ascii_case("winget")))
+        .map(|package| machine_arp_key(&package.id).filter(|_| winget(package)))
         .collect();
     let mut claims: HashMap<(View, String), usize> = HashMap::new();
-    for (view, key) in keys.iter().flatten() {
-        *claims.entry((*view, fold_key_case(key))).or_default() += 1;
+    for package in packages.iter().filter(|package| winget(package)) {
+        if let Some((view, key)) = folded_machine_arp_key(&fold_key_case(&package.id)) {
+            *claims.entry((view, key.to_owned())).or_default() += 1;
+        }
     }
 
     let proven: Vec<usize> = packages
@@ -58,30 +63,41 @@ pub(super) fn mark_machine_rows(
     }
 }
 
-/// Folds a registry key name's case as the registry compares names: each character to its single uppercase character, when it has one.
+/// Folds a registry key name's case so that any two names the registry treats as one fold alike.
+///
+/// The registry maps each character to a single uppercase character.
+/// Full Unicode uppercasing maps every such pair alike too, and also merges a few names the registry keeps apart, such as `ß` and `SS`.
+/// Merging more names only turns a proven row unknown, while merging fewer could let two rows claim one key.
 fn fold_key_case(key: &str) -> String {
-    key.chars()
-        .map(|character| {
-            let mut upper = character.to_uppercase();
-            match (upper.next(), upper.next()) {
-                (Some(upper), None) => upper,
-                _ => character,
-            }
-        })
-        .collect()
+    key.to_uppercase()
 }
 
 /// Parses WinGet's package ID for a machine-wide uninstall entry, `ARP\Machine\<architecture>\<key>`.
 fn machine_arp_key(id: &str) -> Option<(View, &str)> {
-    let rest = id.strip_prefix(r"ARP\Machine\")?;
-    let (architecture, key) = rest.split_once('\\')?;
+    let (architecture, key) = id.strip_prefix(r"ARP\Machine\")?.split_once('\\')?;
     let view = match architecture {
         "X64" | "Arm64" => View::Wide,
         "X86" => View::Narrow,
         _ => return None,
     };
+    entry_key(key).map(|key| (view, key))
+}
+
+/// Parses a package ID that `fold_key_case` folded, for the uninstall entry it would name in any case.
+fn folded_machine_arp_key(id: &str) -> Option<(View, &str)> {
+    let (architecture, key) = id.strip_prefix(r"ARP\MACHINE\")?.split_once('\\')?;
+    let view = match architecture {
+        "X64" | "ARM64" => View::Wide,
+        "X86" => View::Narrow,
+        _ => return None,
+    };
+    entry_key(key).map(|key| (view, key))
+}
+
+/// Returns `key` when it can name an uninstall entry directly below the uninstall key.
+fn entry_key(key: &str) -> Option<&str> {
     // A separator would name a key below the uninstall entry, and a NUL would end the key name early.
-    (!key.is_empty() && !key.contains(['\\', '\0'])).then_some((view, key))
+    (!key.is_empty() && !key.contains(['\\', '\0'])).then_some(key)
 }
 
 /// Marks the WinGet rows of `packages` that a machine-wide uninstall entry proves, leaving every row unknown when the registry cannot be trusted.
@@ -141,7 +157,9 @@ fn machine_entry(trust: &now_package_broker::MachineRegistryTrust, view: View, k
 #[cfg(windows)]
 fn open_without_links(root: &windows_registry::Key, path: &str, access: u32) -> Option<windows_registry::Key> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{HKEY, KEY_READ, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegOpenKeyExW};
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_READ, REG_LINK, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegOpenKeyExW,
+    };
     use windows::core::HSTRING;
 
     let mut current: Option<windows_registry::Key> = None;
@@ -163,8 +181,8 @@ fn open_without_links(root: &windows_registry::Key, path: &str, access: u32) -> 
         }
         // SAFETY: `handle` is an open registry key that nothing else owns.
         let key = unsafe { windows_registry::Key::from_raw(handle.0) };
-        // A key opened with `REG_OPTION_OPEN_LINK` is a link exactly when it holds the link's target.
-        if key.get_type("SymbolicLinkValue").is_ok() {
+        // A key opened with `REG_OPTION_OPEN_LINK` is a link when it holds its target as a `REG_LINK` value.
+        if key.get_type("SymbolicLinkValue").ok() == Some(windows_registry::Type::Other(REG_LINK.0)) {
             return None;
         }
         current = Some(key);
@@ -267,10 +285,21 @@ mod tests {
     }
 
     #[test]
-    fn key_case_folds_one_character_at_a_time() {
-        // oracle: mutant key identity uses full Unicode uppercasing, which merges `ß` with `SS`
-        assert_eq!(fold_key_case("Straße"), "STRAßE");
-        assert_eq!(fold_key_case("git_is1"), "GIT_IS1");
+    fn package_ids_naming_one_key_in_any_case_prove_nothing() {
+        // oracle: reference the registry maps `ᾀ` (U+1F80) and `ᾈ` (U+1F88) to one character, https://devblogs.microsoft.com/oldnewthing/20200804-00/?p=104040
+        let entries = [(View::Wide, "ᾀ", "Example App", "1.2.3")];
+        let rows = vec![
+            winget_row(r"ARP\Machine\X64\ᾀ", "Example App", "1.2.3"),
+            winget_row(r"ARP\Machine\X64\ᾈ", "Example App", "1.2.3"),
+        ];
+        assert_eq!(mark(&entries, rows).0, ["UNKNOWN"; 2]);
+
+        let entries = [(View::Wide, "Example", "Example App", "1.2.3")];
+        let rows = vec![
+            winget_row(r"ARP\Machine\X64\Example", "Example App", "1.2.3"),
+            winget_row(r"arp\machine\arm64\example", "Example App", "1.2.3"),
+        ];
+        assert_eq!(mark(&entries, rows).0, ["UNKNOWN"; 2]);
     }
 
     #[test]

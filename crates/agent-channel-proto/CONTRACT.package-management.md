@@ -257,7 +257,7 @@ The Agent establishes ownership only from state it reads itself; no value UniGet
 The Agent reports `MACHINE` for a row whose manager is WinGet when all of the following hold, and `UNKNOWN` for every other row:
 
 - The row's package ID is `ARP\Machine\<architecture>\<key>`, the ID WinGet gives a machine-wide uninstall entry that it does not link to a catalog package, where `<architecture>` is `X64`, `Arm64` or `X86` and `<key>` contains no backslash and no NUL.
-- No other WinGet row names the same key in the same view; keys compare as the registry compares them, each character folded to its single uppercase character when it has one.
+- No other WinGet row names the same key in the same view, in any case; the Agent compares package IDs after full Unicode uppercasing, which treats as one every pair of names the registry treats as one, and a few more, such as `ß` and `SS`.
 - The key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 32-bit registry view for `X86` and the 64-bit view otherwise, reached without following a registry link at any level, has a `REG_SZ` `DisplayName` equal to the row's `name` and a `REG_SZ` `DisplayVersion` equal to its `version`.
 - Only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` own that key or are granted a right to change its values or security descriptor or to delete it, apart from `TERMINAL SERVER USER`, which Windows adds to Remote Desktop users' tokens only while `TSUserEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` is nonzero.
 - `TSUserEnabled` is absent or zero.
