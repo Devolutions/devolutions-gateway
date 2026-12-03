@@ -878,8 +878,8 @@ impl DenialThrottle {
 
     /// Counts one denial of a write that arrived as `intent`, and returns the entries to log for it.
     ///
-    /// The denial is logged when it opens a window for its intent, caller and reason. The summaries of the
-    /// windows that elapsed are returned first.
+    /// The denial is logged when it opens a window for its intent, caller and reason.
+    /// The summaries of the windows that elapsed are returned first.
     fn deny_as(
         &self,
         intent: &'static str,
