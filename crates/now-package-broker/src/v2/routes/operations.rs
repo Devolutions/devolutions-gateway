@@ -9,7 +9,6 @@ use axum::response::Response;
 use now_policy_api::v2;
 
 use super::held::Decided;
-use super::protection::protected_package;
 use super::{Connection, error_response, internal_error, json};
 use crate::auth::PipeClient;
 use crate::v2::execution::{Caller, Existing, OperationState, Owner, Start, StartedOperation, Status};
@@ -52,8 +51,8 @@ impl Connection {
         }
 
         // A protected uninstall starts nothing, and its `RequestId` stays unused.
-        if self.is_protected_uninstall((&package_request).into()) {
-            return protected_package();
+        if let Some(protected) = self.protected_uninstall((&package_request).into()) {
+            return protected;
         }
 
         let evaluated = match self.decide(&package_request) {

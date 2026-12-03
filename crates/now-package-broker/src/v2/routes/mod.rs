@@ -240,8 +240,8 @@ impl Connection {
     ///
     /// [§evaluate]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#evaluate
     fn evaluate(&self, request: &v2::EvaluationRequest) -> Response {
-        if self.is_protected_uninstall(request.into()) {
-            return protection::protected_package();
+        if let Some(protected) = self.protected_uninstall(request.into()) {
+            return protected;
         }
 
         match self.decide(request) {
@@ -535,6 +535,11 @@ fn bad_request(error: &wire::BadRequest) -> Response {
 /// [§errors]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#errors
 fn internal_error(error: &dyn std::fmt::Display) -> Response {
     error!(%error, "Failed to answer a package broker request");
+    internal_error_response()
+}
+
+/// The response of [`internal_error`], for a failure that its caller logs itself.
+fn internal_error_response() -> Response {
     error_response(v2::ErrorCode::InternalError, "the broker failed to answer the request")
 }
 

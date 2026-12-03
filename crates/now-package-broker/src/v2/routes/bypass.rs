@@ -6,7 +6,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use now_policy_api::v2;
 
-use super::protection::protected_package;
 use super::{Connection, error_response, internal_error, json};
 use crate::server::BrokerState;
 use crate::v2::bypass::{Reading, TokenDigest, read};
@@ -62,8 +61,8 @@ impl Connection {
         }
 
         // Nothing starts, so the token is not used up.
-        if self.is_protected_uninstall(request.into()) {
-            return protected_package();
+        if let Some(protected) = self.protected_uninstall(request.into()) {
+            return protected;
         }
 
         let package_request = match read(request) {

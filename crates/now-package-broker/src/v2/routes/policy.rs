@@ -9,7 +9,7 @@ use axum::response::Response;
 use now_policy_api::v2;
 use tracing::error;
 
-use super::{Connection, error_body, error_response, internal_error, json};
+use super::{Connection, error_body, error_response, internal_error, internal_error_response, json};
 use crate::policy_store::DocumentReplacement;
 use crate::v2::wire;
 
@@ -77,9 +77,10 @@ impl Connection {
                 error!(
                     user_sid = %self.client.user_sid(),
                     executable = %self.client.executable_path().display(),
+                    error = format!("{error:#}"),
                     "Failed to decide a policy replacement"
                 );
-                internal_error(&error)
+                internal_error_response()
             }
         }
     }

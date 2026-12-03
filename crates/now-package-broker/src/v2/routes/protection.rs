@@ -46,13 +46,16 @@ impl<'a> From<&'a v2::BypassRequest> for Target<'a> {
 }
 
 impl Connection {
-    /// Tells whether `request` is a protected uninstall ([§protected-package]).
+    /// Returns the response to `request` when it is a protected uninstall, and nothing when it is not one
+    /// ([§protected-package]).
     ///
     /// The broker reads the product code of the installed Devolutions Agent for a request that removes a package
     /// through WinGet, and for no other: no id of another manager contains it.
+    /// A request for which it fails to read that product code is answered like a protected uninstall, with a message
+    /// of its own unless its id names the Agent without the product code.
     ///
     /// [§protected-package]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#protected-package
-    pub(super) fn is_protected_uninstall(&self, request: Target<'_>) -> bool {
+    pub(super) fn protected_uninstall(&self, request: Target<'_>) -> Option<Response> {
         let Target {
             removes_package,
             manager,
@@ -60,28 +63,34 @@ impl Connection {
         } = request;
 
         if !removes_package {
-            return false;
+            return None;
         }
         if manager != v2::Manager::Winget {
-            return names_agent(manager, package_id, None);
+            return names_agent(manager, package_id, None).then(protected_package);
         }
 
         match (self.state.agent_product_code)() {
-            Ok(agent_product_code) => names_agent(manager, package_id, agent_product_code),
+            Ok(agent_product_code) => names_agent(manager, package_id, agent_product_code).then(protected_package),
             Err(error) => {
                 warn!(
                     error = format!("{error:#}"),
                     "Failed to read the product code of the installed Devolutions Agent"
                 );
+                if names_agent(manager, package_id, None) {
+                    return Some(protected_package());
+                }
                 // The broker cannot verify that the id of the request does not contain the product code.
-                true
+                Some(error_response(
+                    v2::ErrorCode::ProtectedPackage,
+                    "the broker cannot verify that the request does not uninstall Devolutions Agent",
+                ))
             }
         }
     }
 }
 
-/// Returns the response to a protected uninstall.
-pub(super) fn protected_package() -> Response {
+/// Returns the response to a request that names Devolutions Agent as the package it removes.
+fn protected_package() -> Response {
     error_response(
         v2::ErrorCode::ProtectedPackage,
         "the broker does not uninstall Devolutions Agent",
