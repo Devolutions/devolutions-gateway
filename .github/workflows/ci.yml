@@ -1775,6 +1775,18 @@ jobs:
             exit $exitCode
           }
 
+      # The client is this step's own account because the Agent starts the operation in the client's session.
+      - name: Run captured package operation through the LocalSystem Agent
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          ./crates/agent-policy-tester/run-capture.ps1
+          $exitCode = $LASTEXITCODE
+          Get-Content -Path ./crates/agent-policy-tester/agent-policy-tester-capture.out
+          if ($exitCode -ne 0) {
+            exit $exitCode
+          }
+
       # Installs the real `devolutions-agent` SCM service; only safe on this disposable hosted runner.
       - name: Probe standard-user access to the LocalSystem Agent service
         if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
