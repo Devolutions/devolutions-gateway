@@ -3486,6 +3486,116 @@ async fn an_unreadable_bypass_request_is_bypass_request_unreadable() {
     }
 }
 
+/// The members of a request for a version of the module `Pester` from the repository `source` through `manager`.
+fn powershell_module(manager: &str, operation: &str, source: &str, elevation: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Operation": operation,
+        "Manager": manager,
+        "Source": { "Name": source },
+        "Package": { "Id": "Pester", "Version": "5.5.0" },
+        "Elevation": elevation,
+    })
+}
+
+/// The elevated Install and Update requests that name a repository whose registration the user's own processes can
+/// change: every one under `PowerShell7`, and under `PowerShell` one whose "`Source.Name` does not equal `PSGallery`
+/// ignoring ASCII case".
+const ELEVATED_FROM_A_REPOSITORY_OF_THE_USER: [(&str, &str, &str); 4] = [
+    ("PowerShell7", "Install", "PSGallery"),
+    ("PowerShell7", "Update", "PSGallery"),
+    ("PowerShell", "Install", "Internal"),
+    ("PowerShell", "Update", "Internal"),
+];
+
+// oracle: contract Devolutions/now-libraries@1763e9655b91:policies/CONTRACT.policy.md §manager-powershell
+#[tokio::test]
+async fn an_elevated_powershell_install_or_update_from_a_repository_of_the_user_is_unreadable() {
+    let broker = Broker::with_policy(ALLOW_ALL, "");
+
+    for (manager, operation, source) in ELEVATED_FROM_A_REPOSITORY_OF_THE_USER {
+        let members = powershell_module(manager, operation, source, "Elevated");
+
+        let evaluated = send(
+            &broker.state,
+            &client(),
+            post_value(EVALUATE, &package_request(members.clone())),
+        )
+        .await;
+        let executed = send(
+            &broker.state,
+            &client(),
+            post_value(EXECUTE, &execution_request("request-1", members)),
+        )
+        .await;
+
+        for reply in [evaluated, executed] {
+            assert_eq!(reply.status, 200, "{manager} {operation} {source}: {reply:?}");
+            assert_eq!(
+                reply.body["Decision"],
+                decision("Deny", "UnreadableRequest", &[], false),
+                "{manager} {operation} {source}"
+            );
+        }
+    }
+    assert_eq!(broker.runs().await, 0);
+
+    // The same requests are readable from `PSGallery` under `PowerShell`, and from any repository when not elevated.
+    let readable = [
+        ("PowerShell", "Install", "psgallery", "Elevated"),
+        ("PowerShell7", "Install", "PSGallery", "NonElevated"),
+        ("PowerShell", "Install", "Internal", "NonElevated"),
+    ];
+    for (manager, operation, source, elevation) in readable {
+        let members = powershell_module(manager, operation, source, elevation);
+
+        let evaluated = send(
+            &broker.state,
+            &client(),
+            post_value(EVALUATE, &package_request(members)),
+        )
+        .await;
+
+        // A request the broker reads is decided by a later check of the policy, whatever that check answers.
+        assert_eq!(
+            evaluated.status, 200,
+            "{manager} {operation} {source} {elevation}: {evaluated:?}"
+        );
+        assert!(evaluated.body["Decision"]["Check"].is_string(), "{evaluated:?}");
+        assert_ne!(
+            evaluated.body["Decision"]["Check"], "UnreadableRequest",
+            "{manager} {operation} {source} {elevation}"
+        );
+    }
+}
+
+// An unreadable bypass request is the fourth outcome of its section, and starts nothing.
+// oracle: contract Devolutions/now-libraries@1763e9655b91:policies/CONTRACT.policy.md §manager-powershell
+#[tokio::test]
+async fn an_elevated_powershell_bypass_install_or_update_from_a_repository_of_the_user_is_bypass_request_unreadable() {
+    for (manager, operation, source) in ELEVATED_FROM_A_REPOSITORY_OF_THE_USER {
+        let broker = Broker::from_state(state());
+        let request = bypass_request("request-1", powershell_module(manager, operation, source, "Elevated"));
+        hold(&broker.state, TOKEN, &request);
+
+        let reply = send(&broker.state, &client(), post_bypass(&[TOKEN], &request)).await;
+
+        assert_eq!(
+            reply.body["Code"], "BypassRequestUnreadable",
+            "{manager} {operation} {source}: {reply:?}"
+        );
+        reply.assert_error(422, "BypassRequestUnreadable");
+        assert_eq!(broker.runs().await, 0, "{manager} {operation} {source}");
+    }
+
+    // The same Install from `PSGallery` under `PowerShell` is readable, and starts its operation.
+    let broker = Broker::from_state(state());
+    let request = bypass_request(
+        "request-1",
+        powershell_module("PowerShell", "Install", "PSGallery", "Elevated"),
+    );
+    start_bypass(&broker, TOKEN, &request).await;
+}
+
 // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §bypass
 #[tokio::test]
 async fn the_outcomes_of_a_bypass_request_come_in_their_order() {
