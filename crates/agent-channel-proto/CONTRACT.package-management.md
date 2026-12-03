@@ -407,6 +407,7 @@ For other updates and uninstalls, the Broker scope is `User` and UniGetUI applie
 The Broker rejects any `Source.Url` the grant does not authorize.
 Matching a source name or URL in the request alone does not establish the feed the manager uses.
 For install and update, the grant binds the requested source name or the choice of the target user's default feed.
+On every route, the Broker rejects a Chocolatey request whose `Source.Name`, without surrounding whitespace, is `cygwin`, `python`, `ruby`, `webpi`, `windowsfeature` or `windowsfeatures` ignoring ASCII case, or consists only of ASCII digits, because Chocolatey reads such a name as a source type that runs another installer; the response is HTTP 422, `Code` `ValidationFailed` and the `Message` `Chocolatey package source name '<name>' selects a Chocolatey source type, not a configured source`, where `<name>` is that `Source.Name` without surrounding whitespace.
 Elevated operations are limited to WinGet in machine scope.
 Elevated WinGet installs and updates rely on WinGet's administrator-protected source configuration; the Agent and Broker do not verify the effective feed or whether the installed WinGet version enforces that protection.
 A user-scope operation that requires elevation is rejected.

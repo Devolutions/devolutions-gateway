@@ -827,6 +827,7 @@ fn prepare_chocolatey_script_in_with_default_install_root(
     // It reads a name that no configured source has as a folder relative to its current directory, such as the
     // user-writable `System32\Tasks`.
     // So that file must be administrator-only, and the run starts in an empty folder only administrators can write.
+    // A process the install leaves running keeps that folder as its current directory, so it may outlive the run.
     // UNTESTED: Chocolatey reads sources only from that file, and resolves an unconfigured name against its current
     // directory.
     // Tests can't create administrator-owned files, so they don't build the elevated script.

@@ -2944,7 +2944,8 @@ mod tests {
     #[test]
     fn configuration_file_that_non_administrators_can_write_is_rejected() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let config = temp_dir.path().join("chocolatey.config");
+        // A short-name temporary path would fail the path comparison before the file is checked.
+        let config = canonical_dir(temp_dir.path()).join("chocolatey.config");
         std::fs::write(&config, b"<chocolatey />").unwrap();
 
         let everyone = Sid::from_well_known(WinWorldSid, None).unwrap();
@@ -2958,6 +2959,7 @@ mod tests {
             "unexpected error: {error:#}"
         );
         assert!(!message.contains("ancestor directory"), "unexpected error: {error:#}");
+        assert!(!message.contains("another location"), "unexpected error: {error:#}");
     }
 
     // oracle: mutant checking the target of a link while the package manager opens the configuration by the
