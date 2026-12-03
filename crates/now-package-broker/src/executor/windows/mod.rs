@@ -54,6 +54,56 @@ pub(crate) fn ensure_session_user(session_id: u32, user_sid: &Sid) -> anyhow::Re
     Ok(())
 }
 
+/// A token of the user logged on to one session, for looking up paths that user supplied with that user's rights.
+///
+/// Opening such a path as SYSTEM could follow a link the user created to a remote share and authenticate there with the machine account.
+pub struct SessionUser {
+    token: Token,
+}
+
+impl SessionUser {
+    /// Takes the token of the user logged on to session `session_id`, failing unless that user is `user_sid`.
+    ///
+    /// A disconnected session qualifies: its user is still logged on, and their processes still run.
+    pub fn new(session_id: u32, user_sid: &Sid) -> anyhow::Result<Self> {
+        if session_id == 0 {
+            bail!("session 0 has no interactive user");
+        }
+        let _privileges = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("failed to enable SeTcb")?;
+        let sessions = win_api_wrappers::wts::get_sessions().context("failed to enumerate WTS sessions")?;
+        let logged_on = sessions.iter().any(|session| {
+            session.session_id == session_id
+                && matches!(
+                    session.state,
+                    win_api_wrappers::wts::WTSConnectState::Active
+                        | win_api_wrappers::wts::WTSConnectState::Disconnected
+                )
+        });
+        if !logged_on {
+            bail!("session {session_id} has no logged-on user");
+        }
+        let token = Token::for_session(session_id)
+            .with_context(|| format!("failed to query the user token of session {session_id}"))?;
+        let session_user = token
+            .sid_and_attributes()
+            .with_context(|| format!("failed to query the user of session {session_id}"))?
+            .sid;
+        if session_user != *user_sid {
+            bail!("session {session_id} belongs to another user");
+        }
+        Ok(Self {
+            token: crate::impersonation::impersonation_token(&token)?,
+        })
+    }
+
+    /// Runs `f` on the calling thread while impersonating the user.
+    pub fn run(&self, f: &mut dyn FnMut()) -> anyhow::Result<()> {
+        let _impersonation = crate::impersonation::ThreadImpersonation::enter(&self.token)?;
+        f();
+        Ok(())
+    }
+}
+
 /// Windows command executor using `win-api-wrappers` safe abstractions.
 ///
 /// Detects whether it runs as SYSTEM (service mode) or as a normal user (dev mode).
