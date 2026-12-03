@@ -167,8 +167,7 @@ pub(super) fn create_process(
 
     debug!("Calling process::create_process_as_user");
 
-    // UNTESTED: that a capturing spawn with a handle list works when the broker runs as the
-    // service in session 0 and the token targets a user's session.
+    // UNTESTED: that a capturing spawn with a handle list works when the broker runs as the service in session 0 and the token targets a user's session.
     // Microsoft documents that handles are not inherited across sessions, so the child's std handles may not reach it there.
     // Nothing in CI runs the service.
     // Check this on a service install when changing the handle list, the token used to spawn, or the session the child is created in.
