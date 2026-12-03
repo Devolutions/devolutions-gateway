@@ -340,7 +340,7 @@ It answers `ok` true with an empty object as `result` only after both scans comp
 The scans that answer a `RescanInventory` start after UniGetUI received that request.
 When a scan is running at that time, UniGetUI waits for it to end and then starts the new scans.
 Requests received while scans are waiting to start share those scans, so UniGetUI has at most one rescan waiting to start.
-When a scan fails or cannot start, UniGetUI answers with an error, and the Agent treats every error code alike.
+When a scan cannot start, or the listing of any enabled and installed manager fails or times out in either scan, UniGetUI answers with an error, and the Agent treats every error code alike.
 Besides listing installed packages and available updates, a rescan only refreshes package indexes: because of it, UniGetUI runs no repair or recovery action and installs, updates or uninstalls nothing.
 A Reload is the reload of the package lists that the UniGetUI user requests.
 The package-index refresh a Reload performs runs only for managers whose refresh updates a catalogue and nothing else, and is skipped for any manager whose refresh updates the manager itself or a working tree.
