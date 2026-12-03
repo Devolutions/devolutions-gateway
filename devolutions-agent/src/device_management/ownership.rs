@@ -118,8 +118,9 @@ pub(super) fn parse_evidence(snapshot: &Value) -> Vec<Evidence> {
 /// Sets the scope of each row its evidence or package ID proves, leaving every other row as is.
 ///
 /// `evidence` is aligned with `packages`; any other length counts as no evidence at all.
-/// A row with an installed entry is classified from that entry alone:
-/// an `HKLM` uninstall entry with the row's version proves the scope of its owner, an uninstall entry of the target user with the row's version proves `USER`, and an MSIX package registered for the target user with the row's version proves `USER`.
+/// Only the installed entries of WinGet and `installer` rows count.
+/// A row with such an entry is classified from that entry alone.
+/// An `HKLM` uninstall entry with the row's version proves the scope of its owner, an uninstall entry of the target user with the row's version proves `USER`, and an MSIX package registered for the target user with the row's version proves `USER`.
 /// A WinGet row without an installed entry proves the scope of the owner of the `HKLM` uninstall entry its package ID `ARP\Machine\<architecture>\<key>` names, when that entry has the row's name and version.
 /// An `HKLM` uninstall entry owned by the machine proves `MACHINE`, and one Windows Installer installed for the user `user_sid` alone proves `USER`.
 /// A row proves nothing when an installation it names, through its installed entry or package ID, is also named by another row of its manager, or when its installed entry and package ID name different installations.
@@ -155,9 +156,10 @@ pub(super) fn classify_rows(
             let claim = match entry {
                 Some(_) if contradicts => None,
                 Some(entry) => Some(Claim::Entry(entry)),
-                None => machine_arp_key(&package.id)
-                    .filter(|_| winget)
-                    .map(|(view, key)| Claim::PackageId(view, key)),
+                None => match id_named {
+                    Some(Named::Machine(view, key)) => Some(Claim::PackageId(view, key)),
+                    _ => None,
+                },
             };
             (claim, targets)
         })
@@ -221,6 +223,21 @@ pub(super) fn classify_rows(
             EntryOwner::User(sid) if sid.eq_ignore_ascii_case(user_sid) => Some(USER_SCOPE),
             EntryOwner::User(_) | EntryOwner::Unknown => None,
         }
+    }
+}
+
+/// Classifies rows like [`classify_rows`], keeping the result only when `unchanged` confirms, once every row is checked, that the state the proofs rest on did not change meanwhile.
+pub(super) fn classify_rows_if_unchanged<I: Installations>(
+    installations: &mut I,
+    user_sid: &str,
+    packages: &mut [InstalledPackage],
+    evidence: &[Evidence],
+    unchanged: impl FnOnce(&I) -> bool,
+) {
+    let mut classified = packages.to_vec();
+    classify_rows(installations, user_sid, &mut classified, evidence);
+    if unchanged(installations) {
+        packages.clone_from_slice(&classified);
     }
 }
 
@@ -301,17 +318,6 @@ fn is_entry_key(key: &str) -> bool {
     is_plain(key) && key.chars().count() <= MAX_KEY_NAME_CHARS
 }
 
-/// Parses WinGet's package ID for a machine-wide uninstall entry, `ARP\Machine\<architecture>\<key>`.
-fn machine_arp_key(id: &str) -> Option<(View, &str)> {
-    let (architecture, key) = id.strip_prefix(r"ARP\Machine\")?.split_once('\\')?;
-    let view = match architecture {
-        "X64" | "Arm64" => View::Wide,
-        "X86" => View::Narrow,
-        _ => return None,
-    };
-    is_entry_key(key).then_some((view, key))
-}
-
 /// Returns the installation a WinGet package ID names in any case, when it is WinGet's local ID for an uninstall entry or MSIX package.
 ///
 /// The ID's leading components compare after full Unicode uppercasing, as package IDs do in §inventory, while the name is checked as sent, because uppercasing can lengthen it.
@@ -359,18 +365,20 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
         user_sid,
         msix,
     };
-    let mut classified = packages.to_vec();
-    classify_rows(&mut installations, user_sid, &mut classified, evidence);
-    // A registration added after the SIDs were listed could have been missed, so a change discards every proof.
-    if installations
-        .registrations
-        .as_ref()
-        .is_some_and(|registrations| !registrations.are_current())
-    {
-        warn!("Windows Installer registrations changed during the inventory; every package reports an unknown scope");
-        return;
-    }
-    packages.clone_from_slice(&classified);
+    classify_rows_if_unchanged(&mut installations, user_sid, packages, evidence, |installations| {
+        // Legacy application compatibility mode turned on, or a registration added after the SIDs were listed, could have let a proof rest on state a user wrote or on a missed registration.
+        let unchanged = now_package_broker::MachineRegistryTrust::establish().is_ok()
+            && installations
+                .registrations
+                .as_ref()
+                .is_none_or(|registrations| registrations.are_current());
+        if !unchanged {
+            warn!(
+                "Machine registry trust or Windows Installer registrations changed during the inventory; every package reports an unknown scope"
+            );
+        }
+        unchanged
+    });
 }
 
 #[cfg(windows)]
@@ -505,8 +513,12 @@ pub(super) fn open_existing_without_links(
         // SAFETY: `handle` is an open registry key that nothing else owns.
         let key = unsafe { windows_registry::Key::from_raw(handle.0) };
         // A key opened with `REG_OPTION_OPEN_LINK` is a link when it holds its target as a `REG_LINK` value.
-        if key.get_type("SymbolicLinkValue").ok() == Some(windows_registry::Type::Other(REG_LINK.0)) {
-            return Err(());
+        // A failed query cannot rule out a link.
+        match key.get_type("SymbolicLinkValue") {
+            Ok(windows_registry::Type::Other(kind)) if kind == REG_LINK.0 => return Err(()),
+            Ok(_) => {}
+            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {}
+            Err(_) => return Err(()),
         }
         current = Some(key);
     }
@@ -637,6 +649,136 @@ mod tests {
                 assert_eq!(classify(&mut installations, vec![row]), [expected], "{owner:?}");
             }
         }
+    }
+
+    #[test]
+    fn proofs_are_dropped_when_their_state_changed_during_the_inventory() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        for (unchanged, expected) in [(true, "MACHINE"), (false, "UNKNOWN")] {
+            let mut installations = Fake {
+                machine: vec![(View::Wide, KEY, "Example App", "1.2.3")],
+                ..Default::default()
+            };
+            let mut packages = vec![winget_row(KEY_ID, "Example App", "1.2.3")];
+            classify_rows_if_unchanged(&mut installations, TARGET_SID, &mut packages, &[], |_: &Fake| unchanged);
+            assert_eq!(packages[0].scope, expected);
+        }
+    }
+
+    #[test]
+    fn installed_entry_selects_the_registry_view_it_names() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §registration
+        let mut installations = Fake {
+            machine: vec![(View::Narrow, "Example", "Example", "1.0")],
+            ..Default::default()
+        };
+        let narrow = InstalledEntry::MachineArp {
+            view: View::Narrow,
+            key: "Example".to_owned(),
+        };
+        let rows = vec![
+            (winget_row("Example.Narrow", "Example", "1.0"), with(narrow)),
+            (
+                winget_row("Example.Wide", "Example", "1.0"),
+                with(machine_arp("Example")),
+            ),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["MACHINE", "UNKNOWN"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_links_are_never_followed_and_never_count_as_missing() {
+        // oracle: reference a key created with `REG_OPTION_CREATE_LINK` holds its target in a `REG_LINK` value named `SymbolicLinkValue`, and `REG_OPTION_OPEN_LINK` opens the link itself, https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regcreatekeyexw
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_CREATE_KEY_DISPOSITION, REG_LINK, REG_OPTION_CREATE_LINK,
+            REG_OPTION_OPEN_LINK, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW,
+            RegOpenKeyExW, RegSetValueExW,
+        };
+        use windows::core::{HSTRING, w};
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtDeleteKey(key: HKEY) -> i32;
+        }
+
+        let root = format!(r"Software\DevolutionsAgentRegistryLinkTest-{}", std::process::id());
+        let create = |parent: HKEY, name: &str, options| {
+            let mut key = HKEY::default();
+            // SAFETY: `parent` is an open key, `name` outlives the call, and `key` is a live out variable.
+            let status = unsafe {
+                RegCreateKeyExW(
+                    parent,
+                    &HSTRING::from(name),
+                    None,
+                    None,
+                    options,
+                    KEY_ALL_ACCESS,
+                    None,
+                    &mut key,
+                    None::<*mut REG_CREATE_KEY_DISPOSITION>,
+                )
+            };
+            assert_eq!(status, ERROR_SUCCESS, "create {name}");
+            key
+        };
+        let root_key = create(HKEY_CURRENT_USER, &root, REG_OPTION_VOLATILE);
+        let plain = create(root_key, "plain", REG_OPTION_VOLATILE);
+        let child = create(plain, "child", REG_OPTION_VOLATILE);
+        let link = create(root_key, "link", REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE);
+        let target: Vec<u8> = format!(
+            r"\REGISTRY\MACHINE\SOFTWARE\DevolutionsAgentMissing-{}",
+            std::process::id()
+        )
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+        // SAFETY: `link` is an open key, and the name and data outlive the call.
+        let status = unsafe { RegSetValueExW(link, w!("SymbolicLinkValue"), None, REG_LINK, Some(&target)) };
+        assert_eq!(status, ERROR_SUCCESS);
+
+        let open =
+            |path: &str| open_existing_without_links(windows_registry::CURRENT_USER, &format!(r"{root}\{path}"), 0);
+        let plain_found = open(r"plain\child").is_ok_and(|key| key.is_some());
+        let missing = matches!(open(r"plain\missing"), Ok(None));
+        let link_rejected = open("link").is_err();
+        let below_link_rejected = open(r"link\child").is_err();
+
+        let close = |key: HKEY| {
+            // SAFETY: `key` was opened above and is closed once.
+            let _ = unsafe { RegCloseKey(key) };
+        };
+        close(child);
+        close(plain);
+        close(link);
+        let mut opened_link = HKEY::default();
+        // SAFETY: `root_key` is open, the name is a literal, and `opened_link` is a live out variable.
+        let status = unsafe {
+            RegOpenKeyExW(
+                root_key,
+                w!("link"),
+                Some(REG_OPTION_OPEN_LINK.0),
+                KEY_ALL_ACCESS,
+                &mut opened_link,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            // SAFETY: `opened_link` is an open handle with `DELETE` access to the link itself, which only `NtDeleteKey` can remove.
+            let _ = unsafe { NtDeleteKey(opened_link) };
+            close(opened_link);
+        }
+        // SAFETY: `root_key` is open.
+        let _ = unsafe { RegDeleteTreeW(root_key, None) };
+        close(root_key);
+        // SAFETY: The name outlives the call.
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(root.as_str())) };
+
+        assert!(plain_found);
+        assert!(missing);
+        assert!(link_rejected);
+        assert!(below_link_rejected);
     }
 
     #[test]
