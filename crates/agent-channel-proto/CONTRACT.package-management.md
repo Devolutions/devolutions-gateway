@@ -261,6 +261,12 @@ The Agent reports `MACHINE` for a row whose manager is WinGet when all of the fo
 - The key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 32-bit registry view for `X86` and the 64-bit view otherwise, reached without following a registry link at any level, has a `REG_SZ` `DisplayName` equal to the row's `name` and a `REG_SZ` `DisplayVersion` equal to its `version`.
 - Only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` own that key or are granted a right to change its values or security descriptor or to delete it, apart from `TERMINAL SERVER USER`, which Windows adds to Remote Desktop users' tokens only while `TSUserEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` is nonzero.
 - `TSUserEnabled` is absent or zero.
+- The key belongs to the machine rather than to one user.
+  Windows Installer writes the uninstall key of a product installed for one user under `HKLM` too, with the same security, and registers the product under `HKLM\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\<SID>\Products\<packed code>` in the 64-bit view, with `S-1-5-18` for a machine-wide installation.
+  `<packed code>` is the product code with the digits of its first three groups reversed and the two digits of each byte of its last two groups swapped.
+  When `<key>` is a braced product code registered under any SID, it must be registered under `S-1-5-18` alone, and each registration must be reached without following a registry link and pass the ownership check above.
+  When `<key>` has a `WindowsInstaller` value, it must be such a product code.
+  A failure to read a registration other than its absence counts as a mismatch.
 
 Names and versions compare exactly, including case.
 When the Agent cannot read `TSUserEnabled`, it reports `UNKNOWN` for every row.

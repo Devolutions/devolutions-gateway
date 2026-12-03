@@ -13,6 +13,8 @@ mod rescan;
 mod unigetui;
 #[cfg(any(windows, test))]
 mod user_registry;
+#[cfg(any(windows, test))]
+mod windows_installer;
 
 #[cfg(windows)]
 use std::sync::Arc;
