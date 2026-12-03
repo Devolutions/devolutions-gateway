@@ -506,17 +506,22 @@ fn unread_body(error: &BodyError) -> Response {
 ///
 /// [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
 fn has_json_media_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            let media_type = value
-                .split_once(';')
-                .map_or(value, |(media_type, _parameters)| media_type);
-            media_type
-                .trim_matches([' ', '\t'])
-                .eq_ignore_ascii_case("application/json")
-        })
+    headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+        // The field value is compared as bytes: a parameter may hold bytes from 0x80 to 0xFF, which are no text
+        // ([RFC 9110 §5.5]), and no parameter changes the media type.
+        //
+        // [RFC 9110 §5.5]: https://www.rfc-editor.org/rfc/rfc9110#section-5.5
+        let value = value.as_bytes();
+        let mut media_type = value.split(|byte| *byte == b';').next().unwrap_or(value);
+        while let [b' ' | b'\t', rest @ ..] = media_type {
+            media_type = rest;
+        }
+        while let [rest @ .., b' ' | b'\t'] = media_type {
+            media_type = rest;
+        }
+
+        media_type.eq_ignore_ascii_case(b"application/json")
+    })
 }
 
 fn bad_request(error: &wire::BadRequest) -> Response {

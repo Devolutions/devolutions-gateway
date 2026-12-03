@@ -282,23 +282,24 @@ async fn the_json_media_type_matches_in_any_case_and_with_any_parameters() {
     let state = Arc::new(state());
 
     for content_type in [
-        "application/json",
-        "APPLICATION/Json",
-        "application/json; charset=utf-16",
-        "application/json;charset=utf-8;version=1",
+        b"application/json".as_slice(),
+        b"APPLICATION/Json",
+        b"application/json; charset=utf-16",
+        b"application/json;charset=utf-8;version=1",
+        // A field value may hold bytes from 0x80 to 0xFF, also inside a quoted string (RFC 9110 §5.5).
+        b"application/json; charset=\"\xE9\"",
     ] {
         // The body is malformed, so the first outcome after the media type is `BadRequest`.
-        let reply = send(
-            &state,
-            &client(),
-            request(Method::POST, EVALUATE, Some(content_type), "{"),
-        )
-        .await;
+        let mut request = request(Method::POST, EVALUATE, None, "{");
+        let field_value = axum::http::HeaderValue::from_bytes(content_type).expect("a field value");
+        request.headers_mut().insert("content-type", field_value);
+        let reply = send(&state, &client(), request).await;
 
         assert_eq!(
             (reply.status, &reply.body["Code"]),
             (400, &serde_json::json!("BadRequest")),
-            "{content_type}"
+            "{}",
+            content_type.escape_ascii()
         );
     }
 }
