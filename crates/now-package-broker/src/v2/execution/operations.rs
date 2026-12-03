@@ -175,7 +175,7 @@ struct Record<K, C> {
     request_key: K,
     context: C,
     event_pipe: Option<String>,
-    /// The sender of the event channel, absent when the broker could not create it.
+    /// The sender of the event channel, absent when the broker could not create it and once the operation ended.
     events: Option<OperationEventSink>,
     /// Asks the steps of the operation to stop.
     cancel: CancellationToken,
@@ -205,7 +205,10 @@ impl<K, C> Record<K, C> {
         self.ended = Some(Instant::now());
         self.set_status(status);
         // `FINISH` is the last frame, after the frame for the terminal status and the output read before it.
-        if let Some(events) = &self.events {
+        // A terminal status never changes, so the sender has nothing left to send and is given up here.
+        // The frames it queued then live only as long as the task that writes them to the pipe, where a sender kept
+        // until the broker stops holding the operation would keep the output no client came to read for that long.
+        if let Some(events) = self.events.take() {
             events.finish();
         }
     }
@@ -1271,6 +1274,31 @@ mod tests {
             fixture.operations.existing(&caller.owner, "request-1", &"request"),
             None
         );
+    }
+
+    /// Whether the registry of `fixture` holds the sender of the event channel of the operation `operation_id`.
+    fn holds_event_sender(fixture: &Fixture, operation_id: &str) -> bool {
+        let state = fixture.operations.inner.state.lock();
+        let record = state.operations.get(operation_id).expect("held operation");
+        record.events.is_some()
+    }
+
+    // oracle: mutant keeping the sender of the event channel of an ended operation for as long as the broker holds the operation
+    #[tokio::test]
+    async fn an_ended_operation_releases_the_sender_of_its_event_channel() {
+        let fixture = Fixture::new();
+        let alice = alice();
+        let started = fixture.start(&alice, "request-1", &winget_install());
+        // The operation has a channel, whose sender the registry holds while the operation may still change.
+        assert!(started.event_pipe.is_some());
+        assert!(holds_event_sender(&fixture, &started.operation_id));
+
+        fixture.step(Step::Exit(0));
+        fixture
+            .wait_for(&alice.owner, &started.operation_id, Status::Completed)
+            .await;
+
+        assert!(!holds_event_sender(&fixture, &started.operation_id));
     }
 
     // oracle: contract Devolutions/now-libraries@bd8760e46648:policies/CONTRACT.wire.md §operations
