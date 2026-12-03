@@ -506,7 +506,12 @@ mod tests {
             let mut request = make_request();
             request.source.name = source.to_owned();
             let error = build_chocolatey_command(&request).expect_err(source);
-            assert!(error.to_string().contains("source name"), "{source}: {error:#}");
+            let message = error.to_string();
+            assert!(
+                message.contains("must start with an alphanumeric character")
+                    || message.contains("unsupported characters"),
+                "{source}: {error:#}"
+            );
         }
 
         for source in ["feed1", "1feed", "1.0", "1 2"] {
