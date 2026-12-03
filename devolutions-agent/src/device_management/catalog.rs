@@ -564,6 +564,25 @@ mod tests {
         rules: Rules,
     }
 
+    impl Drop for Machine {
+        /// Removes the test directory, first resetting the access and read-only attribute of entries a test left
+        /// obstructed, which the current user owns and can still change the access of.
+        fn drop(&mut self) {
+            let path = self.path().to_owned();
+            if std::fs::remove_dir_all(&path).is_err() && path.exists() {
+                let quiet = |program: &str, args: &[&str]| {
+                    let _ = Command::new(program)
+                        .args(args)
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                };
+                quiet("icacls", &[path.as_str(), "/reset", "/T", "/C", "/Q"]);
+                quiet("attrib", &["-R", &format!("{path}\\*"), "/S", "/D"]);
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
     impl Machine {
         fn new() -> Self {
             // The system temporary directory can be writable by other accounts, which fails the check of the directories
@@ -820,11 +839,10 @@ mod tests {
     #[test]
     fn a_planted_directory_that_denies_the_agent_access_is_set_aside() {
         let machine = Machine::new();
+        // The directory is left empty, so that the test can remove it through its parent once it is set aside.
         std::fs::create_dir_all(machine.catalog_dir()).expect("create catalog directory");
-        std::fs::write(machine.catalog_path(), document("planted")).expect("plant catalog");
         // An OWNER RIGHTS entry takes away the READ_CONTROL and WRITE_DAC its owner otherwise keeps, so the current
-        // user, standing in for SYSTEM, can neither read nor repair the directory's access, yet can still list it and,
-        // through the parent, remove it when the test ends.
+        // user, standing in for SYSTEM, can neither read nor repair the directory's access, yet can still list it.
         let owner_rights =
             Sid::from_well_known(Security::WinCreatorOwnerRightsSid, None).expect("make OWNER RIGHTS SID");
         // FILE_LIST_DIRECTORY, FILE_TRAVERSE, FILE_READ_ATTRIBUTES and SYNCHRONIZE.
@@ -1083,7 +1101,8 @@ mod tests {
         std::fs::set_permissions(path, permissions).expect("make read-only");
         let owner_rights =
             Sid::from_well_known(Security::WinCreatorOwnerRightsSid, None).expect("make OWNER RIGHTS SID");
-        // FILE_READ_ATTRIBUTES.
-        set_dacl(path, &[(owner_rights, 0x80, 0)]);
+        // FILE_READ_ATTRIBUTES, and READ_CONTROL and WRITE_DAC, which don't let the Agent remove or replace the file,
+        // so that the test can remove it afterwards.
+        set_dacl(path, &[(owner_rights, 0x6_0080, 0)]);
     }
 }

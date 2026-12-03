@@ -81,7 +81,24 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        remove_obstructed(&self.0);
+    }
+}
+
+/// Removes `path` and everything below it, first resetting the access and read-only attribute of entries a test left
+/// obstructed, which the current user owns and can still change the access of.
+fn remove_obstructed(path: &Utf8Path) {
+    if std::fs::remove_dir_all(path).is_err() && path.exists() {
+        let quiet = |program: &str, args: &[&str]| {
+            let _ = Command::new(program)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        };
+        quiet("icacls", &[path.as_str(), "/reset", "/T", "/C", "/Q"]);
+        quiet("attrib", &["-R", &format!("{path}\\*"), "/S", "/D"]);
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 
@@ -1154,9 +1171,12 @@ fn entries_leave_out_an_entry_pending_deletion() -> anyhow::Result<()> {
 
 /// Gives the owner of `path`, the current user, nothing but reading its attributes, and nobody else anything, as an
 /// entry planted to obstruct its removal would.
+///
+/// The owner keeps READ_CONTROL and WRITE_DAC, which the removals under test never ask for, so that [`TestDir`] can
+/// remove the entry afterwards.
 fn obstruct(path: &Utf8Path) -> anyhow::Result<()> {
-    // FILE_READ_ATTRIBUTES only, without SYNCHRONIZE.
-    set_dacl(path, &[(owner_rights(), 0x80, 0)], InheritableAclKind::Protected)
+    // FILE_READ_ATTRIBUTES, READ_CONTROL and WRITE_DAC, without SYNCHRONIZE.
+    set_dacl(path, &[(owner_rights(), 0x6_0080, 0)], InheritableAclKind::Protected)
 }
 
 // oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_DELETE_CHILD
