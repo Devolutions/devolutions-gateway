@@ -195,8 +195,6 @@ enum Mode {
     StandardServer,
     StandardClient,
     Elevated,
-    CaptureServer,
-    CaptureClient,
 }
 
 impl Mode {
@@ -205,12 +203,7 @@ impl Mode {
             "standard-server" => Ok(Self::StandardServer),
             "standard-client" => Ok(Self::StandardClient),
             "elevated" => Ok(Self::Elevated),
-            "capture-server" => Ok(Self::CaptureServer),
-            "capture-client" => Ok(Self::CaptureClient),
-            _ => bail!(
-                "unknown mode '{value}'; expected 'standard-server', 'standard-client', 'elevated', \
-                 'capture-server', or 'capture-client'"
-            ),
+            _ => bail!("unknown mode '{value}'; expected 'standard-server', 'standard-client', or 'elevated'"),
         }
     }
 }
@@ -254,21 +247,6 @@ pub(crate) async fn run() -> anyhow::Result<()> {
             management_write_tokens_survive_watcher_reload(&agent_path).await?;
             managed_policy_lifecycle(&agent_path).await?;
             interrupted_malformed_repair(&agent_path).await?;
-        }
-        Mode::CaptureServer => {
-            verify_local_system()?;
-            ensure_agent_path(&agent_path)?;
-            let ready_path = next_path(&mut args, "ready path")?;
-            let stop_path = next_path(&mut args, "stop path")?;
-            let nonce = next_string(&mut args, "coordination nonce")?;
-            ensure!(args.next().is_none(), "unexpected capture-server arguments");
-            capture_server(&agent_path, &ready_path, &stop_path, &nonce).await?;
-        }
-        Mode::CaptureClient => {
-            let ready_path = next_path(&mut args, "ready path")?;
-            let nonce = next_string(&mut args, "coordination nonce")?;
-            ensure!(args.next().is_none(), "unexpected capture-client arguments");
-            capture_client(&ready_path, &nonce).await?;
         }
     }
 
@@ -888,7 +866,20 @@ async fn standard_user_server(
         "AgentPid": agent_pid,
         "AgentSid": child_sid.to_string(),
     }))?;
-    publish_readiness(ready_path, &readiness)?;
+    let ready_temp_path = ready_path.with_extension("tmp");
+    let mut ready_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&ready_temp_path)
+        .context("create standard-user readiness temporary file")?;
+    ready_file
+        .write_all(&readiness)
+        .context("write standard-user readiness temporary file")?;
+    ready_file
+        .sync_all()
+        .context("flush standard-user readiness temporary file")?;
+    drop(ready_file);
+    std::fs::rename(&ready_temp_path, ready_path).context("publish standard-user readiness file")?;
 
     let deadline = Instant::now() + Duration::from_secs(90);
     while !stop_path.exists() {
@@ -905,305 +896,6 @@ async fn standard_user_server(
     let result = wait_for_log(&agent, "Policy management write denied").await;
     agent.stop().await?;
     result
-}
-
-/// Publish the readiness file atomically so a reader never observes a partial document.
-fn publish_readiness(ready_path: &Path, readiness: &[u8]) -> anyhow::Result<()> {
-    let ready_temp_path = ready_path.with_extension("tmp");
-    let mut ready_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&ready_temp_path)
-        .context("create readiness temporary file")?;
-    ready_file
-        .write_all(readiness)
-        .context("write readiness temporary file")?;
-    ready_file.sync_all().context("flush readiness temporary file")?;
-    drop(ready_file);
-    std::fs::rename(&ready_temp_path, ready_path).context("publish readiness file")
-}
-
-/// Package id of a module that is not installed, so the probe operation fails without changing the machine.
-const CAPTURE_MODULE_ID: &str = "Devolutions.CaptureProbe.NotInstalled";
-const CAPTURE_TIME_BOUND: Duration = Duration::from_secs(60);
-const EVENT_FRAME_KIND_HELLO: u16 = 0x0000;
-const EVENT_FRAME_KIND_FINISH: u16 = 0x0002;
-const EVENT_FRAME_KIND_STDOUT: u16 = 0x0003;
-const EVENT_FRAME_KIND_STDERR: u16 = 0x0004;
-const EVENT_FRAME_MAX_BODY_BYTES: usize = 65536;
-
-/// A policy whose only `Allow` rule matches the capture probe operation and nothing else.
-///
-/// The rule has no `Scopes` because a PowerShell uninstall has no scope to match.
-fn capture_policy() -> Value {
-    let mut policy = empty_policy();
-    policy["Metadata"]["Id"] = json!("tests.capture-probe");
-    policy["Rules"] = json!([{
-        "Id": "allow.capture-probe",
-        "Enabled": true,
-        "Priority": 100,
-        "Decision": "Allow",
-        "Match": {
-            "Operations": ["Uninstall"],
-            "Managers": ["PowerShell"],
-            "PackageIdentifiers": { "Exact": [CAPTURE_MODULE_ID] },
-            "SourceNames": ["PSGallery"]
-        },
-        "Constraints": {
-            "AllowInteractive": false,
-            "AllowSkipHashCheck": false,
-            "AllowPreRelease": false,
-            "AllowCustomParameters": false,
-            "AllowPrePostCommands": false,
-            "AllowKillBeforeOperation": false
-        }
-    }]);
-    policy
-}
-
-async fn capture_server(agent_path: &Path, ready_path: &Path, stop_path: &Path, nonce: &str) -> anyhow::Result<()> {
-    ensure!(!ready_path.exists(), "capture readiness path already exists");
-    ensure!(!stop_path.exists(), "capture stop path already exists");
-
-    let mut agent = AgentHarness::start(agent_path, Some(&capture_policy())).await?;
-    let agent_pid = agent.child.id().context("Agent process has no PID")?;
-    let agent_user = process_sid(agent_pid)?;
-
-    let readiness = serde_json::to_vec(&json!({
-        "Nonce": nonce,
-        "PipeName": agent.pipe_name,
-        "AgentPid": agent_pid,
-        "AgentSid": agent_user.to_string(),
-    }))?;
-    publish_readiness(ready_path, &readiness)?;
-
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let result = loop {
-        if stop_path.exists() {
-            break Ok(());
-        }
-        match agent.child.try_wait() {
-            Ok(Some(status)) => break Err(anyhow::anyhow!("agent exited during the capture test with {status}")),
-            Ok(None) => {}
-            Err(error) => break Err(error).context("query Agent status"),
-        }
-        if Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        } else {
-            break Err(anyhow::anyhow!("timed out waiting for capture client completion"));
-        }
-    };
-
-    // The Agent log explains a spawn failure that the client can only see as a status message.
-    if let Ok(logs) = agent.logs() {
-        let total = logs.lines().count();
-        let skipped = total.saturating_sub(200);
-        report(&format!("Agent log (last {} of {total} lines):", total - skipped));
-        for line in logs.lines().skip(skipped) {
-            report(line);
-        }
-    }
-    // An Agent that already exited cannot be killed, and that must not hide the primary error.
-    let stopped = agent.stop().await;
-    result.and(stopped)
-}
-
-/// Print one diagnostic line; the CI step shows the tester output as its record of the run.
-#[expect(
-    clippy::print_stdout,
-    reason = "the capture modes report their evidence on standard output"
-)]
-fn report(line: &str) {
-    println!("{line}");
-}
-
-struct EventFrame {
-    kind: u16,
-    body: Vec<u8>,
-}
-
-impl EventFrame {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-
-    fn describe(&self) -> String {
-        match self.kind {
-            EVENT_FRAME_KIND_STDOUT | EVENT_FRAME_KIND_STDERR => {
-                format!("kind {:#06x}, {} bytes: {:?}", self.kind, self.body.len(), self.text())
-            }
-            _ => format!("kind {:#06x}, {} bytes", self.kind, self.body.len()),
-        }
-    }
-}
-
-/// Open the per-operation event pipe, which grants the client read access only.
-fn open_event_pipe(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OVERLAPPED.0)
-        .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(format!(r"\\.\pipe\{pipe_name}"))?;
-
-    // SAFETY: The handle is a freshly opened overlapped named pipe client handle whose ownership is transferred to the returned client.
-    unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
-}
-
-/// Read frames (`u32` LE body size, `u16` LE kind, body) until `Finish`.
-async fn read_event_frames(pipe: &mut NamedPipeClient, frames: &mut Vec<EventFrame>) -> anyhow::Result<()> {
-    loop {
-        let mut header = [0u8; 4 /* frame_size */ + 2 /* frame_kind */];
-        pipe.read_exact(&mut header)
-            .await
-            .context("event channel ended before a Finish frame")?;
-        let size = usize::try_from(u32::from_le_bytes([header[0], header[1], header[2], header[3]]))?;
-        let kind = u16::from_le_bytes([header[4], header[5]]);
-        ensure!(
-            size <= EVENT_FRAME_MAX_BODY_BYTES,
-            "event frame body of {size} bytes is too large"
-        );
-        let mut body = vec![0u8; size];
-        pipe.read_exact(&mut body).await.context("read event frame body")?;
-        frames.push(EventFrame { kind, body });
-        if kind == EVENT_FRAME_KIND_FINISH {
-            return Ok(());
-        }
-    }
-}
-
-async fn capture_client(ready_path: &Path, nonce: &str) -> anyhow::Result<()> {
-    let readiness: Value = serde_json::from_slice(&std::fs::read(ready_path).context("read capture readiness file")?)
-        .context("parse capture readiness file")?;
-    ensure!(readiness["Nonce"] == nonce, "capture readiness nonce mismatch");
-    let pipe_name = readiness["PipeName"]
-        .as_str()
-        .context("readiness file has no pipe name")?;
-
-    let (identity, _, _) = current_process_identity()?;
-    let account = identity
-        .sid
-        .lookup_account(None)
-        .context("resolve the client account name")?;
-    let client = json!({
-        "Transport": "HttpNamedPipe",
-        "RequestedElevation": "Standard",
-        "EffectiveUser": format!(
-            "{}\\{}",
-            account.domain_name.to_string_lossy(),
-            account.name.to_string_lossy()
-        ),
-        "ClientExecutablePath": std::env::current_exe().context("query client executable")?,
-        "ClientVersion": "1.0.0",
-    });
-    let execute = json!({
-        "RequestKind": "PackageRequest",
-        "RequestVersion": "1.0",
-        "RequestId": format!("capture-{nonce}"),
-        "CreatedAt": "2026-01-01T00:00:00Z",
-        "Operation": "Uninstall",
-        "Manager": "PowerShell",
-        "Source": { "Name": "PSGallery" },
-        "Package": { "Id": CAPTURE_MODULE_ID },
-        "Options": {
-            "Scope": "User",
-            "Interactive": false,
-            "SkipHashCheck": false,
-            "PreRelease": false
-        },
-        "Client": client,
-        "CaptureOutput": true
-    });
-
-    let mut frames = Vec::new();
-    let result = run_capture_operation(pipe_name, &execute, &client, &mut frames).await;
-    report(&format!("Received {} event frames:", frames.len()));
-    for frame in &frames {
-        report(&format!("  {}", frame.describe()));
-    }
-    result
-}
-
-async fn run_capture_operation(
-    pipe_name: &str,
-    execute: &Value,
-    client: &Value,
-    frames: &mut Vec<EventFrame>,
-) -> anyhow::Result<()> {
-    let response = request_with_body(
-        pipe_name,
-        "POST",
-        "/v1/package-operations/execute",
-        Some("application/json"),
-        &serde_json::to_vec(execute)?,
-    )
-    .await?;
-    report(&format!(
-        "Execute returned HTTP {}: {}",
-        response.status,
-        String::from_utf8_lossy(&response.body)
-    ));
-    ensure!(response.status == 200, "execute was not accepted");
-    let response = response.json()?;
-    let operation_id = response["Operation"]["OperationId"]
-        .as_str()
-        .context("execute response has no operation id")?;
-    let event_path = response["Operation"]["EventChannel"]["Path"]
-        .as_str()
-        .context("execute response has no event channel")?;
-
-    let mut pipe = open_event_pipe(event_path).context("open the event channel")?;
-    let finished = match tokio::time::timeout(CAPTURE_TIME_BOUND, read_event_frames(&mut pipe, frames)).await {
-        Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!("timed out waiting for the Finish frame")),
-    };
-
-    // The channel's own failure explains a missing Hello or output better than the checks below.
-    finished?;
-    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
-    ensure!(
-        frames.first().is_some_and(|frame| frame.kind == EVENT_FRAME_KIND_HELLO),
-        "the first event frame is not Hello"
-    );
-    // PowerShell wraps error records at the console width, which can split the module id across lines.
-    let output: String = frames
-        .iter()
-        .filter(|frame| matches!(frame.kind, EVENT_FRAME_KIND_STDOUT | EVENT_FRAME_KIND_STDERR))
-        .map(EventFrame::text)
-        .collect::<String>()
-        .replace(['\r', '\n'], "");
-    // oracle: reference Windows PowerShell 5.1 Get-InstalledModule not-found error, which names the module
-    ensure!(
-        output.contains(CAPTURE_MODULE_ID),
-        "no captured output mentions the module id; the child did not run or its output was not captured"
-    );
-
-    let status_request = json!({
-        "RequestKind": "StatusRequest",
-        "RequestVersion": "1.0",
-        "OperationId": operation_id,
-        "Client": client,
-    });
-    let status = request_with_body(
-        pipe_name,
-        "POST",
-        "/v1/package-operations/get-status",
-        Some("application/json"),
-        &serde_json::to_vec(&status_request)?,
-    )
-    .await?;
-    report(&format!(
-        "Status returned HTTP {}: {}",
-        status.status,
-        String::from_utf8_lossy(&status.body)
-    ));
-    ensure!(status.status == 200, "status query failed");
-    // The probe's command fails because the module is not installed, so a process exit code that is not 0 shows the child ran and removed nothing.
-    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
-    ensure!(
-        status.json()?["ExitCode"].as_i64().is_some_and(|code| code != 0),
-        "the operation reports no nonzero process exit code, so the child did not run or failed to fail"
-    );
-    Ok(())
 }
 
 async fn standard_user_management(ready_path: &Path, nonce: &str, client: &ProcessIdentity) -> anyhow::Result<()> {

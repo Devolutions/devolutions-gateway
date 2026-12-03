@@ -167,7 +167,8 @@ pub(super) fn create_process(
 
     debug!("Calling process::create_process_as_user");
 
-    // The CI step `Run captured package operation through the LocalSystem Agent` (`crates/agent-policy-tester/run-capture.ps1`) covers a capturing spawn from session 0 into the client's session, which the unit tests, in one session, cannot.
+    // The ignored test `local_system_captures_a_child_spawned_into_a_user_session`, which CI runs as LocalSystem, covers a capturing spawn from session 0 into a user's session.
+    // It spawns with the session token directly, so the token elevation checks in `run_plan` are not part of it.
     //
     // Restrict inheritance to the child's three std handles, for as short a window as possible.
     // The guard is dropped, clearing the inherit flags, right after creation.
@@ -1219,6 +1220,101 @@ mod tests {
             "captured output {:?} lacks the child PID {child_pid}",
             output.stdout
         );
+        assert!(
+            output.stdout.contains("stderr-marker"),
+            "captured output {:?} lacks the stderr line",
+            output.stdout
+        );
+    }
+
+    /// Spawns a captured child from session 0 into a user's session, as the service does.
+    ///
+    /// Requires LocalSystem in session 0 and a user logged on to an active session; CI runs it with PsExec:
+    ///
+    /// ```text
+    /// psexec -s <test binary> --ignored --exact executor::windows::process::tests::local_system_captures_a_child_spawned_into_a_user_session
+    /// ```
+    // oracle: reference `CreateProcessAsUserW` documentation, which creates the process in the session of the token's `TokenSessionId`
+    #[test]
+    #[ignore = "requires LocalSystem in session 0 and a user logged on to an active session"]
+    fn local_system_captures_a_child_spawned_into_a_user_session() {
+        use win_api_wrappers::security::privilege;
+        use win_api_wrappers::wts;
+        use windows::Win32::Security::TOKEN_QUERY;
+
+        use super::super::privileges::SharedPrivileges;
+        use super::super::token::{detect_running_as_system, duplicate_as_primary, user_session_token};
+
+        assert!(detect_running_as_system(), "this test must run as LocalSystem");
+        let own_session = Process::current_process()
+            .token(TOKEN_QUERY)
+            .expect("open process token")
+            .session_id()
+            .expect("query own session id");
+        assert_eq!(own_session, 0, "this test must run in session 0, as the service does");
+
+        // The privileges `execute_as_system` enables for `WTSQueryUserToken` and `CreateProcessAsUserW`.
+        let _privileges = SharedPrivileges::acquire(&[
+            privilege::SE_TCB_NAME,
+            privilege::SE_ASSIGNPRIMARYTOKEN_NAME,
+            privilege::SE_INCREASE_QUOTA_NAME,
+        ])
+        .expect("enable privileges");
+
+        let session_id = wts::get_sessions()
+            .expect("enumerate sessions")
+            .iter()
+            .find(|session| session.session_id != 0 && session.state == wts::WTSConnectState::Active)
+            .map(|session| session.session_id)
+            .expect("no user is logged on to an active session");
+        let user_sid = Token::for_session(session_id)
+            .expect("query the session's user token")
+            .sid_and_attributes()
+            .expect("query the session's user")
+            .sid;
+
+        // The token `execute_as_system` prepares for a request that does not require elevation.
+        let session_token = user_session_token(session_id, &user_sid).expect("session token");
+        let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
+        token.set_session_id(session_id).expect("set token session");
+
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let command = vec![
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "[Console]::Out.WriteLine('session=' + [Diagnostics.Process]::GetCurrentProcess().SessionId); \
+             [Console]::Out.WriteLine('user=' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value); \
+             [Console]::Error.WriteLine('stderr-marker')"
+                .to_owned(),
+        ];
+        let output = create_process(
+            &token,
+            &command,
+            session_id,
+            OutputCapture::new(true, None),
+            false,
+            None,
+            None,
+        )
+        .expect("create_process");
+
+        let reported = |key: &str| {
+            output
+                .stdout
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .map(str::to_owned)
+        };
+        assert_eq!(output.exit_code, 0, "captured output: {:?}", output.stdout);
+        let child_session = reported("session=")
+            .unwrap_or_else(|| panic!("captured output {:?} lacks the child's session", output.stdout))
+            .parse::<u32>()
+            .expect("parse the child's session");
+        assert_ne!(child_session, 0, "the child must run outside session 0");
+        assert_eq!(child_session, token.session_id().expect("query token session"));
+        assert_eq!(reported("user="), Some(user_sid.to_string()));
         assert!(
             output.stdout.contains("stderr-marker"),
             "captured output {:?} lacks the stderr line",
