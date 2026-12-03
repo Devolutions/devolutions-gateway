@@ -94,6 +94,17 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     if is_made_machine_wide(request, &builder_request) {
         builder_request.options.scope = Some(v1::Scope::Machine);
     }
+    // SECURITY: An elevated install writes with administrator rights into the folder the request names, and the
+    // executor verifies that folder only when the plan carries it.
+    // The plan has no location for a path the broker cannot normalize, as one with a segment that ends with `.`,
+    // while the command would keep that path as written.
+    // A request with such a location fails the install location check ([§install-location]) and is denied before an
+    // operation starts; this refusal keeps the broker from running anything for one that gets here all the same.
+    //
+    // [§install-location]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#install-location
+    if crate::evaluator::has_unacceptable_install_location(&builder_request) {
+        bail!("the install location is not a plain local path");
+    }
     let installer_arguments = opt_ins
         .installer_arguments
         .as_ref()
@@ -334,8 +345,8 @@ fn builder_request(request: &Request, elevation: v1::Elevation) -> v1::PackageRe
 #[cfg(test)]
 pub(super) mod tests {
     use now_policy_eval::{
-        CustomParameters, InstallerArguments as RequestInstallerArguments, KillBeforeOperation, OptIns, Package,
-        PrePostCommands, Source,
+        CustomInstallLocation, CustomParameters, InstallerArguments as RequestInstallerArguments, KillBeforeOperation,
+        OptIns, Package, PrePostCommands, Source,
     };
 
     use super::*;
@@ -1237,6 +1248,47 @@ pub(super) mod tests {
 
             assert!(plan(&request).is_err(), "{}", manager.as_str());
         }
+    }
+
+    /// An elevated WinGet install into the folder `path`.
+    fn elevated_winget_install_into(path: &str) -> Request {
+        let mut request = winget_install();
+        request.elevation = Elevation::Elevated;
+        request.opt_ins.custom_install_location = Some(CustomInstallLocation { path: path.to_owned() });
+        request
+    }
+
+    // A plain local path starts with "an ASCII letter followed by `:` and a separator", and a segment of it "is not
+    // `.` or `..`, does not start with a space (U+0020), does not end with `.` or a space".
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §install-location
+    #[test]
+    fn an_install_location_that_is_not_a_plain_local_path_gets_no_plan() {
+        let planned: Vec<&str> = [
+            r"C:\Users\Public\Tools.",
+            r"C:\Users\Public\Tools ",
+            r"C:\Users\Public\ Tools",
+            r"C:\Users\Public\..\Tools",
+            r"\\server\share\Tools",
+            r"Public\Tools",
+        ]
+        .into_iter()
+        .filter(|path| plan(&elevated_winget_install_into(path)).is_ok())
+        .collect();
+
+        assert_eq!(planned, [] as [&str; 0]);
+    }
+
+    // A plain local path passes the install location check.
+    // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.policy.md §install-location
+    // oracle: mutant leaving the install location of a request out of its plan, so that the executor verifies no folder
+    #[test]
+    fn a_plan_carries_an_install_location_that_is_a_plain_local_path() {
+        let plan = plan(&elevated_winget_install_into(r"C:\Users\Public\Tools")).expect("plan");
+
+        assert_eq!(
+            plan.custom_install_location,
+            Some(PathBuf::from(r"C:\Users\Public\Tools"))
+        );
     }
 
     // Under Scoop, "the broker passes `Package.Id` alone".
