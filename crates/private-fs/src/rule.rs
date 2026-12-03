@@ -35,7 +35,7 @@ pub enum Access {
     ReadWrite,
     /// Adding entries to a directory, without listing, reading or removing them.
     AddOnly,
-    /// Reading a file, or listing and traversing a directory, without writing, adding or removing anything.
+    /// Reading a file, or listing a directory, without executing, writing, adding or removing anything.
     Read,
 }
 

@@ -49,8 +49,6 @@ const FULL: u32 = 0x001F_01FF;
 const READ_WRITE_DIRECTORY: u32 = 0x0013_01FF;
 /// `READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES`, `FILE_GENERIC_READ`.
 const READ: u32 = 0x0012_0089;
-/// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`, which also lets a directory be listed and traversed.
-const READ_AND_EXECUTE: u32 = 0x0012_00A9;
 /// `READ_CONTROL`.
 const READ_CONTROL: u32 = 0x0002_0000;
 /// `FILE_TRAVERSE`.
@@ -395,9 +393,9 @@ fn add_only_access_to_a_file_without_a_fallback_is_unsupported() -> anyhow::Resu
 
 // oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_GENERIC_READ
 #[test]
-fn a_read_grant_to_users_gives_builtin_users_read_and_execute_only() -> anyhow::Result<()> {
-    // Catches a read grant mapped to a mask with write or delete access, to an account other than BUILTIN\Users, or to
-    // a directory entry that what the directory holds doesn't inherit.
+fn a_read_grant_to_users_gives_builtin_users_read_without_execute() -> anyhow::Result<()> {
+    // Catches a read grant mapped to a mask with execute, write or delete access, to an account other than BUILTIN\Users,
+    // or to a directory entry that what the directory holds doesn't inherit.
     let test = TestDir::new();
     let rule = user_rule().grant(Account::Users, Access::Read);
     let base = Dir::create_base(test.path(), &rule)?;
@@ -408,13 +406,13 @@ fn a_read_grant_to_users_gives_builtin_users_read_and_execute_only() -> anyhow::
             user(),
             sorted(vec![
                 (user(), FULL, INHERITED_BY_CHILDREN),
-                (users(), READ_AND_EXECUTE, INHERITED_BY_CHILDREN),
+                (users(), READ, INHERITED_BY_CHILDREN),
             ])
         )
     );
     assert_eq!(
         security(&test.path().join("file"))?,
-        (user(), sorted(vec![(user(), FULL, 0), (users(), READ_AND_EXECUTE, 0)]))
+        (user(), sorted(vec![(user(), FULL, 0), (users(), READ, 0)]))
     );
     Ok(())
 }
