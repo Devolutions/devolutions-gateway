@@ -1964,13 +1964,20 @@ fn observe_leaf_under_unverifiable_directory(
                 read_only_reason: document::read_only_reason(Some(read_only_reason)),
             },
         },
-        Ok(_) | Err(_) => invalid_observation(
-            configured_path,
-            validation::DiskFailureReason::Unreadable,
-            InvalidContext::default(),
-            write_capability,
-            Some(read_only_reason),
-        ),
+        Ok(_) | Err(_) => {
+            let mut observation = invalid_observation(
+                configured_path,
+                validation::DiskFailureReason::Unreadable,
+                InvalidContext::default(),
+                write_capability,
+                Some(read_only_reason),
+            );
+            // The 1.x management state reports an entry under a directory that failed verification as unreadable.
+            // The storage never tried to open it, so the 2.0 management state reports its location as failing the
+            // storage security checks, which is also why it cannot be written.
+            observation.document.content = FileContent::Unusable(InvalidReason::InsecureStorage);
+            observation
+        }
     }
 }
 
@@ -5270,6 +5277,14 @@ mod tests {
         assert!(format!("{error:#}").contains("reparse point"));
     }
 
+    /// The reason the 2.0 state gives for a file the storage does not rely on.
+    fn unusable_reason(observation: &DiskObservation) -> Option<InvalidReason> {
+        match observation.document.content {
+            FileContent::Unusable(reason) => Some(reason),
+            FileContent::Missing | FileContent::Accepted(_) | FileContent::Format1(_) | FileContent::Invalid(_) => None,
+        }
+    }
+
     #[test]
     fn unverifiable_directory_classifies_dangling_reparse_as_invalid() {
         let dir = temp_dir();
@@ -5285,6 +5300,13 @@ mod tests {
         assert_eq!(observation.state, PolicyManagementState::Invalid);
         assert_eq!(observation.write_capability, PolicyWriteCapability::ReadOnly);
         assert_eq!(observation.read_only_reason, Some(PolicyReadOnlyReason::UnsafePath));
+        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §management-state
+        assert_eq!(unusable_reason(&observation), Some(InvalidReason::InsecureStorage));
+        // oracle: mutant the finding the 1.x endpoints report changes with the reason of the 2.0 state
+        assert_eq!(
+            observation.invalid_diagnostics.expect("invalid diagnostics").findings[0].message,
+            "the configured policy file could not be opened or read"
+        );
     }
 
     #[test]
@@ -5302,6 +5324,13 @@ mod tests {
         assert_eq!(observation.state, PolicyManagementState::Invalid);
         assert_eq!(observation.write_capability, PolicyWriteCapability::ReadOnly);
         assert_eq!(observation.read_only_reason, Some(PolicyReadOnlyReason::UnsafePath));
+        // oracle: contract Devolutions/now-libraries@09d6488736cf:policies/CONTRACT.wire.md §management-state
+        assert_eq!(unusable_reason(&observation), Some(InvalidReason::InsecureStorage));
+        // oracle: mutant the finding the 1.x endpoints report changes with the reason of the 2.0 state
+        assert_eq!(
+            observation.invalid_diagnostics.expect("invalid diagnostics").findings[0].message,
+            "the configured policy file could not be opened or read"
+        );
     }
 
     #[test]
