@@ -221,7 +221,7 @@ fn adaptive_frame_skip_is_bounded() {
     assert!(!normalizer.should_skip_encode(AbsoluteTime(50)));
 }
 
-// oracle: intent devolutions-gateway/src/streaming.intent.md §the-normalizer "Each client begins at its own live edge."
+// oracle: intent devolutions-gateway/src/streaming.intent.md §The normalizer
 #[test]
 fn a_live_edge_viewer_gets_the_first_new_frame_right_after_the_picture_it_joined_on() {
     // The screen was still for 27.3 s before the viewer joined.
@@ -232,7 +232,7 @@ fn a_live_edge_viewer_gets_the_first_new_frame_right_after_the_picture_it_joined
     assert_eq!(timeline.place(AbsoluteTime(59_400)), RelativeTime(830));
 }
 
-// oracle: intent devolutions-gateway/src/streaming.intent.md §the-normalizer "Each client begins at its own live edge."
+// oracle: intent devolutions-gateway/src/streaming.intent.md §The normalizer
 #[test]
 fn a_live_edge_viewer_on_a_moving_screen_keeps_the_source_spacing() {
     let mut timeline = OutputTimeline::previewing(AbsoluteTime(57_790));
