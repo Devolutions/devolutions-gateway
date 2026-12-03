@@ -1,89 +1,19 @@
 param(
-    [ValidateSet("Orchestrate", "Stage", "Server", "Signal", "Cleanup")]
+    [ValidateSet("Orchestrate", "Server")]
     [string] $Action = "Orchestrate",
-    [string] $TesterPath,
     [string] $StagedTesterPath,
-    [string] $StagingPath,
     [string] $AgentPath,
     [string] $ReadyPath,
     [string] $StopPath,
     [string] $StatusPath,
     [string] $ServerOutputPath,
-    [string] $Nonce,
-    [string] $ClientSid
+    [string] $Nonce
 )
 
 # Runs one captured package operation through a LocalSystem Agent.
 # The client is the account running this script, because the Agent starts the operation in the client's session.
 
 $ErrorActionPreference = "Stop"
-
-if ($Action -eq "Stage") {
-    Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-
-public static class AgentCaptureTesterDirectory
-{
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SecurityAttributes
-    {
-        internal int Length;
-        internal IntPtr SecurityDescriptor;
-        internal int InheritHandle;
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CreateDirectoryW(string path, ref SecurityAttributes securityAttributes);
-
-    public static void Create(string path, byte[] securityDescriptor)
-    {
-        GCHandle pinnedDescriptor = GCHandle.Alloc(securityDescriptor, GCHandleType.Pinned);
-        try
-        {
-            SecurityAttributes attributes = new SecurityAttributes
-            {
-                Length = Marshal.SizeOf<SecurityAttributes>(),
-                SecurityDescriptor = pinnedDescriptor.AddrOfPinnedObject(),
-                InheritHandle = 0,
-            };
-            if (!CreateDirectoryW(path, ref attributes))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            }
-        }
-        finally
-        {
-            pinnedDescriptor.Free();
-        }
-    }
-}
-'@
-    # The client reads the readiness file from this directory, so its account gets read access.
-    $directorySecurity = [System.Security.AccessControl.DirectorySecurity]::new()
-    $directorySecurity.SetSecurityDescriptorSddlForm(
-        "O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GR;;;$ClientSid)"
-    )
-    [AgentCaptureTesterDirectory]::Create(
-        $StagingPath,
-        $directorySecurity.GetSecurityDescriptorBinaryForm()
-    )
-    if (Get-ChildItem -LiteralPath $StagingPath -Force) {
-        throw "The atomically protected staged tester directory was not empty"
-    }
-
-    Copy-Item -LiteralPath $TesterPath -Destination $StagedTesterPath
-    & icacls.exe $StagedTesterPath /setowner '*S-1-5-18'
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to set the staged tester owner"
-    }
-    & icacls.exe $StagedTesterPath /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' "*$($ClientSid):(RX)"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to protect the staged tester executable"
-    }
-    exit 0
-}
 
 if ($Action -eq "Server") {
     try {
@@ -102,27 +32,6 @@ if ($Action -eq "Server") {
     exit $exitCode
 }
 
-if ($Action -eq "Signal") {
-    if (-not (Test-Path -LiteralPath $StopPath)) {
-        New-Item -ItemType File -Path $StopPath -ErrorAction Stop | Out-Null
-    }
-    exit 0
-}
-
-if ($Action -eq "Cleanup") {
-    for ($attempt = 0; $attempt -lt 20 -and (Test-Path -LiteralPath $StagingPath); $attempt++) {
-        try {
-            Remove-Item -LiteralPath $StagingPath -Recurse -Force
-        } catch {
-            if ($attempt -eq 19) {
-                throw "Failed to remove $StagingPath after 20 attempts: $_"
-            }
-            Start-Sleep -Milliseconds 250
-        }
-    }
-    exit 0
-}
-
 $workspacePath = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 $testerPath = Join-Path $workspacePath "target/debug/agent-policy-tester.exe"
 $agentPath = Join-Path $workspacePath "target/debug/devolutions-agent.exe"
@@ -134,6 +43,7 @@ $stopPath = Join-Path $stagingPath "capture-stop"
 $statusPath = Join-Path $stagingPath "capture-server.status"
 $serverOutputPath = Join-Path $stagingPath "capture-server.out"
 $nonce = [guid]::NewGuid().ToString("N")
+$stageScriptPath = Join-Path $PSScriptRoot "run-unelevated.ps1"
 $exitCode = 1
 $serverLaunched = $false
 
@@ -144,9 +54,9 @@ try {
         throw "The capture client must be the logged-on account, not LocalSystem"
     }
 
-    $stageOutput = & psexec.exe -accepteula -s pwsh.exe -NoProfile -File $PSCommandPath `
-        -Action Stage -TesterPath $testerPath -StagedTesterPath $stagedTesterPath -StagingPath $stagingPath `
-        -ClientSid $clientSid 2>&1
+    # The staging directory is readable by Users, so the client account can read the readiness file and run the staged tester.
+    $stageOutput = & psexec.exe -accepteula -s pwsh.exe -NoProfile -File $stageScriptPath `
+        -Action Stage -TesterPath $testerPath -StagedTesterPath $stagedTesterPath -StagingPath $stagingPath 2>&1
     $stageExitCode = $LASTEXITCODE
     $stageOutput | Out-File $outputPath -Append
     if ($stageExitCode -ne 0) {
@@ -183,13 +93,13 @@ try {
     "Capture Agent session: $agentSession, pipe: $($readiness.PipeName)" | Out-File $outputPath -Append
     "Sessions:" | Out-File $outputPath -Append
     & qwinsta.exe 2>&1 | Out-File $outputPath -Append
-    # The Agent authenticates the client executable, which must not sit in a directory others can write.
-    # The staged copy lives in the protected directory, unlike the build output.
+    # The check covers a spawn from session 0 into the client's session, so both sessions are asserted.
     if ($agentSession -ne 0 -or $clientSession -eq 0) {
         throw "The Agent runs in session $agentSession and the client in session $clientSession; " +
             "this check would no longer cover a spawn from session 0 into the client's session"
     }
 
+    # The Agent rejects a client executable under a directory that others can write, so the client runs from the staged copy.
     & $stagedTesterPath $agentPath capture-client $readyPath $nonce 2>&1 | Out-File $outputPath -Append
     $exitCode = $LASTEXITCODE
 } catch {
@@ -197,7 +107,7 @@ try {
     $exitCode = 1
 } finally {
     if ($serverLaunched) {
-        & psexec.exe -accepteula -s pwsh.exe -NoProfile -File $PSCommandPath -Action Signal -StopPath $stopPath 2>&1 |
+        & psexec.exe -accepteula -s pwsh.exe -NoProfile -File $stageScriptPath -Action Signal -StopPath $stopPath 2>&1 |
             Out-File $outputPath -Append
         $deadline = [DateTime]::UtcNow.AddSeconds(30)
         while (-not (Test-Path -LiteralPath $statusPath) -and [DateTime]::UtcNow -lt $deadline) {
@@ -214,7 +124,7 @@ try {
         }
     }
 
-    $cleanupOutput = & psexec.exe -accepteula -s pwsh.exe -NoProfile -File $PSCommandPath `
+    $cleanupOutput = & psexec.exe -accepteula -s pwsh.exe -NoProfile -File $stageScriptPath `
         -Action Cleanup -StagingPath $stagingPath 2>&1
     $cleanupExitCode = $LASTEXITCODE
     $cleanupOutput | Out-File $outputPath -Append

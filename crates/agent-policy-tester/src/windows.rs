@@ -932,6 +932,8 @@ const EVENT_FRAME_KIND_STDERR: u16 = 0x0004;
 const EVENT_FRAME_MAX_BODY_BYTES: usize = 65536;
 
 /// A policy whose only `Allow` rule matches the capture probe operation and nothing else.
+///
+/// The rule has no `Scopes` because a PowerShell uninstall has no scope to match.
 fn capture_policy() -> Value {
     let mut policy = empty_policy();
     policy["Metadata"]["Id"] = json!("tests.capture-probe");
@@ -944,7 +946,7 @@ fn capture_policy() -> Value {
             "Operations": ["Uninstall"],
             "Managers": ["PowerShell"],
             "PackageIdentifiers": { "Exact": [CAPTURE_MODULE_ID] },
-            "Scopes": ["User"]
+            "SourceNames": ["PSGallery"]
         },
         "Constraints": {
             "AllowInteractive": false,
@@ -1099,7 +1101,7 @@ async fn capture_client(ready_path: &Path, nonce: &str) -> anyhow::Result<()> {
         "CreatedAt": "2026-01-01T00:00:00Z",
         "Operation": "Uninstall",
         "Manager": "PowerShell",
-        "Source": { "Name": "" },
+        "Source": { "Name": "PSGallery" },
         "Package": { "Id": CAPTURE_MODULE_ID },
         "Options": {
             "Scope": "User",
