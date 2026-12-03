@@ -1133,7 +1133,8 @@ mod tests {
         let elevated = ElevatedEnvironment::create(Some(temp_dir.path())).expect("build the elevated environment");
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let cmd = format!(r"{system_root}\System32\cmd.exe");
-        let command = [cmd.as_str(), "/d", "/c", "echo", "%USERPROFILE%"].map(str::to_owned);
+        // The output is decoded as UTF-8, so cmd switches to that code page first, as the broker's batch scripts do.
+        let command = [cmd.as_str(), "/d", "/c", "chcp 65001 > nul & echo %USERPROFILE%"].map(str::to_owned);
 
         let output = create_process(
             &token,

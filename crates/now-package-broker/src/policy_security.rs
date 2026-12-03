@@ -869,18 +869,16 @@ fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
 
     // Only administrators can delete entries here, so an entry removed during the check needs no verification.
-    let mut pending = vec![folder.to_owned()];
-    while let Some(directory) = pending.pop() {
+    let mut pending = vec![(folder.to_owned(), subject.to_owned())];
+    while let Some((directory, directory_subject)) = pending.pop() {
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to list {subject} '{}'", directory.display()));
-            }
+            Err(error) => return Err(error).with_context(|| format!("failed to list {directory_subject}")),
         };
         for entry in entries {
             let path = entry
-                .with_context(|| format!("failed to list {subject} '{}'", directory.display()))?
+                .with_context(|| format!("failed to list {directory_subject}"))?
                 .path();
             let entry_subject = format!("{subject} entry '{}'", path.display());
             let handle = match options.open(&path) {
@@ -905,7 +903,7 @@ fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
                 .with_context(|| format!("{entry_subject} is writable by non-administrators"))?;
 
             if is_dir {
-                pending.push(path);
+                pending.push((path, entry_subject));
             }
         }
     }
