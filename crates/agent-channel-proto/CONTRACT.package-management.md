@@ -723,7 +723,7 @@ Messages and details contain no grant value, captured output, command preview or
 
 The Broker classifies a connection over its connection limit from its request line and headers, before routing the request.
 A `POST /v1/package-operations/execute-grant` request with exactly one grant header naming a pending grant, one that is issued, unexpired, unconsumed and not revoked, is served instead of refused, unless 8 such connections are already being served or another one presents the same grant.
-A bypass request presenting a token that the Broker holds is also served instead of refused, except while [`CONTRACT.wire.md §bypass`][wire bypass] lets the Broker answer it `BrokerBusy`.
+A `POST /v2/package-requests/execute-bypass` request with exactly one `X-Devolutions-Bypass-Token` header whose value is a token that the Broker holds is also served instead of refused, except while [`CONTRACT.wire.md §bypass`][wire bypass] lets the Broker answer it `BrokerBusy`.
 A request over the limit that is served in neither of these ways gets the busy reply, which therefore never consumes a grant.
 The Broker sends `BrokerBusy` only in the busy reply, so a client tells that reply from any other 503 by its code, without reading headers.
 The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its grants once, before it expires, and no other connection presents them, the Broker never answers the Agent's grant requests busy, whatever other connections it has.
