@@ -522,6 +522,8 @@ async fn collect_inventory(
         .request("GetInventorySnapshot", serde_json::json!({}))
         .await
         .context("safe UniGetUI inventory snapshot is unavailable")?;
+    // UNTESTED: `parse_evidence` and `parse_snapshot` both keep the order of `installedPackages`, so each row's evidence lines up with that row; a parser that reorders or drops rows without changing the count would attach one row's installation to another.
+    // Tests cover each parser alone; check that neither sorts or filters rows when changing either.
     let evidence = ownership::parse_evidence(&snapshot);
     let snapshot = unigetui::parse_snapshot(snapshot)?;
 

@@ -338,7 +338,8 @@ fn package_id_named(id: &str) -> Option<Named<'_>> {
 /// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid`.
 // UNTESTED: When `MachineRegistryTrust::establish` fails, no row is `MACHINE`, because legacy application compatibility mode lets Remote Desktop users write machine uninstall entries.
 // When the MSIX package manager cannot be created, no MSIX row is `USER`.
-// Tests use a fake for both and cannot reach these failures; check that `machine_entry` and `msix_registered` still fail closed when changing this function.
+// When the Windows Installer registrations change before every row is checked, no row keeps a proven scope.
+// Tests use a fake for these and cannot reach the failures; check that `machine_entry` and `msix_registered` still fail closed when changing this function.
 #[cfg(windows)]
 pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPackage], evidence: &[Evidence]) {
     let trust = now_package_broker::MachineRegistryTrust::establish()
@@ -352,18 +353,24 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
     let msix = windows::Management::Deployment::PackageManager::new()
         .inspect_err(|error| warn!(%error, "Cannot query MSIX packages; no MSIX package reports a user scope"))
         .ok();
-    let registrations = super::windows_installer::Registrations::read();
-    classify_rows(
-        &mut DeviceInstallations {
-            trust,
-            registrations,
-            user_sid,
-            msix,
-        },
+    let mut installations = DeviceInstallations {
+        trust,
+        registrations: super::windows_installer::Registrations::read(),
         user_sid,
-        packages,
-        evidence,
-    );
+        msix,
+    };
+    let mut classified = packages.to_vec();
+    classify_rows(&mut installations, user_sid, &mut classified, evidence);
+    // A registration added after the SIDs were listed could have been missed, so a change discards every proof.
+    if installations
+        .registrations
+        .as_ref()
+        .is_some_and(|registrations| !registrations.are_current())
+    {
+        warn!("Windows Installer registrations changed during the inventory; every package reports an unknown scope");
+        return;
+    }
+    packages.clone_from_slice(&classified);
 }
 
 #[cfg(windows)]
@@ -1010,6 +1017,31 @@ mod tests {
             with(machine_arp("Git_is1")),
         )];
         assert_eq!(classify(&mut installations, ascii_case), ["MACHINE"]);
+
+        let mut installations = Fake {
+            user: vec![("Example", "1.0")],
+            msix: vec![(MSIX_FAMILY, MSIX_FULL)],
+            ..Default::default()
+        };
+        let user = vec![(
+            winget_row(r"arp\user\x64\EXAMPLE", "Example", "1.0"),
+            with(InstalledEntry::UserArp {
+                key: "Example".to_owned(),
+            }),
+        )];
+        assert_eq!(classify(&mut installations, user), ["USER"]);
+        let msix = vec![(
+            winget_row(
+                &format!(r"msix\{}", MSIX_FULL.to_ascii_lowercase()),
+                "Example App",
+                "1.2.3.0",
+            ),
+            with(InstalledEntry::Msix {
+                family_name: MSIX_FAMILY.to_owned(),
+                full_name: MSIX_FULL.to_owned(),
+            }),
+        )];
+        assert_eq!(classify(&mut installations, msix), ["USER"]);
     }
 
     #[test]
