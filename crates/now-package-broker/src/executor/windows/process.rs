@@ -1001,6 +1001,14 @@ mod tests {
         )
         .expect("begin capture spawn");
         assert!(startup_info.attribute_list.is_some());
+        let ThreadAttributeType::HandleList(listed) = &spawn._handle_list else {
+            panic!("the guard must carry a handle list");
+        };
+        assert_eq!(
+            *listed,
+            [in_read.handle.raw(), out_write.handle.raw(), err_write.handle.raw()],
+            "the handle list must hold exactly the three child ends, in order"
+        );
         assert!(is_inheritable(&in_read.handle));
         assert!(is_inheritable(&out_write.handle));
         assert!(is_inheritable(&err_write.handle));
@@ -1023,9 +1031,7 @@ mod tests {
     // oracle: regression DGW-516
     #[test]
     fn capturing_child_does_not_inherit_unrelated_inheritable_handles() {
-        use windows::Win32::Foundation::{
-            CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_HANDLE,
-        };
+        use windows::Win32::Foundation::{CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle};
         use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE};
 
         /// What the probe found out about the foreign handle in the child.
@@ -1036,8 +1042,7 @@ mod tests {
             Failed(String),
         }
 
-        // Stands for an inheritable handle that another part of the process holds, such as
-        // another operation's pipe end.
+        // Stands for an inheritable handle that another part of the process holds, such as another operation's pipe end.
         let inheritable = SecurityAttributesInit {
             inherit_handle: true,
             ..Default::default()
@@ -1118,13 +1123,11 @@ mod tests {
                     DUPLICATE_SAME_ACCESS,
                 )
             };
-            if let Err(error) = duplicated {
-                // Only an invalid handle means the child does not hold that handle value.
-                return if error.code() == ERROR_INVALID_HANDLE.to_hresult() {
-                    Probe::NotHeld
-                } else {
-                    Probe::Failed(format!("duplicate handle from child: {error}"))
-                };
+            if duplicated.is_err() {
+                // Opening the child with `PROCESS_DUP_HANDLE` already succeeded.
+                // An inherited pipe end is a file object that always duplicates.
+                // So a failure means the value names something else in the child.
+                return Probe::NotHeld;
             }
             // SAFETY: Both handles are valid in this process.
             let same_object = unsafe { CompareObjectHandles(duplicate, foreign_read.handle.raw()) }.as_bool();
