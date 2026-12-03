@@ -10,7 +10,8 @@ use super::wildcard::wildcard_match_with_case;
 /// Whether a rule's package identifier condition matches the requested identifier.
 ///
 /// Identifiers and patterns are compared in their [`canonical_identifier`] form, so pattern
-/// letter case is significant exactly when the manager distinguishes it.
+/// letter case is significant exactly when the manager distinguishes it, and for an Allow rule
+/// matched against a Scoop manifest URL, which keeps its exact characters.
 /// Deny rules fail closed: they ignore letter case for every manager, also match the
 /// [`embedded_package_names`] of decorated identifiers, and match every identifier whose
 /// registry identity is unknown (see [`has_unknown_identity`]).
@@ -28,24 +29,34 @@ pub(super) fn package_identifiers_match(
         return true;
     }
 
-    let mut candidates = vec![identifier_key(manager, value, decision)];
+    // A Scoop manifest URL keeps its case, because a server may serve different manifests at URLs that
+    // differ only in case, so an Allow pattern written in another case fails closed.
+    // The requested value decides, because a pattern takes the canonical form of the name it is matched against.
+    let keeps_case = decision == Decision::Allow
+        && manager == ManagerName::Scoop
+        && crate::command_builder::scoop::is_manifest_location(value);
+    let key = |identifier| {
+        if keeps_case {
+            Cow::Borrowed(identifier)
+        } else {
+            identifier_key(manager, identifier, decision)
+        }
+    };
+
+    let mut candidates = vec![key(value)];
     if decision == Decision::Deny {
-        candidates.extend(
-            embedded_package_names(manager, value)
-                .into_iter()
-                .map(|name| identifier_key(manager, name, decision)),
-        );
+        candidates.extend(embedded_package_names(manager, value).into_iter().map(key));
     }
 
     match condition {
         PackageIdentifierCondition::Exact(identifiers) => identifiers.iter().any(|identifier| {
-            let identifier = identifier_key(manager, identifier.as_ref(), decision);
+            let identifier = key(identifier.as_ref());
             candidates.contains(&identifier)
         }),
         PackageIdentifierCondition::Patterns(patterns) => {
             patterns.is_empty()
                 || patterns.iter().any(|pattern| {
-                    let pattern = identifier_key(manager, pattern.as_ref(), decision);
+                    let pattern = key(pattern.as_ref());
                     candidates
                         .iter()
                         .any(|candidate| wildcard_match_with_case(candidate, &pattern, decision == Decision::Deny))
@@ -236,6 +247,35 @@ mod tests {
 
     fn matches(manager: ManagerName, value: &str, condition: &PackageIdentifierCondition, decision: Decision) -> bool {
         package_identifiers_match(manager, value, Some(condition), decision)
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
+    #[test]
+    fn scoop_manifest_urls_match_allow_rules_only_with_their_exact_case() {
+        let url = "https://example.test/Trusted.json";
+        for condition in [
+            exact(&[url]),
+            patterns(&["https://example.test/Trusted.*"]),
+            // A pattern that does not itself look like a URL still keeps the case of the URL it matches.
+            patterns(&["*://example.test/Trusted.json"]),
+        ] {
+            assert!(matches(ManagerName::Scoop, url, &condition, Decision::Allow));
+            assert!(!matches(
+                ManagerName::Scoop,
+                "https://example.test/trusted.json",
+                &condition,
+                Decision::Allow
+            ));
+            assert!(matches(
+                ManagerName::Scoop,
+                "https://example.test/trusted.json",
+                &condition,
+                Decision::Deny
+            ));
+        }
+
+        // Bucket app names still ignore case.
+        assert!(matches(ManagerName::Scoop, "7Zip", &exact(&["7zip"]), Decision::Allow));
     }
 
     #[test]
