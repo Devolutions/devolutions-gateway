@@ -1088,6 +1088,19 @@ mod tests {
         assert!(!join_output_reader(handle).complete);
     }
 
+    /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the
+    /// test's token is elevated, as for an administrator without UAC.
+    fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
+        token
+            .is_elevated()
+            .expect("query token elevation")
+            .then(|| ElevatedEnvironment::create(None).expect("build the elevated environment"))
+    }
+
+    fn child_environment(elevated: Option<&ElevatedEnvironment>) -> ChildEnvironment<'_> {
+        elevated.map_or(ChildEnvironment::User, ChildEnvironment::Elevated)
+    }
+
     // oracle: mutant cancellation arriving while waiting for the capture lock still launches the command
     #[test]
     fn cancellation_while_waiting_for_the_capture_lock_launches_nothing() {
@@ -1101,6 +1114,7 @@ mod tests {
         ];
         let token = current_process_token();
         let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
         let cancel = CancellationToken::new();
         let started = Arc::new(AtomicBool::new(false));
 
@@ -1115,7 +1129,7 @@ mod tests {
                     &command,
                     session_id,
                     OutputCapture::new(true, None),
-                    ChildEnvironment::User,
+                    child_environment(elevated.as_ref()),
                     Some(process_started),
                     Some(&cancel),
                 )
@@ -1207,13 +1221,14 @@ mod tests {
 
         let token = current_process_token();
         let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
         let spawned = std::thread::spawn(move || {
             create_process(
                 &token,
                 &command,
                 session_id,
                 OutputCapture::new(true, None),
-                ChildEnvironment::User,
+                child_environment(elevated.as_ref()),
                 None,
                 None,
             )
@@ -1340,6 +1355,7 @@ mod tests {
         let session_token = user_session_token(session_id, &user_sid).expect("session token");
         let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
         token.set_session_id(session_id).expect("set token session");
+        let elevated = elevated_environment_for(&token);
 
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let command = vec![
@@ -1357,7 +1373,7 @@ mod tests {
             &command,
             session_id,
             OutputCapture::new(true, None),
-            ChildEnvironment::User,
+            child_environment(elevated.as_ref()),
             None,
             None,
         )
