@@ -1776,8 +1776,11 @@ jobs:
           }
 
       # PsExec runs the test as LocalSystem in session 0, while the runner's user is logged on to another session.
+      # PsExec drops the end of a LocalSystem process's output, so a batch file redirects it on that side.
+      # Requiring one passed test keeps a renamed test from matching nothing and passing.
       - name: Run cross-session capture test as LocalSystem
         if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        timeout-minutes: 30
         shell: pwsh
         run: |
           $artifacts = cargo test --locked -p now-package-broker --lib --no-run --message-format=json
@@ -1791,11 +1794,23 @@ jobs:
           if (-not $testExe) {
             throw 'cargo did not report the now-package-broker test executable'
           }
+          $testExe = [System.IO.Path]::GetFullPath($testExe)
+          $testName = 'executor::windows::process::tests::local_system_captures_a_child_spawned_into_a_user_session'
           $outPath = Join-Path $env:RUNNER_TEMP 'cross-session-capture.out'
-          psexec -accepteula -nobanner -s $testExe --ignored --exact executor::windows::process::tests::local_system_captures_a_child_spawned_into_a_user_session *> $outPath
+          $batchPath = Join-Path $env:RUNNER_TEMP 'cross-session-capture.cmd'
+          Set-Content -Path $batchPath -Encoding ascii -Value @(
+            "@`"$testExe`" --ignored --exact $testName > `"$outPath`" 2>&1"
+            '@exit /b %ERRORLEVEL%'
+          )
+          psexec -accepteula -nobanner -s cmd.exe /c $batchPath
           $exitCode = $LASTEXITCODE
           Get-Content -Path $outPath
-          exit $exitCode
+          if ($exitCode -ne 0) {
+            exit $exitCode
+          }
+          if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 1 passed')) {
+            throw 'the cross-session capture test did not run'
+          }
 
       # Installs the real `devolutions-agent` SCM service; only safe on this disposable hosted runner.
       - name: Probe standard-user access to the LocalSystem Agent service

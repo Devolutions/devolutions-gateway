@@ -87,9 +87,8 @@ pub(super) fn create_process(
     process_started: Option<ProcessStartedCallback>,
     cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<ExecutionOutput> {
-    // Reject an already-canceled token before any setup or spawn so a cancellation
-    // arriving between plan stages never launches the next command. Races with a
-    // cancellation arriving after this check are handled by the wait loop below.
+    // Reject an already-canceled token before any setup or spawn so a cancellation arriving between plan stages never launches the next command.
+    // A cancellation arriving after this check is caught by the check once the capture lock is held, or else by the wait loop below.
     if let Some(cancel) = cancel
         && cancel.is_cancelled()
     {
@@ -379,6 +378,10 @@ const STRICT_CAPTURE_COMPLETION_TRUSTED: bool = false;
 /// Concurrent capturing spawns cannot inherit each other's ends anyway, because each passes a handle list.
 static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
+/// Threads that reached `CAPTURE_SPAWN_LOCK`, so a test can act while one of them waits on it.
+#[cfg(test)]
+static CAPTURE_LOCK_WAITERS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+
 /// The pipes of one captured child: the broker's read ends and the child's ends.
 ///
 /// Every end is non-inheritable.
@@ -425,6 +428,12 @@ struct CaptureSpawn {
 
 impl CaptureSpawn {
     fn begin(handles: [&Handle; 3], startup_info: &mut StartupInfo) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        CAPTURE_LOCK_WAITERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::thread::current().id());
+
         // UNTESTED: that no other child of the Agent inherits this spawn's child ends.
         // Other Agent components create children with unrestricted handle inheritance, for example `std::process::Command`, which takes its own lock, not this one.
         // No lock here excludes those spawns.
@@ -1076,8 +1085,20 @@ mod tests {
                 )
             }
         });
-        // Long enough for the thread to resolve the executable and block on the lock.
-        std::thread::sleep(Duration::from_secs(2));
+        // Canceling only once the worker reaches the lock means it has passed the check at the top of `create_process`.
+        let worker = spawned.thread().id();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !CAPTURE_LOCK_WAITERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&worker)
+        {
+            assert!(
+                !spawned.is_finished() && Instant::now() < deadline,
+                "the spawn never reached the capture lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         cancel.cancel();
         drop(lock);
 
@@ -1229,12 +1250,14 @@ mod tests {
 
     /// Spawns a captured child from session 0 into a user's session, as the service does.
     ///
+    /// Microsoft documents that handles cannot be inherited across sessions, yet the capture needs the child's std handles to reach it there.
+    ///
     /// Requires LocalSystem in session 0 and a user logged on to an active session; CI runs it with PsExec:
     ///
     /// ```text
     /// psexec -s <test binary> --ignored --exact executor::windows::process::tests::local_system_captures_a_child_spawned_into_a_user_session
     /// ```
-    // oracle: reference `CreateProcessAsUserW` documentation, which creates the process in the session of the token's `TokenSessionId`
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     #[ignore = "requires LocalSystem in session 0 and a user logged on to an active session"]
     fn local_system_captures_a_child_spawned_into_a_user_session() {
@@ -1253,7 +1276,7 @@ mod tests {
             .expect("query own session id");
         assert_eq!(own_session, 0, "this test must run in session 0, as the service does");
 
-        // The privileges `execute_as_system` enables for `WTSQueryUserToken` and `CreateProcessAsUserW`.
+        // These are the privileges `execute_as_system` enables for `WTSQueryUserToken` and `CreateProcessAsUserW`.
         let _privileges = SharedPrivileges::acquire(&[
             privilege::SE_TCB_NAME,
             privilege::SE_ASSIGNPRIMARYTOKEN_NAME,
@@ -1273,7 +1296,7 @@ mod tests {
             .expect("query the session's user")
             .sid;
 
-        // The token `execute_as_system` prepares for a request that does not require elevation.
+        // This is the token `execute_as_system` prepares for a request that does not require elevation.
         let session_token = user_session_token(session_id, &user_sid).expect("session token");
         let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
         token.set_session_id(session_id).expect("set token session");
@@ -1313,7 +1336,9 @@ mod tests {
             .parse::<u32>()
             .expect("parse the child's session");
         assert_ne!(child_session, 0, "the child must run outside session 0");
+        // oracle: spec Microsoft Learn "CreateProcessAsUserW function" §Parameters
         assert_eq!(child_session, token.session_id().expect("query token session"));
+        // oracle: spec Microsoft Learn "CreateProcessAsUserW function" §Parameters
         assert_eq!(reported("user="), Some(user_sid.to_string()));
         assert!(
             output.stdout.contains("stderr-marker"),
