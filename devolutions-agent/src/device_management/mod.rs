@@ -554,14 +554,16 @@ async fn collect_inventory(
         let _slot = slot;
         let mut snapshot = snapshot;
         ownership::classify_device_rows(&user_sid, session_id, deadline, &mut snapshot.packages, &evidence);
-        snapshot
+        // Rows checked after the deadline were skipped, so a later row could have shared an installation with a proven one.
+        (std::time::Instant::now() < deadline).then_some(snapshot)
     });
     match tokio::time::timeout(OWNERSHIP_TIMEOUT, classified).await {
-        Ok(classified) => classified.context("ownership worker failed"),
-        Err(_) => {
+        Ok(Ok(Some(classified))) => Ok(classified),
+        Ok(Ok(None)) | Err(_) => {
             warn!("Ownership checks timed out; every package reports an unknown scope");
             Ok(unproven)
         }
+        Ok(Err(error)) => Err(error).context("ownership worker failed"),
     }
 }
 

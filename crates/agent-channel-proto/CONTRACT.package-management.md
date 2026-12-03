@@ -362,11 +362,11 @@ It resolves the folder's final path, after links and junctions, and reports `UNK
 | Manager | The final path | The folder contains |
 | --- | --- | --- |
 | `scoop` | ends with `apps\<package ID>` | a file `<version>\manifest.json` |
-| `chocolatey` | ends with `lib\<package ID>` | a file `<package ID>.nuspec` that contains `<version>` followed by the row's version and `</version>` |
+| `chocolatey` | ends with `lib\<package ID>` | a file `<package ID>.nuspec` that contains `<version>` exactly once, followed by the row's version and `</version>` |
 | `uv` | ends with `<package ID>` | a file `uv-receipt.toml` and a directory `Lib\site-packages\<name>-<version>.dist-info` |
 | `npm`, `bun` | ends with `node_modules\<package ID>` and holds no other `node_modules` component, where `/` in a scoped package ID `@<scope>/<name>` separates two components | a file `package.json` whose `name` is the package ID and whose `version` is the row's version |
 | `winps`, `pwsh` | ends with `Modules\<package ID>\<version>` | a file `<package ID>.psd1` |
-| `dotnet-tool` | ends with `.store\<package ID>\<version>` | a directory `<package ID>\<version>` |
+| `dotnet-tool` | ends with `.store\<package ID>\<version>` | a file `<package ID>\<version>\<package ID>.nuspec` that contains `<version>` exactly once, followed by the row's version and `</version>` |
 | `pip` | any | a directory `<name>-<version>.dist-info` |
 
 For `uv` and `pip`, `<name>` is the package ID lowercased with each run of `-`, `_` and `.` replaced by one `_`, or the package ID with each `-` replaced by `_`.
@@ -378,15 +378,16 @@ The Agent compares the folder's final path with each profile directory as writte
 The Agent never resolves another account's profile directory; a folder in that profile reached through a link fails the machine checks below, because that profile's owner can change it.
 
 - `USER` when the final path is inside the target user's profile directory; the Agent checks the folder's contents with the target user's rights, and each entry it checks must resolve to exactly the folder's final path followed by the entry's relative path.
-- `MACHINE` when the final path is outside every profile directory, the manager is not `npm`, `bun` or `pip`, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced.
+- `MACHINE` when the final path is outside every profile directory, the manager is `scoop` or `chocolatey`, or `winps` or `pwsh` with the folder's grandparent equal to `%ProgramFiles%\WindowsPowerShell\Modules`, `%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules`, `%ProgramFiles%\PowerShell\Modules` or `%ProgramFiles%\PowerShell\7\Modules` as the Agent's environment expands them, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced.
   No directory on the way may be a link, be owned by a principal other than SYSTEM, the Administrators group, `NT SERVICE\TrustedInstaller` or a Windows process trust label, or grant any other principal a right to delete, rename or re-permission it or to delete its entries; the folder also grants no other principal a right to add entries.
   The Agent checks the folder's contents the same way, and each file it checks grants no other principal a right to change it.
 - `UNKNOWN` when the final path is inside another account's profile; when the folder is missing, unreadable or not on a local disk volume; when the Agent cannot act as the target user; or when the `ProfileList` key, one of its subkeys or the `TSUserEnabled` value cannot be read, or the `ProfileList` key or one of its subkeys, reached without a link, is not a trusted key as defined for trusted machine entries.
 
-An application can ship its own `node_modules` or Python environment, which holds the same layout without being a device-wide installation of the package, so an `npm`, `bun` or `pip` folder outside every profile is `UNKNOWN`.
+An application can ship its own `node_modules`, Python environment, tool directory or PowerShell modules, which hold the same layout without being a device-wide installation of the package, so a folder outside every profile is `UNKNOWN` for every other manager and directory.
 
 A row whose folder identifies the same installation as another row of its manager, by its final path and, for `pip`, the package's normalized `<name>`, is `UNKNOWN`, whether or not either row's contents check passes.
-When the Agent's checks take longer than 20 seconds, or the checks of four earlier replies are still running, it reports `UNKNOWN` for every row of that reply, and it starts no folder lookup for that reply after the 20 seconds.
+So is a row whose `installLocation`, without trailing `\` and after full Unicode uppercasing, and for `pip` with the package's normalized `<name>`, equals another such row's of its manager, even when a row's package ID or version keeps its folder from being opened.
+When the Agent's checks take longer than 20 seconds, or the checks of four earlier replies are still running, it reports `UNKNOWN` for every row of that reply; it starts no folder lookup for that reply after the 20 seconds, and discards checks that finish after them.
 
 A WinGet row without an `installedEntry` is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that key is a trusted machine entry whose `DisplayName` and `DisplayVersion` equal the row's `name` and `version`, and `USER` when that key is such a trusted per-user product instead.
 That is the ID WinGet gives an uninstall entry under `HKLM` it does not link to a catalog package, including one Windows Installer wrote for a product installed for one user.
