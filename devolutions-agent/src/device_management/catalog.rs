@@ -2,7 +2,7 @@
 //!
 //! UniGetUI reads the machine-wide catalog from `SoftwareCatalog.json` in its global directory,
 //! `%ProgramData%\Devolutions\UniGetUI`, as a JSON object with `version` 1 and a `catalogs` array.
-//! The Agent keeps, for each identity, the revision it last applied and that revision's content in its own data
+//! The Agent keeps, for each authority, the revision it last applied and that revision's content in its own data
 //! directory, where only SYSTEM can write, so that an older revision never replaces a newer one, and an older document
 //! never brings back a catalog that a newer revision deleted.
 
@@ -12,7 +12,7 @@ use agent_channel_proto::{CatalogSync, catalog_sync};
 use anyhow::{Context as _, bail, ensure};
 use camino::Utf8PathBuf;
 use parking_lot::Mutex;
-use private_fs::{Access, Account, Dir, EntryKind, Existing, FileOptions, Replace, Rule, Share};
+use private_fs::{Access, Account, Dir, ErrorKind, Existing, FileOptions, Replace, Rule, Share};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -75,28 +75,30 @@ impl Rules {
     }
 }
 
-/// The revision last applied for an identity, and its catalog, `None` when the revision deleted it.
+/// The revision last applied for an authority, and its catalog, `None` when the revision deleted it.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     revision: i64,
     document: Option<String>,
 }
 
-/// Applies `request` for the identity `identity_id`, and fails when the catalog is not left as the request asks.
+/// Applies `request` from the authority `authority_id`, and fails when the catalog is not left as the request asks.
 ///
 /// The revision last applied is applied again when requested again, so a catalog that a crash left unwritten or that
 /// someone else changed matches it again.
 /// An older revision, or the revision applied with other content, fails and changes nothing.
 ///
-/// Each identity has its own revisions, but there is one catalog file, so when several authorities publish a catalog,
-/// the one applied last is the one UniGetUI reads.
-/// Once the synchronizations of this process are serialized, `cancelled` is asked whether the identity is gone, and when
-/// it is, nothing changes, so that a request queued before an identity was replaced never overwrites what its
-/// successor applied.
+/// Revisions are kept for each authority rather than each identity, because an authority numbers its catalogs once for
+/// every device, so a request that an identity's replacement left queued is never newer than what the replacement
+/// applied.
+/// There is one catalog file, so when several authorities publish a catalog, the one applied last is the one UniGetUI
+/// reads.
+/// Once the synchronizations of this process are serialized, `cancelled` is asked whether the identity that received
+/// the request is gone, and when it is, nothing changes.
 pub(super) fn sync(
     locations: &Locations,
     rules: &Rules,
-    identity_id: Uuid,
+    authority_id: Uuid,
     request: CatalogSync,
     cancelled: &dyn Fn() -> bool,
 ) -> anyhow::Result<()> {
@@ -145,10 +147,10 @@ pub(super) fn sync(
             FileOptions::new().read(true).write(true).share(Share::Exclusive),
         )
         .context("lock software catalog state; another process may hold it")?;
-    let state_name = format!("{identity_id}.json");
+    let state_name = format!("{authority_id}.json");
 
     match read_state(&state_dir, &rules.state, &state_name)? {
-        // Another authority's catalog may have replaced this identity's since, so an obsolete request writes nothing.
+        // Another authority's catalog may have replaced this one's since, so an obsolete request writes nothing.
         Some(applied) if requested.revision < applied.revision => bail!(
             "software catalog revision {} is older than the applied revision {}",
             requested.revision,
@@ -185,6 +187,12 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
     /// System.Text.Json's default `JsonSerializerOptions.MaxDepth`.
     const MAX_DEPTH: usize = 64;
 
+    // UniGetUI reads every occurrence of a repeated member in turn, and fails on one of the wrong type, while `Value`
+    // keeps only the last, so a repeated member is refused before parsing.
+    let mut deserializer = serde_json::Deserializer::from_str(document);
+    serde::de::DeserializeSeed::deserialize(UniqueMembers, &mut deserializer)
+        .and_then(|()| deserializer.end())
+        .context("software catalog is not JSON with unique member names")?;
     let parsed: Value = serde_json::from_str(document).context("software catalog is not JSON")?;
     ensure!(
         depth(&parsed) <= MAX_DEPTH,
@@ -270,6 +278,65 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
             .collect()
     }
 
+    /// Walks a JSON value and fails on an object that names a member twice.
+    struct UniqueMembers;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for UniqueMembers {
+        type Value = ();
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for UniqueMembers {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON value")
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+            while items.next_element_seed(UniqueMembers)?.is_some() {}
+            Ok(())
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut members: A) -> Result<(), A::Error> {
+            let mut names = std::collections::HashSet::new();
+            while let Some(name) = members.next_key::<String>()? {
+                if !names.insert(name) {
+                    return Err(serde::de::Error::custom("an object names a member twice"));
+                }
+                members.next_value_seed(UniqueMembers)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Returns how many arrays and objects nest at the deepest point of `value`, counting `value` itself.
     fn depth(value: &Value) -> usize {
         match value {
@@ -288,19 +355,6 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
 /// access SYSTEM holds on the directory and changes nothing about the file through another hard link.
 fn write_catalog(parent: &Dir, rule: &Rule, state: &State) -> anyhow::Result<()> {
     let dir = open_catalog_dir(parent, rule)?;
-    // Until its access was narrowed, any user could add entries here, such as a directory under a name the Agent writes,
-    // which would make every later write or removal fail.
-    for entry in dir.entries().context("list software catalog directory")? {
-        let Some(name) = entry.name.to_str() else {
-            continue;
-        };
-        let reserved = [CATALOG_NAME, CATALOG_TEMP_NAME]
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(name));
-        if reserved && entry.kind != EntryKind::File {
-            set_aside(&dir, name)?;
-        }
-    }
     let Some(document) = &state.document else {
         remove_or_set_aside(&dir, CATALOG_NAME)?;
         dir.sync().context("flush software catalog directory")?;
@@ -317,8 +371,12 @@ fn write_catalog(parent: &Dir, rule: &Rule, state: &State) -> anyhow::Result<()>
             |()| match dir.persist(&file, CATALOG_TEMP_NAME, CATALOG_NAME, Replace::Allow) {
                 Ok(()) => Ok(()),
                 // The file stays under its temporary name when the rename is refused, as for a destination that can't be
-                // replaced, so it is installed again once that destination is set aside.
-                Err(error) => {
+                // replaced, so it is installed again once that destination is set aside; any other failure leaves the
+                // destination in place, so that UniGetUI keeps a catalog.
+                // UNTESTED: a persist failure other than a refused rename, such as a failed flush, leaves the destination
+                // in place. Tests can't make a flush fail; when changing this, keep `is_refused_rename` matching only the
+                // rename step.
+                Err(error) if is_refused_rename(&error) => {
                     if let Err(set_aside_error) = set_aside(&dir, CATALOG_NAME) {
                         return Err(anyhow::Error::new(error).context(format!(
                             "install software catalog, and set aside the existing one: {set_aside_error:#}"
@@ -327,6 +385,7 @@ fn write_catalog(parent: &Dir, rule: &Rule, state: &State) -> anyhow::Result<()>
                     dir.persist(&file, CATALOG_TEMP_NAME, CATALOG_NAME, Replace::Refuse)
                         .context("install software catalog")
                 }
+                Err(error) => Err(error).context("install software catalog"),
             },
         );
     if let Err(error) = installed {
@@ -334,6 +393,15 @@ fn write_catalog(parent: &Dir, rule: &Rule, state: &State) -> anyhow::Result<()>
         return Err(error);
     }
     Ok(())
+}
+
+/// Reports whether `error` is the refusal of the rename itself, as for a destination that is a directory, is read-only,
+/// or another process holds open without sharing deletion.
+fn is_refused_rename(error: &private_fs::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::Io { step: "rename file", source } if source.kind() == std::io::ErrorKind::PermissionDenied
+    )
 }
 
 /// Removes the file `name` of `dir`, or renames it aside when it can't be removed, so that it is gone from that name.
@@ -346,14 +414,15 @@ fn remove_or_set_aside(dir: &Dir, name: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Opens UniGetUI's global directory, creating it, or bringing its access into line through the handle opened on it.
+/// Opens UniGetUI's global directory, creating it when it doesn't exist.
 ///
-/// UniGetUI's catalog editor creates the directory with the access ProgramData passes down, which lets any user add
-/// entries, such as a catalog of their own after a deletion, so its access is narrowed.
-/// Any user can also add an entry to the shared parent, and UniGetUI reads the catalog by path, so an entry under the
-/// directory's name that the Agent can't open as a directory in line with the rule, such as a link, a file, or a
-/// directory that another account owns or that denies SYSTEM access, is renamed aside, never followed, and the
-/// directory is created again.
+/// An existing entry under the directory's name that doesn't already pass the rule is renamed aside, never followed or
+/// repaired, and the directory is created again.
+/// Such an entry is a link, a file, a directory that another account owns or that denies SYSTEM access, or one that
+/// grants other accounts more than reading, as the directory UniGetUI's catalog editor creates with the access
+/// ProgramData passes down does.
+/// Repairing its access in place would not revoke a handle opened under the broader access, through which a user could
+/// keep adding entries or changing its access.
 /// Renaming needs only deletion access through the parent, which SYSTEM and Administrators hold whatever the entry's
 /// own access.
 fn open_catalog_dir(parent: &Dir, rule: &Rule) -> anyhow::Result<Dir> {
@@ -361,7 +430,7 @@ fn open_catalog_dir(parent: &Dir, rule: &Rule) -> anyhow::Result<Dir> {
     const ATTEMPTS: usize = 3;
 
     for _ in 1..ATTEMPTS {
-        match parent.create_dir(CATALOG_DIR, rule, Existing::RepairAccess) {
+        match parent.create_dir(CATALOG_DIR, rule, Existing::Check) {
             Ok(dir) => return Ok(dir),
             // UNTESTED: an entry owned by an account the rule doesn't allow is set aside like a link.
             // Tests can't make another account own an entry without the restore privilege.
@@ -377,7 +446,7 @@ fn open_catalog_dir(parent: &Dir, rule: &Rule) -> anyhow::Result<Dir> {
         }
     }
     parent
-        .create_dir(CATALOG_DIR, rule, Existing::RepairAccess)
+        .create_dir(CATALOG_DIR, rule, Existing::Check)
         .context("open software catalog directory")
 }
 
@@ -453,7 +522,7 @@ mod tests {
 
     use super::*;
 
-    const IDENTITY: Uuid = Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);
+    const AUTHORITY: Uuid = Uuid::from_u128(0x0123_4567_89ab_4cde_8f01_2345_6789_abcd);
     /// `FILE_READ_DATA`, which is also `FILE_LIST_DIRECTORY`.
     const READ_DATA: u32 = 0x1;
     /// Every right that changes a file or a directory's entries: `FILE_WRITE_DATA` (`FILE_ADD_FILE`),
@@ -465,6 +534,8 @@ mod tests {
     const FULL: u32 = 0x001F_01FF;
     /// `FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | SYNCHRONIZE`.
     const ADD_ENTRIES: u32 = 0x0010_0006;
+    /// `WRITE_DAC`.
+    const WRITE_DAC: u32 = 0x4_0000;
     /// `CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE`.
     const INHERITED_BY_CHILDREN: u32 = 0x3;
 
@@ -537,14 +608,14 @@ mod tests {
         }
 
         fn sync(&self, revision: i64, content: catalog_sync::Content) -> anyhow::Result<()> {
-            self.sync_as(IDENTITY, revision, content)
+            self.sync_as(AUTHORITY, revision, content)
         }
 
-        fn sync_as(&self, identity_id: Uuid, revision: i64, content: catalog_sync::Content) -> anyhow::Result<()> {
+        fn sync_as(&self, authority_id: Uuid, revision: i64, content: catalog_sync::Content) -> anyhow::Result<()> {
             sync(
                 &self.locations,
                 &self.rules,
-                identity_id,
+                authority_id,
                 CatalogSync {
                     revision,
                     content: Some(content),
@@ -764,13 +835,13 @@ mod tests {
 
     // oracle: regression DGW-523
     #[test]
-    fn an_obsolete_revision_does_not_replace_another_identity_s_newer_catalog() {
+    fn an_obsolete_revision_does_not_replace_another_authority_s_newer_catalog() {
         let machine = Machine::new();
         let other = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
         machine.publish(5, &document("first")).expect("publish revision 5");
         machine
             .sync_as(other, 1, catalog_sync::Content::Document(document("other")))
-            .expect("publish the other identity's revision 1");
+            .expect("publish the other authority's revision 1");
         assert!(machine.publish(4, &document("first-old")).is_err());
         assert_eq!(machine.catalog(), Some(document("other")));
     }
@@ -788,22 +859,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).expect("read victim"), "victim");
     }
 
-    // UniGetUI's catalog editor creates the directory with the entries ProgramData passes down, which let Users add files.
+    // UniGetUI's catalog editor creates the directory with the entries ProgramData passes down, which let Users add files,
+    // and a handle opened under such access keeps it after the access changes.
     // oracle: regression DGW-523
     #[test]
-    fn a_catalog_directory_users_can_add_to_is_narrowed_to_read() {
+    fn a_catalog_directory_others_can_change_is_replaced_not_repaired() {
         let machine = Machine::new();
         std::fs::create_dir_all(machine.catalog_dir()).expect("create catalog directory");
         set_dacl(
             &machine.catalog_dir(),
             &[
                 (current_user(), FULL, INHERITED_BY_CHILDREN),
-                (users(), ADD_ENTRIES | READ_DATA, INHERITED_BY_CHILDREN),
+                (users(), ADD_ENTRIES | READ_DATA | WRITE_DAC, INHERITED_BY_CHILDREN),
             ],
         );
+        let retained = std::fs::OpenOptions::new()
+            .access_mode(WRITE_DAC)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(machine.catalog_dir())
+            .expect("retain a handle that can change the directory's access");
 
         machine.publish(1, &document("a")).expect("publish revision 1");
+        let published = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(machine.catalog_dir())
+            .expect("open the published directory");
+        assert_ne!(
+            private_fs::file_id(&retained, &machine.catalog_dir()).expect("read retained ID"),
+            private_fs::file_id(&published, &machine.catalog_dir()).expect("read published ID")
+        );
         assert_read_only_for_users(&machine.catalog_dir());
+        assert_eq!(machine.catalog(), Some(document("a")));
     }
 
     // oracle: regression DGW-523
@@ -825,6 +914,7 @@ mod tests {
     // oracle: reference Devolutions/UniGetUI@54196759d644:src/UniGetUI.Avalonia/Models/SoftwareCatalog.cs
     #[rstest::rstest]
     #[case::not_an_object("[]")]
+    #[case::repeated_member_whose_first_value_is_invalid(r#"{"version":"bad","version":1,"catalogs":[]}"#)]
     #[case::version_2(r#"{"version":2,"catalogs":[]}"#)]
     #[case::version_as_a_string(r#"{"version":"1","catalogs":[]}"#)]
     #[case::version_with_a_fraction(r#"{"version":1.0,"catalogs":[]}"#)]
@@ -878,7 +968,7 @@ mod tests {
         let cancelled = sync(
             &machine.locations,
             &machine.rules,
-            IDENTITY,
+            AUTHORITY,
             CatalogSync {
                 revision: 2,
                 content: Some(catalog_sync::Content::Delete(true)),
@@ -901,20 +991,21 @@ mod tests {
         assert!(!machine.locations.state.exists());
     }
 
-    // Before the Agent narrowed the directory's access, any user could add files under the names the Agent writes.
+    // An administrator or another tool can leave a file that is read-only and denies SYSTEM access under a name the Agent
+    // writes.
     // oracle: regression DGW-523
     #[test]
     fn read_only_files_that_deny_the_agent_access_do_not_block_publishing_or_deleting() {
         let machine = Machine::new();
-        std::fs::create_dir_all(machine.catalog_dir()).expect("create catalog directory");
+        machine.publish(1, &document("a")).expect("publish revision 1");
         for name in ["SoftwareCatalog.json", "SoftwareCatalog.json.agent.tmp"] {
             obstruct(&machine.catalog_dir().join(name));
         }
 
-        machine.publish(1, &document("a")).expect("publish revision 1");
-        assert_eq!(machine.catalog(), Some(document("a")));
+        machine.publish(2, &document("b")).expect("publish revision 2");
+        assert_eq!(machine.catalog(), Some(document("b")));
         obstruct(&machine.catalog_path());
-        machine.delete(2).expect("delete at revision 2");
+        machine.delete(3).expect("delete at revision 3");
         assert_eq!(machine.catalog(), None);
     }
 
