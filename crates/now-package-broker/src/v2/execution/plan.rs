@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use chrono::Utc;
 use now_policy_api as v1;
 use now_policy_eval::{Architecture, Elevation, InstallerArgumentsMode, Manager, Operation, Request, Scope};
@@ -72,10 +72,7 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
         );
     }
 
-    let elevation = match request.elevation {
-        Elevation::NonElevated => v1::Elevation::Standard,
-        Elevation::Elevated => v1::Elevation::Elevated,
-    };
+    let elevation = builder_elevation(request);
     let mut builder_request = builder_request(request, elevation);
     // SECURITY: A run as administrator that works for the user alone would write with administrator rights into
     // folders that the user's non-elevated processes can change.
@@ -173,6 +170,43 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
         scope: builder_request.options.scope,
         custom_install_location: crate::evaluator::custom_install_location(&builder_request).map(PathBuf::from),
     })
+}
+
+/// Reads the MSI product code of the installed Devolutions Agent, `Ok(None)` when no Agent MSI is installed.
+pub(super) type AgentProductCode = fn() -> anyhow::Result<Option<uuid::Uuid>>;
+
+/// Returns what the operation of `request` runs, which never removes the Devolutions Agent.
+///
+/// It is [`plan`] for every other request.
+pub(super) fn plan_protecting_agent(request: &Request, agent_product_code: AgentProductCode) -> anyhow::Result<Plan> {
+    // SECURITY: The broker never removes the Devolutions Agent, which hosts it, whatever allowed the request.
+    // A request that removes a package through WinGet runs no step either when the product code of the installed
+    // Agent cannot be read, because an identifier that holds that code would then go unnoticed.
+    // No identifier of another manager holds it, so the code is read for WinGet only ([§protected-package]).
+    //
+    // [§protected-package]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#protected-package
+    let builder_request = builder_request(request, builder_elevation(request));
+    if crate::evaluator::removes_package(&builder_request) {
+        let agent_product_code = if request.manager == Manager::Winget {
+            agent_product_code()
+                .context("the broker cannot verify that the request does not uninstall the Devolutions Agent")?
+        } else {
+            None
+        };
+        if crate::evaluator::uninstalls_protected_package(&builder_request, agent_product_code) {
+            bail!("the broker does not uninstall the Devolutions Agent");
+        }
+    }
+
+    plan(request)
+}
+
+/// Returns the elevation that the command builders know the one of `request` as.
+fn builder_elevation(request: &Request) -> v1::Elevation {
+    match request.elevation {
+        Elevation::NonElevated => v1::Elevation::Standard,
+        Elevation::Elevated => v1::Elevation::Elevated,
+    }
 }
 
 /// Whether the broker makes the command of `request` machine-wide ([§manager-winget], [§manager-powershell]).

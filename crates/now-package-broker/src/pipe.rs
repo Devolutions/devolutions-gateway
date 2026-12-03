@@ -31,8 +31,9 @@ use crate::auth::{PipeClient, connected_pipe_client_user_sid};
 use crate::remote_grant::PendingGrant;
 use crate::server::{
     BrokerState, PipeIdentity, build_router_for_pipe, busy_response, presented_grant, serve_connection,
-    unauthenticated_client_response,
+    serve_unidentified_connection, unauthenticated_client_response,
 };
+use crate::v2::bypass::TokenDigest;
 
 /// Default pipe name for the package broker.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\Devolutions.Now.PackageBroker.v1";
@@ -59,9 +60,11 @@ pub const MAX_CONCURRENT_GRANT_CONNECTIONS: usize = 8;
 /// Maximum number of clients over the connection limits whose request is being read or answered busy.
 ///
 /// Beyond this, further clients are disconnected without a reply.
+/// A client served in a grant slot or in the slot of a bypass token is not counted.
 const MAX_CONCURRENT_BUSY_REPLIES: usize = 16;
 
-/// Deadline for sending a busy reply, from accept to response completion, unless the request presents a pending grant.
+/// Deadline for sending a busy reply, from accept to response completion, unless the request takes a grant slot or the
+/// slot of a bypass token.
 const BUSY_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Consecutive connect failures tolerated before the accept loop backs off.
@@ -129,10 +132,17 @@ async fn accept_connections(
         Arc::clone(state),
         PipeClient::from_connected_pipe,
     ));
+    let unidentified = Arc::new(UnidentifiedClientLog::default());
+    let bypasses = Arc::new(BypassAdmission::for_broker(
+        Arc::clone(state),
+        capture_connected_client,
+        Arc::clone(&unidentified),
+    ));
     let admission = Arc::new(UserAdmission::new(
         MAX_CONCURRENT_CONNECTIONS_PER_USER,
         Arc::clone(&busy_replies),
         Arc::clone(&grants),
+        Arc::clone(&bypasses),
     ));
 
     accept_loop(
@@ -152,13 +162,19 @@ async fn accept_connections(
             let permit = match accepted {
                 Admission::Serve(permit) => permit,
                 Admission::Busy(permit) => {
-                    connections.spawn(reply_over_limit(server, permit, Arc::clone(&grants)));
+                    connections.spawn(reply_over_limit(
+                        server,
+                        permit,
+                        Arc::clone(&grants),
+                        Arc::clone(&bypasses),
+                    ));
                     return;
                 }
             };
 
             let state = Arc::clone(state);
             let admission = Arc::clone(&admission);
+            let unidentified = Arc::clone(&unidentified);
             let connection_deadline = tokio::time::Instant::now() + CONNECTION_DEADLINE;
             connections.spawn(async move {
                 // Serving this connection can commit a policy and record its terminal
@@ -170,14 +186,9 @@ async fn accept_connections(
                     server,
                     permit,
                     connected_pipe_client_user_sid,
-                    PipeClient::from_connected_pipe,
-                    PipeClient::user_sid,
-                    |server, client| async move {
-                        info!("Client connected to named pipe");
-                        let router = build_router_for_pipe(state, client, PipeIdentity::of(&server));
-                        serve_connection(server, router).await;
-                        info!("Client disconnected from named pipe");
-                    },
+                    capture_connected_client,
+                    ConnectedClient::user_sid,
+                    |server, client| serve_client(state, server, client, &unidentified),
                 );
 
                 // Enforce a deadline so idle or slow clients cannot pin
@@ -195,6 +206,114 @@ async fn accept_connections(
     Ok(())
 }
 
+/// A connected client, as far as the broker identified its process.
+enum ConnectedClient {
+    Identified(Box<PipeClient>),
+    /// A client whose process the broker failed to identify, and which it therefore never authenticates.
+    Unidentified {
+        /// The user the client process seemed to run as when it connected.
+        user_sid: Sid,
+        /// Why the broker failed to identify the process.
+        error: anyhow::Error,
+    },
+}
+
+impl ConnectedClient {
+    /// Identifies the process on the other end of `server` with `identify`.
+    ///
+    /// A client whose process is not identified stays connected, because the broker answers some requests whoever
+    /// sends them.
+    /// It is refused when its user cannot be looked up either, since the limit of connections per user needs one.
+    ///
+    /// Nothing is logged here: whoever serves the client reports why its process was not identified, through an
+    /// [`UnidentifiedClientLog`].
+    fn capture(
+        server: &NamedPipeServer,
+        identify: fn(&NamedPipeServer) -> anyhow::Result<PipeClient>,
+    ) -> anyhow::Result<Self> {
+        let error = match identify(server) {
+            Ok(client) => return Ok(Self::Identified(Box::new(client))),
+            Err(error) => error,
+        };
+
+        match connected_pipe_client_user_sid(server) {
+            Ok(user_sid) => Ok(Self::Unidentified { user_sid, error }),
+            Err(_) => Err(error),
+        }
+    }
+
+    fn user_sid(&self) -> &Sid {
+        match self {
+            Self::Identified(client) => client.user_sid(),
+            Self::Unidentified { user_sid, .. } => user_sid,
+        }
+    }
+}
+
+/// Reports the clients whose process the broker failed to identify, which any local process can be.
+///
+/// It logs one of them at most in each [`REPEATED_LOG_REPORT_INTERVAL`], with the number of those it left out, so
+/// that the failure to identify such clients cannot fill the log.
+/// A connection that fails or outlives its deadline is logged like that of any other client.
+#[derive(Default)]
+struct UnidentifiedClientLog(parking_lot::Mutex<LogRateLimit>);
+
+impl UnidentifiedClientLog {
+    fn report(&self, user_sid: &Sid, error: &anyhow::Error) {
+        let report = self.0.lock().record(std::time::Instant::now());
+        if let Some(suppressed) = report {
+            warn!(
+                error = format!("{error:#}"),
+                %user_sid,
+                suppressed,
+                "Failed to identify named pipe client; none of its requests is authenticated"
+            );
+        }
+    }
+}
+
+// UNTESTED: The pipe server identifies a client process with `PipeClient::from_connected_pipe`, and a process that
+// capture refuses, such as one whose executable is on a network share, is served as an unidentified client.
+// A weaker capture here would let the routes trust a process the broker did not verify.
+// The tests pass their own capture to `ConnectedClient::capture`, so none runs this function or a capture that fails
+// on a real process.
+// When changing this, check that the accept loop still captures with this function, for the clients it admits and
+// for those it serves over a limit for a bypass token, and that it passes the full identity capture.
+fn capture_connected_client(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+    ConnectedClient::capture(server, PipeClient::from_connected_pipe)
+}
+
+/// Serve the requests of an admitted client until its connection ends.
+///
+/// A client whose process the broker failed to identify is reported to `unidentified`.
+async fn serve_client(
+    state: Arc<BrokerState>,
+    server: NamedPipeServer,
+    client: ConnectedClient,
+    unidentified: &UnidentifiedClientLog,
+) {
+    match client {
+        ConnectedClient::Identified(client) => {
+            info!("Client connected to named pipe");
+            let router = build_router_for_pipe(state, *client, PipeIdentity::of(&server));
+            serve_connection(server, router).await;
+            info!("Client disconnected from named pipe");
+        }
+        ConnectedClient::Unidentified { user_sid, error } => {
+            unidentified.report(&user_sid, &error);
+            // Any local process can connect as such a client as often as it likes, so the lines of each connection
+            // are below `INFO`.
+            debug!(
+                error = format!("{error:#}"),
+                %user_sid,
+                "Unidentified client connected to named pipe"
+            );
+            serve_unidentified_connection(server, state, user_sid).await;
+            debug!("Unidentified client disconnected from named pipe");
+        }
+    }
+}
+
 /// Concurrency limits applied by [`accept_loop`].
 struct AcceptLimits {
     /// Connections served concurrently.
@@ -208,30 +327,64 @@ struct AcceptLimits {
 /// The client's request is classified before routing.
 /// A request presenting a pending grant is served in a grant slot, which replaces the busy reply slot, until the connection deadline.
 /// It gets a busy reply instead when every grant slot is taken or another connection holds one for the same grant.
-/// Any other request gets a busy reply, which never consumes a grant, since the grant route is never reached.
-async fn reply_over_limit(server: NamedPipeServer, busy_permit: OwnedSemaphorePermit, grants: Arc<GrantAdmission>) {
-    reply_over_limit_within(server, busy_permit, grants, BUSY_REPLY_DEADLINE, CONNECTION_DEADLINE).await;
+/// A bypass request of the 2.0 encoding that carries a bypass token the broker holds is served in the slot of that
+/// token, which replaces the busy reply slot, until the connection deadline.
+/// It gets a busy reply instead while another connection holds the slot of the same token.
+/// A connection holds that slot until the broker answers its request or finds the connection ended.
+/// The broker finds that a client left before it sent its whole body only when it reads that body, which it does once
+/// it has captured the client, or at the connection deadline.
+/// Any other request gets a busy reply, which never consumes a grant or uses up a token, since no route is reached.
+/// A request of the 2.0 encoding gets that reply in the 2.0 encoding.
+async fn reply_over_limit(
+    server: NamedPipeServer,
+    busy_permit: OwnedSemaphorePermit,
+    grants: Arc<GrantAdmission>,
+    bypasses: Arc<BypassAdmission>,
+) {
+    reply_over_limit_within(
+        server,
+        busy_permit,
+        grants,
+        bypasses,
+        BUSY_REPLY_DEADLINE,
+        CONNECTION_DEADLINE,
+    )
+    .await;
 }
 
 /// Answer a client over a connection limit as [`reply_over_limit`] does, with the given deadlines.
 ///
-/// The connection closes `busy_deadline` after accept unless it holds a grant slot, and `connection_deadline` after accept otherwise.
+/// The connection closes `busy_deadline` after accept unless it holds a grant slot or the slot of a bypass token, and
+/// `connection_deadline` after accept otherwise.
 /// A connection cut short is disconnected, so its client sees it end even while the capture of its identity still holds the pipe.
 async fn reply_over_limit_within(
     server: NamedPipeServer,
     busy_permit: OwnedSemaphorePermit,
     grants: Arc<GrantAdmission>,
+    bypasses: Arc<BypassAdmission>,
     busy_deadline: std::time::Duration,
     connection_deadline: std::time::Duration,
 ) {
     let accepted_at = tokio::time::Instant::now();
+    // The capture of a client served in the slot of a bypass token is cancelled when its connection ends, so this
+    // deadline only bounds a capture whose connection lasts until its own.
+    let bypass_capture_deadline = std::time::Instant::now() + connection_deadline;
     let pipe = Arc::new(server);
     let mut cut_short = DisconnectOnDrop(Some(Arc::clone(&pipe)));
     let slot = Arc::new(parking_lot::Mutex::new(OverLimitSlot::Busy { _permit: busy_permit }));
     let router = axum::Router::new().fallback({
         let pipe = Arc::clone(&pipe);
         let slot = Arc::clone(&slot);
-        move |request: Request| serve_over_limit(request, Arc::clone(&grants), Arc::clone(&pipe), Arc::clone(&slot))
+        move |request: Request| {
+            serve_over_limit(
+                request,
+                Arc::clone(&grants),
+                Arc::clone(&bypasses),
+                Arc::clone(&pipe),
+                Arc::clone(&slot),
+                bypass_capture_deadline,
+            )
+        }
     });
 
     let serve = serve_connection(SharedPipe(pipe), router);
@@ -282,9 +435,16 @@ impl Drop for DisconnectOnDrop {
 async fn serve_over_limit(
     request: Request,
     grants: Arc<GrantAdmission>,
+    bypasses: Arc<BypassAdmission>,
     pipe: Arc<NamedPipeServer>,
     slot: Arc<parking_lot::Mutex<OverLimitSlot>>,
+    bypass_capture_deadline: std::time::Instant,
 ) -> Response {
+    // No request of the 2.0 encoding presents a grant, and each gets the answers of its own encoding.
+    if crate::v2::routes::is_v2(&request) {
+        return serve_v2_over_limit(request, bypasses, pipe, slot, bypass_capture_deadline).await;
+    }
+
     let Some(grant_slot) = grants.try_claim(&request) else {
         return busy_response();
     };
@@ -335,6 +495,61 @@ async fn serve_over_limit(
     }
 }
 
+/// Serve the request of the 2.0 encoding of a client over a connection limit, or answer it busy; see
+/// [`reply_over_limit`].
+async fn serve_v2_over_limit(
+    request: Request,
+    bypasses: Arc<BypassAdmission>,
+    pipe: Arc<NamedPipeServer>,
+    slot: Arc<parking_lot::Mutex<OverLimitSlot>>,
+    capture_deadline: std::time::Instant,
+) -> Response {
+    let Some(token_slot) = bypasses.try_claim(&request) else {
+        return crate::v2::routes::busy();
+    };
+    *slot.lock() = OverLimitSlot::BypassToken {
+        _slot: token_slot,
+        // A connection served for a token holds what any served connection holds.
+        _audit_lease: crate::audit::AuditLease::acquire(),
+    };
+    debug!("Client whose bypass request carries a held token connected to named pipe over the connection limit");
+
+    // Cancelled when this request is answered or its connection ends, whichever comes first.
+    let ended = CancellationToken::new();
+    let _ended = ended.clone().drop_guard();
+    // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
+    // It does not hold the slot: the connection alone does, so the slot is free as soon as the broker stops serving
+    // the request, and the capture is cancelled then, so that it does not keep its thread.
+    let capture = {
+        let bypasses = Arc::clone(&bypasses);
+        spawn_cancellable_capture(capture_deadline, ended, move || (bypasses.router)(&pipe))
+    };
+    let mut router = match capture.await {
+        Ok(Ok(router)) => router,
+        Ok(Err(error)) => {
+            if let Some(suppressed) = bypasses.rejections.lock().record(std::time::Instant::now()) {
+                warn!(
+                    error = format!("{error:#}"),
+                    suppressed, "Failed to capture the named pipe client of a bypass request that carries a held token"
+                );
+            }
+            return crate::v2::routes::refuse_unknown_client(request);
+        }
+        Err(error) => {
+            error!(
+                error = format!("{error:#}"),
+                "Named pipe client identity capture task failed"
+            );
+            return crate::v2::routes::refuse_unknown_client(request);
+        }
+    };
+
+    match router.call(request).await {
+        Ok(response) => response,
+        Err(infallible) => match infallible {},
+    }
+}
+
 /// How long before its grant expires the identity capture of a client presenting that grant is interrupted.
 ///
 /// The Agent dispatches an operation after issuing its grant, and waits for its start until 60 seconds after dispatch.
@@ -360,16 +575,30 @@ impl Drop for CaptureFinished {
     }
 }
 
-/// Run blocking `capture` work that ends by `deadline`.
-///
-/// From the deadline on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
-/// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
-///
-/// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this interrupts.
-/// A capture that also waited on something else, such as an event or a lock, would not end at its deadline and would keep its grant slot.
-/// Check the waits of `PipeClient::from_connected_pipe` when changing it.
+/// Run blocking `capture` work that ends by `deadline`; see [`spawn_cancellable_capture`].
 fn spawn_interruptible_capture<T>(
     deadline: std::time::Instant,
+    capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> JoinHandle<anyhow::Result<T>>
+where
+    T: Send + 'static,
+{
+    spawn_cancellable_capture(deadline, CancellationToken::new(), capture)
+}
+
+/// Run blocking `capture` work that ends by `deadline`, or once `cancelled` is cancelled when that comes first.
+///
+/// From then on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
+/// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
+///
+/// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this
+/// interrupts.
+/// A capture that also waited on something else, such as an event or a lock, would not end when it must: it would keep
+/// its thread, and its grant slot when it holds one.
+/// Check the waits of `PipeClient::from_connected_pipe` when changing it.
+pub(crate) fn spawn_cancellable_capture<T>(
+    deadline: std::time::Instant,
+    cancelled: CancellationToken,
     capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> JoinHandle<anyhow::Result<T>>
 where
@@ -381,8 +610,12 @@ where
     let state = Arc::new(parking_lot::Mutex::new(CaptureThread::NotStarted));
 
     let watched = Arc::clone(&state);
+    let watched_cancellation = cancelled.clone();
     tokio::spawn(async move {
-        tokio::time::sleep_until(deadline.into()).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline.into()) => {}
+            () = watched_cancellation.cancelled() => {}
+        }
         loop {
             {
                 let state = watched.lock();
@@ -406,6 +639,9 @@ where
         if deadline <= std::time::Instant::now() {
             anyhow::bail!("identity capture deadline exceeded before it started");
         }
+        if cancelled.is_cancelled() {
+            anyhow::bail!("identity capture cancelled before it started");
+        }
         // SAFETY: No preconditions.
         let thread_id = unsafe { GetCurrentThreadId() };
         let thread = Thread::get_by_id(thread_id, THREAD_TERMINATE).context("failed to open the capture thread")?;
@@ -417,11 +653,17 @@ where
 
 /// What a client over a connection limit holds while it is answered.
 enum OverLimitSlot {
-    /// A busy reply slot, until the client's request presents a pending grant.
+    /// A busy reply slot, until the client's request presents a pending grant or carries a bypass token the broker
+    /// holds.
     Busy { _permit: OwnedSemaphorePermit },
     /// A grant slot, for the rest of the connection.
     Grant {
         _slot: GrantSlot,
+        _audit_lease: crate::audit::AuditLease,
+    },
+    /// The slot of a bypass token, for the rest of the connection.
+    BypassToken {
+        _slot: BypassTokenSlot,
         _audit_lease: crate::audit::AuditLease,
     },
 }
@@ -430,7 +672,7 @@ enum OverLimitSlot {
 type PendingGrantLookup = Box<dyn Fn(&str) -> Option<PendingGrant> + Send + Sync>;
 
 /// Captures the connected client and builds the router that serves its request; blocking.
-type GrantRouterBuilder = Box<dyn Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync>;
+type ClientRouterBuilder = Box<dyn Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync>;
 
 /// Serves the clients over a connection limit whose request presents a pending grant.
 ///
@@ -440,7 +682,7 @@ struct GrantAdmission {
     max_connections: usize,
     claimed: parking_lot::Mutex<HashSet<PendingGrant>>,
     pending: PendingGrantLookup,
-    router: GrantRouterBuilder,
+    router: ClientRouterBuilder,
     /// Clients presenting a pending grant whose identity could not be captured.
     rejections: parking_lot::Mutex<LogRateLimit>,
 }
@@ -503,6 +745,99 @@ struct GrantSlot {
 impl Drop for GrantSlot {
     fn drop(&mut self) {
         self.admission.claimed.lock().remove(&self.grant);
+    }
+}
+
+/// Looks up the bypass token a request carries, when the request is a bypass request and the broker holds the token.
+type HeldBypassTokenLookup = Box<dyn Fn(&Request) -> Option<TokenDigest> + Send + Sync>;
+
+/// Serves the clients over a connection limit whose bypass request carries a bypass token the broker holds.
+///
+/// Only the Agent gives the broker tokens, so connections carrying none of them cannot take these slots.
+/// Every token has a slot, and holds it for at most one connection at a time, so such a request is answered busy only
+/// while the broker serves another one with the same token.
+/// A connection takes a slot only for a token the broker holds then, and keeps it until the connection deadline at
+/// most, so the tokens the Agent gives the broker bound the slots taken at once.
+struct BypassAdmission {
+    claimed: parking_lot::Mutex<HashSet<TokenDigest>>,
+    held: HeldBypassTokenLookup,
+    router: ClientRouterBuilder,
+    /// Clients whose bypass request carries a held token, and of which neither the identity nor the user was captured.
+    rejections: parking_lot::Mutex<LogRateLimit>,
+}
+
+impl BypassAdmission {
+    fn new(
+        held: impl Fn(&Request) -> Option<TokenDigest> + Send + Sync + 'static,
+        router: impl Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            claimed: parking_lot::Mutex::new(HashSet::new()),
+            held: Box::new(held),
+            router: Box::new(router),
+            rejections: parking_lot::Mutex::new(LogRateLimit::default()),
+        }
+    }
+
+    fn for_broker(
+        state: Arc<BrokerState>,
+        capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
+        unidentified: Arc<UnidentifiedClientLog>,
+    ) -> Self {
+        let tokens = Arc::clone(&state);
+
+        Self::new(
+            move |request| crate::v2::routes::held_bypass_token(&tokens, request),
+            move |server| {
+                // Only a request of the 2.0 encoding reaches this router, so it needs no route of another encoding.
+                let other = axum::Router::new();
+                let router = match capture(server)? {
+                    ConnectedClient::Identified(client) => {
+                        crate::v2::routes::route_connection(Arc::clone(&state), *client, other)
+                    }
+                    // UNTESTED: A client whose process is not identified, and which is served over a connection limit
+                    // for the bypass token it carries, is reported to the same log as the clients served within the
+                    // limits, and this arm logs nothing else for it above `DEBUG`.
+                    // A line for each such connection would let a process that has a held token fill the log for as
+                    // long as the broker holds the token.
+                    // The test of that log serves its clients within the limits; when changing this arm, check that
+                    // it still reports to `unidentified` and logs nothing else for each client.
+                    ConnectedClient::Unidentified { user_sid, error } => {
+                        unidentified.report(&user_sid, &error);
+                        crate::v2::routes::route_unidentified(Arc::clone(&state), user_sid, other)
+                    }
+                };
+
+                Ok(router)
+            },
+        )
+    }
+
+    /// Take the slot of the bypass token that `request` carries, when the broker holds that token.
+    ///
+    /// Returns `None` when another connection holds that slot.
+    fn try_claim(self: &Arc<Self>, request: &Request) -> Option<BypassTokenSlot> {
+        let token = (self.held)(request)?;
+        if !self.claimed.lock().insert(token) {
+            return None;
+        }
+
+        Some(BypassTokenSlot {
+            admission: Arc::clone(self),
+            token,
+        })
+    }
+}
+
+/// The slot of a bypass token, released on drop.
+struct BypassTokenSlot {
+    admission: Arc<BypassAdmission>,
+    token: TokenDigest,
+}
+
+impl Drop for BypassTokenSlot {
+    fn drop(&mut self) {
+        self.admission.claimed.lock().remove(&self.token);
     }
 }
 
@@ -676,7 +1011,7 @@ async fn accept_loop(
                     if let Some(suppressed) = busy_log.record(std::time::Instant::now()) {
                         warn!(
                             suppressed,
-                            "Named pipe client over the connection limit: replying busy unless it presents a pending grant"
+                            "Named pipe client over the connection limit: replying busy unless it presents a pending grant or a held bypass token"
                         );
                     }
                     Admission::Busy(permit)
@@ -899,17 +1234,24 @@ struct UserAdmission {
     /// Slots for clients over a connection limit, shared with the connection limit of the accept loop.
     busy_replies: Arc<Semaphore>,
     grants: Arc<GrantAdmission>,
+    bypasses: Arc<BypassAdmission>,
     rejections: parking_lot::Mutex<LogRateLimit>,
     /// Clients whose user or identity could not be established, which any local process can cause.
     unauthenticated_rejections: parking_lot::Mutex<LogRateLimit>,
 }
 
 impl UserAdmission {
-    fn new(max_per_user: usize, busy_replies: Arc<Semaphore>, grants: Arc<GrantAdmission>) -> Self {
+    fn new(
+        max_per_user: usize,
+        busy_replies: Arc<Semaphore>,
+        grants: Arc<GrantAdmission>,
+        bypasses: Arc<BypassAdmission>,
+    ) -> Self {
         Self {
             user_slots: Arc::new(UserConnectionSlots::new(max_per_user)),
             busy_replies,
             grants,
+            bypasses,
             rejections: parking_lot::Mutex::new(LogRateLimit::default()),
             unauthenticated_rejections: parking_lot::Mutex::new(LogRateLimit::default()),
         }
@@ -969,7 +1311,7 @@ impl UserAdmission {
                     warn!(
                         %user_sid,
                         suppressed,
-                        "Named pipe client over the per-user connection limit: replying busy unless it presents a pending grant"
+                        "Named pipe client over the per-user connection limit: replying busy unless it presents a pending grant or a held bypass token"
                     );
                 } else {
                     warn!(
@@ -980,7 +1322,13 @@ impl UserAdmission {
                 }
             }
             if let Some(busy_permit) = busy_permit {
-                reply_over_limit(server, busy_permit, Arc::clone(&self.grants)).await;
+                reply_over_limit(
+                    server,
+                    busy_permit,
+                    Arc::clone(&self.grants),
+                    Arc::clone(&self.bypasses),
+                )
+                .await;
             }
             return;
         };
@@ -1777,7 +2125,7 @@ mod tests {
 
         let pipe_name = unique_pipe_name("user-change");
         let connection_permits = Arc::new(Semaphore::new(1));
-        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants(), no_bypasses());
         let server = create_owned_test_instance(&pipe_name, true).expect("create pipe instance");
         let mut client = open_client(&pipe_name).expect("open client");
         server.connect().await.expect("accept client");
@@ -1875,6 +2223,7 @@ mod tests {
             MAX_PER_USER,
             Arc::new(Semaphore::new(1)),
             no_grants(),
+            no_bypasses(),
         ));
         let (served_tx, mut served_rx) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
@@ -1964,7 +2313,7 @@ mod tests {
         let permit = Arc::new(Semaphore::new(1))
             .try_acquire_owned()
             .expect("busy reply slot");
-        let serving = tokio::spawn(reply_over_limit(server, permit, no_grants()));
+        let serving = tokio::spawn(reply_over_limit(server, permit, no_grants(), no_bypasses()));
 
         let response = exchange(&mut client, HEALTH_REQUEST).await;
 
@@ -1978,6 +2327,560 @@ mod tests {
         assert_eq!(error.code, now_policy_api::ErrorCode::BrokerBusy);
 
         serving.await.expect("serving task");
+    }
+
+    const BYPASS_TOKEN: &str = "t0ken.A_b~c:d-e";
+
+    /// The members of a bypass request of the 2.0 encoding.
+    fn bypass_body(request_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "RequestId": request_id,
+            "Operation": "Install",
+            "Manager": "Winget",
+            "Source": { "Name": "winget" },
+            "Package": { "Id": "Git.Git", "Version": "2.45.1" },
+            "Elevation": "NonElevated",
+        })
+    }
+
+    /// The header section of a request of the 2.0 encoding that announces `body`, with one bypass token header for
+    /// each of `tokens`.
+    fn v2_header(method: &str, path: &str, content_type: &str, tokens: &[&str], body: &str) -> String {
+        let token_headers: String = tokens
+            .iter()
+            .map(|token| format!("X-Devolutions-Bypass-Token: {token}\r\n"))
+            .collect();
+
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: broker\r\nConnection: close\r\nContent-Type: {content_type}\r\n{token_headers}Content-Length: {}\r\n\r\n",
+            body.len()
+        )
+    }
+
+    /// The header section of a bypass request whose body is `body`.
+    fn bypass_header(tokens: &[&str], body: &str) -> String {
+        v2_header(
+            "POST",
+            "/v2/package-requests/execute-bypass",
+            "application/json",
+            tokens,
+            body,
+        )
+    }
+
+    fn bypass_request(tokens: &[&str], body: &str) -> String {
+        format!("{}{body}", bypass_header(tokens, body))
+    }
+
+    /// Gives the broker `token` bound to the bypass request `body` and to the user of the test process, as
+    /// Devolutions Agent does.
+    fn give_bypass_token(state: &Arc<BrokerState>, token: &str, body: &serde_json::Value) {
+        assert!(
+            state
+                .operations
+                .give_bypass_token(state, token, body, current_user_sid()),
+            "the broker holds the token"
+        );
+    }
+
+    /// A broker that answers every client as one over a connection limit.
+    struct OverLimit {
+        pipe_name: String,
+        bypasses: Arc<BypassAdmission>,
+    }
+
+    impl OverLimit {
+        fn of(
+            tag: &str,
+            state: &Arc<BrokerState>,
+            capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
+        ) -> Self {
+            Self {
+                pipe_name: unique_pipe_name(tag),
+                bypasses: Arc::new(BypassAdmission::for_broker(Arc::clone(state), capture, Arc::default())),
+            }
+        }
+
+        /// Connects a client, which the broker answers with the deadlines of the pipe server.
+        async fn connect(&self) -> (tokio::net::windows::named_pipe::NamedPipeClient, JoinHandle<()>) {
+            self.connect_within(BUSY_REPLY_DEADLINE, CONNECTION_DEADLINE).await
+        }
+
+        async fn connect_within(
+            &self,
+            busy_deadline: Duration,
+            connection_deadline: Duration,
+        ) -> (tokio::net::windows::named_pipe::NamedPipeClient, JoinHandle<()>) {
+            let server = create_owned_test_instance(&self.pipe_name, false).expect("create pipe instance");
+            let client = open_client(&self.pipe_name).expect("open client");
+            server.connect().await.expect("accept client");
+            let permit = Arc::new(Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("busy reply slot");
+            let serving = tokio::spawn(reply_over_limit_within(
+                server,
+                permit,
+                no_grants(),
+                Arc::clone(&self.bypasses),
+                busy_deadline,
+                connection_deadline,
+            ));
+
+            (client, serving)
+        }
+
+        /// Sends `request` on a connection of its own, and returns the whole response.
+        async fn exchange(&self, request: &str) -> String {
+            let (mut client, serving) = self.connect().await;
+            let response = exchange(&mut client, request).await;
+            serving.await.expect("serving task");
+
+            response
+        }
+
+        /// Waits until the broker serves a connection for each of `count` bypass tokens.
+        async fn serves(&self, count: usize) {
+            wait_for_bypass_slots(&self.bypasses, count).await;
+        }
+    }
+
+    async fn wait_for_bypass_slots(bypasses: &BypassAdmission, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while bypasses.claimed.lock().len() != count {
+            assert!(
+                Instant::now() < deadline,
+                "the broker serves a connection for {count} bypass tokens"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn assert_error(response: &str, status: u16, code: &str, case: &str) {
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{case}: {response}"
+        );
+        let body = json_body(response);
+        let mut members: Vec<&String> = body.as_object().expect("a JSON object").keys().collect();
+        members.sort_unstable();
+        assert_eq!(members, ["Code", "Message"], "{case}: {response}");
+        assert_eq!(body["Code"], code, "{case}: {response}");
+    }
+
+    fn assert_started(response: &str) {
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(json_body(response)["OperationId"].is_string(), "{response}");
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_of_the_2_0_encoding_over_the_limit_is_broker_busy_unless_it_is_a_bypass_request_with_a_held_token()
+     {
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let broker = OverLimit::of("busy-v2", &state, capture_the_test_process);
+
+        for (case, request) in [
+            (
+                "an endpoint that answers any client",
+                "GET /v2/health HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "no endpoint",
+                "GET /v2/unknown HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "a request that announces a body and sends none",
+                v2_header(
+                    "POST",
+                    "/v2/package-requests/evaluate",
+                    "application/json",
+                    &[],
+                    "sixteen bytes...",
+                ),
+            ),
+            ("a bypass request without a token", bypass_request(&[], &body)),
+            (
+                "a bypass request with the held token in two headers",
+                bypass_request(&[BYPASS_TOKEN, BYPASS_TOKEN], &body),
+            ),
+            (
+                "a bypass request with a token the broker does not hold",
+                bypass_request(&["t0ken.never-given"], &body),
+            ),
+            (
+                "an execution request with the held token",
+                format!(
+                    "{}{body}",
+                    v2_header(
+                        "POST",
+                        "/v2/package-requests/execute",
+                        "application/json",
+                        &[BYPASS_TOKEN],
+                        &body
+                    )
+                ),
+            ),
+            (
+                "another method on the path of a bypass request, with the held token",
+                v2_header(
+                    "GET",
+                    "/v2/package-requests/execute-bypass",
+                    "application/json",
+                    &[BYPASS_TOKEN],
+                    "",
+                ),
+            ),
+        ] {
+            let response = broker.exchange(&request).await;
+
+            assert_error(&response, 503, "BrokerBusy", case);
+        }
+
+        // None of these replies used up the token, which still authorizes its request.
+        let response = broker.exchange(&bypass_request(&[BYPASS_TOKEN], &body)).await;
+        assert_started(&response);
+    }
+
+    // oracle: mutant answering in the 2.0 encoding a request over the limit whose path does not start with `/v2/`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_over_the_limit_whose_path_is_outside_the_2_0_prefix_gets_the_1_x_busy_reply() {
+        let broker = OverLimit::of("busy-prefix", &broker_state(), capture_the_test_process);
+
+        for path in ["/v1/health", "/v2", "/v20/health", "/V2/health", "/"] {
+            let response = broker
+                .exchange(&format!(
+                    "GET {path} HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n\r\n"
+                ))
+                .await;
+
+            assert!(response.starts_with("HTTP/1.1 503"), "{path}: {response}");
+            // Every 1.x error names its kind, and no response of the 2.0 encoding has this member.
+            assert_eq!(json_body(&response)["ResponseKind"], "ErrorResponse", "{path}");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bypass_request_over_the_limit_with_a_held_token_is_broker_busy_only_while_another_one_with_that_token_is_served()
+     {
+        const OTHER_TOKEN: &str = "another-t0ken";
+
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        let other_body = bypass_body("request-2");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        give_bypass_token(&state, OTHER_TOKEN, &other_body);
+        let body = body.to_string();
+        let other_body = other_body.to_string();
+        let broker = OverLimit::of("bypass-token", &state, capture_the_test_process);
+
+        // The broker serves the first request from its header on, and until its body has arrived.
+        let (mut first, first_serving) = broker.connect().await;
+        write_request(&mut first, &bypass_header(&[BYPASS_TOKEN], &body)).await;
+        broker.serves(1).await;
+
+        let busy = broker.exchange(&bypass_request(&[BYPASS_TOKEN], &body)).await;
+        assert_error(&busy, 503, "BrokerBusy", "the same token");
+
+        // A request with another token the broker holds is served meanwhile.
+        let other = broker.exchange(&bypass_request(&[OTHER_TOKEN], &other_body)).await;
+        assert_started(&other);
+
+        // The busy reply left the token to the request the broker was serving.
+        let served = exchange(&mut first, &body).await;
+        assert_started(&served);
+        first_serving.await.expect("serving task");
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bypass_request_over_the_limit_is_served_once_the_broker_serves_no_other_one_with_its_token() {
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let broker = OverLimit::of("bypass-token-again", &state, capture_the_test_process);
+
+        // A request that starts no operation does not use up its token.
+        let refused = broker
+            .exchange(&format!(
+                "{}{body}",
+                v2_header(
+                    "POST",
+                    "/v2/package-requests/execute-bypass",
+                    "text/plain",
+                    &[BYPASS_TOKEN],
+                    &body
+                )
+            ))
+            .await;
+        assert_error(&refused, 415, "UnsupportedMediaType", "another media type");
+
+        let served = broker.exchange(&bypass_request(&[BYPASS_TOKEN], &body)).await;
+        assert_started(&served);
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_held_bypass_token_gets_a_connection_beyond_those_the_broker_allows() {
+        let state = broker_state();
+        let bypasses = Arc::new(BypassAdmission::for_broker(
+            Arc::clone(&state),
+            capture_the_test_process,
+            Arc::default(),
+        ));
+        let pipe_name = unique_pipe_name("bypass-slots");
+        // The broker reads the request of one client over the connection limit at a time.
+        let (shutdown, mut dispatched, task) = spawn_accept_loop(&pipe_name, limits(1, 1));
+        let admitted = open_client_when_listening(&pipe_name).await;
+        let (admitted_server, admission) = next_dispatched(&mut dispatched).await;
+        assert!(matches!(admission, Admission::Serve(_)));
+
+        let mut clients = Vec::new();
+        for index in 0..3 {
+            let token = format!("t0ken-{index}");
+            let body = bypass_body(&format!("request-{index}"));
+            give_bypass_token(&state, &token, &body);
+            let body = body.to_string();
+            let mut client = open_client_when_listening(&pipe_name).await;
+            let (server, admission) = next_dispatched(&mut dispatched).await;
+            let Admission::Busy(permit) = admission else {
+                panic!("a client over the connection limit is handed off as over the limit");
+            };
+            let serving = tokio::spawn(reply_over_limit(server, permit, no_grants(), Arc::clone(&bypasses)));
+            // The broker serves the request until its body has arrived.
+            write_request(&mut client, &bypass_header(&[&token], &body)).await;
+            wait_for_bypass_slots(&bypasses, index + 1).await;
+            clients.push((client, serving, body));
+        }
+
+        for (mut client, serving, body) in clients {
+            let response = exchange(&mut client, &body).await;
+            assert_started(&response);
+            serving.await.expect("serving task");
+        }
+        drop((admitted, admitted_server, admission));
+        shutdown.cancel();
+        task.await.expect("accept loop task");
+    }
+
+    // oracle: mutant closing at the busy deadline a connection the broker serves for a bypass token
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_served_for_a_bypass_token_outlives_the_busy_deadline() {
+        const BUSY_DEADLINE: Duration = Duration::from_millis(200);
+
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let broker = OverLimit::of("bypass-deadline", &state, capture_the_test_process);
+
+        let (mut client, serving) = broker.connect_within(BUSY_DEADLINE, Duration::from_secs(10)).await;
+        write_request(&mut client, &bypass_header(&[BYPASS_TOKEN], &body)).await;
+        broker.serves(1).await;
+
+        // A client that connects later and sends nothing is closed at the busy deadline.
+        let (_idle, idle_serving) = broker.connect_within(BUSY_DEADLINE, Duration::from_secs(10)).await;
+        tokio::time::timeout(Duration::from_secs(3), idle_serving)
+            .await
+            .expect("the idle connection is closed at the busy deadline")
+            .expect("serving task");
+
+        let response = exchange(&mut client, &body).await;
+        assert_started(&response);
+        serving.await.expect("serving task");
+    }
+
+    fn capture_no_client(_server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+        anyhow::bail!("the test looks up neither the client process nor its user")
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §authentication
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bypass_request_over_the_limit_from_a_client_the_broker_does_not_authenticate_is_unauthenticated() {
+        type Capture = fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>;
+
+        let captures: [(&str, Capture); 2] = [
+            (
+                "a client whose process the broker does not identify",
+                capture_no_process,
+            ),
+            ("a client the broker can look up nothing of", capture_no_client),
+        ];
+
+        for (case, capture) in captures {
+            let state = broker_state();
+            let body = bypass_body("request-1");
+            give_bypass_token(&state, BYPASS_TOKEN, &body);
+            let body = body.to_string();
+            let broker = OverLimit::of("bypass-unauthenticated", &state, capture);
+
+            let response = broker.exchange(&bypass_request(&[BYPASS_TOKEN], &body)).await;
+            assert_error(&response, 401, "Unauthenticated", case);
+
+            // `UnsupportedMediaType` comes before `Unauthenticated` in the order of the outcomes.
+            let response = broker
+                .exchange(&format!(
+                    "{}{body}",
+                    v2_header(
+                        "POST",
+                        "/v2/package-requests/execute-bypass",
+                        "text/plain",
+                        &[BYPASS_TOKEN],
+                        &body
+                    )
+                ))
+                .await;
+            assert_error(&response, 415, "UnsupportedMediaType", case);
+        }
+    }
+
+    static FIRST_CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
+    static FIRST_CAPTURE_RELEASED: AtomicBool = AtomicBool::new(false);
+    static FIRST_CAPTURE_RETURNED: AtomicBool = AtomicBool::new(false);
+
+    /// Captures the test process, the first time only once `FIRST_CAPTURE_RELEASED` is set.
+    fn capture_the_first_client_late(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+        if !FIRST_CAPTURE_STARTED.swap(true, Ordering::SeqCst) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !FIRST_CAPTURE_RELEASED.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            FIRST_CAPTURE_RETURNED.store(true, Ordering::SeqCst);
+        }
+
+        capture_the_test_process(server)
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bypass_request_over_the_limit_is_served_once_the_connection_that_carried_its_token_has_ended() {
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let broker = OverLimit::of("bypass-left", &state, capture_the_first_client_late);
+
+        // The first client leaves while the broker still looks up who it is.
+        let (mut first, first_serving) = broker.connect().await;
+        write_request(&mut first, &bypass_request(&[BYPASS_TOKEN], &body)).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !FIRST_CAPTURE_STARTED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the broker looks up the first client");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(10), first_serving)
+            .await
+            .expect("the connection ends once its client has left")
+            .expect("serving task");
+
+        // The broker serves no request with the token now, although that lookup has not returned.
+        let response = broker.exchange(&bypass_request(&[BYPASS_TOKEN], &body)).await;
+        let lookup_had_returned = FIRST_CAPTURE_RETURNED.load(Ordering::SeqCst);
+        FIRST_CAPTURE_RELEASED.store(true, Ordering::SeqCst);
+
+        assert_started(&response);
+        assert!(!lookup_had_returned, "the lookup of the first client was still pending");
+    }
+
+    // oracle: mutant leaving the capture of a client served for a bypass token blocked after its connection ended, which keeps its thread until the connection deadline
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_capture_of_a_client_served_for_a_bypass_token_ends_when_its_connection_does() {
+        use std::io::Read as _;
+
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let (reader, _writer) = anonymous_pipe();
+        let (capturing_tx, mut capturing) = tokio::sync::mpsc::unbounded_channel();
+        let (returned_tx, mut returned) = tokio::sync::mpsc::unbounded_channel();
+        let broker = OverLimit {
+            pipe_name: unique_pipe_name("bypass-capture-cancelled"),
+            bypasses: Arc::new(BypassAdmission::new(
+                move |request| crate::v2::routes::held_bypass_token(&state, request),
+                // A capture that waits in synchronous I/O for as long as nothing cancels it.
+                move |_server| {
+                    capturing_tx.send(()).expect("the test holds the receiver");
+                    let mut byte = [0u8; 1];
+                    let read = (&reader).read(&mut byte).context("read the pipe");
+                    returned_tx.send(()).expect("the test holds the receiver");
+                    read.map(|_read| axum::Router::new())
+                },
+            )),
+        };
+
+        let (mut client, serving) = broker.connect().await;
+        write_request(&mut client, &bypass_request(&[BYPASS_TOKEN], &body)).await;
+        recv_within(&mut capturing, "the broker captures the client").await;
+        drop(client);
+
+        // The wait is shorter than the connection deadline, at which any capture ends.
+        recv_within(&mut returned, "the capture ends once its connection has").await;
+        serving.await.expect("serving task");
+    }
+
+    // oracle: contract Devolutions/now-libraries@5ca59890e65f:policies/CONTRACT.wire.md §bypass
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bypass_request_over_the_per_user_limit_with_a_held_token_is_served() {
+        let state = broker_state();
+        let body = bypass_body("request-1");
+        give_bypass_token(&state, BYPASS_TOKEN, &body);
+        let body = body.to_string();
+        let pipe_name = unique_pipe_name("bypass-per-user");
+        let bypasses = Arc::new(BypassAdmission::for_broker(
+            Arc::clone(&state),
+            capture_the_test_process,
+            Arc::default(),
+        ));
+        let busy_replies = Arc::new(Semaphore::new(1));
+        let connection_permits = Arc::new(Semaphore::new(8));
+        // The user of the test process may have one connection.
+        let admission = Arc::new(UserAdmission::new(
+            1,
+            Arc::clone(&busy_replies),
+            no_grants(),
+            Arc::clone(&bypasses),
+        ));
+        let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let connect = async || {
+            connect_admitted(
+                &pipe_name,
+                &admission,
+                &connection_permits,
+                served_tx.clone(),
+                Arc::clone(&release),
+            )
+            .await
+        };
+        let (_admitted, admitted_task) = connect().await;
+        recv_within(&mut served, "the first client of the user is served").await;
+
+        // The broker serves the bypass request from its header on, and until its body has arrived.
+        let (mut held, held_task) = connect().await;
+        write_request(&mut held, &bypass_header(&[BYPASS_TOKEN], &body)).await;
+        wait_for_bypass_slots(&bypasses, 1).await;
+        // Its connection left the only busy reply slot to the next client over the limit.
+        let (mut other, other_task) = connect().await;
+        let busy = exchange(
+            &mut other,
+            "GET /v2/health HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let response = exchange(&mut held, &body).await;
+
+        assert_error(&busy, 503, "BrokerBusy", "another request over the per-user limit");
+        assert_started(&response);
+
+        other_task.await.expect("serving task");
+        held_task.await.expect("serving task");
+        release.add_permits(1);
+        admitted_task.await.expect("serving task");
     }
 
     const HEALTH_REQUEST: &str = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -2008,6 +2911,13 @@ mod tests {
             MAX_CONCURRENT_GRANT_CONNECTIONS,
             |_| None,
             |_| anyhow::bail!("no grant is pending"),
+        ))
+    }
+
+    fn no_bypasses() -> Arc<BypassAdmission> {
+        Arc::new(BypassAdmission::new(
+            |_| None,
+            |_| anyhow::bail!("the broker holds no bypass token"),
         ))
     }
 
@@ -2091,6 +3001,7 @@ mod tests {
             MAX_CONCURRENT_CONNECTIONS_PER_USER,
             Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
             grant_admission,
+            no_bypasses(),
         ));
         let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
         let release_local = Arc::new(Semaphore::new(0));
@@ -2165,7 +3076,12 @@ mod tests {
             let Admission::Busy(permit) = admission else {
                 panic!("a client over the connection limit is handed off as over the limit");
             };
-            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grant_admission)));
+            let serving = tokio::spawn(reply_over_limit(
+                server,
+                permit,
+                Arc::clone(&grant_admission),
+                no_bypasses(),
+            ));
             write_request(&mut client, &grant_request(grant)).await;
             recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
             grant_clients.push((client, serving));
@@ -2203,7 +3119,12 @@ mod tests {
         let (admission, mut grant_served, release_grant) = held_grant_admission(MAX_GRANT_CONNECTIONS, store);
         let busy_replies = Arc::new(Semaphore::new(1));
         let connection_permits = Arc::new(Semaphore::new(8));
-        let admission = Arc::new(UserAdmission::new(1, Arc::clone(&busy_replies), admission));
+        let admission = Arc::new(UserAdmission::new(
+            1,
+            Arc::clone(&busy_replies),
+            admission,
+            no_bypasses(),
+        ));
         let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
         let release_local = Arc::new(Semaphore::new(0));
         let connect = async || {
@@ -2293,6 +3214,8 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: crate::remote_grant::RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
+            operations: Default::default(),
         });
         // The test process is the client, and its executable is not signed.
         let client = PipeClient::from_current_process().expect("capture the test process");
@@ -2369,7 +3292,7 @@ mod tests {
             let permit = Arc::new(Semaphore::new(1))
                 .try_acquire_owned()
                 .expect("busy reply slot");
-            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants)));
+            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants), no_bypasses()));
             responses.push(exchange(&mut client, &request).await);
             serving.await.expect("serving task");
         }
@@ -2411,7 +3334,7 @@ mod tests {
                 .expect("busy reply slot");
             (
                 client,
-                tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants))),
+                tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants), no_bypasses())),
             )
         };
 
@@ -2441,17 +3364,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
         use std::io::Read as _;
-        use std::os::windows::io::FromRawHandle as _;
 
-        let mut read = windows::Win32::Foundation::HANDLE::default();
-        let mut write = windows::Win32::Foundation::HANDLE::default();
-        // SAFETY: Both output pointers are valid, and no security attributes are passed.
-        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
-            .expect("create an anonymous pipe");
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+        let (mut reader, _writer) = anonymous_pipe();
         let deadline = Instant::now() + Duration::from_millis(200);
         let capture = spawn_interruptible_capture(deadline, move || {
             let mut byte = [0u8; 1];
@@ -2464,6 +3378,47 @@ mod tests {
 
         assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
         assert!(deadline <= Instant::now());
+    }
+
+    // oracle: mutant leaving the capture of a client whose connection ended blocked in synchronous I/O until its deadline, which keeps its thread
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_blocked_in_synchronous_io_ends_when_it_is_cancelled() {
+        use std::io::Read as _;
+
+        let (mut reader, _writer) = anonymous_pipe();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let cancelled = CancellationToken::new();
+        let capture = spawn_cancellable_capture(deadline, cancelled.clone(), move || {
+            let mut byte = [0u8; 1];
+            reader.read(&mut byte).context("read the pipe")
+        });
+
+        cancelled.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), capture)
+            .await
+            .expect("the blocked capture ends once it is cancelled")
+            .expect("the capture does not panic");
+
+        assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
+        assert!(Instant::now() < deadline);
+    }
+
+    /// The two ends of an anonymous pipe: one to read from, which blocks while the other one is open and writes
+    /// nothing.
+    fn anonymous_pipe() -> (std::fs::File, std::fs::File) {
+        use std::os::windows::io::FromRawHandle as _;
+
+        let mut read = windows::Win32::Foundation::HANDLE::default();
+        let mut write = windows::Win32::Foundation::HANDLE::default();
+        // SAFETY: Both output pointers are valid, and no security attributes are passed.
+        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
+            .expect("create an anonymous pipe");
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let reader = unsafe { std::fs::File::from_raw_handle(read.0) };
+        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+        let writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+
+        (reader, writer)
     }
 
     // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends
@@ -2494,6 +3449,7 @@ mod tests {
             server,
             permit,
             Arc::clone(&grants),
+            no_bypasses(),
             Duration::from_millis(100),
             Duration::from_millis(300),
         ));
@@ -2537,6 +3493,7 @@ mod tests {
                 server,
                 permit,
                 Arc::clone(&grants),
+                no_bypasses(),
                 BUSY_DEADLINE,
                 Duration::from_secs(10),
             ));
@@ -2578,10 +3535,30 @@ mod tests {
         anyhow::bail!("injected capture failure")
     }
 
-    /// Counts the warnings emitted on the thread it is the default subscriber of.
-    struct WarningCounter(Arc<std::sync::atomic::AtomicUsize>);
+    /// Counts the events at least as severe as a level that are emitted on the thread it is the default subscriber of.
+    struct EventCounter {
+        events: Arc<std::sync::atomic::AtomicUsize>,
+        least_severe: tracing::Level,
+    }
 
-    impl tracing::Subscriber for WarningCounter {
+    impl EventCounter {
+        fn of_warnings(events: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                events,
+                least_severe: tracing::Level::WARN,
+            }
+        }
+
+        /// Counts every event that a log at the level `INFO` holds.
+        fn above_debug(events: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                events,
+                least_severe: tracing::Level::INFO,
+            }
+        }
+    }
+
+    impl tracing::Subscriber for EventCounter {
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -2595,8 +3572,9 @@ mod tests {
         fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                self.0.fetch_add(1, Ordering::SeqCst);
+            // A more severe level compares as the lesser one.
+            if *event.metadata().level() <= self.least_severe {
+                self.events.fetch_add(1, Ordering::SeqCst);
             }
         }
 
@@ -2609,10 +3587,10 @@ mod tests {
     #[tokio::test]
     async fn rejections_of_clients_whose_user_or_identity_cannot_be_captured_are_rate_limited_in_the_log() {
         let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&warnings)));
+        let _subscriber = tracing::subscriber::set_default(EventCounter::of_warnings(Arc::clone(&warnings)));
         let pipe_name = unique_pipe_name("unauthenticated");
         let connection_permits = Arc::new(Semaphore::new(1));
-        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants(), no_bypasses());
         let was_served = AtomicBool::new(false);
 
         type Lookup = fn(&NamedPipeServer) -> anyhow::Result<Sid>;
@@ -2651,6 +3629,43 @@ mod tests {
         );
     }
 
+    // oracle: mutant logging every client whose process the broker fails to identify, where it identifies them or where it serves them, or logging its connection and its disconnection at `INFO`, which lets a local flood of such connections fill the log
+    #[tokio::test]
+    async fn clients_whose_process_is_not_identified_are_rate_limited_in_the_log() {
+        static EVENTS: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
+            std::sync::LazyLock::new(Arc::default);
+
+        /// Identifies no client process, like [`capture_no_process`], and counts the events of the capture.
+        ///
+        /// The capture runs on another thread than the test, where the subscriber of the test counts nothing.
+        fn capture(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+            let _subscriber = tracing::subscriber::set_default(EventCounter::above_debug(Arc::clone(&EVENTS)));
+            capture_no_process(server)
+        }
+
+        let _subscriber = tracing::subscriber::set_default(EventCounter::above_debug(Arc::clone(&EVENTS)));
+        let unidentified = Arc::new(UnidentifiedClientLog::default());
+
+        for tag in ["unidentified-first", "unidentified-second"] {
+            let health = exchange_reporting(
+                tag,
+                capture,
+                "GET /v2/health HTTP/1.1\r\nHost: broker\r\n\r\n",
+                Arc::clone(&unidentified),
+            )
+            .await;
+
+            assert!(health.starts_with("HTTP/1.1 200"), "the client is served: {health}");
+        }
+
+        // The lines of each connection are below `INFO`, so the warning for the first client is the only event counted.
+        assert_eq!(
+            EVENTS.load(Ordering::SeqCst),
+            1,
+            "only the first of the clients is logged"
+        );
+    }
+
     // oracle: regression #2029
     #[tokio::test]
     async fn connected_client_user_is_looked_up_from_the_pipe() {
@@ -2662,6 +3677,147 @@ mod tests {
         let user_sid = connected_pipe_client_user_sid(&server).expect("look up the client user");
 
         assert!(user_sid == current_user_sid());
+    }
+
+    /// A broker without a policy that authenticates the test process.
+    fn broker_state() -> Arc<BrokerState> {
+        Arc::new(BrokerState {
+            policy_store: crate::policy_store::PolicyStore::for_tests(None),
+            executor: Arc::new(crate::executor::DryRunExecutor),
+            pipe_name: "test-pipe".to_owned(),
+            tracker: crate::operation_tracker::OperationTracker::new(),
+            skip_signature_validation: true,
+            manager_probe_cache: Default::default(),
+            remote_grants: crate::remote_grant::RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
+            operations: Default::default(),
+        })
+    }
+
+    fn capture_the_test_process(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+        ConnectedClient::capture(server, |_server| PipeClient::from_current_process())
+    }
+
+    fn capture_no_process(server: &NamedPipeServer) -> anyhow::Result<ConnectedClient> {
+        ConnectedClient::capture(server, |_server| anyhow::bail!("the test identifies no client process"))
+    }
+
+    /// Connects a client, admits and serves it like the pipe server does with `capture` as the identity capture,
+    /// and returns what the client reads once it wrote `request`, up to the end of the connection.
+    async fn exchange_captured(
+        tag: &str,
+        capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
+        request: &str,
+    ) -> String {
+        exchange_reporting(tag, capture, request, Arc::default()).await
+    }
+
+    /// Exchanges `request` like [`exchange_captured`], with a broker that reports to `unidentified` the clients
+    /// whose process it fails to identify.
+    async fn exchange_reporting(
+        tag: &str,
+        capture: fn(&NamedPipeServer) -> anyhow::Result<ConnectedClient>,
+        request: &str,
+        unidentified: Arc<UnidentifiedClientLog>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let pipe_name = unique_pipe_name(tag);
+        let connection_permits = Arc::new(Semaphore::new(1));
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants(), no_bypasses());
+        let server = create_owned_test_instance(&pipe_name, true).expect("create pipe instance");
+        let mut client = open_client(&pipe_name).expect("open client");
+        server.connect().await.expect("accept client");
+        let permit = Arc::clone(&connection_permits)
+            .try_acquire_owned()
+            .expect("connection slot");
+        let state = broker_state();
+        let serving = tokio::spawn(async move {
+            admission
+                .serve(
+                    server,
+                    permit,
+                    connected_pipe_client_user_sid,
+                    capture,
+                    ConnectedClient::user_sid,
+                    |server, client| serve_client(state, server, client, &unidentified),
+                )
+                .await;
+        });
+
+        client.write_all(request.as_bytes()).await.expect("write request");
+        let mut response = Vec::new();
+        // The end of a pipe whose server closed reads as an error or as the end of the stream.
+        let _ = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+            .await
+            .expect("the connection is closed promptly");
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("the serving task ends")
+            .expect("the serving task does not panic");
+
+        String::from_utf8(response).expect("UTF-8 response")
+    }
+
+    fn json_body(response: &str) -> serde_json::Value {
+        let body = response.split_once("\r\n\r\n").expect("response body").1;
+        serde_json::from_str(body).expect("JSON response body")
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §authentication
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_whose_process_is_not_identified_is_answered_as_one_the_broker_does_not_authenticate() {
+        let health = exchange_captured(
+            "unidentified-health",
+            capture_no_process,
+            "GET /v2/health HTTP/1.1\r\nHost: broker\r\n\r\n",
+        )
+        .await;
+        let capabilities = exchange_captured(
+            "unidentified-capabilities",
+            capture_no_process,
+            "GET /v2/capabilities HTTP/1.1\r\nHost: broker\r\n\r\n",
+        )
+        .await;
+
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+        assert_eq!(json_body(&health), serde_json::json!({ "Status": "Paused" }));
+        assert!(capabilities.starts_with("HTTP/1.1 401"), "{capabilities}");
+        assert_eq!(json_body(&capabilities)["Code"], "Unauthenticated", "{capabilities}");
+    }
+
+    // oracle: mutant sending a response to a 1.x request of a client whose process is not identified, which no 1.x route serves
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_whose_process_is_not_identified_gets_no_response_to_a_1_x_request() {
+        let response = exchange_captured(
+            "unidentified-v1",
+            capture_no_process,
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+
+        assert_eq!(response, "");
+    }
+
+    // oracle: mutant serving a client whose process is identified as one whose process is not, so that no request of its is authenticated
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_whose_process_is_identified_is_served_as_that_process() {
+        let v1_health = exchange_captured(
+            "identified-v1",
+            capture_the_test_process,
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        let capabilities = exchange_captured(
+            "identified-capabilities",
+            capture_the_test_process,
+            "GET /v2/capabilities HTTP/1.1\r\nHost: broker\r\n\r\n",
+        )
+        .await;
+
+        assert!(v1_health.starts_with("HTTP/1.1 200"), "{v1_health}");
+        assert!(capabilities.starts_with("HTTP/1.1 200"), "{capabilities}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

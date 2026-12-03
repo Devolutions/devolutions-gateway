@@ -1,10 +1,16 @@
 //! Router and connection serving helpers.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::response::Response;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tracing::warn;
+use win_api_wrappers::identity::sid::Sid;
+
+use super::BrokerState;
 
 /// How long a client may take to send a complete request header before the connection is closed.
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -15,6 +21,36 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     serve_connection_with_header_timeout(stream, router, REQUEST_HEADER_TIMEOUT).await;
+}
+
+/// Serve the connection of a client whose process the broker did not identify.
+///
+/// A request of the 2.0 encoding gets the answer of a client the broker does not authenticate.
+/// The 1.x routes serve no client the broker did not identify, so the connection is closed without a response once
+/// the header of any other request is read.
+/// `user_sid` is the user the client process seemed to run as.
+pub(crate) async fn serve_unidentified_connection<S>(stream: S, state: Arc<BrokerState>, user_sid: Sid)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let unanswered = Arc::new(Notify::new());
+    let never_answered = axum::Router::new().fallback({
+        let unanswered = Arc::clone(&unanswered);
+        move || {
+            let unanswered = Arc::clone(&unanswered);
+            async move {
+                unanswered.notify_one();
+                // The connection is dropped while this request waits, so nothing is ever written for it.
+                std::future::pending::<Response>().await
+            }
+        }
+    });
+    let router = crate::v2::routes::route_unidentified(state, user_sid, never_answered);
+
+    tokio::select! {
+        () = serve_connection(stream, router) => {}
+        () = unanswered.notified() => {}
+    }
 }
 
 /// Serve one HTTP/1 connection, closing it when the request header is not received within `header_timeout`.

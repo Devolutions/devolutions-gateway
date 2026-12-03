@@ -4,5 +4,7 @@ mod operations;
 mod owner;
 mod plan;
 
-pub use self::operations::{Caller, Existing, OperationState, Operations, RETENTION, Start, StartedOperation, Status};
+pub use self::operations::{
+    Caller, Existing, IdentifyPipeClient, OperationState, Operations, RETENTION, Start, StartedOperation, Status,
+};
 pub use self::owner::Owner;

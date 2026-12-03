@@ -538,10 +538,14 @@ impl ChannelVersion {
 }
 
 #[cfg(windows)]
-pub use windows_channel::{open_operation_channel, open_operation_channel_announcing};
+pub use windows_channel::{
+    AdmitClient, Audience, ChannelPipe, open_operation_channel, open_operation_channel_announcing,
+    open_operation_channel_serving,
+};
 
 #[cfg(windows)]
 mod windows_channel {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::Context as _;
@@ -549,7 +553,8 @@ mod windows_channel {
     use now_policy_api::{EventChannel, EventChannelKind};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-    use tracing::debug;
+    use tokio_util::sync::CancellationToken;
+    use tracing::{debug, trace, warn};
     use win_api_wrappers::identity::sid::Sid;
     use win_api_wrappers::security::acl::{Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee};
     use win_api_wrappers::security::attributes::SecurityAttributesInit;
@@ -573,6 +578,141 @@ mod windows_channel {
     /// the kernel pipe buffer is full, i.e. the client stopped reading.
     const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+    /// After the channel refused a connection, how long its pipe does not listen ([§event-channel]).
+    ///
+    /// Telling who a client is costs the broker far more than connecting costs a client, so a process that connects in
+    /// a loop would otherwise keep a thread of the broker busy.
+    /// The pipe does not listen during the wait: a client that opens it then gets a busy pipe, not a late first frame.
+    /// A pipe that listened would let a client connect up to this long before the channel tells who it is, and the
+    /// process that connected could be gone by then, with its id given to another process.
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    // UNTESTED: The pause of a channel of the broker is the one second the contract states.
+    // A shorter one lets a process that keeps connecting make the broker identify it more often than the contract
+    // allows, and a longer one keeps the pipe busy for the owner longer than the contract says.
+    // Every test of the pause gives its channel another one; when changing this value, check it against the contract.
+    const REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+
+    /// How long the channel waits for the read of a refused connection to end once it closed the connection, after
+    /// which it gives the pipe up.
+    const REFUSED_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// How long the channel waits for the identification of a client connected to its pipe to complete, after which
+    /// it gives the pipe up ([§event-channel]).
+    ///
+    /// An identification that does not complete would otherwise leave the pipe connected to a client the channel
+    /// knows nothing of, and busy for every other client, for as long as the broker runs.
+    /// An identification reads the executable of the client and validates its signature, which can take seconds, so
+    /// the deadline is well above that.
+    /// It is below the 60 seconds that the channel of an ended operation lives without a client it serves, which an
+    /// identification makes later by its length at most.
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    // UNTESTED: The deadline of a channel of the broker is longer than an identification that completes takes, and
+    // shorter than the 60 seconds the channel of an ended operation lives.
+    // A shorter one closes the channel of an owner whose identification is slow, who then reads no output of the
+    // operation; a longer one keeps a pipe that serves nobody busy for longer than a channel without a client lives.
+    // Every test of the deadline gives its channel another one; when changing this value, check it against the time
+    // the identification of a signed client takes on a loaded machine.
+    const IDENTIFICATION_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// How long after the deadline of its channel an identification that the channel still waited for would be
+    /// interrupted.
+    ///
+    /// The channel abandons an identification at its deadline, and interrupts it then.
+    /// An identification interrupted while its channel waits for it could answer like one that refuses its client, and
+    /// the channel would listen again where it must close, so this is a time that never comes.
+    //
+    // UNTESTED: No identification is interrupted while its channel waits for it.
+    // One interrupted at the deadline of the channel, by a deadline of its own, races the channel closing, and the
+    // channel listens again when the interruption wins.
+    // No test tells that race from the channel closing first; when changing this value or the deadline given to the
+    // identification, check that the deadline comes long after the channel abandoned the identification.
+    const UNABANDONED_INTERRUPTION_DELAY: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+    /// The pipe of a channel, for the identification of the client connected to it.
+    ///
+    /// The identification reaches the pipe through [`ChannelPipe::with`] only, so the pipe is the channel's to take
+    /// back or to close whenever the identification asks it nothing, whether or not the identification ever returns.
+    pub struct ChannelPipe {
+        /// Where the pipe is, locked for each change and never while a query of the pipe runs.
+        state: parking_lot::Mutex<PipeState>,
+    }
+
+    struct PipeState {
+        /// The pipe, unless a query of it runs, or the channel took it back or gave it up.
+        server: Option<NamedPipeServer>,
+        /// Whether the channel gave the pipe up.
+        given_up: bool,
+    }
+
+    impl ChannelPipe {
+        pub(super) fn holding(server: NamedPipeServer) -> Self {
+            Self {
+                state: parking_lot::Mutex::new(PipeState {
+                    server: Some(server),
+                    given_up: false,
+                }),
+            }
+        }
+
+        /// Returns what `query` returns for the pipe, or `None` once the channel took the pipe back or gave it up.
+        ///
+        /// The pipe stays open while `query` runs, so `query` asks the pipe one thing and returns.
+        /// One query runs at a time: a query made while another one runs finds no pipe.
+        pub fn with<T>(&self, query: impl FnOnce(&NamedPipeServer) -> T) -> Option<T> {
+            // The query has the pipe, and the lock is free while it runs, so the channel gives the pipe up without
+            // waiting for the query.
+            let server = self.state.lock().server.take()?;
+            let answer = query(&server);
+
+            let mut state = self.state.lock();
+            if !state.given_up {
+                state.server = Some(server);
+            }
+            // Otherwise the pipe closes here: the channel gave it up while `query` ran.
+
+            Some(answer)
+        }
+
+        /// Takes the pipe back.
+        ///
+        /// The channel takes the pipe once the identification returned, when no query of it runs: a query that ran
+        /// would put the pipe back afterwards, where nothing takes it.
+        fn take(&self) -> Option<NamedPipeServer> {
+            self.state.lock().server.take()
+        }
+
+        /// Closes the pipe without waiting for the identification: now, or as soon as the query of the pipe that
+        /// runs now returns.
+        pub(super) fn give_up(&self) {
+            let mut state = self.state.lock();
+            state.given_up = true;
+            state.server.take();
+        }
+    }
+
+    /// Tells whether the client of a connected event pipe is one the channel sends its frames to.
+    ///
+    /// The channel calls it off the async runtime, so it may block.
+    /// A channel in which it panics, or does not return before the deadline of the channel, serves nobody.
+    /// From that deadline on, the synchronous I/O it waits on is cancelled until it returns.
+    pub type AdmitClient = Arc<dyn Fn(&ChannelPipe) -> bool + Send + Sync>;
+
+    /// The connections an event channel sends its frames on ([§event-channel]).
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    #[derive(Clone)]
+    pub enum Audience {
+        /// The first connection, whatever process it is from.
+        FirstConnection,
+        /// The first connection whose client the function admits.
+        ///
+        /// The channel closes a connection whose client is not admitted without sending a frame on it, and after a
+        /// pause listens again on the same pipe instance.
+        Admitted(AdmitClient),
+    }
+
     /// Create the event channel for an operation.
     ///
     /// The named pipe instance is created (with its security descriptor) before this
@@ -593,6 +733,41 @@ mod windows_channel {
     /// It is otherwise [`open_operation_channel`], except that SYSTEM and Administrators open the pipe of a channel
     /// announcing 2.0 for reading only, as the client user does.
     pub fn open_operation_channel_announcing(
+        version: ChannelVersion,
+        operation_id: &str,
+        client_sid: &Sid,
+    ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
+        open_operation_channel_serving(Audience::FirstConnection, version, operation_id, client_sid)
+    }
+
+    /// Create the event channel for an operation, which sends its frames on a connection of `audience`.
+    ///
+    /// It is otherwise [`open_operation_channel_announcing`].
+    pub fn open_operation_channel_serving(
+        audience: Audience,
+        version: ChannelVersion,
+        operation_id: &str,
+        client_sid: &Sid,
+    ) -> anyhow::Result<(OperationEventSink, EventChannel)> {
+        open_operation_channel_pausing(
+            audience,
+            REFUSAL_PAUSE,
+            IDENTIFICATION_DEADLINE,
+            version,
+            operation_id,
+            client_sid,
+        )
+    }
+
+    /// Create the event channel for an operation, which waits `refusal_pause` after it refused a connection, and
+    /// `identification_deadline` for the identification of a client to complete.
+    ///
+    /// It is otherwise [`open_operation_channel_serving`], whose channels wait [`REFUSAL_PAUSE`] and
+    /// [`IDENTIFICATION_DEADLINE`].
+    pub(super) fn open_operation_channel_pausing(
+        audience: Audience,
+        refusal_pause: Duration,
+        identification_deadline: Duration,
         version: ChannelVersion,
         operation_id: &str,
         client_sid: &Sid,
@@ -629,7 +804,16 @@ mod windows_channel {
         let writer_sink = sink.clone();
         let operation_id = operation_id.to_owned();
         tokio::spawn(async move {
-            run_channel(version, server, writer_sink, &operation_id).await;
+            run_channel(
+                audience,
+                refusal_pause,
+                identification_deadline,
+                version,
+                server,
+                writer_sink,
+                &operation_id,
+            )
+            .await;
         });
 
         Ok((sink, descriptor))
@@ -637,29 +821,47 @@ mod windows_channel {
 
     /// Serve one client connection on the operation's event pipe, best-effort.
     async fn run_channel(
+        audience: Audience,
+        refusal_pause: Duration,
+        identification_deadline: Duration,
         version: ChannelVersion,
         server: NamedPipeServer,
         sink: OperationEventSink,
         operation_id: &str,
     ) {
-        // Wait for a client; once the operation finishes without one, linger only
-        // for a bounded grace period so late clients can still fetch the frames.
-        let connected = tokio::select! {
-            result = server.connect() => result.is_ok(),
-            () = sink.finished() => {
-                matches!(
-                    tokio::time::timeout(NEVER_CONNECTED_LINGER, server.connect()).await,
-                    Ok(Ok(()))
+        let connected = match audience {
+            Audience::FirstConnection => Ok(accept_first(server, &sink).await),
+            Audience::Admitted(admit) => {
+                accept_admitted(
+                    server,
+                    &sink,
+                    &admit,
+                    refusal_pause,
+                    identification_deadline,
+                    operation_id,
                 )
+                .await
             }
         };
-        if !connected {
-            debug!(operation_id, "No client connected to the event channel");
-            return;
-        }
+        let mut server = match connected {
+            Ok(Some(server)) => server,
+            Ok(None) => {
+                debug!(operation_id, "No client connected to the event channel");
+                return;
+            }
+            Err(error) => {
+                // Nobody will read the queue, so it takes no more output.
+                sink.abandon();
+                warn!(
+                    operation_id,
+                    error = format!("{error:#}"),
+                    "Event channel failed before it served a client, continuing without streaming"
+                );
+                return;
+            }
+        };
 
         debug!(operation_id, "Client connected to the event channel");
-        let mut server = server;
 
         let (version_major, version_minor) = version.numbers();
         let hello = EventFrame::Hello {
@@ -707,6 +909,168 @@ mod windows_channel {
         })
         .await;
         debug!(operation_id, "Event channel closed");
+    }
+
+    /// Waits for the first connection on `server`, and returns the pipe once a client is connected.
+    ///
+    /// Returns `None` when no client connects before the channel stops waiting for one.
+    async fn accept_first(server: NamedPipeServer, sink: &OperationEventSink) -> Option<NamedPipeServer> {
+        // Wait for a client; once the operation finishes without one, linger only
+        // for a bounded grace period so late clients can still fetch the frames.
+        let connected = tokio::select! {
+            result = server.connect() => result.is_ok(),
+            () = sink.finished() => {
+                matches!(
+                    tokio::time::timeout(NEVER_CONNECTED_LINGER, server.connect()).await,
+                    Ok(Ok(()))
+                )
+            }
+        };
+
+        connected.then_some(server)
+    }
+
+    /// Waits for the first connection on `server` whose client `admit` admits, and returns the pipe connected to it.
+    ///
+    /// The channel asks `admit` about a client as soon as that client is connected, and waits
+    /// `identification_deadline` for the answer.
+    /// After it refused a connection, its pipe listens again once `refusal_pause` has passed.
+    ///
+    /// Returns `Ok(None)` when no such client connects before the channel stops waiting for one.
+    /// Returns an error when the channel can no longer tell who its pipe is connected to: the pipe is then closed,
+    /// and the channel serves nobody.
+    async fn accept_admitted(
+        server: NamedPipeServer,
+        sink: &OperationEventSink,
+        admit: &AdmitClient,
+        refusal_pause: Duration,
+        identification_deadline: Duration,
+        operation_id: &str,
+    ) -> anyhow::Result<Option<NamedPipeServer>> {
+        // UNTESTED: The wait for the end of the channel is one wait for the whole loop: its 60 seconds start the first
+        // time the loop looks at the wait once the status is terminal, and no refused connection starts them again.
+        // A wait that started again with each refused connection would let a process that connects in a loop keep the
+        // pipe and the queued output for as long as it likes.
+        // The loop looks at the wait only where it pauses and where it listens.
+        // A status that becomes terminal while the channel identifies a client it then refuses, or closes the
+        // connection of that client, therefore starts the 60 seconds once that is over, and a wait that ends at such
+        // a time closes the channel once that is over.
+        // The start is late once at most, and the end is late once at most, whatever the clients do.
+        // No test waits 60 seconds; when changing this function, keep one wait for the whole loop, and let it win over
+        // the pause and over the listening.
+        let linger = async {
+            sink.finished().await;
+            tokio::time::sleep(NEVER_CONNECTED_LINGER).await;
+        };
+        tokio::pin!(linger);
+
+        let mut server = server;
+        // When the pipe listens again, once the channel refused a connection.
+        let mut listens_from = None;
+
+        loop {
+            if let Some(listens_from) = listens_from {
+                // The pipe accepts no client until it listens.
+                tokio::select! {
+                    biased;
+                    () = &mut linger => return Ok(None),
+                    () = tokio::time::sleep_until(listens_from) => {}
+                }
+            }
+
+            let connected = tokio::select! {
+                // A client that connects in a loop is always there, and must not keep the wait from ending.
+                biased;
+                () = &mut linger => return Ok(None),
+                connected = server.connect() => connected,
+            };
+            // UNTESTED: A channel that fails to listen, to close a connection it refused, or to see the read of that
+            // connection end with nothing read, serves nobody and gives its pipe up: each of these exits returns its
+            // error at once, which drops the pipe, and the caller closes the queue.
+            // After any of them the channel no longer knows who its pipe is connected to, and the frames it would
+            // write next could reach a client it refused.
+            // These are the failures for which the contract has the broker close the channel (CONTRACT.wire.md
+            // §event-channel).
+            // No test makes a pipe fail in these ways; when changing this function, check that none of these exits
+            // listens again or returns the pipe.
+            connected.context("failed to listen on the event pipe")?;
+            if listens_from.is_some() {
+                // The pipe still holds the result of a read it started while no client was connected.
+                // Taking it makes the pipe read for this connection, which the wait for the served client to close
+                // its end relies on.
+                let _ = server.try_read(&mut [0u8; 1]);
+            }
+
+            // UNTESTED: The channel hands a client to its identification as soon as the client is connected: this
+            // function awaits nothing between the two, and the identification starts when a thread of the blocking
+            // pool takes it.
+            // In any time left between them, the process that connected may exit and its id go to another process,
+            // which the channel would then identify in its place.
+            // No test bounds that time; when changing this function, keep every wait, the pause after a refusal
+            // included, out of the lines between the connection and this call.
+            let pipe = Arc::new(ChannelPipe::holding(server));
+            // Cancelled once the channel no longer waits for the identification, however this function ends.
+            let abandoned = CancellationToken::new();
+            let _abandoned = abandoned.clone().drop_guard();
+            // The identification is interrupted once the channel abandoned it, and not at a deadline of its own.
+            let admission = crate::pipe::spawn_cancellable_capture(
+                std::time::Instant::now() + identification_deadline + UNABANDONED_INTERRUPTION_DELAY,
+                abandoned.clone(),
+                {
+                    let admit = Arc::clone(admit);
+                    let pipe = Arc::clone(&pipe);
+                    move || Ok(admit(&pipe))
+                },
+            );
+            let admitted = match tokio::time::timeout(identification_deadline, admission).await {
+                // An identification that panics, or that no thread could run, leaves the pipe to this function, which
+                // drops it with the error it returns, so the channel serves nobody.
+                Ok(admitted) => admitted
+                    .context("failed to tell whether the event channel admits a client")?
+                    .context("failed to run the identification of a client of the event channel")?,
+                Err(_) => {
+                    // UNTESTED: The identification that the broker gives its channels waits for other processes in
+                    // synchronous file I/O only, which this cancellation interrupts until the identification returns.
+                    // One that also waited for something else, such as a lock or an event, would keep its thread of
+                    // the blocking pool for as long as that wait lasts, and a client that makes it wait on every
+                    // channel would leave the pool without a thread.
+                    // The test of this cancellation blocks its identification in a read; when changing what
+                    // identifies the clients of a channel, check what it waits for.
+                    abandoned.cancel();
+                    // Nothing here waits for the identification to end.
+                    pipe.give_up();
+                    anyhow::bail!(
+                        "the identification of a client of the event channel did not complete within {identification_deadline:?}"
+                    );
+                }
+            };
+            // A channel that gave its pipe up returned above, so none is found here only when a query of the pipe
+            // panicked, which closed the pipe, and the identification returned all the same.
+            server = pipe
+                .take()
+                .context("the event channel no longer holds the pipe of the client it identified")?;
+            if admitted {
+                return Ok(Some(server));
+            }
+
+            // A process that is refused may connect again after every pause, for as long as the operation runs.
+            trace!(operation_id, "Refused a connection to the event channel");
+            // The same instance listens again: the pipe never has a second one.
+            server
+                .disconnect()
+                .context("failed to close a refused connection to the event channel")?;
+            // The pipe started a read when the client connected, which the disconnection ends.
+            // Its end is awaited here, so that it is not taken for something the next client did.
+            // A client has no write access to the pipe, and a disconnection ends a read at once.
+            match tokio::time::timeout(REFUSED_READ_TIMEOUT, server.read(&mut [0u8; 1])).await {
+                Ok(Ok(0) | Err(_)) => {}
+                Ok(Ok(_)) => anyhow::bail!("a refused connection to the event channel sent bytes"),
+                Err(_) => anyhow::bail!(
+                    "the read of a refused connection to the event channel did not end within {REFUSED_READ_TIMEOUT:?}"
+                ),
+            }
+            listens_from = Some(tokio::time::Instant::now() + refusal_pause);
+        }
     }
 
     /// Write one frame with a bounded deadline.
@@ -1156,7 +1520,7 @@ mod tests {
 }
 
 #[cfg(all(test, windows))]
-mod pipe_tests {
+pub(crate) mod pipe_tests {
     use std::time::Duration;
 
     use now_policy_api::EventChannelKind;
@@ -1190,6 +1554,11 @@ mod pipe_tests {
             .open(&path)
             .expect("connect to event channel pipe");
 
+        read_frames(&mut client).await
+    }
+
+    /// Reads the frames `client` receives, up to `Finish` or to the end of the stream.
+    async fn read_frames(client: &mut tokio::net::windows::named_pipe::NamedPipeClient) -> Vec<EventFrame> {
         let mut decoder = EventFrameDecoder::new();
         let mut frames = Vec::new();
         let mut buffer = [0u8; 4096];
@@ -1500,5 +1869,402 @@ mod pipe_tests {
         assert!(saw_finish, "finish frame must arrive even for slow readers");
         assert!(skipped > 0, "slow reader must observe overflow");
         assert_eq!(received + skipped, (chunk.len() * pushes) as u64);
+    }
+
+    /// An audience that admits the client of each connection as `answers` says, in the order of the connections.
+    fn admitting(answers: &'static [bool]) -> Audience {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+
+        Audience::Admitted(Arc::new(move |pipe| {
+            // An identification asks the pipe for its client more than once, and the channel has the pipe after each.
+            for _ in 0..2 {
+                pipe.with(|_pipe| ()).expect("the channel holds its pipe");
+            }
+            let connection = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *answers.get(connection).expect("the test opens no other connection")
+        }))
+    }
+
+    /// Opens the channel of a 2.0 operation that sends its frames on a connection of `audience`.
+    fn open_serving(audience: Audience, tag: &str) -> (OperationEventSink, String) {
+        let (sink, descriptor) = open_operation_channel_serving(
+            audience,
+            ChannelVersion::V2_0,
+            &test_operation_id(tag),
+            &current_user_sid(),
+        )
+        .expect("open channel");
+
+        (sink, descriptor.path)
+    }
+
+    /// Opens the channel of a 2.0 operation like [`open_serving`], which waits `refusal_pause` after it refused a
+    /// connection.
+    fn open_pausing(audience: Audience, refusal_pause: Duration, tag: &str) -> (OperationEventSink, String) {
+        // The deadline does not pass while the test runs.
+        open_waiting(audience, refusal_pause, Duration::from_secs(600), tag)
+    }
+
+    /// Opens the channel of a 2.0 operation like [`open_pausing`], which waits `identification_deadline` for the
+    /// identification of a client to complete.
+    fn open_waiting(
+        audience: Audience,
+        refusal_pause: Duration,
+        identification_deadline: Duration,
+        tag: &str,
+    ) -> (OperationEventSink, String) {
+        let (sink, descriptor) = windows_channel::open_operation_channel_pausing(
+            audience,
+            refusal_pause,
+            identification_deadline,
+            ChannelVersion::V2_0,
+            &test_operation_id(tag),
+            &current_user_sid(),
+        )
+        .expect("open channel");
+
+        (sink, descriptor.path)
+    }
+
+    /// What opening a pipe fails with when the pipe has no instance that listens.
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    /// Opens the event pipe `pipe_name` for reading, once the pipe listens.
+    pub(crate) async fn connect(pipe_name: &str) -> tokio::net::windows::named_pipe::NamedPipeClient {
+        let path = format!(r"\\.\pipe\{pipe_name}");
+        let connected = async {
+            loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new()
+                    .write(false)
+                    .open(&path)
+                {
+                    Ok(client) => return client,
+                    // The pipe has one instance, which serves another client or does not listen yet.
+                    Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("connect to event channel pipe: {error}"),
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), connected)
+            .await
+            .expect("the pipe listens again")
+    }
+
+    /// Connects to the event pipe `pipe_name`, and returns the bytes the channel sent before it closed the connection.
+    pub(crate) async fn bytes_of_a_closed_connection(pipe_name: &str) -> Vec<u8> {
+        let mut client = connect(pipe_name).await;
+        let mut received = Vec::new();
+        // The read ends with an error when the channel closes the connection, and keeps what it read before.
+        let _ = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut received))
+            .await
+            .expect("the channel closes the connection");
+
+        received
+    }
+
+    const HELLO_2_0: EventFrame = EventFrame::Hello {
+        version_major: 2,
+        version_minor: 0,
+    };
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_channel_for_admitted_clients_sends_its_frames_on_the_connection_of_one() {
+        let (sink, pipe_name) = open_serving(admitting(&[true]), "admitted");
+        sink.stdout(b"output");
+        sink.finish();
+
+        let frames = read_frames(&mut connect(&pipe_name).await).await;
+
+        assert_eq!(
+            frames,
+            [HELLO_2_0, EventFrame::Stdout("output".to_owned()), EventFrame::Finish]
+        );
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_refused_connection_gets_no_frame_and_the_next_admitted_one_gets_them_all() {
+        let (sink, pipe_name) = open_serving(admitting(&[false, false, true]), "refused");
+        sink.stdout(b"output");
+        sink.finish();
+
+        for _ in 0..2 {
+            let received = bytes_of_a_closed_connection(&pipe_name).await;
+            assert_eq!(received, [0u8; 0]);
+            // The channel kept its pipe to refuse the connection: the access control of the pipe gives the user of
+            // the test no right to create an instance of it, however many instances it allows, so creating one
+            // fails for as long as the pipe exists.
+            // It would succeed after a channel closed its pipe, until that channel created another.
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .create(format!(r"\\.\pipe\{pipe_name}"))
+                .expect_err("the channel closed its pipe to refuse the connection");
+        }
+        let frames = read_frames(&mut connect(&pipe_name).await).await;
+
+        assert_eq!(
+            frames,
+            [HELLO_2_0, EventFrame::Stdout("output".to_owned()), EventFrame::Finish]
+        );
+    }
+
+    // oracle: mutant leaving in the pipe the result of the read it started for a refused connection, which ends the wait for the served client to read its last frames as soon as FINISH is written
+    #[tokio::test]
+    async fn the_channel_waits_for_the_client_it_serves_to_close_after_it_refused_a_connection() {
+        let (sink, pipe_name) = open_serving(admitting(&[false, true]), "refused-drain");
+        sink.finish();
+        bytes_of_a_closed_connection(&pipe_name).await;
+
+        let mut client = connect(&pipe_name).await;
+        let frames = read_frames(&mut client).await;
+        let closed = tokio::time::timeout(Duration::from_millis(500), client.read(&mut [0u8; 1])).await;
+
+        assert_eq!(frames, [HELLO_2_0, EventFrame::Finish]);
+        assert!(closed.is_err(), "the channel closed its end first: {closed:?}");
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn the_pipe_of_a_channel_is_busy_during_the_pause_after_a_refusal() {
+        // The pause does not end while the test runs.
+        let (_sink, pipe_name) = open_pausing(admitting(&[false]), Duration::from_secs(600), "busy");
+        bytes_of_a_closed_connection(&pipe_name).await;
+
+        let path = format!(r"\\.\pipe\{pipe_name}");
+        for _ in 0..20 {
+            let error = tokio::net::windows::named_pipe::ClientOptions::new()
+                .write(false)
+                .open(&path)
+                .expect_err("the pipe listens during the pause");
+            assert_eq!(error.raw_os_error(), Some(ERROR_PIPE_BUSY), "{error}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §event-channel
+    // The pipe does not listen for the pause, so no client connects, and none is identified, before the pause ends.
+    #[tokio::test]
+    async fn the_channel_identifies_no_client_within_one_pause_of_a_refusal() {
+        const PAUSE: Duration = Duration::from_millis(300);
+
+        let identified = Arc::new(Mutex::new(Vec::new()));
+        let audience = Audience::Admitted(Arc::new({
+            let identified = Arc::clone(&identified);
+            move |_pipe| {
+                let mut identified = identified.lock().expect("no identification panics");
+                identified.push(std::time::Instant::now());
+                // The first client is refused, and the second one admitted.
+                identified.len() == 2
+            }
+        }));
+        let (sink, pipe_name) = open_pausing(audience, PAUSE, "pause");
+        sink.finish();
+
+        bytes_of_a_closed_connection(&pipe_name).await;
+        let frames = read_frames(&mut connect(&pipe_name).await).await;
+
+        let identified = identified.lock().expect("no identification panics");
+        assert_eq!(frames, [HELLO_2_0, EventFrame::Finish]);
+        let [first, second] = identified[..] else {
+            panic!("the channel identified {} clients", identified.len());
+        };
+        // The channel refused the first client after it identified it.
+        let apart = second.duration_since(first);
+        assert!(PAUSE <= apart, "the identifications are {apart:?} apart");
+    }
+
+    /// Waits until the event pipe `pipe_name` no longer exists.
+    async fn pipe_is_gone(pipe_name: &str) {
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+        let path = format!(r"\\.\pipe\{pipe_name}");
+        let gone = async {
+            loop {
+                match tokio::net::windows::named_pipe::ClientOptions::new()
+                    .write(false)
+                    .open(&path)
+                {
+                    Ok(_) => panic!("the pipe listens"),
+                    Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => return,
+                    // The last handle of the pipe is not closed yet.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), gone)
+            .await
+            .expect("the channel gives its pipe up");
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_channel_whose_identification_of_a_client_panics_sends_no_frame_and_gives_its_pipe_up() {
+        let audience = Audience::Admitted(Arc::new(|_pipe| panic!("the identification fails")));
+        let (sink, pipe_name) = open_serving(audience, "panic");
+        sink.stdout(b"output");
+
+        let received = bytes_of_a_closed_connection(&pipe_name).await;
+        // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §event-channel
+        // The broker closes the channel of an identification that does not complete.
+        pipe_is_gone(&pipe_name).await;
+        let queue_closed = tokio::time::timeout(Duration::from_secs(10), sink.finished()).await;
+        sink.stdout(b"more output");
+
+        assert_eq!(received, [0u8; 0]);
+        // oracle: mutant leaving open the queue of a channel that serves nobody, which goes on taking output that nobody reads
+        queue_closed.expect("the channel left its queue open");
+        assert_eq!(sink.next_frame().await, None);
+    }
+
+    /// An audience whose identification of a client returns once the sender it comes with is dropped, and not before.
+    fn never_identifying() -> (Audience, std::sync::mpsc::Sender<()>) {
+        let (until_dropped, dropped) = std::sync::mpsc::channel::<()>();
+        let dropped = Mutex::new(dropped);
+        let audience = Audience::Admitted(Arc::new(move |_pipe| {
+            let _ = dropped.lock().expect("no identification panics").recv();
+            true
+        }));
+
+        (audience, until_dropped)
+    }
+
+    // oracle: contract Devolutions/now-libraries@3014fcbb899d:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_channel_whose_identification_of_a_client_does_not_complete_sends_no_frame_and_gives_its_pipe_up() {
+        const DEADLINE: Duration = Duration::from_millis(300);
+
+        // The identification runs until the test ends, so the channel never sees it complete.
+        let (audience, _until_the_test_ends) = never_identifying();
+        let (sink, pipe_name) = open_waiting(audience, Duration::from_secs(600), DEADLINE, "no-identification");
+        sink.stdout(b"output");
+
+        // Each of these waits ends within 10 seconds of the connection, while the identification still runs.
+        let received = bytes_of_a_closed_connection(&pipe_name).await;
+        pipe_is_gone(&pipe_name).await;
+        let queue_closed = tokio::time::timeout(Duration::from_secs(10), sink.finished()).await;
+        sink.stdout(b"more output");
+
+        assert_eq!(received, [0u8; 0]);
+        // oracle: mutant leaving open the queue of a channel that serves nobody, which goes on taking output that nobody reads
+        queue_closed.expect("the channel left its queue open");
+        assert_eq!(sink.next_frame().await, None);
+    }
+
+    // oracle: mutant taking the pipe back when the deadline passes, which leaves the pipe connected when a query of it runs then
+    #[tokio::test]
+    async fn a_channel_whose_deadline_passes_while_the_identification_asks_its_pipe_something_gives_its_pipe_up() {
+        // Long enough for the identification to reach its query on a loaded machine.
+        const DEADLINE: Duration = Duration::from_secs(1);
+
+        let (asked, is_asked) = std::sync::mpsc::channel::<()>();
+        let (until_the_pipe_answers, answered) = std::sync::mpsc::channel::<()>();
+        let (_until_the_test_ends, ended) = std::sync::mpsc::channel::<()>();
+        let waits = Mutex::new((asked, answered, ended));
+        let audience = Audience::Admitted(Arc::new(move |pipe| {
+            let waits = waits.lock().expect("no identification panics");
+            let (asked, answered, ended) = &*waits;
+            pipe.with(|_pipe| {
+                let _ = asked.send(());
+                // A channel that waited for this query would wait on the thread that lets the pipe answer, so the query
+                // ends on its own, well after the deadline.
+                let _ = answered.recv_timeout(Duration::from_secs(20));
+            });
+            // The identification runs until the test ends, so the channel never sees it complete.
+            let _ = ended.recv();
+            true
+        }));
+        let (sink, pipe_name) = open_waiting(audience, Duration::from_secs(600), DEADLINE, "asked");
+        let _client = connect(&pipe_name).await;
+
+        // The channel closes its queue as it gives its pipe up.
+        tokio::time::timeout(Duration::from_secs(10), sink.finished())
+            .await
+            .expect("the deadline passes");
+        is_asked
+            .try_recv()
+            .expect("the identification asked the pipe something before the deadline passed");
+        drop(until_the_pipe_answers);
+
+        pipe_is_gone(&pipe_name).await;
+    }
+
+    // oracle: mutant leaving an identification that its channel abandoned at the deadline blocked in synchronous I/O, which keeps its thread for as long as another process holds that I/O up
+    #[tokio::test]
+    async fn an_identification_blocked_in_synchronous_io_ends_once_its_channel_closed_at_the_deadline() {
+        use std::io::Read as _;
+
+        const DEADLINE: Duration = Duration::from_millis(300);
+
+        // Nothing is ever written to this pipe, so a read of it blocks for as long as the test holds its server end.
+        let unanswered_path = format!(r"\\.\pipe\now-package-broker-{}", test_operation_id("unanswered"));
+        let _unanswering = tokio::net::windows::named_pipe::ServerOptions::new()
+            .create(&unanswered_path)
+            .expect("create the pipe");
+        let unanswered = std::fs::File::open(&unanswered_path).expect("open the pipe");
+        let (ended, mut has_ended) = tokio::sync::mpsc::unbounded_channel();
+        let audience = Audience::Admitted(Arc::new(move |_pipe| {
+            let read = (&unanswered).read(&mut [0u8; 1]);
+            let _ = ended.send(read);
+            false
+        }));
+        let (sink, pipe_name) = open_waiting(audience, Duration::from_secs(600), DEADLINE, "blocked");
+        let _client = connect(&pipe_name).await;
+
+        // The channel closes its queue as it gives its pipe up.
+        tokio::time::timeout(Duration::from_secs(10), sink.finished())
+            .await
+            .expect("the deadline passes");
+        let read = tokio::time::timeout(Duration::from_secs(5), has_ended.recv())
+            .await
+            .expect("the identification ends once its channel closed");
+
+        // The identification read nothing: its read was cancelled, or the channel closed before a thread took the
+        // identification, which then never ran.
+        assert!(!matches!(read, Some(Ok(_))), "{read:?}");
+    }
+
+    // oracle: mutant putting back, when the query of it returns, a pipe that the channel gave up while that query ran
+    #[tokio::test]
+    async fn a_pipe_given_up_while_it_is_asked_something_closes_once_it_has_answered() {
+        let pipe_name = format!("now-package-broker-{}", test_operation_id("given-up"));
+        let server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .create(format!(r"\\.\pipe\{pipe_name}"))
+            .expect("create the pipe");
+        let pipe = Arc::new(ChannelPipe::holding(server));
+        let (asked, is_asked) = std::sync::mpsc::channel::<()>();
+        let (until_the_pipe_answers, answered) = std::sync::mpsc::channel::<()>();
+        let query = std::thread::spawn({
+            let pipe = Arc::clone(&pipe);
+            move || {
+                pipe.with(|_pipe| {
+                    asked.send(()).expect("the test waits for the query");
+                    let _ = answered.recv();
+                })
+            }
+        });
+        is_asked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the query of the pipe runs");
+
+        // The query runs until the test lets the pipe answer, so the pipe is given up during it.
+        // oracle: mutant waiting, to give a pipe up, for the query of it that runs, which may never return
+        let given_up = tokio::task::spawn_blocking({
+            let pipe = Arc::clone(&pipe);
+            move || pipe.give_up()
+        });
+        tokio::time::timeout(Duration::from_secs(10), given_up)
+            .await
+            .expect("the channel waits for no query to give its pipe up")
+            .expect("giving a pipe up does not panic");
+        drop(until_the_pipe_answers);
+        let answer = query.join().expect("the query does not panic");
+
+        assert_eq!(answer, Some(()));
+        pipe_is_gone(&pipe_name).await;
+        assert_eq!(pipe.with(|_pipe| ()), None);
     }
 }

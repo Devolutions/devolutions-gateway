@@ -674,10 +674,6 @@ impl PolicyStore {
     ///
     /// Fails when [`Self::policy_management`] does, before it calls `begin_audit` and before it reads or writes the
     /// policy file, because most outcomes carry a policy management state.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no endpoint of the 2.0 encoding replaces the policy yet")
-    )]
     pub(crate) async fn replace_document(
         &self,
         expected_store_token: &v2::StoreToken,
@@ -1312,6 +1308,143 @@ fn clone_observation(observation: &Observation) -> Observation {
             content: observation.document.content.clone(),
             read_only_reason: observation.document.read_only_reason,
         },
+    }
+}
+
+/// A policy file for the tests of the 2.0 endpoints, whose bytes a store reads as it reads those of a real file.
+#[cfg(test)]
+pub(crate) struct TestPolicyFile {
+    content: parking_lot::Mutex<Option<Vec<u8>>>,
+    /// Stands in for the identity of the file, which every write changes.
+    generation: std::sync::atomic::AtomicU32,
+    read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>,
+    next_write: parking_lot::Mutex<Option<TestWriteFault>>,
+}
+
+/// What goes wrong with a write to a [`TestPolicyFile`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TestWriteFault {
+    /// The write fails and leaves the file as it was.
+    Refused,
+    /// The write leaves the file with other bytes than the ones to write.
+    Garbled,
+}
+
+#[cfg(test)]
+impl TestPolicyFile {
+    /// A file with `content` that the store may replace, or no file where the store may create one.
+    pub(crate) fn holding(content: Option<&str>) -> Arc<Self> {
+        Self::new(content, None)
+    }
+
+    /// A file with `content` at a path the store does not write to.
+    pub(crate) fn read_only(content: &str) -> Arc<Self> {
+        Self::new(
+            Some(content),
+            Some((PolicyWriteCapability::ReadOnly, PolicyReadOnlyReason::UnsafePath)),
+        )
+    }
+
+    /// The bytes the file holds, when it exists.
+    pub(crate) fn content(&self) -> Option<Vec<u8>> {
+        self.content.lock().clone()
+    }
+
+    /// Makes the next write to the file go wrong as `fault` says.
+    pub(crate) fn fail_next_write(&self, fault: TestWriteFault) {
+        *self.next_write.lock() = Some(fault);
+    }
+
+    fn new(content: Option<&str>, read_only: Option<(PolicyWriteCapability, PolicyReadOnlyReason)>) -> Arc<Self> {
+        Arc::new(Self {
+            content: parking_lot::Mutex::new(content.map(|content| content.as_bytes().to_vec())),
+            generation: std::sync::atomic::AtomicU32::new(1),
+            read_only,
+            next_write: parking_lot::Mutex::new(None),
+        })
+    }
+
+    /// Returns a store that watches this file.
+    pub(crate) fn store(self: &Arc<Self>) -> Arc<PolicyStore> {
+        PolicyStore::load_with_storage(
+            Some(PathBuf::from(r"C:\policy.json")),
+            Arc::clone(self) as Arc<dyn PolicyStorage>,
+            Monitoring::Available,
+        )
+    }
+
+    fn observation(&self) -> Observation {
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        match self.content.lock().as_deref() {
+            Some(content) => windows::test_file_observation(content, generation, self.read_only),
+            None => windows::test_missing_file_observation(self.read_only),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PolicyStorage for TestPolicyFile {
+    fn observe(&self, _source: PolicyConfigurationSource, _path: &Path) -> Observation {
+        self.observation()
+    }
+
+    fn observe_for_write(&self, source: PolicyConfigurationSource, path: &Path) -> Observation {
+        let mut observation = self.observe(source, path);
+        if observation.state != PolicyManagementState::Missing {
+            observation.retained_target = Some(windows::RetainedPolicyFile::for_fake(observation.fingerprint.clone()));
+        }
+        observation
+    }
+
+    fn create(
+        &self,
+        _source: PolicyConfigurationSource,
+        _configured_path: &Path,
+        _observation: &Observation,
+        _bytes: &[u8],
+    ) -> Result<PersistedPolicy, WriteFailure> {
+        Err(WriteFailure::PrePublication(anyhow::anyhow!(
+            "this storage double takes no 1.x policy"
+        )))
+    }
+
+    fn replace(
+        &self,
+        _source: PolicyConfigurationSource,
+        _configured_path: &Path,
+        _observation: &mut Observation,
+        _bytes: &[u8],
+    ) -> Result<PersistedPolicy, WriteFailure> {
+        Err(WriteFailure::PrePublication(anyhow::anyhow!(
+            "this storage double takes no 1.x policy"
+        )))
+    }
+
+    fn write_document(
+        &self,
+        _source: PolicyConfigurationSource,
+        _configured_path: &Path,
+        observation: &mut Observation,
+        bytes: &[u8],
+    ) -> Result<Observation, WriteFailure> {
+        if self.observation().fingerprint != observation.fingerprint {
+            return Err(WriteFailure::ConcurrentChange(anyhow::anyhow!(
+                "the file is not the one the observation saw"
+            )));
+        }
+        let written = match self.next_write.lock().take() {
+            Some(TestWriteFault::Refused) => {
+                return Err(WriteFailure::PrePublication(anyhow::anyhow!(
+                    "the file cannot be written"
+                )));
+            }
+            Some(TestWriteFault::Garbled) => b"{".to_vec(),
+            None => bytes.to_vec(),
+        };
+        *self.content.lock() = Some(written);
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.observation())
     }
 }
 

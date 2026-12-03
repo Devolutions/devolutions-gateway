@@ -47,6 +47,7 @@ mod responses;
 pub use connection::serve_connection;
 #[cfg(test)]
 pub(crate) use connection::serve_connection_with_header_timeout;
+pub(crate) use connection::serve_unidentified_connection;
 pub(crate) use grant::presented_grant;
 pub(crate) use pipe_identity::PipeIdentity;
 use responses::{
@@ -191,8 +192,17 @@ pub struct BrokerState {
     /// Reads the MSI product code of the installed Devolutions Agent, which no route uninstalls.
     ///
     /// `Ok(None)` means that no Agent MSI is installed.
-    /// An error rejects every request that removes a package.
+    /// An error rejects every request of the 1.x routes that removes a package, and every request of the 2.0 encoding
+    /// that removes one through WinGet.
     pub agent_product_code: fn() -> anyhow::Result<Option<uuid::Uuid>>,
+    /// The version of the Devolutions Agent that hosts the broker, which the 2.0 capabilities name ([§capabilities]).
+    ///
+    /// The 1.x routes report the version of this crate.
+    ///
+    /// [§capabilities]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#capabilities
+    pub agent_version: now_policy_api::v2::ServerVersion,
+    /// The operations started by the requests of the 2.0 encoding; `tracker` holds those of the 1.x routes.
+    pub operations: crate::v2::HeldOperations,
 }
 
 /// Reads the MSI product code of the installed Devolutions Agent from the registry.
@@ -272,14 +282,17 @@ fn build_router(state: Arc<BrokerState>, client: PipeClient, identity: Option<Pi
         client: client.clone(),
         identity,
     });
-    axum::Router::from(now_policy_server_template::api_router_from_shared(server))
+    let router = axum::Router::from(now_policy_server_template::api_router_from_shared(server))
         .layer(middleware::from_fn(grant::normalize_grant_request))
         .layer(middleware::from_fn(reject_duplicate_policy_json_members))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authenticate_policy_management,
         ))
-        .layer(Extension(client))
+        .layer(Extension(client.clone()));
+
+    // The requests of the 2.0 encoding never reach the router above, and it receives every other request unchanged.
+    crate::v2::routes::route_connection(state, client, router)
 }
 
 async fn reject_duplicate_policy_json_members(request: Request, next: Next) -> Response {
@@ -745,7 +758,7 @@ impl BrokerState {
     ///
     /// Availability is probed through the executor (mirroring execution-time resolution)
     /// and cached per user for [`MANAGER_PROBE_TTL`].
-    async fn probed_manager_capabilities(&self, user_sid: &Sid) -> Vec<ManagerCapability> {
+    pub(crate) async fn probed_manager_capabilities(&self, user_sid: &Sid) -> Vec<ManagerCapability> {
         let user_key = user_sid.to_string();
 
         let available = match self.manager_probe_cache.get_fresh(&user_key) {
@@ -1295,6 +1308,8 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
+            operations: Default::default(),
         }
     }
 
@@ -2194,6 +2209,8 @@ mod tests {
             manager_probe_cache,
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
+            operations: Default::default(),
         });
         (state, executor)
     }
@@ -2378,6 +2395,8 @@ mod tests {
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
             agent_product_code: || Ok(None),
+            agent_version: now_policy_api::v2::ServerVersion::parse("1.2.3").expect("a server version"),
+            operations: Default::default(),
         }
     }
 

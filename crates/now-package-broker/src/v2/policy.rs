@@ -25,7 +25,7 @@ impl AcceptedPolicy {
     /// The errors are those the policy contract has a reader report for the document, and there is at least one.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Vec<PolicyError>> {
         let policy = now_policy_eval::parse_policy(bytes)
-            .map_err(|errors| errors.into_iter().map(policy_error).collect::<Vec<_>>())?;
+            .map_err(|errors| errors.iter().map(super::wire::policy_error).collect::<Vec<_>>())?;
 
         // Two conversions stay fallible by their types: the bytes to text, and the revision to the range a response
         // carries.
@@ -133,28 +133,6 @@ pub fn is_not_runnable(request: &Request, decision: &Decision) -> bool {
     decision.outcome == Outcome::Allow
         && request.opt_ins.pre_post_commands.is_some()
         && request.elevation == Elevation::Elevated
-}
-
-fn policy_error(error: now_policy_eval::ValidationError) -> PolicyError {
-    use now_policy_eval::ErrorCode;
-
-    let code = match error.code {
-        ErrorCode::DocumentTooLarge => PolicyErrorCode::DocumentTooLarge,
-        ErrorCode::MalformedDocument => PolicyErrorCode::MalformedDocument,
-        ErrorCode::DuplicateKey => PolicyErrorCode::DuplicateKey,
-        ErrorCode::UnsupportedFormatVersion => PolicyErrorCode::UnsupportedFormatVersion,
-        ErrorCode::MissingKey => PolicyErrorCode::MissingKey,
-        ErrorCode::UnknownKey => PolicyErrorCode::UnknownKey,
-        ErrorCode::ConflictingKeys => PolicyErrorCode::ConflictingKeys,
-        ErrorCode::WrongType => PolicyErrorCode::WrongType,
-        ErrorCode::InvalidValue => PolicyErrorCode::InvalidValue,
-        ErrorCode::DuplicateRuleId => PolicyErrorCode::DuplicateRuleId,
-    };
-
-    PolicyError {
-        code,
-        pointer: error.pointer,
-    }
 }
 
 #[cfg(test)]

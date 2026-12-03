@@ -9,12 +9,12 @@ use now_policy_api::v2;
 use now_policy_eval::Request;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{info, trace, warn};
 use uuid::Uuid;
 
 use super::owner::Owner;
-use super::plan::plan;
-use crate::event_channel::{ChannelVersion, OperationEventSink, open_operation_channel_announcing};
+use super::plan::{AgentProductCode, plan_protecting_agent};
+use crate::event_channel::{Audience, ChannelPipe, ChannelVersion, OperationEventSink, open_operation_channel_serving};
 use crate::executor::{
     CommandExecutor, ExecutionContext, KillProcessNames, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
 };
@@ -100,8 +100,54 @@ pub struct Operations<K, C> {
     inner: Arc<Inner<K, C>>,
 }
 
+/// Returns the owner that the client process of a connected pipe is, when the broker authenticates that process
+/// ([§authentication]).
+///
+/// It may block.
+///
+/// [§authentication]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#authentication
+pub type IdentifyPipeClient = Arc<dyn Fn(&ChannelPipe) -> anyhow::Result<Owner> + Send + Sync>;
+
+/// The connections on which the event channels of a registry send their frames ([§event-channel]).
+///
+/// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+enum EventAudience {
+    /// The first connection to the pipe of an operation, whatever process it is from.
+    FirstConnection,
+    /// The first connection from a process that the function identifies as the owner of the operation.
+    Owner(IdentifyPipeClient),
+}
+
+impl EventAudience {
+    /// Returns the connections on which the channel of the operation `operation_id` of `owner` sends its frames.
+    fn of(&self, owner: &Owner, operation_id: &str) -> Audience {
+        let Self::Owner(identify) = self else {
+            return Audience::FirstConnection;
+        };
+
+        let identify = Arc::clone(identify);
+        let owner = owner.clone();
+        let operation_id = operation_id.to_owned();
+        Audience::Admitted(Arc::new(move |pipe| match identify(pipe) {
+            Ok(client) => client == owner,
+            Err(error) => {
+                // This failure may repeat with every connection the channel refuses for it.
+                trace!(
+                    %operation_id,
+                    error = format!("{error:#}"),
+                    "Failed to identify the client of an event channel"
+                );
+                false
+            }
+        }))
+    }
+}
+
 struct Inner<K, C> {
     executor: Arc<dyn CommandExecutor>,
+    /// Reads the MSI product code of the installed Devolutions Agent.
+    agent_product_code: AgentProductCode,
+    event_audience: EventAudience,
     state: Mutex<State<K, C>>,
 }
 
@@ -218,11 +264,49 @@ where
     K: PartialEq + Send + 'static,
     C: Clone + Send + 'static,
 {
-    /// Returns an empty registry whose operations run on `executor`.
+    /// Returns an empty registry whose operations run on `executor`, on a machine without Devolutions Agent.
+    #[cfg(test)]
     pub fn new(executor: Arc<dyn CommandExecutor>) -> Self {
+        Self::protecting_agent(executor, || Ok(None))
+    }
+
+    /// Returns an empty registry whose operations run on `executor` and never remove the Devolutions Agent.
+    ///
+    /// `agent_product_code` reads the MSI product code of the installed Agent, `Ok(None)` when none is installed.
+    /// An operation that removes a package runs no step and ends `Failed` when its request names the Agent, or when
+    /// it removes the package through WinGet and the product code cannot be read.
+    ///
+    /// The event channel of an operation sends its frames on the first connection to its pipe, whatever process it
+    /// is from.
+    pub fn protecting_agent(executor: Arc<dyn CommandExecutor>, agent_product_code: AgentProductCode) -> Self {
+        Self::with_event_audience(executor, agent_product_code, EventAudience::FirstConnection)
+    }
+
+    /// Returns a registry like that of [`Self::protecting_agent`], except that the event channel of an operation
+    /// sends frames only on a connection from a process that `identify` identifies as the owner of the operation
+    /// ([§event-channel]).
+    ///
+    /// The channel closes any other connection, and one whose client `identify` fails on, without sending a frame.
+    ///
+    /// [§event-channel]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#event-channel
+    pub fn protecting_agent_with_events_for_owner(
+        executor: Arc<dyn CommandExecutor>,
+        agent_product_code: AgentProductCode,
+        identify: IdentifyPipeClient,
+    ) -> Self {
+        Self::with_event_audience(executor, agent_product_code, EventAudience::Owner(identify))
+    }
+
+    fn with_event_audience(
+        executor: Arc<dyn CommandExecutor>,
+        agent_product_code: AgentProductCode,
+        event_audience: EventAudience,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 executor,
+                agent_product_code,
+                event_audience,
                 state: Mutex::new(State {
                     operations: HashMap::new(),
                     request_ids: HashMap::new(),
@@ -245,8 +329,8 @@ where
     ///
     /// [§not-runnable]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#not-runnable
     pub fn start(&self, caller: &Caller, request_id: &str, request_key: K, request: &Request, context: C) -> Start<C> {
-        // The plan depends on the request only, so no other request waits for it.
-        let planned = plan(request);
+        // The plan depends on the request and the installed Agent only, so no other request waits for it.
+        let planned = plan_protecting_agent(request, self.inner.agent_product_code);
 
         // UNTESTED: Requests of one owner with one request id that arrive together start one operation.
         // A second operation would run the same package request twice.
@@ -269,8 +353,9 @@ where
         // A channel opened before the lookup, for a request that then has an operation, could only be closed by
         // finishing it, and a finished channel keeps its pipe open for the 60 seconds it gives a late client.
         // Creating the pipe waits for no other process.
+        let audience = self.inner.event_audience.of(&caller.owner, &operation_id);
         let (events, event_pipe, channel_error) =
-            match open_operation_channel_announcing(ChannelVersion::V2_0, &operation_id, user_sid) {
+            match open_operation_channel_serving(audience, ChannelVersion::V2_0, &operation_id, user_sid) {
                 Ok((sink, channel)) => (Some(sink), Some(channel.path), None),
                 // The operation runs without a channel, and its response names no pipe.
                 Err(error) => (None, None, Some(error)),
@@ -588,12 +673,30 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_registry(Operations::new)
+        }
+
+        /// A fixture whose registry sends the frames of an operation to its owner only, and identifies the client of
+        /// each connection to an event pipe as `identified` says, in the order of the connections.
+        fn identifying(identified: Vec<anyhow::Result<Owner>>) -> Self {
+            let identified = Mutex::new(identified.into_iter());
+            let identify: IdentifyPipeClient =
+                Arc::new(move |_pipe| identified.lock().next().expect("the test opens no other connection"));
+
+            Self::with_registry(|executor| {
+                Operations::protecting_agent_with_events_for_owner(executor, || Ok(None), identify)
+            })
+        }
+
+        fn with_registry(
+            registry: impl FnOnce(Arc<dyn CommandExecutor>) -> Operations<&'static str, &'static str>,
+        ) -> Self {
             let (steps, receiver) = mpsc::unbounded_channel();
             let executor = Arc::new(ScriptedExecutor {
                 contexts: Mutex::new(Vec::new()),
                 steps: tokio::sync::Mutex::new(receiver),
             });
-            let operations = Operations::new(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+            let operations = registry(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
             Self {
                 operations,
                 executor,
@@ -1352,6 +1455,50 @@ mod tests {
         assert!(
             matches!(&second, Start::Started(started) if started.operation_id != first.operation_id),
             "{second:?}"
+        );
+    }
+
+    // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §event-channel
+    #[tokio::test]
+    async fn a_channel_for_the_owner_sends_its_frames_to_the_process_identified_as_the_owner_and_to_no_other() {
+        use crate::event_channel::pipe_tests::{bytes_of_a_closed_connection, connect};
+
+        let caller = current_user();
+        let user = caller.owner.user_sid();
+        let fixture = Fixture::identifying(vec![
+            // Another executable run by the user of the owner.
+            Ok(Owner::new(user, std::path::Path::new(r"C:\Tools\other.exe"))),
+            // The executable of the owner run by another user.
+            Ok(Owner::new(
+                &everyone_sid(),
+                std::path::Path::new(r"C:\Tools\client.exe"),
+            )),
+            // A process the broker does not authenticate.
+            Err(anyhow!("the process has no signature the broker accepts")),
+            // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §def-owner
+            // The owner, whose path is equal ignoring case.
+            Ok(Owner::new(user, std::path::Path::new(r"c:\tools\CLIENT.EXE"))),
+        ]);
+        let started = fixture.start(&caller, "request-1", &winget_install());
+        let pipe = started.event_pipe.as_deref().expect("event pipe");
+        fixture.step(Step::Exit(0));
+        fixture
+            .wait_for(&caller.owner, &started.operation_id, Status::Completed)
+            .await;
+
+        for refused in ["another executable", "another user", "an unauthenticated process"] {
+            assert_eq!(bytes_of_a_closed_connection(pipe).await, [0u8; 0], "{refused}");
+        }
+        let mut owner = connect(pipe).await;
+
+        // oracle: contract Devolutions/now-libraries@77307f5106d9:policies/CONTRACT.wire.md §frame-order
+        assert_eq!(
+            read_frames(&mut owner).await,
+            [
+                0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // HELLO, version 2.0.
+                0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // STATUS_UPDATED, for `Completed`.
+                0x00, 0x00, 0x00, 0x00, 0x02, 0x00, // FINISH.
+            ]
         );
     }
 }

@@ -260,7 +260,7 @@ mod tests {
         let broker = BrokerTask::new(BrokerTaskConfig {
             policy_path: Some(data.join("missing-policy.json").to_string()),
             ..Default::default()
-        });
+        })?;
         let registration = broker.registration();
         let pipe = format!(r"\\.\pipe\agent-journal-test-{}", Uuid::new_v4().simple());
         let server_registration = registration.clone();
