@@ -88,7 +88,7 @@ pub(super) fn create_process(
     cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<ExecutionOutput> {
     // Reject an already-canceled token before any setup or spawn so a cancellation arriving between plan stages never launches the next command.
-    // A cancellation arriving after this check is caught by the check once the capture lock is held, or else by the wait loop below.
+    // A cancellation arriving after this check is caught by the check just before the spawn, or else by the wait loop below.
     if let Some(cancel) = cancel
         && cancel.is_cancelled()
     {
@@ -378,7 +378,7 @@ const STRICT_CAPTURE_COMPLETION_TRUSTED: bool = false;
 /// Concurrent capturing spawns cannot inherit each other's ends anyway, because each passes a handle list.
 static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
-/// Threads that reached `CAPTURE_SPAWN_LOCK`, so a test can act while one of them waits on it.
+/// Threads that entered `CaptureSpawn::begin`, recorded just before it takes `CAPTURE_SPAWN_LOCK`, so a test can act while one of them waits on it.
 #[cfg(test)]
 static CAPTURE_LOCK_WAITERS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
 
@@ -1093,10 +1093,17 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(&worker)
         {
-            assert!(
-                !spawned.is_finished() && Instant::now() < deadline,
-                "the spawn never reached the capture lock"
-            );
+            if spawned.is_finished() {
+                if let Err(error) = spawned.join().expect("spawn thread") {
+                    panic!("the spawn failed before reaching the capture lock: {error:#}");
+                }
+                panic!("the spawn returned before reaching the capture lock");
+            }
+            if Instant::now() >= deadline {
+                // Canceling first keeps the worker from launching the command once the panic releases the lock.
+                cancel.cancel();
+                panic!("the spawn did not reach the capture lock within 30 seconds");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         cancel.cancel();
@@ -1252,11 +1259,8 @@ mod tests {
     ///
     /// Microsoft documents that handles cannot be inherited across sessions, yet the capture needs the child's std handles to reach it there.
     ///
-    /// Requires LocalSystem in session 0 and a user logged on to an active session; CI runs it with PsExec:
-    ///
-    /// ```text
-    /// psexec -s <test binary> --ignored --exact executor::windows::process::tests::local_system_captures_a_child_spawned_into_a_user_session
-    /// ```
+    /// Requires LocalSystem in session 0 and a user logged on to an active session.
+    /// The CI step `Run cross-session capture test as LocalSystem` in `.github/workflows/ci.yml` runs it with PsExec and keeps its output.
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     #[ignore = "requires LocalSystem in session 0 and a user logged on to an active session"]
@@ -1338,7 +1342,6 @@ mod tests {
         assert_ne!(child_session, 0, "the child must run outside session 0");
         // oracle: spec Microsoft Learn "CreateProcessAsUserW function" §Parameters
         assert_eq!(child_session, token.session_id().expect("query token session"));
-        // oracle: spec Microsoft Learn "CreateProcessAsUserW function" §Parameters
         assert_eq!(reported("user="), Some(user_sid.to_string()));
         assert!(
             output.stdout.contains("stderr-marker"),

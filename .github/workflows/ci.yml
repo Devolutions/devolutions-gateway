@@ -1804,7 +1804,9 @@ jobs:
           )
           psexec -accepteula -nobanner -s cmd.exe /c $batchPath
           $exitCode = $LASTEXITCODE
-          Get-Content -Path $outPath
+          if (Test-Path -Path $outPath) {
+            Get-Content -Path $outPath
+          }
           if ($exitCode -ne 0) {
             exit $exitCode
           }
