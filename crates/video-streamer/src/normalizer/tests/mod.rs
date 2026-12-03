@@ -209,16 +209,16 @@ where
 fn adaptive_frame_skip_is_bounded() {
     let (mut normalizer, _receiver) = live_edge_normalizer(Cursor::new(Vec::new()));
     normalizer.config.adaptive_frame_skip = true;
-    normalizer.first_frame_timestamp = Some(0);
+    normalizer.first_frame_timestamp = Some(AbsoluteTime(0));
     normalizer.processing_time = Duration::from_millis(100);
 
-    assert!(normalizer.should_skip_encode(50));
+    assert!(normalizer.should_skip_encode(AbsoluteTime(50)));
     normalizer.frames_since_last_encode = 1;
-    assert!(!normalizer.should_skip_encode(50));
+    assert!(!normalizer.should_skip_encode(AbsoluteTime(50)));
 
     normalizer.frames_since_last_encode = 0;
     normalizer.config.adaptive_frame_skip = false;
-    assert!(!normalizer.should_skip_encode(50));
+    assert!(!normalizer.should_skip_encode(AbsoluteTime(50)));
 }
 
 fn empty_clip_bytes() -> Vec<u8> {
