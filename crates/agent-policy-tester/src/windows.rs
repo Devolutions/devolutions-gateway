@@ -1154,7 +1154,7 @@ async fn run_capture_operation(
         Err(_) => Err(anyhow::anyhow!("timed out waiting for the Finish frame")),
     };
 
-    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: spec now-policy-api 0.7.1 event channel protocol §Wire format
     ensure!(
         frames.first().is_some_and(|frame| frame.kind == EVENT_FRAME_KIND_HELLO),
         "the first event frame is not Hello"
@@ -1164,7 +1164,7 @@ async fn run_capture_operation(
         .filter(|frame| matches!(frame.kind, EVENT_FRAME_KIND_STDOUT | EVENT_FRAME_KIND_STDERR))
         .map(EventFrame::text)
         .collect();
-    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: reference Windows PowerShell 5.1 Uninstall-Module not-found error, which names the module
     ensure!(
         output.contains(CAPTURE_MODULE_ID),
         "no captured output mentions the module id; the child did not run or its output was not captured"
@@ -1191,7 +1191,7 @@ async fn run_capture_operation(
         String::from_utf8_lossy(&status.body)
     ));
     ensure!(status.status == 200, "status query failed");
-    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: spec now-policy-api 0.7.1 status models §StatusResponse
     ensure!(
         status.json()?["ExitCode"].is_i64(),
         "the operation reports no process exit code, so the child was not created"

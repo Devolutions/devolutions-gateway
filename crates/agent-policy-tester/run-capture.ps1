@@ -78,7 +78,7 @@ public static class AgentCaptureTesterDirectory
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to set the staged tester owner"
     }
-    & icacls.exe $StagedTesterPath /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)'
+    & icacls.exe $StagedTesterPath /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' "*$($ClientSid):(RX)"
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to protect the staged tester executable"
     }
@@ -177,13 +177,20 @@ try {
         throw "The capture Agent runs as $($readiness.AgentSid), not LocalSystem"
     }
 
-    "Capture client session: $((Get-Process -Id $PID).SessionId), account: $clientSid" | Out-File $outputPath -Append
-    "Capture Agent session: $((Get-Process -Id $readiness.AgentPid).SessionId), pipe: $($readiness.PipeName)" |
-        Out-File $outputPath -Append
+    $clientSession = (Get-Process -Id $PID).SessionId
+    $agentSession = (Get-Process -Id $readiness.AgentPid).SessionId
+    "Capture client session: $clientSession, account: $clientSid" | Out-File $outputPath -Append
+    "Capture Agent session: $agentSession, pipe: $($readiness.PipeName)" | Out-File $outputPath -Append
     "Sessions:" | Out-File $outputPath -Append
     & qwinsta.exe 2>&1 | Out-File $outputPath -Append
+    # The Agent authenticates the client executable, which must not sit in a directory others can write.
+    # The staged copy lives in the protected directory, unlike the build output.
+    if ($agentSession -ne 0 -or $clientSession -eq 0) {
+        throw "The Agent runs in session $agentSession and the client in session $clientSession; " +
+            "this check would no longer cover a spawn from session 0 into the client's session"
+    }
 
-    & $testerPath $agentPath capture-client $readyPath $nonce 2>&1 | Out-File $outputPath -Append
+    & $stagedTesterPath $agentPath capture-client $readyPath $nonce 2>&1 | Out-File $outputPath -Append
     $exitCode = $LASTEXITCODE
 } catch {
     $_ | Out-File $outputPath -Append
