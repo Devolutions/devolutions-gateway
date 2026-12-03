@@ -127,6 +127,13 @@ pub(super) mod tests {
             ("U+1F80 and U+1F88", "C:\\Tool\\\u{1f80}.exe", "C:\\Tool\\\u{1f88}.exe"),
             // oracle: reference `UnicodeData.txt` of Unicode 16.0.0, the line of 0131, whose simple uppercase field is 0049
             ("U+0131 and U+0049", "C:\\Tool\\\u{131}.exe", "C:\\Tool\\I.exe"),
+            // A character outside the Basic Multilingual Plane, which a path holds as two 16-bit units.
+            // oracle: reference `UnicodeData.txt` of Unicode 16.0.0, the line of 10428, whose simple uppercase field is 10400
+            (
+                "U+10428 and U+10400",
+                "C:\\Tool\\\u{10428}.exe",
+                "C:\\Tool\\\u{10400}.exe",
+            ),
         ] {
             let left = Owner::new(&system_sid(), Path::new(left));
             let right = Owner::new(&system_sid(), Path::new(right));

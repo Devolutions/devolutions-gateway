@@ -103,7 +103,7 @@ pub(super) fn plan(request: &Request) -> anyhow::Result<Plan> {
     //
     // [§install-location]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#install-location
     if crate::evaluator::has_unacceptable_install_location(&builder_request) {
-        bail!("the install location is not a plain local path");
+        bail!("the request does not name exactly one plain local install location");
     }
     let installer_arguments = opt_ins
         .installer_arguments
