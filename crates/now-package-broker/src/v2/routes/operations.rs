@@ -36,7 +36,8 @@ impl Connection {
         }
     }
 
-    /// Starts the operation of an allowed package request, unless the broker holds one for its `RequestId` ([§execute]).
+    /// Starts the operation of an allowed package request, unless the broker holds one for its `RequestId`
+    /// ([§execute]).
     ///
     /// [§execute]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#execute
     pub(super) fn execute(&self, request: &v2::ExecutionRequest) -> Response {

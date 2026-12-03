@@ -1404,7 +1404,8 @@ async fn only_an_allowed_request_with_commands_for_an_elevated_run_is_not_runnab
 }
 
 // What the 2.0 encoding does with the requests the 1.x routes refuse before they read the policy.
-// Audit mode is on and the policy grants every opt-in the requests use, so nothing but the rule under test refuses them.
+// Audit mode is on and the policy grants every opt-in the requests use, so nothing but the rule under test refuses
+// them.
 #[tokio::test]
 async fn a_request_the_contract_refuses_whatever_the_policy_is_refused_in_audit_mode_too() {
     let state = Arc::new(state_with_policy(ALLOW_WITH_OPT_INS, AUDIT_MODE));

@@ -63,7 +63,8 @@ pub const MAX_CONCURRENT_GRANT_CONNECTIONS: usize = 8;
 /// A client served in a grant slot or in the slot of a bypass token is not counted.
 const MAX_CONCURRENT_BUSY_REPLIES: usize = 16;
 
-/// Deadline for sending a busy reply, from accept to response completion, unless the request takes a grant slot or the slot of a bypass token.
+/// Deadline for sending a busy reply, from accept to response completion, unless the request takes a grant slot or the
+/// slot of a bypass token.
 const BUSY_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Consecutive connect failures tolerated before the accept loop backs off.
@@ -326,10 +327,12 @@ struct AcceptLimits {
 /// The client's request is classified before routing.
 /// A request presenting a pending grant is served in a grant slot, which replaces the busy reply slot, until the connection deadline.
 /// It gets a busy reply instead when every grant slot is taken or another connection holds one for the same grant.
-/// A bypass request of the 2.0 encoding that carries a bypass token the broker holds is served in the slot of that token, which replaces the busy reply slot, until the connection deadline.
+/// A bypass request of the 2.0 encoding that carries a bypass token the broker holds is served in the slot of that
+/// token, which replaces the busy reply slot, until the connection deadline.
 /// It gets a busy reply instead while another connection holds the slot of the same token.
 /// A connection holds that slot until the broker answers its request or finds the connection ended.
-/// The broker finds that a client left before it sent its whole body only when it reads that body, which it does once it has captured the client, or at the connection deadline.
+/// The broker finds that a client left before it sent its whole body only when it reads that body, which it does once
+/// it has captured the client, or at the connection deadline.
 /// Any other request gets a busy reply, which never consumes a grant or uses up a token, since no route is reached.
 /// A request of the 2.0 encoding gets that reply in the 2.0 encoding.
 async fn reply_over_limit(
@@ -351,7 +354,8 @@ async fn reply_over_limit(
 
 /// Answer a client over a connection limit as [`reply_over_limit`] does, with the given deadlines.
 ///
-/// The connection closes `busy_deadline` after accept unless it holds a grant slot or the slot of a bypass token, and `connection_deadline` after accept otherwise.
+/// The connection closes `busy_deadline` after accept unless it holds a grant slot or the slot of a bypass token, and
+/// `connection_deadline` after accept otherwise.
 /// A connection cut short is disconnected, so its client sees it end even while the capture of its identity still holds the pipe.
 async fn reply_over_limit_within(
     server: NamedPipeServer,
@@ -491,7 +495,8 @@ async fn serve_over_limit(
     }
 }
 
-/// Serve the request of the 2.0 encoding of a client over a connection limit, or answer it busy; see [`reply_over_limit`].
+/// Serve the request of the 2.0 encoding of a client over a connection limit, or answer it busy; see
+/// [`reply_over_limit`].
 async fn serve_v2_over_limit(
     request: Request,
     bypasses: Arc<BypassAdmission>,
@@ -586,8 +591,10 @@ where
 /// From then on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
 /// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
 ///
-/// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this interrupts.
-/// A capture that also waited on something else, such as an event or a lock, would not end when it must: it would keep its thread, and its grant slot when it holds one.
+/// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this
+/// interrupts.
+/// A capture that also waited on something else, such as an event or a lock, would not end when it must: it would keep
+/// its thread, and its grant slot when it holds one.
 /// Check the waits of `PipeClient::from_connected_pipe` when changing it.
 pub(crate) fn spawn_cancellable_capture<T>(
     deadline: std::time::Instant,
@@ -646,7 +653,8 @@ where
 
 /// What a client over a connection limit holds while it is answered.
 enum OverLimitSlot {
-    /// A busy reply slot, until the client's request presents a pending grant or carries a bypass token the broker holds.
+    /// A busy reply slot, until the client's request presents a pending grant or carries a bypass token the broker
+    /// holds.
     Busy { _permit: OwnedSemaphorePermit },
     /// A grant slot, for the rest of the connection.
     Grant {
@@ -746,8 +754,10 @@ type HeldBypassTokenLookup = Box<dyn Fn(&Request) -> Option<TokenDigest> + Send 
 /// Serves the clients over a connection limit whose bypass request carries a bypass token the broker holds.
 ///
 /// Only the Agent gives the broker tokens, so connections carrying none of them cannot take these slots.
-/// Every token has a slot, and holds it for at most one connection at a time, so such a request is answered busy only while the broker serves another one with the same token.
-/// A connection takes a slot only for a token the broker holds then, and keeps it until the connection deadline at most, so the tokens the Agent gives the broker bound the slots taken at once.
+/// Every token has a slot, and holds it for at most one connection at a time, so such a request is answered busy only
+/// while the broker serves another one with the same token.
+/// A connection takes a slot only for a token the broker holds then, and keeps it until the connection deadline at
+/// most, so the tokens the Agent gives the broker bound the slots taken at once.
 struct BypassAdmission {
     claimed: parking_lot::Mutex<HashSet<TokenDigest>>,
     held: HeldBypassTokenLookup,
@@ -3393,7 +3403,8 @@ mod tests {
         assert!(Instant::now() < deadline);
     }
 
-    /// The two ends of an anonymous pipe: one to read from, which blocks while the other one is open and writes nothing.
+    /// The two ends of an anonymous pipe: one to read from, which blocks while the other one is open and writes
+    /// nothing.
     fn anonymous_pipe() -> (std::fs::File, std::fs::File) {
         use std::os::windows::io::FromRawHandle as _;
 

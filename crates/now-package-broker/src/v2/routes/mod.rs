@@ -1,6 +1,7 @@
 //! The endpoints of the 2.0 encoding ([§endpoints]).
 //!
-//! A request whose path starts with `/v2/` is answered here, with a response of the 2.0 encoding whatever happens to it, and a request with another path never reaches this module ([§transport]).
+//! A request whose path starts with `/v2/` is answered here, with a response of the 2.0 encoding whatever happens to
+//! it, and a request with another path never reaches this module ([§transport]).
 //!
 //! [§endpoints]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#endpoints
 //! [§transport]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#transport
@@ -46,7 +47,8 @@ const PATH_PREFIX: &str = "/v2/";
 /// The body of the response sent when no other response can be written.
 const INTERNAL_ERROR_BODY: &str = r#"{"Code":"InternalError","Message":"the broker failed to write its response"}"#;
 
-/// Returns a router that answers the requests of the 2.0 encoding of one connected client, and sends every other request to `other`.
+/// Returns a router that answers the requests of the 2.0 encoding of one connected client, and sends every other
+/// request to `other`.
 pub(crate) fn route_connection(state: Arc<BrokerState>, client: PipeClient, other: axum::Router) -> axum::Router {
     let connection = Arc::new(Connection { state, client });
 
@@ -64,10 +66,13 @@ pub(crate) fn route_connection(state: Arc<BrokerState>, client: PipeClient, othe
     })
 }
 
-/// Returns a router that answers the requests of the 2.0 encoding of one connected client whose process the broker did not identify, and sends every other request to `other`.
+/// Returns a router that answers the requests of the 2.0 encoding of one connected client whose process the broker did
+/// not identify, and sends every other request to `other`.
 ///
-/// The broker authenticates no such client, so the client gets the answers of one it does not authenticate ([§authentication]).
-/// `user_sid` is the user the client process seemed to run as; it names the client in a denial record, and nothing else uses it.
+/// The broker authenticates no such client, so the client gets the answers of one it does not authenticate
+/// ([§authentication]).
+/// `user_sid` is the user the client process seemed to run as; it names the client in a denial record, and nothing else
+/// uses it.
 ///
 /// [§authentication]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.wire.md#authentication
 pub(crate) fn route_unidentified(state: Arc<BrokerState>, user_sid: Sid, other: axum::Router) -> axum::Router {
@@ -579,7 +584,8 @@ fn with_json_media_type(status: StatusCode, body: Body) -> Response {
     response
 }
 
-/// Answers `InternalError` when answering a request panics, so that a `/v2/` request never goes without a response of the 2.0 encoding.
+/// Answers `InternalError` when answering a request panics, so that a `/v2/` request never goes without a response of
+/// the 2.0 encoding.
 struct CatchPanic<F>(Pin<Box<F>>);
 
 impl<F: Future<Output = Response>> Future for CatchPanic<F> {

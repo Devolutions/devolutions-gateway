@@ -1,6 +1,7 @@
 //! Conversions between the message types and the evaluator's types.
 //!
-//! Each closed set is mapped by a `match` without a wildcard arm, so a value added to the message types or to the evaluator does not compile until it is mapped.
+//! Each closed set is mapped by a `match` without a wildcard arm, so a value added to the message types or to the
+//! evaluator does not compile until it is mapped.
 
 use chrono::{DateTime, Utc};
 use now_policy_api::v2;
