@@ -987,7 +987,8 @@ pub(super) mod tests {
         assert_eq!(plan.skipped_kill_processes, [""; 0]);
     }
 
-    // oracle: mutant handing `taskkill /IM` a name without `.` as the request spells it, which stops no process of the executable it stands for
+    // The broker stops, "for a name without a `.`, those of that name followed by `.exe`".
+    // oracle: contract Devolutions/now-libraries@cf35155c2bae:policies/CONTRACT.wire.md §opt-ins
     #[test]
     fn the_plan_stops_a_name_without_a_dot_as_that_name_with_the_exe_extension() {
         let mut request = winget_install();
@@ -1005,6 +1006,9 @@ pub(super) mod tests {
         assert_eq!(plan.skipped_kill_processes, [""; 0]);
     }
 
+    // "The broker stops no process for an image name that contains `\`, `/`, `:`, `"`, `'` or a control character",
+    // "or for one that starts with `-`".
+    // oracle: contract Devolutions/now-libraries@cf35155c2bae:policies/CONTRACT.wire.md §opt-ins
     // oracle: mutant handing the executor a name it refuses, which fails the plan before its first step
     #[test]
     fn a_name_the_executor_cannot_stop_is_left_out_of_the_plan() {

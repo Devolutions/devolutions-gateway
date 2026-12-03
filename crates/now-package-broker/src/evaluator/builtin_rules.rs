@@ -175,7 +175,8 @@ mod tests {
 
     #[test]
     fn a_name_that_starts_with_a_hyphen_is_no_literal_kill_target() {
-        // oracle: mutant Allowing as a literal kill target a name that `taskkill` reads as one of its switches.
+        // The broker stops no process for a name "that starts with `-`".
+        // oracle: contract Devolutions/now-libraries@cf35155c2bae:policies/CONTRACT.wire.md §opt-ins
         for name in ["-T", "-t", "-IM", "-tool.exe", "-"] {
             assert!(!is_literal_kill_process_name(name), "{name}");
         }
@@ -183,7 +184,8 @@ mod tests {
 
     #[test]
     fn a_hyphen_after_the_first_character_keeps_a_literal_kill_target() {
-        // oracle: mutant Refusing a literal kill target for a hyphen after its first character.
+        // "It stops the processes of every other image name".
+        // oracle: contract Devolutions/now-libraries@cf35155c2bae:policies/CONTRACT.wire.md §opt-ins
         assert!(is_literal_kill_process_name("my-tool.exe"));
     }
 
