@@ -216,10 +216,6 @@ fn names_pre_release(request: &Request) -> bool {
 ///
 /// [§version-scheme]: https://github.com/Devolutions/now-libraries/blob/master/policies/CONTRACT.policy.md#version-scheme
 fn is_pre_release(version: &str) -> bool {
-    fn is_numeric(text: &str) -> bool {
-        text.bytes().all(|byte| byte.is_ascii_digit())
-    }
-
     let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
     // The build metadata may have a `-`, which starts no pre-release.
     let (version, build_metadata) = version.split_once('+').unwrap_or((version, ""));
@@ -227,7 +223,7 @@ fn is_pre_release(version: &str) -> bool {
         return false;
     };
 
-    release
+    return release
         .split('.')
         .all(|component| !component.is_empty() && is_numeric(component))
         && pre_release.split('.').all(|identifier| {
@@ -239,7 +235,11 @@ fn is_pre_release(version: &str) -> bool {
         })
         && build_metadata
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+
+    fn is_numeric(text: &str) -> bool {
+        text.bytes().all(|byte| byte.is_ascii_digit())
+    }
 }
 
 /// Rewrites `request` as the 1.x request the command builders read.
