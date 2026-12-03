@@ -49,6 +49,8 @@ const FULL: u32 = 0x001F_01FF;
 const READ_WRITE_DIRECTORY: u32 = 0x0013_01FF;
 /// `READ_CONTROL | SYNCHRONIZE | FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES`, `FILE_GENERIC_READ`.
 const READ: u32 = 0x0012_0089;
+/// `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`, which also lets a directory be listed and traversed.
+const READ_AND_EXECUTE: u32 = 0x0012_00A9;
 /// `READ_CONTROL`.
 const READ_CONTROL: u32 = 0x0002_0000;
 /// `FILE_TRAVERSE`.
@@ -388,6 +390,56 @@ fn add_only_access_to_a_file_without_a_fallback_is_unsupported() -> anyhow::Resu
         "{error:?}"
     );
     assert!(!test.path().join("file").exists());
+    Ok(())
+}
+
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_GENERIC_READ
+#[test]
+fn a_read_grant_to_users_gives_builtin_users_read_and_execute_only() -> anyhow::Result<()> {
+    // Catches a read grant mapped to a mask with write or delete access, to an account other than BUILTIN\Users, or to
+    // a directory entry that what the directory holds doesn't inherit.
+    let test = TestDir::new();
+    let rule = user_rule().grant(Account::Users, Access::Read);
+    let base = Dir::create_base(test.path(), &rule)?;
+    drop(base.create_file("file", &rule, FileOptions::new())?);
+    assert_eq!(
+        security(test.path())?,
+        (
+            user(),
+            sorted(vec![
+                (user(), FULL, INHERITED_BY_CHILDREN),
+                (users(), READ_AND_EXECUTE, INHERITED_BY_CHILDREN),
+            ])
+        )
+    );
+    assert_eq!(
+        security(&test.path().join("file"))?,
+        (user(), sorted(vec![(user(), FULL, 0), (users(), READ_AND_EXECUTE, 0)]))
+    );
+    Ok(())
+}
+
+// oracle: intent crates/private-fs/INTENT.md §rules
+#[test]
+fn read_and_add_only_access_for_one_account_is_unsupported() -> anyhow::Result<()> {
+    // Catches two grants to one account merged into a kind of access broader than both, such as read and write.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    let rule = user_rule()
+        .grant(Account::Users, Access::Read)
+        .grant(Account::Users, Access::AddOnly);
+    let error = refusal(base.create_dir("dir", &rule, Existing::Check));
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::Unsupported {
+                account: Account::Users,
+                access: Access::AddOnly
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!test.path().join("dir").exists());
     Ok(())
 }
 
@@ -759,6 +811,27 @@ fn a_directory_above_whose_entries_others_can_delete_is_refused() -> anyhow::Res
         "{error:?}"
     );
     assert_eq!(error.path(), test.path());
+    Ok(())
+}
+
+// oracle: intent crates/private-fs/INTENT.md §paths
+#[test]
+fn a_read_grant_does_not_let_its_account_replace_a_directory_above() -> anyhow::Result<()> {
+    // Catches an ancestor check that allows every account a rule names, so that a read grant to Users would let any user
+    // replace the base.
+    let test = TestDir::new();
+    std::fs::create_dir(test.path())?;
+    set_dacl(
+        test.path(),
+        &[(user(), FULL, INHERITED_BY_CHILDREN), (users(), DELETE_CHILD, 0)],
+        InheritableAclKind::Protected,
+    )?;
+    let rule = user_rule().grant(Account::Users, Access::Read);
+    let error = refusal(Dir::create_base(&test.path().join("base"), &rule));
+    assert!(
+        is_refused(&error, |refusal| matches!(refusal, Refusal::Replaceable)),
+        "{error:?}"
+    );
     Ok(())
 }
 

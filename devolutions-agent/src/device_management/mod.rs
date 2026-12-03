@@ -1,5 +1,7 @@
 //! Handles device-management requests for UniGetUI discovery, package inventory and software catalogs.
 
+#[cfg(windows)]
+mod catalog;
 mod context;
 #[cfg(windows)]
 mod operation;
@@ -91,13 +93,15 @@ pub(crate) struct ChannelReporter {
 /// Serves one device management request, answering the request message `id` through `reporter`.
 pub(crate) fn handle(
     context: DeviceManagementContext,
-    _identity_id: Uuid,
+    identity_id: Uuid,
     authority_id: Uuid,
     id: String,
     request: DeviceManagementRequest,
     channel_reporter: ChannelReporter,
     shutdown: watch::Receiver<bool>,
 ) {
+    #[cfg(not(windows))]
+    let _ = identity_id;
     let ChannelReporter {
         reporter,
         #[cfg(windows)]
@@ -154,7 +158,11 @@ pub(crate) fn handle(
                     }
                 }
                 Request::CatalogSync(request) => {
-                    reporter.send(Some(id), catalog_unavailable_report(request.revision));
+                    #[cfg(windows)]
+                    let response = sync_catalog(identity_id, request).await;
+                    #[cfg(not(windows))]
+                    let response = catalog_unavailable_report(request.revision);
+                    reporter.send(Some(id), response);
                 }
             }
         };
@@ -219,6 +227,32 @@ fn report(report: Report) -> DeviceManagementReport {
     DeviceManagementReport { report: Some(report) }
 }
 
+/// Applies a catalog synchronization, and reports whether the catalog is left as it asks.
+#[cfg(windows)]
+async fn sync_catalog(identity_id: Uuid, request: agent_channel_proto::CatalogSync) -> DeviceManagementReport {
+    let revision = request.revision;
+    let applied = tokio::task::spawn_blocking(move || {
+        let locations = catalog::Locations::system()?;
+        catalog::sync(&locations, &catalog::Rules::system(), identity_id, request)
+    })
+    .await
+    .context("software catalog synchronization task failed")
+    .and_then(|applied| applied);
+    let (ok, error) = match applied {
+        Ok(()) => {
+            debug!(revision, "Applied software catalog");
+            (true, String::new())
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            warn!(revision, %error, "Software catalog synchronization failed");
+            (false, error)
+        }
+    };
+    report(Report::CatalogSyncResult(CatalogSyncResult { revision, ok, error }))
+}
+
+#[cfg(not(windows))]
 fn catalog_unavailable_report(revision: i64) -> DeviceManagementReport {
     report(Report::CatalogSyncResult(CatalogSyncResult {
         revision,
@@ -760,6 +794,7 @@ mod tests {
     }
 
     // oracle: mutant unavailable catalog synchronization is reported as successful
+    #[cfg(not(windows))]
     #[test]
     fn catalog_sync_is_reported_unavailable() {
         let response = catalog_unavailable_report(42);

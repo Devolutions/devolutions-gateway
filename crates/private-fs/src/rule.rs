@@ -5,6 +5,7 @@
 /// | [`Account::CurrentUser`] | the effective user ID | the user of the process token |
 /// | [`Account::System`] | root | LocalSystem |
 /// | [`Account::Administrators`] | root | BUILTIN\Administrators; as an owner, or in an entry of a directory above, also any member of it |
+/// | [`Account::Users`] | not supported | BUILTIN\Users, which every local and domain user account is a member of |
 ///
 /// On Linux and macOS, root can access everything whatever the rule says, so a grant to [`Account::System`] or
 /// [`Account::Administrators`] needs nothing on disk there.
@@ -13,6 +14,7 @@ pub enum Account {
     CurrentUser,
     System,
     Administrators,
+    Users,
 }
 
 /// A kind of access.
@@ -22,6 +24,7 @@ pub enum Account {
 /// | [`Access::Full`] | supported | supported |
 /// | [`Access::ReadWrite`] | supported for root only | supported |
 /// | [`Access::AddOnly`] | supported for root only | supported on directories |
+/// | [`Access::Read`] | supported for root only | supported |
 ///
 /// The owner of a file or directory on Linux and macOS can always change its mode, so it always has full access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +35,22 @@ pub enum Access {
     ReadWrite,
     /// Adding entries to a directory, without listing, reading or removing them.
     AddOnly,
+    /// Reading a file, or listing and traversing a directory, without writing, adding or removing anything.
+    Read,
+}
+
+impl Access {
+    /// Returns the narrowest kind of access that includes both, or `None` when no kind is exactly their union, as for
+    /// read and add-only access, so that a caller never grants more than both together.
+    pub(crate) fn union(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Access::Full, _) | (_, Access::Full) => Some(Access::Full),
+            (Access::ReadWrite, _) | (_, Access::ReadWrite) => Some(Access::ReadWrite),
+            (Access::AddOnly, Access::AddOnly) => Some(Access::AddOnly),
+            (Access::Read, Access::Read) => Some(Access::Read),
+            (Access::AddOnly, Access::Read) | (Access::Read, Access::AddOnly) => None,
+        }
+    }
 }
 
 /// What a rule uses instead of an access that a platform cannot enforce.
@@ -115,11 +134,14 @@ impl Rule {
         self
     }
 
-    /// Returns every account the rule names, as an owner or in a grant.
+    /// Returns every account the rule names as an owner or in a grant of more than read access, which are the accounts
+    /// that may own or replace the directories above what the rule covers.
     pub(crate) fn accounts(&self) -> impl Iterator<Item = Account> + '_ {
-        self.owners
-            .iter()
-            .copied()
-            .chain(self.grants.iter().map(|grant| grant.account))
+        self.owners.iter().copied().chain(
+            self.grants
+                .iter()
+                .filter(|grant| grant.access != Access::Read)
+                .map(|grant| grant.account),
+        )
     }
 }
