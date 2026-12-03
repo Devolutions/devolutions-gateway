@@ -461,8 +461,10 @@ fn install_location_scope(
                             && manifest.get("version").and_then(Value::as_str) == Some(version)
                     })
         }
-        // A module version's directory holds the module's manifest.
-        "winps" | "pwsh" => ends_with(&[id, version]) && installations.contains(&[&format!("{id}.psd1")], true),
+        // A module version's directory holds the module's manifest, in a `Modules` directory as PowerShell's module paths are.
+        "winps" | "pwsh" => {
+            ends_with(&["Modules", id, version]) && installations.contains(&[&format!("{id}.psd1")], true)
+        }
         "dotnet-tool" => ends_with(&[".store", id, version]) && installations.contains(&[id, version], false),
         "pip" => dist_info_names(id, version)
             .iter()
@@ -471,10 +473,12 @@ fn install_location_scope(
     };
 
     let scope = match owner {
-        DirectoryOwner::TargetUser => USER_SCOPE,
-        DirectoryOwner::Machine => MACHINE_SCOPE,
+        DirectoryOwner::TargetUser => Some(USER_SCOPE),
+        // An application can ship its own `node_modules` or Python environment, which holds the same layout without being a device-wide installation of the package.
+        DirectoryOwner::Machine if matches!(manager.as_str(), "npm" | "bun" | "pip") => None,
+        DirectoryOwner::Machine => Some(MACHINE_SCOPE),
     };
-    Some((belongs.then_some(scope), fold_key_case(&identity)))
+    Some((scope.filter(|_| belongs), fold_key_case(&identity)))
 }
 
 /// Returns the names an installer gives a Python distribution's metadata directory: after the normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase, or after the name with each `-` replaced by `_`.
@@ -545,7 +549,7 @@ fn package_id_named(id: &str) -> Option<Named<'_>> {
     }
 }
 
-/// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid` logged on to session `session_id`.
+/// Classifies the rows of `packages` from what the Agent reads on this device for the user `user_sid` logged on to session `session_id`, starting no folder lookup after `deadline`.
 // UNTESTED: When `MachineRegistryTrust::establish` fails, no row is `MACHINE`, because legacy application compatibility mode lets Remote Desktop users write machine uninstall entries.
 // When the MSIX package manager cannot be created, no MSIX row is `USER`.
 // When the Windows Installer registrations change before every row is checked, no row keeps a proven scope.
@@ -554,6 +558,7 @@ fn package_id_named(id: &str) -> Option<Named<'_>> {
 pub(super) fn classify_device_rows(
     user_sid: &win_api_wrappers::identity::sid::Sid,
     session_id: u32,
+    deadline: std::time::Instant,
     packages: &mut [InstalledPackage],
     evidence: &[Evidence],
 ) {
@@ -594,6 +599,7 @@ pub(super) fn classify_device_rows(
         user_sid: &user_sid,
         msix,
         session_user,
+        deadline,
         profiles: None,
         directory: None,
     };
@@ -631,6 +637,8 @@ struct DeviceInstallations<'a> {
     msix: Option<windows::Management::Deployment::PackageManager>,
     /// Opens the paths UniGetUI names with the target user's rights, never the Agent's.
     session_user: Option<now_package_broker::executor::SessionUser>,
+    /// The time after which no folder lookup starts, because the request no longer waits for it.
+    deadline: std::time::Instant,
     /// The SID and profile directories of every profile, read on first use, or `Err` when any could not be read.
     profiles: Option<Result<Profiles, ()>>,
     /// The directory `contains` and `read` look below.
@@ -639,7 +647,7 @@ struct DeviceInstallations<'a> {
 
 /// The SID and directories of each profile.
 #[cfg(windows)]
-type Profiles = Vec<(String, Vec<String>)>;
+type Profiles = Vec<(String, Vec<std::path::PathBuf>)>;
 
 #[cfg(windows)]
 enum CheckedDirectory {
@@ -657,7 +665,18 @@ impl DeviceInstallations<'_> {
     // Check the key path, the trust check and the expansion of `ProfileImagePath` when changing this function.
     fn profiles(&mut self) -> Result<&Profiles, ()> {
         if self.profiles.is_none() {
-            let profiles = read_profiles(self.trust.as_ref().ok_or(())?);
+            let profiles = read_profiles(self.trust.as_ref().ok_or(())?).map(|mut profiles| {
+                // Only the target user's profile is resolved, with that user's rights, because a link in it could lead the Agent's own rights to a remote share.
+                // A folder in another profile reached through a link fails the machine directory check anyway, since that profile's owner can change it.
+                for (sid, directories) in &mut profiles {
+                    if sid.eq_ignore_ascii_case(self.user_sid) {
+                        let written = directories[0].clone();
+                        let resolved = self.as_user(|| now_package_broker::resolve_directory(&written).ok());
+                        directories.extend(resolved.map(|resolved| resolved.path));
+                    }
+                }
+                profiles
+            });
             if let Err(error) = &profiles {
                 warn!(
                     error = format!("{error:#}"),
@@ -681,7 +700,7 @@ impl DeviceInstallations<'_> {
     }
 }
 
-/// Reads the SID and profile directory of every profile in `ProfileList`, both as expanded and as resolved through links and junctions when it can be.
+/// Reads the SID and profile directory of every profile in `ProfileList`, as Windows expands it.
 #[cfg(windows)]
 fn read_profiles(trust: &now_package_broker::MachineRegistryTrust) -> anyhow::Result<Profiles> {
     use anyhow::Context as _;
@@ -706,11 +725,7 @@ fn read_profiles(trust: &now_package_broker::MachineRegistryTrust) -> anyhow::Re
             Err(error) => return Err(error).context("read a profile directory"),
         };
         let image = expand_environment(&image)?;
-        // An administrator chose this path, so the Agent may follow its links; a profile that does not resolve is compared as written.
-        let resolved = now_package_broker::resolve_directory(std::path::Path::new(&image))
-            .ok()
-            .and_then(|resolved| resolved.path.to_str().map(str::to_owned));
-        profiles.push((sid, std::iter::once(image).chain(resolved).collect()));
+        profiles.push((sid, vec![std::path::PathBuf::from(image)]));
     }
     Ok(profiles)
 }
@@ -735,15 +750,6 @@ fn expand_environment(text: &windows_registry::HSTRING) -> anyhow::Result<String
         }
         buffer.resize(length, 0);
     }
-}
-
-/// Returns whether `path` is `directory` or inside it, ignoring case.
-#[cfg(windows)]
-fn is_within(path: &str, directory: &str) -> bool {
-    let path = fold_key_case(path);
-    let directory = fold_key_case(directory.trim_end_matches('\\'));
-    path.strip_prefix(&directory)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
 #[cfg(windows)]
@@ -852,6 +858,9 @@ impl Installations for DeviceInstallations<'_> {
 
     fn directory(&mut self, path: &str) -> Option<(DirectoryOwner, String)> {
         self.directory = None;
+        if self.deadline <= std::time::Instant::now() {
+            return None;
+        }
         // A machine directory's trust and the profile list both rest on registry keys that legacy application compatibility mode lets users write.
         self.trust.as_ref()?;
         let resolved = self.as_user(|| now_package_broker::resolve_directory(std::path::Path::new(path)).ok())?;
@@ -860,7 +869,10 @@ impl Installations for DeviceInstallations<'_> {
         let user_sid = self.user_sid.to_owned();
         let mut target = false;
         for (sid, directories) in self.profiles().ok()? {
-            if directories.iter().any(|directory| is_within(&final_path, directory)) {
+            if directories
+                .iter()
+                .any(|directory| now_package_broker::path_within(&resolved.path, directory))
+            {
                 if !sid.eq_ignore_ascii_case(&user_sid) {
                     return None;
                 }
@@ -881,14 +893,9 @@ impl Installations for DeviceInstallations<'_> {
     fn contains(&mut self, relative: &[&str], file: bool) -> bool {
         match &self.directory {
             Some(CheckedDirectory::Machine(directory)) => directory.contains(relative, file),
-            Some(CheckedDirectory::User(directory)) => {
-                let path: std::path::PathBuf = relative.iter().fold(directory.clone(), |path, name| path.join(name));
-                self.as_user(|| {
-                    let metadata = std::fs::metadata(&path).ok()?;
-                    (if file { metadata.is_file() } else { metadata.is_dir() }).then_some(())
-                })
-                .is_some()
-            }
+            Some(CheckedDirectory::User(directory)) => self
+                .as_user(|| now_package_broker::open_user_entry(directory, relative, file).ok())
+                .is_some(),
             None => false,
         }
     }
@@ -898,17 +905,14 @@ impl Installations for DeviceInstallations<'_> {
 
         let content = match &self.directory {
             Some(CheckedDirectory::Machine(directory)) => directory.read(relative, MAX_METADATA_BYTES).ok()?,
-            Some(CheckedDirectory::User(directory)) => {
-                let path: std::path::PathBuf = relative.iter().fold(directory.clone(), |path, name| path.join(name));
-                self.as_user(|| {
-                    use std::io::Read as _;
+            Some(CheckedDirectory::User(directory)) => self.as_user(|| {
+                use std::io::Read as _;
 
-                    let file = std::fs::File::open(&path).ok()?;
-                    let mut content = Vec::new();
-                    file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut content).ok()?;
-                    (u64::try_from(content.len()).ok()? <= MAX_METADATA_BYTES).then_some(content)
-                })?
-            }
+                let file = now_package_broker::open_user_entry(directory, relative, true).ok()?;
+                let mut content = Vec::new();
+                file.take(MAX_METADATA_BYTES + 1).read_to_end(&mut content).ok()?;
+                (u64::try_from(content.len()).ok()? <= MAX_METADATA_BYTES).then_some(content)
+            })?,
             None => return None,
         };
         String::from_utf8(content).ok()
@@ -1906,12 +1910,12 @@ mod tests {
             &[
                 (r"C:\Users\alice\scoop\apps\git", USER),
                 (r"C:\ProgramData\chocolatey\lib\git", MACHINE),
-                (r"C:\Program Files\nodejs\node_modules\npm", MACHINE),
+                (r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm", USER),
                 (r"C:\Users\alice\AppData\Roaming\npm\node_modules\@scope\tool", USER),
                 (r"C:\Users\alice\AppData\Roaming\uv\tools\ruff", USER),
                 (r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1", MACHINE),
                 (r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0", USER),
-                (r"C:\Program Files\Python312\Lib\site-packages", MACHINE),
+                (r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages", USER),
             ],
             &[
                 (r"C:\Users\alice\scoop\apps\git\2.47.0\manifest.json", "{}"),
@@ -1920,7 +1924,7 @@ mod tests {
                     "<package><metadata><version>2.47.0</version></metadata></package>",
                 ),
                 (
-                    r"C:\Program Files\nodejs\node_modules\npm\package.json",
+                    r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm\package.json",
                     r#"{"name":"npm","version":"10.0.0"}"#,
                 ),
                 (
@@ -1936,7 +1940,7 @@ mod tests {
             &[
                 r"C:\Users\alice\AppData\Roaming\uv\tools\ruff\Lib\site-packages\ruff-0.6.0.dist-info",
                 r"C:\Users\alice\.dotnet\tools\.store\dotnet-ef\9.0.0\dotnet-ef\9.0.0",
-                r"C:\Program Files\Python312\Lib\site-packages\zope_interface-6.0.dist-info",
+                r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\zope_interface-6.0.dist-info",
             ],
         );
         let rows = vec![
@@ -1950,7 +1954,7 @@ mod tests {
             ),
             (
                 row("npm", "npm", "npm", "10.0.0"),
-                at(r"C:\Program Files\nodejs\node_modules\npm"),
+                at(r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm"),
             ),
             (
                 row("bun", "@scope/tool", "tool", "1.0.0"),
@@ -1970,16 +1974,53 @@ mod tests {
             ),
             (
                 row("pip", "zope.interface", "zope.interface", "6.0"),
-                at(r"C:\Program Files\Python312\Lib\site-packages"),
+                at(r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages"),
             ),
         ];
 
         assert_eq!(
             classify(&mut installations, rows),
-            [
-                "USER", "MACHINE", "MACHINE", "USER", "USER", "MACHINE", "USER", "MACHINE"
-            ]
+            ["USER", "MACHINE", "USER", "USER", "USER", "MACHINE", "USER", "USER"]
         );
+    }
+
+    #[test]
+    fn package_layout_an_application_can_ship_never_proves_machine_scope() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = layout(
+            &[
+                (r"C:\Program Files\Acme\node_modules\left-pad", MACHINE),
+                (r"C:\Program Files\Acme\bun\node_modules\left-pad", MACHINE),
+                (r"C:\Program Files\Acme\python\Lib\site-packages", MACHINE),
+            ],
+            &[
+                (
+                    r"C:\Program Files\Acme\node_modules\left-pad\package.json",
+                    r#"{"name":"left-pad","version":"1.3.0"}"#,
+                ),
+                (
+                    r"C:\Program Files\Acme\bun\node_modules\left-pad\package.json",
+                    r#"{"name":"left-pad","version":"1.3.0"}"#,
+                ),
+            ],
+            &[r"C:\Program Files\Acme\python\Lib\site-packages\requests-2.32.3.dist-info"],
+        );
+        let rows = vec![
+            (
+                row("npm", "left-pad", "left-pad", "1.3.0"),
+                at(r"C:\Program Files\Acme\node_modules\left-pad"),
+            ),
+            (
+                row("bun", "left-pad", "left-pad", "1.3.0"),
+                at(r"C:\Program Files\Acme\bun\node_modules\left-pad"),
+            ),
+            (
+                row("pip", "requests", "requests", "2.32.3"),
+                at(r"C:\Program Files\Acme\python\Lib\site-packages"),
+            ),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 3]);
     }
 
     #[test]
@@ -1987,42 +2028,52 @@ mod tests {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let mut installations = layout(
             &[
-                (r"C:\Program Files\nodejs\node_modules\npm", MACHINE),
-                (r"C:\Program Files\nodejs\node_modules\npm\node_modules\semver", MACHINE),
-                (r"C:\Program Files\Python312\Lib\site-packages", MACHINE),
+                (r"C:\Users\alice\AppData\Roaming\npm\node_modules\left-pad", USER),
+                (r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm", USER),
+                (
+                    r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm\node_modules\semver",
+                    USER,
+                ),
+                (r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages", USER),
                 (r"C:\Program Files\Python312\Lib\email", MACHINE),
                 (r"C:\ProgramData\scoop\apps\7zip", MACHINE),
                 (r"C:\Windows", MACHINE),
                 (r"C:\Windows\System32", MACHINE),
                 (r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1", MACHINE),
+                (r"C:\Program Files\Acme\Pester\5.6.1", MACHINE),
             ],
             &[
                 (
-                    r"C:\Program Files\nodejs\node_modules\npm\package.json",
+                    r"C:\Users\alice\AppData\Roaming\npm\node_modules\left-pad\package.json",
+                    r#"{"name":"right-pad","version":"1.0.0"}"#,
+                ),
+                (
+                    r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm\package.json",
                     r#"{"name":"npm","version":"10.0.0"}"#,
                 ),
                 (
-                    r"C:\Program Files\nodejs\node_modules\npm\node_modules\semver\package.json",
+                    r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm\node_modules\semver\package.json",
                     r#"{"name":"semver","version":"7.6.0"}"#,
                 ),
+                (r"C:\Program Files\Acme\Pester\5.6.1\Pester.psd1", ""),
                 (r"C:\ProgramData\scoop\apps\7zip\24.08\manifest.json", "{}"),
                 (
                     r"C:\Program Files\WindowsPowerShell\Modules\Pester\5.6.1\Pester.psd1",
                     "",
                 ),
             ],
-            &[r"C:\Program Files\Python312\Lib\site-packages\requests-2.32.3.dist-info"],
+            &[r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\requests-2.32.3.dist-info"],
         );
         let rows = vec![
-            // Another package's directory.
+            // Another package's metadata.
             (
                 row("npm", "left-pad", "left-pad", "1.0.0"),
-                at(r"C:\Program Files\nodejs\node_modules\npm"),
+                at(r"C:\Users\alice\AppData\Roaming\npm\node_modules\left-pad"),
             ),
             // Another version than the package's metadata records.
             (
                 row("npm", "npm", "npm", "11.0.0"),
-                at(r"C:\Program Files\nodejs\node_modules\npm"),
+                at(r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm"),
             ),
             (
                 row("scoop", "7zip", "7zip", "25.00"),
@@ -2035,17 +2086,22 @@ mod tests {
             // A dependency inside another package.
             (
                 row("npm", "semver", "semver", "7.6.0"),
-                at(r"C:\Program Files\nodejs\node_modules\npm\node_modules\semver"),
+                at(r"C:\Users\alice\AppData\Roaming\npm\node_modules\npm\node_modules\semver"),
             ),
             // A shared directory without the package's metadata.
             (
                 row("pip", "urllib3", "urllib3", "2.32.3"),
-                at(r"C:\Program Files\Python312\Lib\site-packages"),
+                at(r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages"),
             ),
             // A package ID whose trailing separator would normalize away.
             (
                 row("pip", "requests-", "requests-", "2.32.3"),
-                at(r"C:\Program Files\Python312\Lib\site-packages"),
+                at(r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages"),
+            ),
+            // A module outside a `Modules` directory.
+            (
+                row("winps", "Pester", "Pester", "5.6.1"),
+                at(r"C:\Program Files\Acme\Pester\5.6.1"),
             ),
             // Directories whose last components spell a row, without the manager's own files.
             (
@@ -2061,7 +2117,7 @@ mod tests {
             (row("scoop", "git", "git", "2.47.0"), at(r"C:\Users\bob\scoop\apps\git")),
         ];
 
-        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 11]);
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 12]);
     }
 
     #[test]
@@ -2120,7 +2176,7 @@ mod tests {
 
     #[test]
     fn unusable_install_locations_are_never_opened() {
-        // oracle: mutant a package ID or version that names another directory, or a manager with shared directories, still opens the location
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let rows = vec![
             (
                 row("pip", r"..\..\Windows", "x", "1"),

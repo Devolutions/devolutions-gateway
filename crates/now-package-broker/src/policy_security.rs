@@ -286,6 +286,32 @@ pub fn is_unaliased_directory(path: &Path) -> bool {
         })
 }
 
+/// Opens the file, or the directory when not `file`, that `relative` names below `directory`, with the caller's rights, and fails unless the system resolves it to exactly that path.
+///
+/// `directory` must be a final path, as [`resolve_directory`] returns, so that a link or junction anywhere below it, swapped in at any time before the open, makes the resolved path differ.
+pub fn open_user_entry(directory: &Path, relative: &[&str], file: bool) -> anyhow::Result<File> {
+    let mut path = directory.to_path_buf();
+    for name in relative {
+        ensure_entry_name(name)?;
+        path.push(name);
+    }
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_READ_DATA.0)
+        .share_mode(FILE_SHARE_READ.0);
+    if !file {
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+    }
+    let handle = options.open(&path).context("failed to open entry")?;
+    if !windows_paths_equal(&final_path_from_handle(&handle)?, &path) {
+        bail!("entry resolved outside its directory");
+    }
+    if handle.metadata().context("failed to inspect entry")?.is_file() != file {
+        bail!("entry has another type");
+    }
+    Ok(handle)
+}
+
 /// Compare Windows paths using the operating system's ordinal case folding.
 pub(crate) fn windows_paths_equal(left: &Path, right: &Path) -> bool {
     os_strings_match_case_insensitive(left.as_os_str(), right.as_os_str())
@@ -1227,10 +1253,12 @@ fn is_volume_guid_prefix(prefix: std::path::Prefix<'_>) -> bool {
 }
 
 /// Opens the directory `path` without following a link, and verifies that only trusted principals own it or can change it, or add entries to it when `leaf`.
+///
+/// The handle also has listing access, because a share mode only constrains other opens of a handle with data access; without it the directory could still be renamed or deleted.
 fn open_trusted_directory(path: &Path, leaf: bool) -> anyhow::Result<File> {
     let subject = format!("machine directory '{}'", path.display());
     let handle = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+        .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)
@@ -2764,6 +2792,54 @@ mod tests {
         let mut buffer = 0xA000_000Cu32.to_le_bytes().to_vec();
         buffer.extend([0u8; 12]);
         assert!(parse_app_exec_alias(&buffer).is_none());
+    }
+
+    #[test]
+    fn path_within_compares_whole_components_with_ordinal_case_folding() {
+        // oracle: reference CompareStringOrdinal with bIgnoreCase maps each UTF-16 unit to one uppercase unit, so `ß` never equals `SS`, https://learn.microsoft.com/windows/win32/api/stringapiset/nf-stringapiset-comparestringordinal
+        let profile = Path::new(r"C:\Users\alice");
+
+        assert!(path_within(Path::new(r"C:\Users\alice"), profile));
+        assert!(path_within(Path::new(r"c:\USERS\Alice\scoop\apps\git"), profile));
+        assert!(path_within(
+            Path::new(r"C:\Users\alice\x"),
+            Path::new(r"C:\Users\alice\")
+        ));
+        assert!(!path_within(Path::new(r"C:\Users\alice2\x"), profile));
+        assert!(!path_within(Path::new(r"C:\Users"), profile));
+        assert!(!path_within(
+            Path::new(r"C:\Users\STRASSE\x"),
+            Path::new(r"C:\Users\Straße")
+        ));
+        assert!(path_within(
+            Path::new(r"C:\Users\ÉLODIE\x"),
+            Path::new(r"C:\Users\élodie")
+        ));
+    }
+
+    #[test]
+    fn user_entry_must_resolve_to_the_path_it_names() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let root = tempfile::tempdir().expect("create directory");
+        let outside = tempfile::tempdir().expect("create directory");
+        std::fs::create_dir(root.path().join("real")).expect("create directory");
+        std::fs::write(root.path().join("real").join("manifest.json"), b"{}").expect("write file");
+        std::fs::write(outside.path().join("manifest.json"), b"{}").expect("write file");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(root.path().join("link"))
+            .arg(outside.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success());
+        let directory = resolve_directory(root.path()).expect("resolve directory").path;
+
+        assert!(open_user_entry(&directory, &["real", "manifest.json"], true).is_ok());
+        assert!(open_user_entry(&directory, &["real"], false).is_ok());
+        assert!(open_user_entry(&directory, &["link", "manifest.json"], true).is_err());
+        assert!(open_user_entry(&directory, &["real"], true).is_err());
+        assert!(open_user_entry(&directory, &["..", "manifest.json"], true).is_err());
     }
 
     #[test]
