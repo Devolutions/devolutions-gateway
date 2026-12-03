@@ -47,8 +47,9 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     // Without `--source`, WinGet searches its configured sources, or the installed package for uninstall.
     // UNTESTED: An elevated run resolves a source name only through configuration that administrators control.
     // WinGet defines sources only in its built-in list, machine Group Policy, and registrations that it verifies
-    // against a hash only administrators can write. If WinGet accepted a source the user defines, elevated runs
-    // would have to refuse named sources; check with `winget source add` from a non-elevated shell after an upgrade.
+    // against a hash only administrators can write.
+    // If WinGet accepted a source the user defines, elevated runs would have to refuse named sources.
+    // Check with `winget source add` from a non-elevated shell after an upgrade.
     if let Some(source) = source {
         command.splice(4..4, ["--source".to_owned(), source.to_owned()]);
     }
