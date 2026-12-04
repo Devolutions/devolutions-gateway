@@ -529,6 +529,16 @@ impl OutputTimeline {
                 };
                 base
             }
+            (SegmentAnchor::Live { anchor, clock }, Some(last_output)) if timestamp < anchor.cut => {
+                // The anchor was cut on a frame from further on in the recording. Every frame recorded before
+                // it would land on the cut and lose its gap to the next one.
+                let base = last_output.next();
+                self.anchor = SegmentAnchor::Live {
+                    anchor: Anchor { cut: timestamp, base },
+                    clock,
+                };
+                base
+            }
             (SegmentAnchor::Live { anchor, clock }, _) => {
                 let wanted = anchor.output_of(timestamp);
                 let live = clock.output_at(now);

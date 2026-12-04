@@ -408,6 +408,21 @@ fn a_key_frame_after_late_frames_does_not_jump_to_real_time() {
     );
 }
 
+// oracle: mutant frames recorded before the cut piling up 1 ms apart until the recording reaches the cut again
+#[test]
+fn frames_recorded_before_the_cut_keep_their_gaps() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(1_000), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    // One frame carries a time a minute ahead of the recording, and the timeline is cut on it.
+    assert_eq!(timeline.place(AbsoluteTime(61_000), wall.at(100)), RelativeTime(100));
+    assert_eq!(timeline.place(AbsoluteTime(1_200), wall.at(200)), RelativeTime(101));
+    assert_eq!(timeline.place(AbsoluteTime(1_300), wall.at(300)), RelativeTime(201));
+    assert_eq!(key_frame(&mut timeline, wall.at(1_300)), RelativeTime(1_201));
+    assert_eq!(timeline.place(AbsoluteTime(2_400), wall.at(1_400)), RelativeTime(1_301));
+}
+
 // oracle: mutant a frame held to real time without the anchor being cut on it, so the next frame loses its gap
 #[test]
 fn the_frame_after_one_held_to_real_time_keeps_its_recorded_gap() {
