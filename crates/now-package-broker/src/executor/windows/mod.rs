@@ -604,11 +604,7 @@ fn run_plan(
     ) -> anyhow::Result<PreparedCommand> {
         let main_command = elevated_main_command(&ctx.command, elevated)?;
         let command = prepare_main_command_in(&main_command, None, Some(user_env), true)?;
-        let mut folders = elevated_module_folders(&ctx.command, &command, elevated)?;
-        if ctx.elevated_account == ElevatedAccount::LocalSystem {
-            folders.extend(local_system_chocolatey_module_folders(elevated)?);
-        }
-        for folder in folders {
+        for folder in elevated_plan_module_folders(ctx, &command, elevated)? {
             policy_security::verify_elevated_module_folder(&folder)
                 .context("failed to verify the module folders of the elevated run")?;
         }
@@ -806,6 +802,7 @@ fn powershell_machine_module_path(is_windows_powershell: bool) -> &'static str {
 /// Other managers load no PowerShell modules themselves.
 ///
 /// SECURITY: Chocolatey adds the module folders of the user's environment and Documents folder to that path before it runs a package script, so these folders don't cover what those scripts can load.
+/// For a plan that runs as LocalSystem, `local_system_chocolatey_module_folders` lists those folders.
 fn elevated_module_folders(
     command: &[String],
     prepared: &PreparedCommand,
@@ -838,11 +835,28 @@ fn elevated_module_folders(
         return Ok(module_path
             .split(';')
             .filter(|folder| !folder.is_empty())
-            .map(PathBuf::from)
+            .map(normalized_module_folder)
             .collect());
     }
 
     Ok(Vec::new())
+}
+
+/// Module folders the main command of the elevated plan `ctx` loads from, each once, which must pass the module folder check.
+fn elevated_plan_module_folders(
+    ctx: &ExecutionContext,
+    prepared: &PreparedCommand,
+    elevated: &ElevatedEnvironment,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut folders = elevated_module_folders(&ctx.command, prepared, elevated)?;
+    if ctx.elevated_account == ElevatedAccount::LocalSystem {
+        folders.extend(local_system_chocolatey_module_folders(elevated)?);
+    }
+
+    // The machine value usually repeats the folders of the process value, and checking a folder means reading every module in it.
+    let mut seen = std::collections::HashSet::new();
+    folders.retain(|folder| seen.insert(folder.as_os_str().to_ascii_lowercase()));
+    Ok(folders)
 }
 
 /// Returns the main command of an elevated plan, with Chocolatey's cache in the run's temporary folder.
@@ -850,6 +864,7 @@ fn elevated_module_folders(
 /// SECURITY: Chocolatey downloads packages and installers into its cache folder, `%TEMP%\chocolatey` by default, and runs them from there.
 /// It takes `TEMP` from the registry rather than from its own environment: as LocalSystem from the machine environment, `C:\Windows\Temp`, where users can create entries, and otherwise from the requester's `HKCU\Environment`, which the requester sets.
 /// Either way a user could swap a download before the elevated run executes it, while the run's temporary folder is in a profile only administrators can write.
+/// The argument also overrides a `cacheLocation` set in Chocolatey's configuration, which could name a shared folder.
 fn elevated_main_command<'a>(
     command: &'a [String],
     elevated: &ElevatedEnvironment,
@@ -920,19 +935,20 @@ fn chocolatey_module_folders<'a>(
     folders
 }
 
-/// The folder a `PSModulePath` entry names, without the repeated and trailing backslashes Windows ignores, so the folder checks see the path the entry resolves to.
+/// The folder a `PSModulePath` entry names, without the repeated and trailing separators Windows ignores and with backslashes only, so the folder checks see the path the entry resolves to.
 ///
 /// Installers write such entries, as SQL Server writes a trailing backslash, and the checks refuse a path that resolves to another spelling.
 /// An entry that is not under a drive letter, such as a UNC or relative path, is kept as written, and the checks refuse what they can't verify.
 fn normalized_module_folder(entry: &str) -> PathBuf {
     let bytes = entry.as_bytes();
-    let is_drive_path = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let is_drive_path =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
     if !is_drive_path {
         return PathBuf::from(entry);
     }
 
     let components: Vec<&str> = entry[3..]
-        .split('\\')
+        .split(['\\', '/'])
         .filter(|component| !component.is_empty())
         .collect();
     PathBuf::from(format!(r"{}\{}", &entry[..2], components.join(r"\")))
@@ -1918,7 +1934,7 @@ pub(crate) fn output_of_prepared_for_test(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::path::{Path, PathBuf};
 
     use now_policy_api::{Elevation, Scope};
@@ -2295,6 +2311,91 @@ mod tests {
         );
     }
 
+    // oracle: reference .NET's Documents folder and machine `PSModulePath`, with each entry resolved by `GetFullPathNameW`
+    #[test]
+    fn local_system_chocolatey_plans_check_the_folders_powershell_loads_as_system() {
+        let output = std::process::Command::new(super::trusted_windows_powershell_executable())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Out.Write([Environment]::GetFolderPath('MyDocuments') + \"`n\" + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine'))",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run Windows PowerShell");
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let (documents, machine) = output
+            .split_once('\n')
+            .expect("the Documents folder, then the machine value");
+        let resolved = |value: &str| -> BTreeSet<String> {
+            value
+                .split(';')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| {
+                    let resolved = std::path::absolute(entry).expect("resolve the entry");
+                    resolved.display().to_string().trim_end_matches('\\').to_lowercase()
+                })
+                .collect()
+        };
+        let machine = resolved(machine);
+        assert!(!machine.is_empty(), "the machine has no PSModulePath");
+        let documents_modules = Path::new(documents)
+            .join(r"WindowsPowerShell\Modules")
+            .display()
+            .to_string()
+            .to_lowercase();
+
+        let profile_parent = tempfile::tempdir().expect("create profile parent");
+        let user = crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid;
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+            .expect("build the elevated environment");
+        let mut ctx = plan_context(&["choco.exe", "install", "example", "-y"], Elevation::Elevated);
+        let prepared = super::PreparedCommand::raw(&ctx.command);
+        let lowercase = |folders: Vec<PathBuf>| -> Vec<String> {
+            folders
+                .iter()
+                .map(|folder| folder.display().to_string().to_lowercase())
+                .collect()
+        };
+
+        // The broker runs as LocalSystem, so its own Documents folder is SYSTEM's.
+        let local_system = lowercase(
+            super::elevated_plan_module_folders(&ctx, &prepared, &elevated).expect("list the LocalSystem folders"),
+        );
+        assert!(
+            local_system.contains(&documents_modules),
+            "{documents_modules} is missing from {local_system:?}"
+        );
+        let unique: BTreeSet<&String> = local_system.iter().collect();
+        assert_eq!(unique.len(), local_system.len(), "{local_system:?} repeats a folder");
+
+        let system_folders = lowercase(
+            super::local_system_chocolatey_module_folders(&elevated).expect("list the folders of SYSTEM's environment"),
+        );
+        for entry in &machine {
+            assert!(
+                system_folders.contains(entry),
+                "{entry} is missing from {system_folders:?}"
+            );
+        }
+
+        // The linked token's own folders are not SYSTEM's, so its plans keep the folders of the process value.
+        ctx.elevated_account = ElevatedAccount::RequesterLinkedToken;
+        let linked = lowercase(
+            super::elevated_plan_module_folders(&ctx, &prepared, &elevated).expect("list the linked token folders"),
+        );
+        let process_value = elevated
+            .var("PSModulePath")
+            .expect("the elevated environment has a PSModulePath");
+        assert_eq!(linked.into_iter().collect::<BTreeSet<_>>(), resolved(process_value));
+    }
+
     // oracle: regression DGW-515
     #[test]
     fn machine_module_folders_written_with_extra_backslashes_pass_the_module_folder_check() {
@@ -2302,6 +2403,7 @@ mod tests {
         for written in [
             format!(r"{system_root}\System32\WindowsPowerShell\v1.0\Modules\"),
             format!(r"{system_root}\\System32\WindowsPowerShell\\v1.0\Modules"),
+            format!(r"{system_root}/System32/WindowsPowerShell/v1.0/Modules"),
         ] {
             crate::policy_security::verify_elevated_module_folder(Path::new(&written))
                 .expect_err("the check refuses a spelling Windows resolves to another path");

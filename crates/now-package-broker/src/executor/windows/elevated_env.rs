@@ -206,7 +206,7 @@ pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> S
 /// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script that grants rights to `%USERNAME%` would then apply to an account the user chose.
 ///
 /// A LocalSystem plan gets the requester's names too, which keeps its `TEMP` in the run's profile.
-/// Chocolatey's environment refresh resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` does not name SYSTEM.
+/// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` does not name SYSTEM.
 /// SYSTEM's own value, `%USERPROFILE%\AppData\Local\Temp`, then expands into the run's profile.
 fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
     match user.lookup_account(None) {
