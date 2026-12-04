@@ -1,5 +1,6 @@
 //! Process creation helpers for Windows execution.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+use super::elevated_env::ElevatedEnvironment;
 use super::user_env::UserEnv;
 use crate::event_channel::{OperationEventSink, OutputStream};
 use crate::executor::{
@@ -62,6 +64,15 @@ impl<'a> OutputCapture<'a> {
     }
 }
 
+/// Whether a process runs with an elevated token, and the environment block it gets.
+#[derive(Clone, Copy)]
+pub(super) enum ChildEnvironment<'a> {
+    /// The process runs with the user's standard token and gets the user's own environment, loaded when the process is created.
+    User,
+    /// The process runs with an elevated token, so its executable must be one only administrators can change, and it gets this fixed environment.
+    Elevated(&'a ElevatedEnvironment),
+}
+
 /// Create a process under the given token and wait for exit.
 ///
 /// This is the unified process-creation path used by both SYSTEM and current-user modes.
@@ -74,6 +85,8 @@ impl<'a> OutputCapture<'a> {
 ///
 /// Returns the process exit code and (when captured) its output.
 ///
+/// A process whose token is elevated must be given [`ChildEnvironment::Elevated`], so that it never inherits variables the user controls.
+///
 /// When `cancel` is provided and fires while the process is running, the process is
 /// stopped (gracefully first, forcefully after [`CANCEL_GRACE_PERIOD`]) and an error
 /// chain containing [`OperationCanceled`] is returned.
@@ -83,10 +96,19 @@ pub(super) fn create_process(
     command: &[String],
     session_id: u32,
     capture: OutputCapture<'_>,
-    requires_elevation: bool,
+    environment: ChildEnvironment<'_>,
     process_started: Option<ProcessStartedCallback>,
     cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<ExecutionOutput> {
+    let requires_elevation = matches!(environment, ChildEnvironment::Elevated(_));
+
+    // SECURITY: An elevated process that inherits the user's environment loads code the user chose, such as a .NET profiler or startup hook, or PowerShell modules from the user's folders.
+    // UNTESTED: A standard plan run with an elevated token is refused here, as `run_plan` already refuses it.
+    // Tests can't obtain an elevated token; check with a broker started from an elevated shell in user mode.
+    if !requires_elevation && token.is_elevated().context("failed to query process token elevation")? {
+        bail!("an elevated process must not be created with the user's environment");
+    }
+
     // Reject an already-canceled token before any setup or spawn so a cancellation arriving between plan stages never launches the next command.
     // A cancellation arriving after this check is caught by the check just before the spawn, or else by the wait loop below.
     if let Some(cancel) = cancel
@@ -201,7 +223,7 @@ pub(super) fn create_process(
         // A handle list requires inheritance, and a capturing spawn always has one.
         capture_spawn.is_some(),
         creation_flags,
-        Some(&user_vars),
+        Some(environment_block(environment, &user_vars)),
         None,
         &mut startup_info,
     );
@@ -348,6 +370,17 @@ pub(super) fn create_process(
                 started_at: Some(started_at),
             })
         }
+    }
+}
+
+/// Returns the environment block of a process created with `environment`, given the user's own `user_vars`.
+fn environment_block<'a>(
+    environment: ChildEnvironment<'a>,
+    user_vars: &'a HashMap<String, String>,
+) -> &'a HashMap<String, String> {
+    match environment {
+        ChildEnvironment::User => user_vars,
+        ChildEnvironment::Elevated(elevated) => elevated.vars(),
     }
 }
 
@@ -1051,6 +1084,18 @@ mod tests {
         assert!(!join_output_reader(handle).complete);
     }
 
+    /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the test's token is elevated, as for an administrator without UAC.
+    fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
+        token
+            .is_elevated()
+            .expect("query token elevation")
+            .then(|| ElevatedEnvironment::create(None, &token_user(token)).expect("build the elevated environment"))
+    }
+
+    fn child_environment(elevated: Option<&ElevatedEnvironment>) -> ChildEnvironment<'_> {
+        elevated.map_or(ChildEnvironment::User, ChildEnvironment::Elevated)
+    }
+
     // oracle: mutant cancellation arriving while waiting for the capture lock still launches the command
     #[test]
     fn cancellation_while_waiting_for_the_capture_lock_launches_nothing() {
@@ -1064,6 +1109,7 @@ mod tests {
         ];
         let token = current_process_token();
         let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
         let cancel = CancellationToken::new();
         let started = Arc::new(AtomicBool::new(false));
 
@@ -1078,7 +1124,7 @@ mod tests {
                     &command,
                     session_id,
                     OutputCapture::new(true, None),
-                    false,
+                    child_environment(elevated.as_ref()),
                     Some(process_started),
                     Some(&cancel),
                 )
@@ -1170,13 +1216,14 @@ mod tests {
 
         let token = current_process_token();
         let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
         let spawned = std::thread::spawn(move || {
             create_process(
                 &token,
                 &command,
                 session_id,
                 OutputCapture::new(true, None),
-                false,
+                child_environment(elevated.as_ref()),
                 None,
                 None,
             )
@@ -1303,6 +1350,7 @@ mod tests {
         let session_token = user_session_token(session_id, &user_sid).expect("session token");
         let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
         token.set_session_id(session_id).expect("set token session");
+        let elevated = elevated_environment_for(&token);
 
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let command = vec![
@@ -1320,7 +1368,7 @@ mod tests {
             &command,
             session_id,
             OutputCapture::new(true, None),
-            false,
+            child_environment(elevated.as_ref()),
             None,
             None,
         )
@@ -1438,5 +1486,72 @@ mod tests {
             resolve_executable(path, &UserEnv::without_impersonation(&env), false)
                 .expect_err("non-local executables must be rejected");
         }
+    }
+
+    /// Variables a user can set under `HKCU\Environment` to make a process load their code or reach a server they pick.
+    const USER_SET_VARIABLES: [(&str, &str); 10] = [
+        ("COR_ENABLE_PROFILING", "1"),
+        ("COR_PROFILER", "{0A11CE00-0000-4000-8000-000000000509}"),
+        ("COR_PROFILER_PATH", r"C:\Users\Public\profiler.dll"),
+        ("DOTNET_STARTUP_HOOKS", r"C:\Users\Public\hook.dll"),
+        ("PSModulePath", r"C:\Users\Public\Modules"),
+        ("HTTP_PROXY", "http://127.0.0.1:8080"),
+        ("HTTPS_PROXY", "http://127.0.0.1:8080"),
+        ("ALL_PROXY", "http://127.0.0.1:8080"),
+        ("NO_PROXY", "*"),
+        ("NUGET_PLUGIN_PATHS", r"C:\Users\Public\plugins"),
+    ];
+
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_processes_get_none_of_the_variables_the_user_sets() {
+        let mut user_vars =
+            utils::environment_block(Some(&current_process_token()), false).expect("load the user environment block");
+        user_vars.extend(USER_SET_VARIABLES.map(|(name, value)| (name.to_owned(), value.to_owned())));
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &token_user(&current_process_token()))
+            .expect("build the elevated environment");
+
+        let block = environment_block(ChildEnvironment::Elevated(&elevated), &user_vars);
+
+        for (name, value) in USER_SET_VARIABLES {
+            let received = block
+                .iter()
+                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+                .map(|(_, received)| received.as_str());
+            assert_ne!(received, Some(value), "the user's {name} reached the elevated process");
+        }
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_processes_are_created_with_the_elevated_environment() {
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query the token session");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &token_user(&current_process_token()))
+            .expect("build the elevated environment");
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let cmd = format!(r"{system_root}\System32\cmd.exe");
+        // The output is decoded as UTF-8, so cmd switches to that code page first, as the broker's batch scripts do.
+        let command = [cmd.as_str(), "/d", "/c", "chcp 65001 > nul & echo %USERPROFILE%"].map(str::to_owned);
+
+        let output = create_process(
+            &token,
+            &command,
+            session_id,
+            OutputCapture::new(true, None),
+            ChildEnvironment::Elevated(&elevated),
+            None,
+            None,
+        )
+        .expect("run cmd.exe");
+
+        assert_eq!(output.exit_code, 0, "{}", output.stdout);
+        assert_eq!(output.stdout.trim(), elevated.profile().display().to_string());
+    }
+
+    fn token_user(token: &Token) -> Sid {
+        token.sid_and_attributes().expect("query the token user").sid
     }
 }
