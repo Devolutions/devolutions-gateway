@@ -27,6 +27,7 @@ use crate::command_builder::BATCH_METACHARACTERS;
 use crate::policy_security;
 
 mod elevated_env;
+mod machine_temp;
 mod privileges;
 mod process;
 mod token;
@@ -378,6 +379,9 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
+    // UNTESTED: The plan holds the lock until `run_plan` returns, so no other LocalSystem Chocolatey plan of the broker runs, or ends and deletes `NuGetScratch`, meanwhile.
+    // Only the ignored end-to-end test reaches this line, and it runs one plan; check that the guard stays bound to a named variable until the end of the function.
+    let _one_at_a_time = machine_temp::wait_for_other_plans(&ctx.cancel_token)?;
 
     let own = Process::current_process()
         .token(TOKEN_ALL_ACCESS)
@@ -513,6 +517,13 @@ fn run_plan(
         }
         None => None,
     };
+
+    // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
+    if let Some(elevated) = &elevated_env
+        && ctx.elevated_account == ElevatedAccount::LocalSystem
+    {
+        machine_temp::secure_cleanup_folders(elevated.vars())?;
+    }
 
     // Elevated kills are limited to the requester's processes in the requester's session, also when the plan itself runs as LocalSystem in session 0.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
@@ -883,8 +894,7 @@ fn elevated_plan_module_folders(
 /// As LocalSystem it takes `TEMP` from the machine environment, `C:\Windows\Temp`, where users can create entries, so a user could swap a download before the run executes it, while the run's temporary folder is in a profile only administrators can write.
 /// The argument also overrides a `cacheLocation` set in Chocolatey's configuration, which could name a shared folder.
 ///
-/// SECURITY: The argument doesn't cover the folders Chocolatey removes from the machine `TEMP` at the end of a LocalSystem run, `NuGetScratch` and `x\nuget`.
-/// It deletes them recursively after clearing the ReadOnly, Hidden and System attributes of every file below them, so a junction a user creates at `x` or below either folder can make the run change or delete files anywhere.
+/// The argument doesn't cover the folders Chocolatey deletes from the machine `TEMP` at the end of a LocalSystem run; `machine_temp` secures those.
 fn elevated_main_command<'a>(
     command: &'a [String],
     elevated: &ElevatedEnvironment,

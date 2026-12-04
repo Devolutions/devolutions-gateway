@@ -871,6 +871,23 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verify that only administrators can change the folder `handle`, opened from `path`, or any entry below it, as [`verify_elevated_cache_folder`] checks except for the folder's ancestors.
+///
+/// For a folder whose parent the caller trusts, so that the folder can be verified through a handle that keeps it from being renamed meanwhile.
+pub(crate) fn verify_admin_only_folder_tree(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
+    verify_local_plain_directory(handle, path, subject)?;
+    verify_handle_security(
+        handle,
+        subject,
+        TrustedWriters::InstallLocation,
+        INSTALL_LOCATION_TAMPER_MASK,
+    )
+    .with_context(|| format!("{subject} is writable by non-administrators"))?;
+
+    // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
+    verify_folder_contents(path, subject)
+}
+
 /// Verify the folder at `path`, but not its entries, as [`verify_elevated_cache_folder`] describes, and return the handle it was verified through.
 fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<File> {
     let handle = install_location_pin_options()
@@ -1487,7 +1504,7 @@ fn verify_directory_chain(
     Ok(())
 }
 
-fn is_reparse_point(file: &File) -> anyhow::Result<bool> {
+pub(crate) fn is_reparse_point(file: &File) -> anyhow::Result<bool> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     let size = u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).expect("attribute info size fits u32");
     // SAFETY: The file handle and correctly sized output buffer are valid for the call.

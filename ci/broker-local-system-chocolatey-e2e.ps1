@@ -10,6 +10,9 @@ It limits the runner's machine module folders to administrators, as the broker r
 It publishes a probe package, whose script reports its identity, session, `TEMP`, that variable and whether that module is available, in a folder source only administrators can write.
 It then installs the probe as the runner user, which must see the variable and the module, so the test's checks can fail.
 
+As LocalSystem, Chocolatey deletes `NuGetScratch` from the machine `TEMP` at the end of every run, after clearing the attributes of every file below it, through any junction.
+The runner user plants such a junction to a read-only file: a LocalSystem Chocolatey run outside the broker must clear the file's attribute, and the broker's run must leave it, and leave `x` there as a folder only administrators can change.
+
 Changing machine ACLs and Chocolatey sources is only allowed on a disposable GitHub-hosted runner.
 #>
 
@@ -121,6 +124,35 @@ try {
     }
     Invoke-Checked 'uninstalling the control install' { choco uninstall $packageId -y --no-progress }
 
+    $machineTemp = [Environment]::ExpandEnvironmentVariables([Environment]::GetEnvironmentVariable('TEMP', 'Machine'))
+    $scratch = Join-Path $machineTemp 'NuGetScratch'
+    $junctionTarget = Join-Path $work 'junction-target'
+    $targetFile = Join-Path $junctionTarget 'kept.txt'
+    function Set-ScratchJunction {
+        $existing = Get-Item -LiteralPath $scratch -Force -ErrorAction SilentlyContinue
+        if ($existing.LinkType) {
+            $existing.Delete()
+        } elseif ($existing) {
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $junctionTarget | Out-Null
+        if (Test-Path -LiteralPath $targetFile) {
+            Set-ItemProperty -LiteralPath $targetFile -Name IsReadOnly -Value $false
+        }
+        Set-Content -LiteralPath $targetFile -Value 'kept'
+        Set-ItemProperty -LiteralPath $targetFile -Name IsReadOnly -Value $true
+        New-Item -ItemType Junction -Path $scratch -Target $junctionTarget | Out-Null
+    }
+
+    Set-ScratchJunction
+    Invoke-Checked 'running Chocolatey as LocalSystem outside the broker' {
+        psexec -accepteula -nobanner -s (Get-Command choco).Source source list --limit-output
+    }
+    if ((Get-Item -LiteralPath $targetFile).IsReadOnly) {
+        throw 'a LocalSystem Chocolatey run kept the attribute of a file below a junction at NuGetScratch, so the junction check could not fail'
+    }
+    Set-ScratchJunction
+
     # PsExec drops the end of a LocalSystem process's output, so a batch file redirects it on that side.
     # Requiring one passed test keeps a renamed test from matching nothing and passing.
     $outPath = Join-Path $work 'local-system.out'
@@ -141,6 +173,17 @@ try {
     }
     if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 1 passed')) {
         throw 'the LocalSystem Chocolatey test did not run'
+    }
+
+    if (-not (Get-Item -LiteralPath $targetFile).IsReadOnly -or (Get-Content -LiteralPath $targetFile) -ne 'kept') {
+        throw 'the LocalSystem plan changed a file below the junction the runner user planted at NuGetScratch'
+    }
+    $x = Get-Item -LiteralPath (Join-Path $machineTemp 'x') -Force
+    $acl = Get-Acl -LiteralPath $x.FullName
+    $grantees = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value })
+    $others = @($grantees | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4' })
+    if ($x.LinkType -or -not $x.PSIsContainer -or -not $acl.AreAccessRulesProtected -or $others) {
+        throw "after the LocalSystem plan, $($x.FullName) is not a folder only administrators can change: $($acl.Sddl)"
     }
 } finally {
     [Environment]::SetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', $previousVariable, 'User')
