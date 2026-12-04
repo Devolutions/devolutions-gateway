@@ -24,6 +24,10 @@ const STATE_DIR: [&str; 2] = ["device-management", "software-catalog"];
 const STATE_TEMP_NAME: &str = "state.tmp";
 /// The record of which authority's revision the catalog file holds.
 const INSTALLED_NAME: &str = "installed.json";
+/// The record of an authority's revision being written to the catalog file, until the installed record names it.
+const PENDING_NAME: &str = "pending.json";
+/// The largest catalog read back to tell whose it is, as large as the state that records it.
+const MAX_CATALOG_BYTES: u64 = MAX_STATE_BYTES;
 const LOCK_NAME: &str = ".lock";
 /// The largest state read back, far above a document that fits the 64 KiB channel envelope that carried it.
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -170,6 +174,7 @@ pub(super) fn sync(
             FileOptions::new().read(true).write(true).share(Share::Exclusive),
         )
         .context("lock software catalog state; another process may hold it")?;
+    recover_pending(&parent, &state_dir, rules)?;
     let state_name = format!("{authority_id}.json");
 
     match read_json::<State>(&state_dir, &rules.state, &state_name)? {
@@ -212,8 +217,9 @@ pub(super) fn sync(
 /// INVARIANT: the state is recorded as not completed before the catalog changes, and as completed only after the
 /// installed record names this revision, so a retry of the same revision finds it not completed and applies it again
 /// whatever step failed.
-/// The installed record changes only once the catalog holds this revision, so it never names an authority whose catalog
-/// is not the one installed.
+/// INVARIANT: a pending record names this revision before the catalog changes, and is removed only after the installed
+/// record names it, so that whichever step fails, [`recover_pending`] finds whose catalog the file holds before any
+/// later request relies on the installed record.
 fn apply(
     parent: &Dir,
     state_dir: &Dir,
@@ -228,15 +234,59 @@ fn apply(
     let other_installed = installed.is_some_and(|installed| installed.authority != authority_id);
     // A deletion means this authority publishes no catalog, so another authority's catalog stays.
     if !(state.document.is_none() && other_installed) {
-        write_catalog(parent, &rules.catalog, &state)?;
         let installed = Installed {
             authority: authority_id,
             revision: state.revision,
         };
+        write_json(state_dir, &rules.state, PENDING_NAME, &installed)?;
+        write_catalog(parent, &rules.catalog, &state)?;
         write_json(state_dir, &rules.state, INSTALLED_NAME, &installed)?;
+        state_dir
+            .remove_file(PENDING_NAME)
+            .context("remove pending software catalog record")?;
     }
     state.completed = true;
     write_json(state_dir, &rules.state, state_name, &state)
+}
+
+/// Settles a write of the catalog that a failure or crash interrupted: the installed record names the pending revision
+/// when the catalog file holds that revision's document, or is absent for its deletion, and otherwise keeps naming the
+/// authority whose catalog stayed.
+fn recover_pending(parent: &Dir, state_dir: &Dir, rules: &Rules) -> anyhow::Result<()> {
+    let Some(pending) = read_json::<Installed>(state_dir, &rules.state, PENDING_NAME)? else {
+        return Ok(());
+    };
+    let state = read_json::<State>(state_dir, &rules.state, &format!("{}.json", pending.authority))?;
+    if let Some(state) = state.filter(|state| state.revision == pending.revision)
+        && catalog_holds(parent, &rules.catalog, state.document.as_deref())
+    {
+        write_json(state_dir, &rules.state, INSTALLED_NAME, &pending)?;
+    }
+    state_dir
+        .remove_file(PENDING_NAME)
+        .context("remove pending software catalog record")?;
+    Ok(())
+}
+
+/// Reports whether the catalog file holds `document`, or is absent when `document` is `None`.
+///
+/// A catalog directory or file that fails its rule, or can't be read, holds no document of the Agent's.
+fn catalog_holds(parent: &Dir, rule: &Rule, document: Option<&str>) -> bool {
+    let Ok(dir) = parent.open_dir(CATALOG_DIR, rule, Share::Shared) else {
+        return false;
+    };
+    let Some(dir) = dir else {
+        return document.is_none();
+    };
+    match dir.open_file(CATALOG_NAME, rule, FileOptions::new().read(true)) {
+        Ok(None) => document.is_none(),
+        Ok(Some(file)) => {
+            let mut content = Vec::new();
+            file.take(MAX_CATALOG_BYTES + 1).read_to_end(&mut content).is_ok()
+                && document.is_some_and(|document| content == document.as_bytes())
+        }
+        Err(_) => false,
+    }
 }
 
 /// Rejects a document that UniGetUI's `SoftwareCatalog.Parse` would reject, so that the Agent never records a revision
@@ -1111,6 +1161,39 @@ mod tests {
             .expect("the other authority deletes at revision 8");
         assert_eq!(machine.catalog(), Some(document("first")));
         machine.delete(2).expect("delete at revision 2");
+        assert_eq!(machine.catalog(), None);
+    }
+    // A crash after another authority's catalog reached the file, but before the installed record named it, leaves that
+    // catalog to the authority that wrote it.
+    // oracle: regression DGW-523
+    #[test]
+    fn a_catalog_written_before_a_crash_belongs_to_the_authority_that_wrote_it() {
+        let machine = Machine::new();
+        let other = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
+        machine.publish(1, &document("first")).expect("publish revision 1");
+        {
+            let state_dir =
+                Dir::create_base(&machine.locations.state, &machine.rules.state).expect("open the state directory");
+            let crashed = State {
+                revision: 7,
+                document: Some(document("other")),
+                completed: false,
+            };
+            write_json(&state_dir, &machine.rules.state, &format!("{other}.json"), &crashed)
+                .expect("record revision 7");
+            let pending = Installed {
+                authority: other,
+                revision: 7,
+            };
+            write_json(&state_dir, &machine.rules.state, PENDING_NAME, &pending).expect("record it pending");
+            std::fs::write(machine.catalog_path(), document("other")).expect("write its catalog");
+        }
+
+        machine.delete(2).expect("delete at revision 2");
+        assert_eq!(machine.catalog(), Some(document("other")));
+        machine
+            .sync_as(other, 8, catalog_sync::Content::Delete(true))
+            .expect("the other authority deletes at revision 8");
         assert_eq!(machine.catalog(), None);
     }
     // A deletion means its authority publishes no catalog, not that no catalog may exist.
