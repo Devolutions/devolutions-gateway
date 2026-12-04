@@ -1,0 +1,145 @@
+<#
+.SYNOPSIS
+Runs an elevated Chocolatey plan of the package broker as LocalSystem in session 0 and checks what its package script sees.
+
+.DESCRIPTION
+Prepares the runner, then runs the ignored test `local_system_runs_an_elevated_chocolatey_plan_in_session_0` as LocalSystem through PsExec.
+
+The preparation sets `BROKER_E2E_USER_VARIABLE` and a user module folder in the runner user's `HKCU\Environment`.
+It limits the runner's machine module folders to administrators, as the broker requires of every folder an elevated Chocolatey run loads modules from.
+It publishes a probe package, whose script reports its identity, session, `TEMP`, that variable and whether that module is available, in a folder source only administrators can write.
+It then installs the probe as the runner user, which must see the variable and the module, so the test's checks can fail.
+
+Changing machine ACLs and Chocolatey sources is only allowed on a disposable GitHub-hosted runner.
+#>
+
+$ErrorActionPreference = 'Stop'
+
+if ($Env:GITHUB_ACTIONS -ne 'true' -or $Env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'this script changes machine ACLs and Chocolatey sources, so it runs only on a GitHub-hosted runner'
+}
+
+function Invoke-Checked {
+    param([string] $What, [scriptblock] $Command)
+
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "$What failed with exit code $LASTEXITCODE"
+    }
+}
+
+$testName = 'executor::windows::tests::local_system_runs_an_elevated_chocolatey_plan_in_session_0'
+$packageId = 'brokere2eprobe'
+$sourceName = 'broker-e2e'
+$userValue = 'set-by-the-requester'
+$work = Join-Path $Env:RUNNER_TEMP 'broker-local-system-chocolatey'
+$userModules = Join-Path $work 'user-modules'
+$probe = Join-Path $work 'probe'
+$packageSource = Join-Path $Env:ProgramData 'broker-e2e-packages'
+# Only SYSTEM and Administrators change these folders, and users read them.
+$adminOnly = @('/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
+
+$artifacts = cargo test --locked -p now-package-broker --lib --no-run --message-format=json
+if ($LASTEXITCODE -ne 0) {
+    exit $LASTEXITCODE
+}
+$testExe = $artifacts |
+    ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+    Select-Object -ExpandProperty executable -Last 1
+if (-not $testExe) {
+    throw 'cargo did not report the now-package-broker test executable'
+}
+$testExe = [System.IO.Path]::GetFullPath($testExe)
+
+$previousVariable = [Environment]::GetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', 'User')
+$previousModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'User')
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $userModules 'BrokerE2EMarker'), (Join-Path $probe 'tools') | Out-Null
+    Set-Content -Path (Join-Path $userModules 'BrokerE2EMarker\BrokerE2EMarker.psm1') -Value 'function Get-BrokerE2EMarker { "marker" }'
+    [Environment]::SetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', $userValue, 'User')
+    [Environment]::SetEnvironmentVariable('PSModulePath', $userModules, 'User')
+
+    # The runner image lets users change some of its module folders, and lists `C:\Modules` in the machine `PSModulePath`.
+    Invoke-Checked 'resetting the Windows PowerShell module folder ACLs' {
+        icacls (Join-Path $Env:ProgramFiles 'WindowsPowerShell\Modules\*') /reset /T /C /Q
+    }
+    if (Test-Path -Path 'C:\Modules') {
+        Invoke-Checked 'resetting the C:\Modules ACL' { icacls 'C:\Modules' /reset /Q }
+        Invoke-Checked 'limiting C:\Modules to administrators' { icacls 'C:\Modules' @adminOnly /Q }
+        Invoke-Checked 'resetting the ACLs under C:\Modules' { icacls 'C:\Modules\*' /reset /T /C /Q }
+    }
+
+    New-Item -ItemType Directory -Force -Path $packageSource | Out-Null
+    Invoke-Checked 'limiting the package source to administrators' { icacls $packageSource @adminOnly /Q }
+    Set-Content -Path (Join-Path $probe "$packageId.nuspec") -Value @(
+        '<?xml version="1.0"?>'
+        '<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">'
+        '  <metadata>'
+        "    <id>$packageId</id>"
+        '    <version>1.0.0</version>'
+        "    <title>$packageId</title>"
+        '    <authors>Devolutions</authors>'
+        '    <description>Reports the identity and environment its install script sees.</description>'
+        '  </metadata>'
+        '  <files><file src="tools\**" target="tools" /></files>'
+        '</package>'
+    )
+    Set-Content -Path (Join-Path $probe 'tools\chocolateyInstall.ps1') -Value @(
+        'function Write-Report($Key, $Value) { Write-Host "BROKER_E2E $Key=$Value" }'
+        'Write-Report identity ([Security.Principal.WindowsIdentity]::GetCurrent().Name)'
+        'Write-Report session ([Diagnostics.Process]::GetCurrentProcess().SessionId)'
+        'Write-Report user-variable $env:BROKER_E2E_USER_VARIABLE'
+        'Write-Report user-module ([bool](Get-Module -ListAvailable BrokerE2EMarker))'
+        'Write-Report temp $env:TEMP'
+        'Update-SessionEnvironment'
+        'Write-Report refreshed-user-variable $env:BROKER_E2E_USER_VARIABLE'
+        'Write-Report refreshed-temp $env:TEMP'
+    )
+    Invoke-Checked 'packing the probe package' {
+        choco pack (Join-Path $probe "$packageId.nuspec") --output-directory $packageSource
+    }
+    Invoke-Checked 'registering the probe source' {
+        choco source add --name=$sourceName --source=$packageSource --priority=1
+    }
+
+    # The runner user is not LocalSystem, so its Chocolatey run sees the variable and the module.
+    $control = choco install $packageId --source $sourceName -y --no-progress --force 2>&1 | Out-String
+    $controlExit = $LASTEXITCODE
+    $control
+    if ($controlExit -ne 0) {
+        throw "the control install failed with exit code $controlExit"
+    }
+    foreach ($expected in "BROKER_E2E user-variable=$userValue", 'BROKER_E2E user-module=True') {
+        if (-not $control.Contains($expected)) {
+            throw "the control install did not report '$expected', so the LocalSystem checks could not fail"
+        }
+    }
+    Invoke-Checked 'uninstalling the control install' { choco uninstall $packageId -y --no-progress }
+
+    # PsExec drops the end of a LocalSystem process's output, so a batch file redirects it on that side.
+    # Requiring one passed test keeps a renamed test from matching nothing and passing.
+    $outPath = Join-Path $work 'local-system.out'
+    $batchPath = Join-Path $work 'local-system.cmd'
+    Set-Content -Path $batchPath -Encoding ascii -Value @(
+        "@set `"BROKER_E2E_CHOCOLATEY_SOURCE=$sourceName`""
+        "@set `"BROKER_E2E_CHOCOLATEY_PACKAGE=$packageId`""
+        "@`"$testExe`" --ignored --exact $testName > `"$outPath`" 2>&1"
+        '@exit /b %ERRORLEVEL%'
+    )
+    psexec -accepteula -nobanner -s cmd.exe /c $batchPath
+    $exitCode = $LASTEXITCODE
+    if (Test-Path -Path $outPath) {
+        Get-Content -Path $outPath
+    }
+    if ($exitCode -ne 0) {
+        exit $exitCode
+    }
+    if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 1 passed')) {
+        throw 'the LocalSystem Chocolatey test did not run'
+    }
+} finally {
+    [Environment]::SetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', $previousVariable, 'User')
+    [Environment]::SetEnvironmentVariable('PSModulePath', $previousModulePath, 'User')
+    choco source remove --name=$sourceName | Out-Null
+}

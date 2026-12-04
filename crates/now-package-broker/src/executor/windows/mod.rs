@@ -2349,6 +2349,183 @@ mod tests {
         );
     }
 
+    /// Runs an elevated Chocolatey plan as LocalSystem from session 0, as the broker does once it has the requester's linked token.
+    ///
+    /// CI prepares the runner first: it sets `BROKER_E2E_USER_VARIABLE` and a user module folder in the logged-on user's `HKCU\Environment`, shows that a Chocolatey run as that user sees both, and publishes a probe package whose script reports what it sees.
+    /// The plan also kills a process the user runs, while a process of the same name in session 0 must survive.
+    // oracle: reference the identity, session and environment the package script of a Chocolatey run reports, and Windows' own process list
+    #[test]
+    #[ignore = "requires LocalSystem in session 0, a logged-on user and the probe package CI publishes"]
+    fn local_system_runs_an_elevated_chocolatey_plan_in_session_0() {
+        use std::time::{Duration, Instant};
+
+        use win_api_wrappers::security::privilege;
+        use win_api_wrappers::token::Token;
+        use win_api_wrappers::wts;
+        use windows::Win32::Security::TOKEN_QUERY;
+
+        use super::privileges::SharedPrivileges;
+        use super::token::{detect_running_as_system, duplicate_as_primary, user_session_token};
+
+        assert!(detect_running_as_system(), "this test must run as LocalSystem");
+        let own_session = Process::current_process()
+            .token(TOKEN_QUERY)
+            .expect("open process token")
+            .session_id()
+            .expect("query own session id");
+        assert_eq!(own_session, 0, "this test must run in session 0, as the service does");
+        let source = std::env::var("BROKER_E2E_CHOCOLATEY_SOURCE").expect("BROKER_E2E_CHOCOLATEY_SOURCE is set");
+        let package = std::env::var("BROKER_E2E_CHOCOLATEY_PACKAGE").expect("BROKER_E2E_CHOCOLATEY_PACKAGE is set");
+
+        // These are the privileges `execute_as_system` enables.
+        let _privileges = SharedPrivileges::acquire(&[
+            privilege::SE_TCB_NAME,
+            privilege::SE_ASSIGNPRIMARYTOKEN_NAME,
+            privilege::SE_INCREASE_QUOTA_NAME,
+        ])
+        .expect("enable privileges");
+
+        let session_id = wts::get_sessions()
+            .expect("enumerate sessions")
+            .iter()
+            .find(|session| session.session_id != 0 && session.state == wts::WTSConnectState::Active)
+            .map(|session| session.session_id)
+            .expect("no user is logged on to an active session");
+        let user_sid = Token::for_session(session_id)
+            .expect("query the session's user token")
+            .sid_and_attributes()
+            .expect("query the session's user")
+            .sid;
+
+        // A process the requester runs in their session, and one of the same name in session 0.
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let victim_folder = tempfile::tempdir().expect("create the victim folder");
+        let victim_name = "broker-e2e-victim.exe";
+        let victim = victim_folder.path().join(victim_name);
+        std::fs::copy(format!(r"{system_root}\System32\PING.EXE"), &victim).expect("copy ping");
+        let victim_command = vec![
+            victim.display().to_string(),
+            "-n".to_owned(),
+            "300".to_owned(),
+            "127.0.0.1".to_owned(),
+        ];
+        let mut decoy = std::process::Command::new(&victim)
+            .args(&victim_command[1..])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start the session 0 process");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let victim_cancel = tokio_util::sync::CancellationToken::new();
+        let user_process = {
+            let user_sid = user_sid.clone();
+            let victim_cancel = victim_cancel.clone();
+            std::thread::spawn(move || {
+                let session_token = user_session_token(session_id, &user_sid).expect("session token");
+                let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
+                token.set_session_id(session_id).expect("set token session");
+                let elevated = token
+                    .is_elevated()
+                    .expect("query token elevation")
+                    .then(|| super::ElevatedEnvironment::create(None, &user_sid).expect("elevated environment"));
+                let started: crate::executor::ProcessStartedCallback = std::sync::Arc::new(move |_| {
+                    let _ = started_tx.send(());
+                });
+                super::create_process(
+                    &token,
+                    &victim_command,
+                    session_id,
+                    super::OutputCapture::disabled(),
+                    elevated
+                        .as_ref()
+                        .map_or(super::ChildEnvironment::User, super::ChildEnvironment::Elevated),
+                    Some(started),
+                    Some(&victim_cancel),
+                )
+                .map(|output| output.exit_code)
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the user's process starts");
+
+        let ctx = ExecutionContext {
+            kill_processes: vec![victim_name.to_owned()],
+            pre_command: None,
+            command: [
+                "choco.exe",
+                "install",
+                &package,
+                "-y",
+                "--no-progress",
+                "--source",
+                &source,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            post_command: None,
+            effective_user: "requester".to_owned(),
+            user_sid,
+            session_id,
+            elevation: Elevation::Elevated,
+            scope: Some(Scope::Machine),
+            token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::LocalSystem,
+            custom_install_location: None,
+            capture_output: true,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            event_sink: None,
+        };
+        let output = super::run_as_local_system(&ctx, None);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !user_process.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let user_process_killed = user_process.is_finished();
+        victim_cancel.cancel();
+        let user_process_exit = user_process.join().expect("join the user's process");
+        let decoy_survived = decoy.try_wait().expect("query the session 0 process").is_none();
+        let _ = decoy.kill();
+        let _ = decoy.wait();
+
+        let output = output.expect("run the plan as LocalSystem");
+        assert_eq!(output.exit_code, 0, "Chocolatey failed: {}", output.stdout);
+        assert!(
+            user_process_killed,
+            "the plan did not kill the requester's process: {user_process_exit:?}"
+        );
+        assert!(
+            decoy_survived,
+            "the plan killed a process outside the requester's session"
+        );
+
+        let reported = |key: &str| {
+            output
+                .stdout
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("BROKER_E2E ")?.strip_prefix(key))
+                .unwrap_or_else(|| panic!("the package script did not report {key}: {}", output.stdout))
+                .to_owned()
+        };
+        assert_eq!(reported("identity="), r"NT AUTHORITY\SYSTEM");
+        assert_eq!(reported("session="), "0");
+        assert_eq!(reported("user-variable="), "");
+        assert_eq!(reported("user-module="), "False");
+        assert_eq!(reported("refreshed-user-variable="), "");
+        let profile_prefix = std::env::temp_dir()
+            .join("devolutions-broker-profile-")
+            .display()
+            .to_string()
+            .to_lowercase();
+        for key in ["temp=", "refreshed-temp="] {
+            let temp = reported(key);
+            assert!(
+                temp.to_lowercase().starts_with(&profile_prefix) && temp.contains(r"\AppData\Local\Temp"),
+                "{key}{temp} is not in the run's profile"
+            );
+        }
+    }
+
     // oracle: reference .NET `Microsoft.Win32.Registry`, read without expansion
     #[test]
     fn registry_strings_are_read_as_written() {
