@@ -2398,12 +2398,16 @@ mod tests {
             .sid;
 
         // A process the requester runs in their session, and one of the same name in session 0.
-        // The executable sits under ProgramData, because only SYSTEM can open the broker's temporary folder.
+        // The runner's user has a full administrator token, and an elevated process must start from a folder only administrators can change.
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let program_data = std::env::var("ProgramData").expect("ProgramData is set");
-        let victim_folder = tempfile::tempdir_in(program_data).expect("create the victim folder");
+        let victim_folder = Path::new(&program_data).join(format!("broker-e2e-victim-{}", uuid::Uuid::new_v4()));
+        let descriptor = super::OwnedSecurityDescriptor::from_sddl(super::elevated_env::ADMIN_ONLY_DIRECTORY_DACL)
+            .expect("build the folder security descriptor");
+        super::elevated_env::create_directory_with_security_descriptor(&victim_folder, &descriptor)
+            .expect("create the victim folder");
         let victim_name = "broker-e2e-victim.exe";
-        let victim = victim_folder.path().join(victim_name);
+        let victim = victim_folder.join(victim_name);
         std::fs::copy(format!(r"{system_root}\System32\PING.EXE"), &victim).expect("copy ping");
         let victim_command = vec![
             victim.display().to_string(),
@@ -2446,9 +2450,11 @@ mod tests {
                 .map(|output| output.exit_code)
             })
         };
-        started_rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the user's process starts");
+        if started_rx.recv_timeout(Duration::from_secs(60)).is_err() {
+            victim_cancel.cancel();
+            let _ = decoy.kill();
+            panic!("the user's process did not start: {:?}", user_process.join());
+        }
 
         let ctx = ExecutionContext {
             kill_processes: vec![victim_name.to_owned()],
@@ -2489,6 +2495,7 @@ mod tests {
         let decoy_survived = decoy.try_wait().expect("query the session 0 process").is_none();
         let _ = decoy.kill();
         let _ = decoy.wait();
+        let _ = std::fs::remove_dir_all(&victim_folder);
 
         let output = output.expect("run the plan as LocalSystem");
         assert_eq!(output.exit_code, 0, "Chocolatey failed: {}", output.stdout);
