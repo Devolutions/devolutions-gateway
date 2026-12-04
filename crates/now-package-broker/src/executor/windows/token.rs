@@ -280,6 +280,10 @@ mod tests {
                 .all(|(sid, mask)| *sid == administrators || *sid == system || mask & change_rights == 0),
             "the file lets others than Administrators and SYSTEM change it: {entries:?}"
         );
+        assert!(
+            entries.iter().all(|(sid, _)| *sid != user),
+            "the file names the user: {entries:?}"
+        );
     }
 
     /// Returns the trustee and access mask of each entry of the DACL of `descriptor`, which must hold only access-allowed entries.
