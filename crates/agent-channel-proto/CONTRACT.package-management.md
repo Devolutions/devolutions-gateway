@@ -593,7 +593,7 @@ When such a request selects no scope, neither typed nor through custom parameter
 
 Before the update starts, the Broker asks WinGet which installed package the update would act on.
 It takes `WindowsPackageManager.dll` from the folder of the `winget.exe` it resolved for the update, so the query correlates packages as that `winget.exe` does.
-The DLL must be one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, with a valid Authenticode signature by Microsoft Corporation that chains to Microsoft Root Certificate Authority 2010 or 2011, and the Broker keeps it and that `winget.exe` pinned until the update ends; the update must run that `winget.exe`.
+The DLL must be `WindowsPackageManager.dll` directly in an App Installer package folder, `Microsoft.DesktopAppInstaller_<version>_<architecture>__8wekyb3d8bbwe` for the machine's architecture, and one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, with a valid Authenticode signature by Microsoft Corporation that chains to Microsoft Root Certificate Authority 2010 or 2011, and the Broker keeps it and that `winget.exe` pinned until the update ends; the update must run that `winget.exe`.
 A child process running as SYSTEM checks the DLL again, loads it and asks WinGet's in-process API for the installed version of the catalog package whose ID equals the request's, including case, in the request's source as WinGet has it configured for SYSTEM, among machine-scope installations.
 The query accepts the source's agreements, as the update does with `--accept-source-agreements`.
 The query reads the sources as SYSTEM last stored them and never waits for WinGet to update them.
