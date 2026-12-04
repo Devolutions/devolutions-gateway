@@ -378,6 +378,11 @@ const STRICT_CAPTURE_COMPLETION_TRUSTED: bool = false;
 /// Concurrent capturing spawns cannot inherit each other's ends anyway, because each passes a handle list.
 static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
+/// Holds off capturing spawns, so that a process created with unrestricted inheritance meanwhile inherits none of their ends.
+pub(crate) fn lock_capture_spawns() -> std::sync::MutexGuard<'static, ()> {
+    CAPTURE_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The pipes of one captured child: the broker's read ends and the child's ends.
 ///
 /// Every end is non-inheritable.

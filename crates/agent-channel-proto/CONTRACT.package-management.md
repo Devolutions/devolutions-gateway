@@ -589,12 +589,13 @@ The exact requested-version semantics for each operation are provisional as desc
 Local policy can allow elevated WinGet updates without naming packages, so the Broker proves before each one that an administrator installed the package machine-wide.
 The rule applies to a request on the local-policy route whose manager is WinGet, whose operation is `Update` and that runs elevated; audit mode does not lift it.
 Remote grants follow `CONTRACT.package-management.md §operations` instead.
-When such a request names no scope, the Broker passes `--scope machine` to WinGet.
+When such a request selects no scope, neither typed nor through custom parameters, the Broker passes `--scope machine` to WinGet.
 
 Before the update starts, the Broker asks WinGet which installed package the update would act on.
 It takes `WindowsPackageManager.dll` from the folder of the `winget.exe` it resolved for the update, so the query correlates packages as that `winget.exe` does.
-The DLL must be one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, with a valid Authenticode signature by Microsoft Corporation that chains to Microsoft Root Certificate Authority 2010 or 2011, and the Broker keeps it pinned until the query ends.
-A child process running as SYSTEM loads the DLL and asks WinGet's in-process API for the installed version of the catalog package whose ID equals the request's, including case, searching the request's source or, when the source is empty, every source WinGet has configured for SYSTEM, among machine-scope installations.
+The DLL must be one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, with a valid Authenticode signature by Microsoft Corporation that chains to Microsoft Root Certificate Authority 2010 or 2011, and the Broker keeps it and that `winget.exe` pinned until the update ends; the update must run that `winget.exe`.
+A child process running as SYSTEM checks the DLL again, loads it and asks WinGet's in-process API for the installed version of the catalog package whose ID equals the request's, including case, in the request's source as WinGet has it configured for SYSTEM, among machine-scope installations.
+The query accepts the source's agreements, as the update does with `--accept-source-agreements`.
 The query reads the sources as SYSTEM last stored them and never waits for WinGet to update them.
 The child writes only the WinGet local ID of that installed version, and nothing when no installed package correlates.
 The query fails when the DLL lacks the in-process exports, when the child exits with a failure, writes anything else or runs longer than 60 seconds, or when the operation is cancelled.

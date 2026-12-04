@@ -50,6 +50,9 @@ const WARM_UP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// How long after the broker starts the background task first opens WinGet's sources.
 const WARM_UP_DELAY: Duration = Duration::from_secs(30);
 
+/// How long to keep reading the child's output after it exits, in case something it started still holds its pipes.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The longest diagnostic kept from the child's standard error.
 const MAX_DIAGNOSTIC_CHARS: usize = 512;
 
@@ -220,6 +223,8 @@ fn run_child(
     timeout: Duration,
 ) -> anyhow::Result<Option<ChildOutput>> {
     let agent = std::env::current_exe().context("failed to locate the Agent executable")?;
+    // The standard library creates the child with unrestricted handle inheritance.
+    let spawn_lock = crate::executor::lock_capture_spawns();
     let mut child = Command::new(agent)
         .arg(INSTALLED_PACKAGE_COMMAND)
         .arg(dll)
@@ -231,6 +236,7 @@ fn run_child(
         .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .context("failed to start the WinGet installed-package query")?;
+    drop(spawn_lock);
 
     let stdout = read_in_background(child.stdout.take());
     let stderr = read_in_background(child.stderr.take());
@@ -254,18 +260,26 @@ fn run_child(
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
+    let drained = |output: std::sync::mpsc::Receiver<Vec<u8>>| {
+        output
+            .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+            .context("the WinGet installed-package query left its output open")
+    };
+    let stdout = drained(stdout)?;
+    let stderr = drained(stderr)?;
     return Ok(Some((status.success(), stdout, stderr)));
 
-    fn read_in_background(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    fn read_in_background(pipe: Option<impl std::io::Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut output = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.read_to_end(&mut output);
             }
-            output
-        })
+            let _ = sender.send(output);
+        });
+        receiver
     }
 }
 
@@ -305,19 +319,33 @@ pub fn query_installed_package(dll: &Path, source: &str, package_id: &str) -> an
     type InitializeFn = unsafe extern "system" fn() -> HRESULT;
     type GetActivationFactoryFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
 
+    // Anyone can start the Agent with this command, so the DLL is verified here too, before it runs any code in the Agent.
+    if !dll
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("WindowsPackageManager.dll"))
+    {
+        bail!("'{}' is not WinGet's in-process API", dll.display());
+    }
+    let dll =
+        crate::policy_security::verify_elevated_executable_security(&crate::policy_security::ServiceOpener, dll, true)?
+            .context("WinGet's in-process API was not verified")?;
+    verify_microsoft_signature(dll.path(), dll.file())?;
+    // The module stays loaded, and so pinned, until the process exits.
+    let dll = std::mem::ManuallyDrop::new(dll);
+
     // The in-process API can deadlock on a single-threaded apartment.
     // SAFETY: No preconditions.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.context("failed to initialize the Windows Runtime")?;
 
-    // SAFETY: `dll` names App Installer's DLL, verified by the parent, and its dependencies load from its own folder and System32 only.
+    // SAFETY: `dll` is App Installer's DLL, pinned, administrator-only and signed by Microsoft, and its dependencies load from its own folder and System32 only.
     let module = unsafe {
         LoadLibraryExW(
-            &HSTRING::from(dll.as_os_str()),
+            &HSTRING::from(dll.path().as_os_str()),
             None,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         )
     }
-    .with_context(|| format!("failed to load '{}'", dll.display()))?;
+    .with_context(|| format!("failed to load '{}'", dll.path().display()))?;
 
     // SAFETY: `module` is loaded, and the name is a null-terminated literal.
     let initialize = unsafe { GetProcAddress(module, s!("WindowsPackageManagerInProcModuleInitialize")) };
@@ -373,6 +401,8 @@ pub fn query_installed_package(dll: &Path, source: &str, package_id: &str) -> an
         if !package_id.is_empty() {
             reference.SetPackageCatalogBackgroundUpdateInterval(windows::Foundation::TimeSpan::default())?;
         }
+        // The update accepts them with `--accept-source-agreements`; opening a source with terms fails otherwise.
+        reference.SetAcceptSourceAgreements(true)?;
         catalogs.Append(reference)?;
     }
     options.SetCompositeSearchBehavior(CompositeSearchBehavior::RemotePackagesFromAllCatalogs)?;

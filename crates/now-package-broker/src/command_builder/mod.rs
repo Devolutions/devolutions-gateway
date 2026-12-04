@@ -34,7 +34,9 @@ pub fn build_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     let mut command = build_manager_command(request)?;
 
     // The executor proves a machine-wide installation before an elevated WinGet update, so the update must act on one.
-    if crate::executor::MachineInstallation::required_by(request).is_some() && request.options.scope.is_none() {
+    if crate::executor::MachineInstallation::required_by(request).is_some()
+        && crate::evaluator::effective_scope(request).is_none()
+    {
         command.extend(["--scope".to_owned(), "machine".to_owned()]);
     }
 

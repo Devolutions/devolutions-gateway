@@ -2301,6 +2301,28 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
     #[tokio::test]
+    async fn elevated_winget_update_keeps_a_scope_its_custom_parameters_select() {
+        let mut request = request();
+        request.operation = api::Operation::Update;
+        request.options.custom_parameters = vec![api::CustomParameterString("--scope=machine".to_owned())];
+
+        let context = executed_context(&request).await;
+
+        assert!(context.machine_installation.is_some());
+        assert_eq!(
+            context
+                .command
+                .iter()
+                .filter(|argument| argument.starts_with("--scope"))
+                .count(),
+            1,
+            "{:?}",
+            context.command
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
     async fn requests_other_than_elevated_winget_updates_prove_nothing() {
         let update = || {
             let mut request = request();

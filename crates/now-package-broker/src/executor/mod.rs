@@ -22,7 +22,7 @@ pub use output::{ExecutionOutput, MAX_CAPTURED_OUTPUT_BYTES, describe_exit_code,
 #[cfg(windows)]
 pub use windows::WindowsExecutor;
 #[cfg(windows)]
-pub(crate) use windows::{detect_running_as_system, ensure_session_user};
+pub(crate) use windows::{detect_running_as_system, ensure_session_user, lock_capture_spawns};
 #[cfg(all(test, windows))]
 pub(crate) use windows::{output_of_prepared_for_test, run_prepared_for_test};
 
