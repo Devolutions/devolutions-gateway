@@ -295,7 +295,7 @@ Every inventory request includes the target user UUID, as do install, update and
 The ownership `scope` is `USER`, `MACHINE` or `UNKNOWN`.
 The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name, version or installed entry, establishes it alone.
 
-The Agent opens every registry key below without following a registry link at any level of its path.
+The Agent opens every uninstall, Windows Installer registration and `ProfileList` key below without following a registry link at any level of its path; it reads `TSUserEnabled` through the system's own resolution of `CurrentControlSet`, which is itself a link.
 To tell whether two rows name the same installation, the Agent compares registry key names, MSIX package full names and package IDs after full Unicode uppercasing, which treats as one every pair of names the registry treats as one, and a few more, such as `ß` and `SS`.
 
 A trusted machine entry is a key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 64-bit or the 32-bit registry view, for which all of the following hold:
@@ -324,7 +324,7 @@ A user entry is a key `<key>` under `Software\Microsoft\Windows\CurrentVersion\U
 
 A row names an installation through its `installedEntry`, when the Agent considers it, and a WinGet row also through its package ID when that ID is WinGet's local ID for an installation: `ARP\Machine\<architecture>\<key>` a machine entry, `ARP\User\<architecture>\<key>` a user entry and `MSIX\<package full name>` an MSIX package.
 The components before the key or package full name compare after full Unicode uppercasing.
-In a package ID, the architecture `X64` or `Arm64` selects the 64-bit view and `X86` the 32-bit view; any other architecture, or a key containing a backslash or NUL, names nothing.
+In a package ID, the architecture `X64` or `Arm64` selects the 64-bit view and `X86` the 32-bit view; any other architecture, or a key that is empty, longer than 255 characters or contains a backslash or NUL, names nothing, and the key is checked before its case is folded.
 A machine entry's view is part of its identity.
 The Agent considers the `installedEntry` of WinGet and `installer` rows only.
 A row that names an installation another row of the same manager also names is `UNKNOWN`, and so is a WinGet row whose `installedEntry` names another installation than its package ID does.
