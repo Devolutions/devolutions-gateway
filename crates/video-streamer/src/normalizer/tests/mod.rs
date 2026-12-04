@@ -552,6 +552,29 @@ fn a_first_live_frame_recorded_before_the_joined_picture_does_not_shorten_the_ne
     assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(200)), RelativeTime(101));
 }
 
+// oracle: mutant the first live frame anchored 1 ms after the start instead of 1 ms after the last output
+#[test]
+fn a_first_live_frame_recorded_before_the_joined_picture_follows_the_last_key_frame() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(1_000), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    assert_eq!(key_frame(&mut timeline, wall.at(500)), RelativeTime(500));
+    assert_eq!(timeline.place(AbsoluteTime(900), wall.at(600)), RelativeTime(501));
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(700)), RelativeTime(601));
+}
+
+// oracle: mutant a step back during the replay not cutting the timeline when only the first frame went out
+#[test]
+fn a_step_back_right_after_the_first_replayed_frame_keeps_the_gaps() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::replaying_from(AbsoluteTime(1_000));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(900), wall.at(0)), RelativeTime(1));
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(101));
+}
+
 // oracle: mutant the clock restarting when a frame is held to real time, losing the part of a millisecond
 #[test]
 fn a_frame_held_to_real_time_does_not_lose_parts_of_a_millisecond() {
