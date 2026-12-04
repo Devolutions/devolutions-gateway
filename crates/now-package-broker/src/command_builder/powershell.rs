@@ -225,8 +225,7 @@ fn validate_powershell_request(
     }
     // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
     // Both modules resolve repository names only through registrations in the user's profile.
-    // The executor points an elevated Windows PowerShell run at an empty store, where PowerShellGet registers
-    // only its built-in PSGallery.
+    // The executor points an elevated Windows PowerShell run at an empty store, where PowerShellGet registers only its built-in PSGallery.
     // So an elevated update names PSGallery too, rather than the repository each installed version came from.
     // PSResourceGet's store can't be moved.
     // Uninstall downloads nothing, so it resolves no repository.
@@ -935,6 +934,7 @@ mod tests {
 
             let mut request = elevated_request(ManagerName::PowerShell7, operation);
             request.client.requested_elevation = Elevation::Standard;
+            request.source.name = "Internal".to_owned();
             crate::command_builder::build_remote_grant_command(&request).expect("PowerShell 7 grant runs standard");
 
             request.source.name = "PSGallery".to_owned();
