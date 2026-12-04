@@ -289,8 +289,11 @@ The Agent reports `MACHINE` for a row whose manager is WinGet when all of the fo
   `<packed code>` is the product code with the digits of its first three groups reversed and the two digits of each byte of its last two groups swapped.
   When `<key>` is a braced product code registered under any SID, it must be registered under `S-1-5-18` alone, and each registration must be reached without following a registry link and pass the ownership check above.
   When `<key>` has a `WindowsInstaller` value, it must be such a product code.
+  When `<key>` has neither a `WindowsInstaller` value nor a registration, an elevated installer may still have written it for an installation in one user's profile, so it must have a `REG_SZ` `InstallLocation` that is a plain local drive path, `<letter>:\` with no other `:`, no `/` and no NUL, optionally in double quotes, outside the directory `ProfilesDirectory` names and outside every profile directory `ProfileImagePath` names under `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList` in the 64-bit view.
+  The Agent expands those values as Windows expands a `REG_EXPAND_SZ` value, compares paths as written with `CompareStringOrdinal` ignoring case, a path being inside a directory when it is that directory or continues it after a `\`, and requires the `ProfileList` key and each of its subkeys to be reached without a registry link and to pass the ownership check above.
   A failure to read the `WindowsInstaller` value or a registration other than its absence, a registry link on the way to a registration, even one whose target is missing, and a change to the subkeys of `UserData` while the Agent lists them each count as a mismatch.
-  When the subkeys of `UserData` change between that listing and the end of the Agent's checks, no row is `MACHINE`.
+  When the subkeys of `UserData`, of a SID key below it or of that SID's `Products` key change between that listing and the end of the Agent's checks, including when a `Products` key is created, no row is `MACHINE`.
+- The Agent reads `DisplayName`, `DisplayVersion`, `WindowsInstaller` and `InstallLocation` again after the ownership check, and they are unchanged.
 
 Names and versions compare exactly, including case.
 When the Agent cannot read `TSUserEnabled`, it reports `UNKNOWN` for every row.

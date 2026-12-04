@@ -229,6 +229,21 @@ pub(crate) fn verify_policy_file_path(file: &File, path: &Path) -> anyhow::Resul
     Ok(())
 }
 
+/// Returns whether `path` is `directory` or inside it, comparing with the operating system's ordinal case folding, which maps each UTF-16 unit to one unit and so never treats `ß` as `SS`.
+pub fn path_within(path: &Path, directory: &Path) -> bool {
+    let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut directory: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    while directory.last() == Some(&u16::from(b'\\')) {
+        directory.pop();
+    }
+    let Some(head) = path.get(..directory.len()) else {
+        return false;
+    };
+    let boundary = matches!(path.get(directory.len()), None | Some(&0x5C /* \ */));
+    // SAFETY: Both slices contain valid, initialized UTF-16 code units.
+    boundary && unsafe { CompareStringOrdinal(head, &directory, true) == CSTR_EQUAL }
+}
+
 /// Compare Windows paths using the operating system's ordinal case folding.
 pub(crate) fn windows_paths_equal(left: &Path, right: &Path) -> bool {
     os_strings_match_case_insensitive(left.as_os_str(), right.as_os_str())

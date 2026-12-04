@@ -81,11 +81,27 @@ pub(super) fn mark_machine_rows_if_unchanged(
     entry: impl FnMut(View, &str) -> Option<MachineEntry>,
     unchanged: impl FnOnce() -> bool,
 ) {
-    let mut marked = packages.to_vec();
-    mark_machine_rows(&mut marked, entry);
-    if unchanged() {
-        packages.clone_from_slice(&marked);
+    let scopes: Vec<String> = packages.iter().map(|package| package.scope.clone()).collect();
+    mark_machine_rows(packages, entry);
+    if !unchanged() {
+        for (package, scope) in packages.iter_mut().zip(scopes) {
+            package.scope = scope;
+        }
     }
+}
+
+/// Returns what `read` returns both before and after `check` passes, or `None` when the two reads differ.
+///
+/// Values read one at a time while an entry changes can combine into a state the entry never had, such as the name of one version with the number of the next; a second read after the check catches any change between the first read and the check.
+pub(super) fn read_unchanged<T: PartialEq>(
+    mut read: impl FnMut() -> Option<T>,
+    check: impl FnOnce() -> bool,
+) -> Option<T> {
+    let first = read()?;
+    if !check() {
+        return None;
+    }
+    (read()? == first).then_some(first)
 }
 
 /// Folds a registry key name's case so that any two names the registry treats as one fold alike.
@@ -140,9 +156,10 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
         }
     };
     let registrations = super::windows_installer::Registrations::read();
+    let profiles = super::windows_installer::Profiles::read(&trust);
     mark_machine_rows_if_unchanged(
         packages,
-        |view, key| machine_entry(&trust, registrations.as_ref(), view, key),
+        |view, key| machine_entry(&trust, registrations.as_ref(), profiles.as_ref(), view, key),
         || {
             // Legacy application compatibility mode turned on, or a registration added after the SIDs were listed, could have let a proof rest on state a user wrote or on a missed registration.
             let unchanged = now_package_broker::MachineRegistryTrust::establish().is_ok()
@@ -160,16 +177,18 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
 }
 
 /// Returns a machine uninstall entry that only trusted principals can change.
-// UNTESTED: The entry is read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view, without following a registry link, requires `REG_SZ` values, and passes the trusted-writer check on the same handle it reads.
+// UNTESTED: The entry is read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view, without following a registry link, requires `REG_SZ` values, passes the trusted-writer check on the same handle it reads, and reads the same values before and after that check.
 // A different path or view, a followed link, or a check on another handle could let a row match an entry its user can write.
 // Check the path and view against WinGet's `ARPHelper::GetARPKey` when changing this function.
 #[cfg(windows)]
 fn machine_entry(
     trust: &now_package_broker::MachineRegistryTrust,
     registrations: Option<&super::windows_installer::Registrations>,
+    profiles: Option<&super::windows_installer::Profiles>,
     view: View,
     key: &str,
 ) -> Option<MachineEntry> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{HKEY, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
     use windows_registry::{LOCAL_MACHINE, Type};
 
@@ -183,12 +202,27 @@ fn machine_entry(
         access,
     )?;
 
-    let name = string(&entry, "DisplayName")?;
-    let version = string(&entry, "DisplayVersion")?;
-
+    let read = || {
+        let windows_installer = match entry.get_type("WindowsInstaller") {
+            Ok(_) => true,
+            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => false,
+            Err(_) => return None,
+        };
+        Some((
+            string(&entry, "DisplayName")?,
+            string(&entry, "DisplayVersion")?,
+            windows_installer,
+            string(&entry, "InstallLocation"),
+        ))
+    };
     // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
-    unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.ok()?;
-    let owner = super::windows_installer::read_entry_owner(trust, registrations, &entry, key);
+    let check = || unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.is_ok();
+    let (name, version, windows_installer, install_location) = read_unchanged(read, check)?;
+    let outside_profiles = install_location
+        .as_deref()
+        .is_some_and(|location| profiles.is_some_and(|profiles| profiles.exclude(location)));
+    let owner =
+        super::windows_installer::read_entry_owner(trust, registrations, key, windows_installer, outside_profiles);
     return Some(MachineEntry { name, version, owner });
 
     fn string(key: &windows_registry::Key, name: &str) -> Option<String> {
@@ -299,6 +333,20 @@ mod tests {
                 })
         });
         (packages.into_iter().map(|package| package.scope).collect(), lookups)
+    }
+
+    #[test]
+    fn values_read_while_an_entry_changes_prove_nothing() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let torn_then_updated = [("A", "1"), ("B", "1")];
+        let mut reads = torn_then_updated.into_iter();
+        assert_eq!(read_unchanged(|| reads.next(), || true), None);
+
+        let mut reads = [("A", "2"), ("A", "2")].into_iter();
+        assert_eq!(read_unchanged(|| reads.next(), || true), Some(("A", "2")));
+
+        let mut reads = [("A", "2"), ("A", "2")].into_iter();
+        assert_eq!(read_unchanged(|| reads.next(), || false), None);
     }
 
     #[test]
