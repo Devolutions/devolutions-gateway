@@ -399,10 +399,21 @@ fn run_as_local_system(
     Ok(output)
 }
 
-/// Refuse to run `ctx` as LocalSystem unless it is an elevated Chocolatey plan, the only plan the routes give that account.
+/// Refuse to run `ctx` as LocalSystem unless it is a silent elevated Chocolatey plan, the only plan the routes give that account.
+///
+/// The plan runs in session 0, where nobody sees an installer's window, so an interactive installer would wait until the operation is canceled.
 fn check_local_system_plan(ctx: &ExecutionContext) -> anyhow::Result<()> {
     if !ctx.requires_elevation() || !executable_is(&ctx.command, "choco.exe") {
         bail!("only elevated Chocolatey plans run as LocalSystem");
+    }
+    if ctx
+        .command
+        .iter()
+        .any(|arg| arg.eq_ignore_ascii_case("--notsilent") || arg.eq_ignore_ascii_case("--not-silent"))
+    {
+        bail!(
+            "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on"
+        );
     }
     Ok(())
 }
@@ -2258,27 +2269,34 @@ mod tests {
         .expect("an elevated Chocolatey plan runs as LocalSystem");
 
         for (name, command, elevation) in [
-            (
-                "standard Chocolatey",
-                ["choco.exe", "install", "example"],
-                Elevation::Standard,
-            ),
-            (
-                "elevated WinGet",
-                ["winget.exe", "install", "example"],
-                Elevation::Elevated,
-            ),
-            (
-                "elevated PowerShell 7",
-                ["pwsh.exe", "-Command", "Install-Module example"],
-                Elevation::Elevated,
-            ),
+            ("standard Chocolatey", ["choco.exe", "--version"], Elevation::Standard),
+            ("elevated WinGet", ["winget.exe", "--version"], Elevation::Elevated),
+            ("elevated PowerShell 7", ["pwsh.exe", "-Version"], Elevation::Elevated),
         ] {
-            let error = super::check_local_system_plan(&plan_context(&command, elevation)).expect_err(name);
+            // Run through the entry point, which must refuse before it switches the account.
+            let error = super::run_as_local_system(&plan_context(&command, elevation), None).expect_err(name);
             assert_eq!(
                 error.to_string(),
                 "only elevated Chocolatey plans run as LocalSystem",
                 "{name}"
+            );
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn interactive_chocolatey_plans_never_run_as_local_system() {
+        // `--not-silent` is the other spelling Chocolatey accepts for the option.
+        for option in ["--notsilent", "--not-silent"] {
+            let error = super::run_as_local_system(
+                &plan_context(&["choco.exe", "--version", option], Elevation::Elevated),
+                None,
+            )
+            .expect_err(option);
+            assert_eq!(
+                error.to_string(),
+                "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on",
+                "{option}"
             );
         }
     }

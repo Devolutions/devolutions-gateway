@@ -1007,6 +1007,22 @@ impl BrokerState {
             )));
         }
 
+        // An elevated Chocolatey plan runs as LocalSystem in session 0, where nobody sees an installer's window, so an interactive installer would wait until the operation is canceled.
+        // Like the gates above, this is not bypassable by policy rules, `defaultDecision`, or audit mode.
+        if request.options.interactive
+            && execution_elevation == Elevation::Elevated
+            && local_policy_elevated_account(request.manager) == ElevatedAccount::LocalSystem
+        {
+            warn!(
+                request_id = %request.request_id,
+                "Rejecting request: interactive elevated Chocolatey operation"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on",
+            )));
+        }
+
         // Kill-before-operation entries are passed to `taskkill /IM`, which accepts wildcards.
         // Like the gates above, this is not bypassable by audit mode.
         if evaluator::has_unacceptable_kill_process_name(request) {
@@ -1989,6 +2005,48 @@ mod tests {
             panic!("expected elevated user-scope pre/post commands to be accepted");
         };
         assert!(evaluated.would_execute);
+    }
+
+    #[test]
+    fn interactive_elevated_chocolatey_requests_are_refused() {
+        // oracle: regression DGW-515
+        let state = state();
+        // Chocolatey acts machine-wide, so its requests name the machine scope, which elevates them.
+        let request_for = |manager: ManagerName, source: &str, id: &str, interactive: bool| {
+            let mut request = request();
+            request.manager = manager;
+            request.source.name = source.to_owned();
+            request.package.id = api::PackageIdentifier(id.to_owned());
+            request.options.scope = Some(Scope::Machine);
+            request.options.interactive = interactive;
+            request
+        };
+
+        let refused = request_for(ManagerName::Chocolatey, "chocolatey", "contoso", true);
+        let Err(error) = state.evaluate_request(&refused) else {
+            panic!("expected an interactive elevated Chocolatey request to be refused");
+        };
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert_eq!(
+            error.message,
+            "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on"
+        );
+
+        for (name, accepted) in [
+            (
+                "silent elevated Chocolatey",
+                request_for(ManagerName::Chocolatey, "chocolatey", "contoso", false),
+            ),
+            (
+                "interactive elevated WinGet",
+                request_for(ManagerName::Winget, "winget", "Contoso.Tools", true),
+            ),
+        ] {
+            let evaluated = state
+                .evaluate_request(&accepted)
+                .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            assert!(evaluated.would_execute, "{name}");
+        }
     }
 
     #[test]
