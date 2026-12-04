@@ -267,6 +267,9 @@ pub(crate) fn open_file(
     let Some(file) = open_at(parent, path, name, flags, Kind::File)? else {
         return Ok(None);
     };
+    if options.exact_name && !is_entry_named_exactly(parent, path, name, &file)? {
+        return Ok(None);
+    }
     check_item(&file, path, rule, Kind::File)?;
     Ok(Some(file))
 }
@@ -367,6 +370,51 @@ pub(crate) fn remove_file(parent: &Dir, path: &Utf8Path, name: &str) -> Result<b
 /// Removes the file `name`, which `file` was created as, unless the name now holds another file.
 pub(crate) fn discard(parent: &Dir, path: &Utf8Path, file: &File, name: &str) -> Result<()> {
     discard_entry(parent, path, &c_name(path, name)?, file, 0)
+}
+
+// UNTESTED: on a file system that ignores case, such as APFS, an entry renamed to a case variant of `name` between the
+// listing and the action is still renamed, removed or, by an exact-name open, accepted.
+// A test can't schedule another process's renames between two calls, and Linux and macOS can neither rename nor remove
+// through a handle.
+// Only an account that can rename entries of the directory can do that, and it can remove or replace them as well.
+// When changing these functions, keep the exact-name listing before each action.
+pub(crate) fn rename_exact(parent: &Dir, path: &Utf8Path, from: &str, to: &str, replace: Replace) -> Result<bool> {
+    if !is_listed(parent, path, from)? {
+        return Ok(false);
+    }
+    rename(parent, path, from, to, replace)?;
+    Ok(true)
+}
+
+pub(crate) fn remove_file_exact(parent: &Dir, path: &Utf8Path, name: &str) -> Result<bool> {
+    if !is_listed(parent, path, name)? {
+        return Ok(false);
+    }
+    remove_file(parent, path, name)
+}
+
+/// Reports whether `parent` lists an entry named exactly `name`.
+fn is_listed(parent: &Dir, path: &Utf8Path, name: &str) -> Result<bool> {
+    Ok(entries(parent, parent_path(path))?
+        .iter()
+        .any(|entry| entry.name == name))
+}
+
+/// Reports whether `file` is the entry of `parent` named exactly `name`.
+///
+/// A file system that ignores case lists no case variant of `name` beside an entry named exactly `name`, so `name` then
+/// resolves to that entry unless the directory changes between the listing and the lookup.
+fn is_entry_named_exactly(parent: &Dir, path: &Utf8Path, name: &str, file: &File) -> Result<bool> {
+    if !is_listed(parent, path, name)? {
+        return Ok(false);
+    }
+    let entry = match stat_at(&parent.file, &c_name(path, name)?) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::io(path, "inspect file", error)),
+    };
+    let opened = fstat(file).map_err(|error| Error::io(path, "inspect file", error))?;
+    Ok(same_file(&entry, &opened))
 }
 
 pub(crate) fn entries(dir: &Dir, path: &Utf8Path) -> Result<Vec<Entry>> {

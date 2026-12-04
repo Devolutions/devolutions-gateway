@@ -207,6 +207,7 @@ struct AcceptLimits {
 ///
 /// The client's request is classified before routing.
 /// A request presenting a pending grant is served in a grant slot, which replaces the busy reply slot, until the connection deadline.
+/// That slot stops counting when its grant expires; see [`GrantAdmission`].
 /// It gets a busy reply instead when every grant slot is taken or another connection holds one for the same grant.
 /// Any other request gets a busy reply, which never consumes a grant, since the grant route is never reached.
 async fn reply_over_limit(server: NamedPipeServer, busy_permit: OwnedSemaphorePermit, grants: Arc<GrantAdmission>) {
@@ -288,11 +289,7 @@ async fn serve_over_limit(
     let Some(grant_slot) = grants.try_claim(&request) else {
         return busy_response();
     };
-    let capture_deadline = grant_slot
-        .grant
-        .expires_at()
-        .checked_sub(GRANT_CAPTURE_MARGIN)
-        .unwrap_or_else(std::time::Instant::now);
+    let capture_deadline = grant_slot.grant.expires_at();
     *slot.lock() = OverLimitSlot::Grant {
         _slot: grant_slot,
         // Serving the grant route can record policy audit events, as any served connection can.
@@ -301,7 +298,7 @@ async fn serve_over_limit(
     debug!("Client presenting a pending grant connected to named pipe over the connection limit");
 
     // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
-    // It also holds the grant slot, so that the slot stays taken until the capture ends.
+    // It also holds the grant slot, so that the slot stays taken until the capture ends or the grant expires.
     let capture = {
         let grants = Arc::clone(&grants);
         spawn_interruptible_capture(capture_deadline, move || {
@@ -335,12 +332,6 @@ async fn serve_over_limit(
     }
 }
 
-/// How long before its grant expires the identity capture of a client presenting that grant is interrupted.
-///
-/// The Agent dispatches an operation after issuing its grant, and waits for its start until 60 seconds after dispatch.
-/// A grant lives 60 seconds, so a capture interrupted before its grant expires frees its grant slot before the Agent gives up on the operation.
-const GRANT_CAPTURE_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// How often the synchronous I/O of a capture past its deadline is cancelled again.
 const CAPTURE_CANCEL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -366,7 +357,7 @@ impl Drop for CaptureFinished {
 /// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
 ///
 /// UNTESTED: the identity capture of a pipe client waits on other processes only in synchronous file I/O, which this interrupts.
-/// A capture that also waited on something else, such as an event or a lock, would not end at its deadline and would keep its grant slot.
+/// A capture that also waited on something else, such as an event or a lock, would not end at its deadline and would keep a blocking thread.
 /// Check the waits of `PipeClient::from_connected_pipe` when changing it.
 fn spawn_interruptible_capture<T>(
     deadline: std::time::Instant,
@@ -436,6 +427,10 @@ type GrantRouterBuilder = Box<dyn Fn(&NamedPipeServer) -> anyhow::Result<axum::R
 ///
 /// Only the Agent issues grants, so connections presenting none of them cannot take these slots.
 /// Each grant holds at most one of them at a time.
+///
+/// A slot is free from its grant's expiry on, even while its connection is still being served, because the grant can no longer be consumed.
+/// The Agent issues a grant before it dispatches the operation and gives up waiting for its start 60 seconds after dispatch, which is no earlier than the grant's expiry.
+/// Work that cannot be interrupted, such as the account lookup that authenticating the client may wait on, therefore never leaves the slot taken after the Agent gives up on the operation.
 struct GrantAdmission {
     max_connections: usize,
     claimed: parking_lot::Mutex<HashSet<PendingGrant>>,
@@ -483,6 +478,8 @@ impl GrantAdmission {
     fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<GrantSlot> {
         let grant = (self.pending)(presented_grant(request)?)?;
         let mut claimed = self.claimed.lock();
+        let now = std::time::Instant::now();
+        claimed.retain(|claim| now < claim.expires_at());
         if self.max_connections <= claimed.len() || !claimed.insert(grant) {
             return None;
         }
@@ -2076,6 +2073,88 @@ mod tests {
         client.write_all(request.as_bytes()).await.expect("write request");
     }
 
+    /// A WinGet install for `user_sid` that the grant route accepts.
+    fn install_spec(user_sid: &Sid) -> crate::remote_grant::GrantSpec {
+        crate::remote_grant::GrantSpec {
+            operation: now_policy_api::Operation::Install,
+            manager: now_policy_api::ManagerName::Winget,
+            source_name: "winget".to_owned(),
+            source_url: None,
+            package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
+            version: None,
+            scope: Some(now_policy_api::Scope::User),
+            requested_elevation: now_policy_api::Elevation::Standard,
+            target_sid: user_sid.clone(),
+            no_upgrade: true,
+        }
+    }
+
+    /// The request that `client` sends for the grant issued for `spec` with `request_id`.
+    fn granted_request(
+        spec: &crate::remote_grant::GrantSpec,
+        request_id: &uuid::Uuid,
+        client: &PipeClient,
+    ) -> now_policy_api::PackageRequest {
+        now_policy_api::PackageRequest {
+            request_kind: now_policy_api::PackageRequestKind,
+            request_version: now_policy_api::API_VERSION_STR.into(),
+            request_id: now_policy_api::ResourceId::from(request_id.to_string().as_str()),
+            created_at: chrono::Utc::now(),
+            operation: spec.operation,
+            manager: spec.manager,
+            source: now_policy_api::RequestSource {
+                name: spec.source_name.clone(),
+                url: None,
+            },
+            package: now_policy_api::RequestPackage {
+                id: spec.package_id.clone(),
+                version: None,
+                architecture: None,
+                channel: None,
+            },
+            options: now_policy_api::RequestOptions {
+                scope: spec.scope,
+                interactive: false,
+                skip_hash_check: false,
+                pre_release: false,
+                custom_install_location: None,
+                custom_parameters: Vec::new(),
+                pre_operation_command: None,
+                post_operation_command: None,
+                kill_before_operation: Vec::new(),
+                uninstall_previous: false,
+                no_upgrade: spec.no_upgrade,
+            },
+            client: now_policy_api::ClientContext {
+                transport: now_policy_api::Transport::HttpNamedPipe,
+                requested_elevation: spec.requested_elevation,
+                effective_user: client.display_name().expect("resolve the test account"),
+                client_executable_path: client.executable_path().to_string_lossy().into_owned(),
+                client_version: "1.0.0".to_owned(),
+            },
+            include_command_preview: false,
+            capture_output: true,
+        }
+    }
+
+    /// Connect a client to a new instance of `pipe_name` and answer it as over the connection limit.
+    async fn connect_over_limit(
+        pipe_name: &str,
+        grants: &Arc<GrantAdmission>,
+    ) -> (tokio::net::windows::named_pipe::NamedPipeClient, JoinHandle<()>) {
+        let server = create_owned_test_instance(pipe_name, false).expect("create pipe instance");
+        let client = open_client(pipe_name).expect("open client");
+        server.connect().await.expect("accept client");
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("busy reply slot");
+
+        (
+            client,
+            tokio::spawn(reply_over_limit(server, permit, Arc::clone(grants))),
+        )
+    }
+
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_grant_the_agent_can_run_at_once_is_served_while_one_user_holds_all_of_its_connections() {
@@ -2296,61 +2375,11 @@ mod tests {
         });
         // The test process is the client, and its executable is not signed.
         let client = PipeClient::from_current_process().expect("capture the test process");
-        let spec = crate::remote_grant::GrantSpec {
-            operation: now_policy_api::Operation::Install,
-            manager: now_policy_api::ManagerName::Winget,
-            source_name: "winget".to_owned(),
-            source_url: None,
-            package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
-            version: None,
-            scope: Some(now_policy_api::Scope::User),
-            requested_elevation: now_policy_api::Elevation::Standard,
-            target_sid: client.user_sid().clone(),
-            no_upgrade: true,
-        };
+        let spec = install_spec(client.user_sid());
         let issued = state.remote_grants.issue(spec.clone()).expect("issue grant");
         let grant = issued.grant.expose_secret().to_owned();
-        let body = serde_json::to_string(&now_policy_api::PackageRequest {
-            request_kind: now_policy_api::PackageRequestKind,
-            request_version: now_policy_api::API_VERSION_STR.into(),
-            request_id: now_policy_api::ResourceId::from(issued.request_id.to_string().as_str()),
-            created_at: chrono::Utc::now(),
-            operation: spec.operation,
-            manager: spec.manager,
-            source: now_policy_api::RequestSource {
-                name: spec.source_name.clone(),
-                url: None,
-            },
-            package: now_policy_api::RequestPackage {
-                id: spec.package_id.clone(),
-                version: None,
-                architecture: None,
-                channel: None,
-            },
-            options: now_policy_api::RequestOptions {
-                scope: spec.scope,
-                interactive: false,
-                skip_hash_check: false,
-                pre_release: false,
-                custom_install_location: None,
-                custom_parameters: Vec::new(),
-                pre_operation_command: None,
-                post_operation_command: None,
-                kill_before_operation: Vec::new(),
-                uninstall_previous: false,
-                no_upgrade: true,
-            },
-            client: now_policy_api::ClientContext {
-                transport: now_policy_api::Transport::HttpNamedPipe,
-                requested_elevation: spec.requested_elevation,
-                effective_user: client.display_name().expect("resolve the test account"),
-                client_executable_path: client.executable_path().to_string_lossy().into_owned(),
-                client_version: "1.0.0".to_owned(),
-            },
-            include_command_preview: false,
-            capture_output: true,
-        })
-        .expect("serialize request");
+        let body =
+            serde_json::to_string(&granted_request(&spec, &issued.request_id, &client)).expect("serialize request");
         let valid_request = format!(
             "POST /v1/package-operations/execute-grant HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\n{}: {grant}\r\nContent-Length: {}\r\n\r\n{body}",
             now_policy_api::PACKAGE_GRANT_HEADER,
@@ -2363,13 +2392,7 @@ mod tests {
 
         let mut responses = Vec::new();
         for request in [valid_request, grant_request(&"00".repeat(32))] {
-            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
-            let mut client = open_client(&pipe_name).expect("open client");
-            server.connect().await.expect("accept client");
-            let permit = Arc::new(Semaphore::new(1))
-                .try_acquire_owned()
-                .expect("busy reply slot");
-            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants)));
+            let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
             responses.push(exchange(&mut client, &request).await);
             serving.await.expect("serving task");
         }
@@ -2402,26 +2425,14 @@ mod tests {
             },
         ));
         let pipe_name = unique_pipe_name("grant-cancel");
-        let over_limit = async || {
-            let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
-            let client = open_client(&pipe_name).expect("open client");
-            server.connect().await.expect("accept client");
-            let permit = Arc::new(Semaphore::new(1))
-                .try_acquire_owned()
-                .expect("busy reply slot");
-            (
-                client,
-                tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grants))),
-            )
-        };
 
-        let (mut cancelled_client, cancelled) = over_limit().await;
+        let (mut cancelled_client, cancelled) = connect_over_limit(&pipe_name, &grants).await;
         write_request(&mut cancelled_client, &grant_request(&grant)).await;
         recv_within(&mut capturing, "the client's identity is being captured").await;
         cancelled.abort();
         assert!(cancelled.await.expect_err("the connection is cancelled").is_cancelled());
 
-        let (mut client, serving) = over_limit().await;
+        let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
         let response = exchange(&mut client, &grant_request(&grant)).await;
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         serving.await.expect("serving task");
@@ -2437,7 +2448,118 @@ mod tests {
         }
     }
 
-    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps its grant slot after the Agent gives up on the operation
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_grant_slot_held_by_blocked_authentication_is_free_once_its_grant_expires() {
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let pipe_client = PipeClient::from_current_process().expect("capture the test process");
+        let spec = install_spec(pipe_client.user_sid());
+        // The account name is resolved before the expiring grant's clock starts.
+        let mut expiring_request = granted_request(&spec, &uuid::Uuid::nil(), &pipe_client);
+        let expiring = store
+            .issue_expiring_in(Duration::from_secs(2), spec.clone())
+            .expect("issue the expiring grant");
+        expiring_request.request_id = now_policy_api::ResourceId::from(expiring.request_id.to_string().as_str());
+        let expiring_grant = expiring.grant.expose_secret().to_owned();
+        let expires_at = store.pending(&expiring_grant).expect("pending grant").expires_at();
+        let other = store.issue(spec.clone()).expect("issue another grant");
+        let (authenticating_tx, mut authenticating) = tokio::sync::mpsc::unbounded_channel();
+        let (finish_tx, finish) = mpsc::channel::<()>();
+        let finish = Arc::new(parking_lot::Mutex::new(finish));
+        let (consumed_tx, mut consumed) = tokio::sync::mpsc::unbounded_channel();
+        let grants = Arc::new(GrantAdmission::new(
+            1,
+            {
+                let store = store.clone();
+                move |grant| store.pending(grant)
+            },
+            {
+                let store = store.clone();
+                let caller = crate::remote_grant::VerifiedCaller::new(pipe_client.user_sid().clone());
+                let expiring_grant = expiring_grant.clone();
+                move |_server| {
+                    let (store, caller, request) = (store.clone(), caller.clone(), expiring_request.clone());
+                    let (expiring_grant, finish) = (expiring_grant.clone(), Arc::clone(&finish));
+                    let (authenticating_tx, consumed_tx) = (authenticating_tx.clone(), consumed_tx.clone());
+                    Ok(axum::Router::new().route(
+                        "/v1/package-operations/execute-grant",
+                        axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+                            if headers[now_policy_api::PACKAGE_GRANT_HEADER] != expiring_grant.as_str() {
+                                return "served";
+                            }
+                            // Authentication blocks the connection's thread, as an account lookup can.
+                            authenticating_tx.send(()).expect("the test holds the receiver");
+                            finish.lock().recv().expect("the test finishes the authentication");
+                            let result = store.consume(&expiring_grant, &caller, &request);
+                            consumed_tx.send(result.is_ok()).expect("the test holds the receiver");
+                            "blocked"
+                        }),
+                    ))
+                }
+            },
+        ));
+        let pipe_name = unique_pipe_name("grant-expiry");
+
+        let (mut blocked_client, blocked) = connect_over_limit(&pipe_name, &grants).await;
+        write_request(&mut blocked_client, &grant_request(&expiring_grant)).await;
+        recv_within(
+            &mut authenticating,
+            "the client presenting the expiring grant is authenticated",
+        )
+        .await;
+        tokio::time::sleep_until(expires_at.into()).await;
+
+        let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
+        let response = exchange(&mut client, &grant_request(other.grant.expose_secret())).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serving.await.expect("serving task");
+
+        finish_tx.send(()).expect("the authentication is waiting");
+        assert!(
+            !recv_within(&mut consumed, "the blocked authentication ends").await,
+            "the grant cannot be consumed once it expired"
+        );
+        blocked.await.expect("blocked connection task");
+        // The request built for the expired grant would have consumed a pending one.
+        store
+            .consume(
+                other.grant.expose_secret(),
+                &crate::remote_grant::VerifiedCaller::new(pipe_client.user_sid().clone()),
+                &granted_request(&spec, &other.request_id, &pipe_client),
+            )
+            .expect("a pending grant is consumed");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_presented_shortly_before_it_expires_is_served() {
+        let store = crate::remote_grant::RemoteGrantStore::new();
+        let grants = Arc::new(GrantAdmission::new(
+            1,
+            {
+                let store = store.clone();
+                move |grant| store.pending(grant)
+            },
+            |_server| {
+                Ok(axum::Router::new().route(
+                    "/v1/package-operations/execute-grant",
+                    axum::routing::post(|| async { "served" }),
+                ))
+            },
+        ));
+        let (mut client, serving) = connect_over_limit(&unique_pipe_name("grant-last-second"), &grants).await;
+
+        let issued = store
+            .issue_expiring_in(Duration::from_millis(500), install_spec(&current_user_sid()))
+            .expect("issue grant");
+        let response = exchange(&mut client, &grant_request(issued.grant.expose_secret())).await;
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("served"), "{response}");
+        serving.await.expect("serving task");
+    }
+
+    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps a blocking thread after its grant expired
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
         use std::io::Read as _;

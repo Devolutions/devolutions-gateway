@@ -22,7 +22,8 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use win_api_wrappers::identity::sid::Sid;
 
-const GRANT_LIFETIME: Duration = Duration::from_secs(60);
+/// How long a grant stays pending after it is issued.
+pub const GRANT_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_PENDING_GRANTS: usize = 256;
 const MAX_RECORDS: usize = 1024;
 
@@ -312,7 +313,8 @@ impl RemoteGrantStore {
         caller: &VerifiedCaller,
         request: &PackageRequest,
     ) -> Result<ExecutionRecord, GrantDenied> {
-        self.consume_at(Instant::now(), grant, caller, request)
+        // The clock is read under the store lock, so a call delayed across the grant's expiry cannot consume it.
+        self.consume_at(Instant::now, grant, caller, request)
     }
 
     /// Withdraws `grant` if it is still unconsumed, so it can no longer be used and no longer counts against the pending limit.
@@ -400,7 +402,7 @@ impl RemoteGrantStore {
 
     fn consume_at(
         &self,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
         grant: &str,
         caller: &VerifiedCaller,
         request: &PackageRequest,
@@ -411,6 +413,7 @@ impl RemoteGrantStore {
 
         // The grant is removed and its record created under one lock, so concurrent duplicates cannot both win.
         let mut state = self.state.lock();
+        let now = now();
         state.grants.retain(|_, entry| entry.expires_at > now);
 
         match state.grants.get(&key) {
@@ -497,6 +500,18 @@ fn comparable(request: &PackageRequest) -> Option<Value> {
 
 fn digest(secret: &[u8]) -> [u8; 32] {
     Sha256::digest(secret).into()
+}
+
+#[cfg(test)]
+impl RemoteGrantStore {
+    /// Issues a grant that expires `remaining` from now.
+    pub(crate) fn issue_expiring_in(&self, remaining: Duration, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
+        let issued_at = Instant::now()
+            .checked_sub(GRANT_LIFETIME - remaining)
+            .expect("the clock reaches back a grant lifetime");
+
+        self.issue_at(issued_at, spec)
+    }
 }
 
 #[cfg(test)]
@@ -831,7 +846,7 @@ mod tests {
         assert_eq!(
             store
                 .consume_at(
-                    start + GRANT_LIFETIME,
+                    || start + GRANT_LIFETIME,
                     issued.grant.expose_secret(),
                     &caller(),
                     &request
@@ -840,6 +855,42 @@ mod tests {
             Err(GrantDenied)
         );
         assert!(store.state.lock().grants.is_empty());
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[test]
+    fn a_consumption_delayed_across_expiry_is_denied() {
+        let store = RemoteGrantStore::new();
+        let spec = spec();
+        let issued = store
+            .issue_expiring_in(Duration::from_millis(300), spec.clone())
+            .expect("issue");
+        let request = matching_request(&spec, &issued.request_id);
+        let expires_at = store
+            .pending(issued.grant.expose_secret())
+            .expect("pending grant")
+            .expires_at();
+
+        // Holding the store lock delays the consumption past the grant's expiry.
+        let state = store.state.lock();
+        let (consuming_tx, consuming) = std::sync::mpsc::channel();
+        let consumption = std::thread::spawn({
+            let store = store.clone();
+            let grant = issued.grant.expose_secret().to_owned();
+            move || {
+                consuming_tx.send(()).expect("the test is waiting");
+                try_consume(&store, &grant, &caller(), &request)
+            }
+        });
+        // The consumption starts before the grant expires, so a clock read before the lock would see it pending.
+        consuming.recv().expect("the consumption starts");
+        std::thread::sleep(expires_at.saturating_duration_since(Instant::now()));
+        drop(state);
+
+        assert_eq!(
+            consumption.join().expect("the consumption does not panic"),
+            Err(GrantDenied)
+        );
     }
 
     // oracle: mutant removing the pending cap or expiry purge lets the store grow without bound
