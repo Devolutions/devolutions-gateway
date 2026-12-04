@@ -890,12 +890,12 @@ fn prepare_chocolatey_script_in_with_default_install_root(
     // Tests can't create administrator-owned files, so they don't build the elevated script.
     // A script without the change of folder, or a Chocolatey with another source input, would let a user redirect elevated installs.
     // Check with a source name that no configured source has and a matching folder under `System32\Tasks`.
-    let working_dir = if requires_elevation {
+    let (working_dir, config_folder_guards) = if requires_elevation {
         let opener: &dyn policy_security::PathOpener = match user_env {
             Some(env) => env,
             None => &policy_security::ServiceOpener,
         };
-        policy_security::verify_elevated_configuration_file(
+        let config_folder_guards = policy_security::verify_elevated_configuration_file(
             opener,
             &install_root.join("config").join("chocolatey.config"),
             "Chocolatey configuration file",
@@ -904,9 +904,9 @@ fn prepare_chocolatey_script_in_with_default_install_root(
         let working_dir = AdminOnlyTempDir::create(temp_dir)?;
         append_batch_change_directory(&mut script, &working_dir.path().display().to_string())?;
         script.push_str("\r\n");
-        Some(working_dir)
+        (Some(working_dir), config_folder_guards)
     } else {
-        None
+        (None, Vec::new())
     };
     append_batch_executable(&mut script, &executable.display().to_string())?;
     for arg in args {
@@ -939,7 +939,8 @@ fn prepare_chocolatey_script_in_with_default_install_root(
 
     Ok(PreparedCommand::with_script(prepared, temp_script)
         .with_exe_guard(exe_guard)
-        .with_temp_dir(working_dir))
+        .with_temp_dir(working_dir)
+        .with_folder_guards(config_folder_guards))
 }
 
 /// Folder of the HTTP cache that elevated Chocolatey runs use, under `ProgramData`.
@@ -1703,6 +1704,8 @@ struct PreparedCommand {
     _exe_guard: Option<policy_security::VerifiedExecutable>,
     /// A folder the command uses, removed once the command has finished running.
     temp_dir: Option<AdminOnlyTempDir>,
+    /// Handles that stop the verified folders the command reads from being renamed or replaced until the command has finished running.
+    _folder_guards: Vec<std::fs::File>,
 }
 
 impl PreparedCommand {
@@ -1712,6 +1715,7 @@ impl PreparedCommand {
             _script: None,
             _exe_guard: None,
             temp_dir: None,
+            _folder_guards: Vec::new(),
         }
     }
 
@@ -1721,6 +1725,7 @@ impl PreparedCommand {
             _script: Some(script),
             _exe_guard: None,
             temp_dir: None,
+            _folder_guards: Vec::new(),
         }
     }
 
@@ -1731,6 +1736,11 @@ impl PreparedCommand {
 
     fn with_temp_dir(mut self, temp_dir: Option<AdminOnlyTempDir>) -> Self {
         self.temp_dir = temp_dir;
+        self
+    }
+
+    fn with_folder_guards(mut self, folder_guards: Vec<std::fs::File>) -> Self {
+        self._folder_guards = folder_guards;
         self
     }
 

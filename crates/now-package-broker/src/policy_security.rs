@@ -825,11 +825,17 @@ pub(crate) fn verify_elevated_executable_security(
 /// No other handle may be open for writing or deleting it, because a handle opened before the permissions were tightened keeps its access.
 /// A handle opened earlier with only `WRITE_DAC` or `WRITE_OWNER` access doesn't conflict with sharing and can still loosen the permissions afterwards; Windows offers no way to find such a handle.
 /// The file is not kept open, so the package manager can still rewrite it.
+///
+/// Returns handles to the folders that hold the file, opened without delete sharing, so no one can rename or replace them while the caller keeps the handles.
+/// A handle opened earlier with delete access, for example while the folder's permissions were looser, makes the open fail.
+/// The caller keeps them until the package manager has finished.
+// UNTESTED: The returned handles stop a folder on the path from being renamed or replaced until the run ends.
+// Tests can't create administrator-owned files, so they never reach the folder check; check that the handles stay in the prepared command, and that an open with `FILE_SHARE_DELETE` isn't used here.
 pub(crate) fn verify_elevated_configuration_file(
     opener: &dyn PathOpener,
     path: &Path,
     subject: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<File>> {
     let mut options = OpenOptions::new();
     options.read(true).share_mode(FILE_SHARE_READ.0);
     let file = opener
@@ -851,11 +857,11 @@ pub(crate) fn verify_elevated_configuration_file(
         TrustedWriters::AdminOrTrustedInstaller,
         WRITE_ACCESS_MASK,
     )?;
-    verify_directory_chain(
+    retain_ancestor_directories(
         final_path.parent(),
+        TrustedWriters::AdminOrTrustedInstaller,
+        PARENT_DIRECTORY_TAMPER_MASK,
         subject,
-        TrustedWriters::AdminOrTrustedInstaller,
-        TrustedWriters::AdminOrTrustedInstaller,
     )
 }
 

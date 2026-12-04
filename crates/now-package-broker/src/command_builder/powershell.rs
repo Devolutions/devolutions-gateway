@@ -214,7 +214,7 @@ fn validate_powershell_request(
         if request.manager == ManagerName::PowerShell {
             bail!(
                 "elevated Windows PowerShell requests are not supported by the broker, \
-                 because PackageManagement would load into the elevated run package providers that the user's unelevated processes can register"
+                 because PackageManagement loads package providers that the user's unelevated processes can register"
             );
         }
         if request.operation != Operation::Uninstall {
@@ -911,6 +911,7 @@ mod tests {
         request
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     // oracle: reference PSResourceGet v1.1.1 `RepositorySettings`, whose only repository store is `LocalApplicationData\PSResourceGet\PSResourceRepository.xml` in the user's profile
     #[test]
     fn elevated_powershell7_install_and_update_are_rejected() {
