@@ -28,6 +28,14 @@ pub fn build_chocolatey_command(request: &PackageRequest) -> anyhow::Result<Vec<
 
     set_if_true(&mut command, "--notsilent", request.options.interactive);
 
+    // Without it, Chocolatey installs a package that an upgrade names but that is not installed.
+    // Dependencies that the new version declares may still install, because the installed package declares them and they come from the feed the upgrade uses.
+    set_if_true(
+        &mut command,
+        "--fail-on-not-installed",
+        request.operation == Operation::Update,
+    );
+
     if matches!(request.operation, Operation::Install | Operation::Update) {
         command.push("--no-progress".to_owned());
         if let Some(source) = chocolatey_source(request)? {
@@ -156,6 +164,24 @@ fn validate_chocolatey_package_id(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Chocolatey source types, which `--source` selects before it looks up configured source names.
+///
+/// Each type runs another installer, such as pip or gem, found through the environment, and ignores `--fail-on-not-installed`.
+/// Chocolatey compares them ignoring case, and accepts `windowsfeature` for `windowsfeatures`.
+/// Chocolatey 1.x also has `webpi`.
+const CHOCOLATEY_SOURCE_TYPES: [&str; 6] = ["cygwin", "python", "ruby", "webpi", "windowsfeature", "windowsfeatures"];
+
+/// Report whether Chocolatey may read `source` as a source type rather than a configured source name.
+///
+/// Chocolatey 1.0 and 1.1 parse `--source` with `Enum.TryParse`, which also accepts the decimal value of a type.
+/// It accepts a sign, surrounding spaces and comma lists too, which [`validate_source_name`] and trimming already rule out.
+fn selects_chocolatey_source_type(source: &str) -> bool {
+    CHOCOLATEY_SOURCE_TYPES
+        .iter()
+        .any(|source_type| source_type.eq_ignore_ascii_case(source))
+        || source.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// The named source for `--source`, or `None` to use Chocolatey's configured default sources.
 fn chocolatey_source(request: &PackageRequest) -> anyhow::Result<Option<&str>> {
     if uses_default_source("Chocolatey", request)? {
@@ -166,6 +192,9 @@ fn chocolatey_source(request: &PackageRequest) -> anyhow::Result<Option<&str>> {
         bail!("Chocolatey package source name is required");
     }
     validate_source_name("Chocolatey", source)?;
+    if selects_chocolatey_source_type(source) {
+        bail!("Chocolatey package source name '{source}' selects a Chocolatey source type, not a configured source");
+    }
     Ok(Some(source))
 }
 
@@ -251,6 +280,48 @@ mod tests {
             build_chocolatey_command(&request).expect_err("empty source cannot carry a URL");
         }
     }
+    // oracle: reference chocolatey/choco@e722929a701ae425b0d163661237308ff8ddcf34:src/chocolatey/infrastructure.app/services/NugetService.cs NugetService.Upgrade fails a package that is not installed only when UpgradeCommand.FailOnNotInstalled is set, and installs it otherwise
+    // oracle: reference chocolatey/choco@b5ba507cb747db3683f960a75fd6888c855ed90f:src/chocolatey/infrastructure.app/commands/ChocolateyUpgradeCommand.cs:99 ConfigureArgumentParser sets UpgradeCommand.FailOnNotInstalled from `fail-on-not-installed`
+    #[test]
+    fn update_fails_rather_than_installing_a_missing_package_on_every_route() {
+        let mut request = make_request();
+        request.operation = Operation::Update;
+
+        for command in [
+            crate::command_builder::build_command(&request).expect("local policy command"),
+            crate::command_builder::build_remote_grant_command(&request).expect("remote grant command"),
+        ] {
+            assert_eq!(command[1], "upgrade");
+            assert!(command.contains(&"--fail-on-not-installed".to_owned()), "{command:?}");
+        }
+    }
+
+    // oracle: reference chocolatey/choco@b5ba507cb747db3683f960a75fd6888c855ed90f:src/chocolatey/infrastructure.app/runners/GenericRunner.cs:119-130 SetSourceType selects a source runner whose type equals `--source`, or `--source` plus `s`, ignoring case, among the types of domain/SourceTypes.cs
+    // oracle: reference chocolatey/choco@b5ba507cb747db3683f960a75fd6888c855ed90f:src/chocolatey/infrastructure.app/services/PythonService.cs:446 PythonService.Upgrade runs `pip install --upgrade` without checking that the package is installed
+    // oracle: reference chocolatey/choco@5c9117ae4dbc87784285cc3918a60bb00d44c3f8:src/chocolatey/infrastructure.app/runners/GenericRunner.cs:118 Chocolatey 1.0.0 reads `--source` with `Enum.TryParse(config.Sources, true, ...)`, which accepts a decimal value, and domain/SourceType.cs:22-31 declares `normal`, `webpi`, `ruby`, `python`, ..., so `3` selects `python`
+    #[test]
+    fn source_types_are_refused_on_every_route() {
+        for operation in [Operation::Install, Operation::Update] {
+            for source in [
+                "python",
+                "Ruby",
+                "cygwin",
+                "windowsfeature",
+                "WINDOWSFEATURES",
+                "WebPI",
+                "3",
+                "003",
+            ] {
+                let mut request = make_request();
+                request.operation = operation;
+                request.source.name = source.to_owned();
+
+                crate::command_builder::build_command(&request).expect_err(source);
+                crate::command_builder::build_remote_grant_command(&request).expect_err(source);
+            }
+        }
+    }
+
     #[test]
     fn install_matches_chocolatey_semantics() {
         let request = make_request();
