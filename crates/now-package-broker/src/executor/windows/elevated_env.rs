@@ -392,6 +392,25 @@ mod tests {
         }
     }
 
+    // oracle: regression DGW-509
+    #[test]
+    fn an_unresolvable_user_leaves_no_account_name() {
+        let unknown = Sid::from_string_sid(
+            &win_api_wrappers::identity::sid::StringSid::from_str("S-1-5-21-1-2-3-9999").expect("valid string SID"),
+        )
+        .expect("parse the SID");
+        let mut vars = HashMap::from([("USERNAME".to_owned(), "SYSTEM".to_owned())]);
+
+        set_account_variables(&mut vars, &unknown);
+
+        assert_eq!(
+            var(&vars, "USERNAME"),
+            None,
+            "the elevated process must not be told it runs as SYSTEM"
+        );
+        assert_eq!(var(&vars, "USERDOMAIN"), None);
+    }
+
     fn current_user() -> Sid {
         crate::impersonation::tests::current_process_token()
             .sid_and_attributes()
