@@ -1,0 +1,881 @@
+//! Folders of the machine `TEMP` that Chocolatey deletes when it runs as LocalSystem, secured for as long as the broker runs.
+//!
+//! As LocalSystem, Chocolatey takes its temporary folder from the machine environment, where users can create entries.
+//! At the end of every run it deletes `NuGetScratch` and `x\nuget` there recursively, after clearing the ReadOnly, Hidden and System attributes of every file below them.
+//! A user who created a junction at `x`, or at or below `NuGetScratch`, would have SYSTEM change or delete files anywhere.
+//! When it starts, and before each such run for a folder it couldn't secure yet, the broker leaves both folders, `NuGetScratch` and `x`, as folders only administrators can change.
+//! It then keeps them open until it exits, so nothing deletes or renames them, including a Chocolatey run outside the broker or one that outlived its plan.
+//! A folder kept open isn't checked again, since only administrators can add entries to it.
+//! While the broker runs, administrators can't delete them or rename the machine `TEMP` folder either, and Chocolatey runs as SYSTEM outside the broker fail to delete `NuGetScratch` as the broker's own runs do.
+//!
+//! The broker trusts the machine `TEMP` folder itself, which administrators choose: users can't rename or replace `C:\Windows\Temp`.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, bail};
+use parking_lot::Mutex;
+use tracing::{info, warn};
+use win_api_wrappers::undoc::OBJECT_ATTRIBUTES;
+use windows::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING,
+};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfoEx, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+};
+
+use super::elevated_env::{self, ADMIN_ONLY_DIRECTORY_DACL};
+use super::{OwnedSecurityDescriptor, RegistryString};
+use crate::policy_security;
+use crate::policy_store::windows::rename_file_handle;
+
+/// `NtCreateFile` values, from the Windows Driver Kit's `wdm.h` and `ntifs.h`.
+const FILE_OPEN: u32 = 0x0000_0001;
+const FILE_CREATE: u32 = 0x0000_0002;
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: usize,
+    information: usize,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        file_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const core::ffi::c_void,
+        ea_length: u32,
+    ) -> NTSTATUS;
+}
+
+/// The folders of the machine `TEMP` that Chocolatey deletes, or whose child it deletes, as LocalSystem.
+const CLEANUP_FOLDERS: [&str; 2] = ["NuGetScratch", "x"];
+
+/// Times a cleanup folder is cleared and created, since another process can take its name in between.
+const CREATE_ATTEMPTS: usize = 3;
+
+/// The cleanup folders the broker secured, kept open until it exits.
+static PINNED: PinnedFolders = PinnedFolders::new();
+
+/// Secure the cleanup folders on a thread of their own, so the broker starts without waiting for them, and log the outcome.
+///
+/// Securing them at startup rather than at the first LocalSystem Chocolatey plan closes, once it succeeds, the window after an Agent restart in which a Chocolatey run outside the broker could meet a junction there.
+/// A failure only delays the protection: the next LocalSystem Chocolatey plan secures the folders, or is refused.
+pub(super) fn pin_cleanup_folders_in_background() {
+    let spawned = std::thread::Builder::new()
+        .name("pin-chocolatey-cleanup-folders".to_owned())
+        .spawn(|| {
+            let pinned = pin_cleanup_folders_with_machine_environment();
+            match pinned {
+                Ok(()) => info!("Secured the machine TEMP folders LocalSystem Chocolatey deletes"),
+                Err(error) => warn!(
+                    error = format!("{error:#}"),
+                    "Failed to secure the machine TEMP folders LocalSystem Chocolatey deletes; the next LocalSystem Chocolatey plan tries again"
+                ),
+            }
+        });
+    if let Err(error) = spawned {
+        warn!(%error, "Failed to start securing the machine TEMP folders LocalSystem Chocolatey deletes");
+    }
+}
+
+/// Pin the cleanup folders as the broker does at startup, expanding the machine `TEMP` with the machine environment.
+///
+/// LocalSystem Chocolatey runs get the machine environment, and a plan whose `TEMP` resolves to another folder pins that one too.
+pub(super) fn pin_cleanup_folders_with_machine_environment() -> anyhow::Result<()> {
+    let vars = win_api_wrappers::utils::environment_block(None, false)
+        .context("failed to load the machine environment block")?;
+
+    pin_cleanup_folders(&vars, None)
+}
+
+/// Leave each folder Chocolatey deletes from the machine `TEMP` that the broker doesn't keep open yet as a folder only administrators can change, and keep it open until the broker exits.
+///
+/// Nothing is pinned when the machine `TEMP` resolves into `run_profile`, the profile folder of the plan whose environment `vars` is.
+pub(super) fn pin_cleanup_folders(vars: &HashMap<String, String>, run_profile: Option<&Path>) -> anyhow::Result<()> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+
+    let temp = super::registry_string(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        "TEMP",
+    )?
+    .context("the machine environment has no TEMP variable")?;
+
+    PINNED.pin(
+        Path::new(&chocolatey_temp_folder(temp, vars)),
+        &CLEANUP_FOLDERS,
+        run_profile,
+    )
+}
+
+/// Open the folder at `path` to resolve it and open entries relative to it.
+fn open_folder(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+}
+
+/// Open handles to secured cleanup folders, with each folder's path.
+///
+/// While they are open, nobody else can delete or rename the folders or their ancestors, so no Chocolatey run, whether the broker started it or not, can free a folder's name for a junction.
+/// Chocolatey's own cleanup at the end of each run then fails to delete `NuGetScratch`, which stays for the next run.
+/// Chocolatey retries the deletion for under a second, records the failure in its log file only, and skips the rest of that cleanup, whose other folders are below `x`, which stays too, or in the run's profile, which the broker removes.
+struct PinnedFolders {
+    folders: Mutex<Vec<(PathBuf, File)>>,
+}
+
+impl PinnedFolders {
+    const fn new() -> Self {
+        Self {
+            folders: parking_lot::const_mutex(Vec::new()),
+        }
+    }
+
+    /// Leave each of `names` in the folder `temp` that isn't open here yet as a folder only administrators can change, and keep it open, unless `temp` is inside the folder `run_profile`.
+    fn pin(&self, temp: &Path, names: &[&str], run_profile: Option<&Path>) -> anyhow::Result<()> {
+        let temp_folder =
+            open_folder(temp).with_context(|| format!("failed to open the temporary folder '{}'", temp.display()))?;
+        // The folder checks compare the path of each folder with the path its handle resolves to, so they need the spelling Windows resolves `TEMP` to.
+        let temp = policy_security::final_path_from_handle(&temp_folder)
+            .with_context(|| format!("failed to resolve the temporary folder '{}'", temp.display()))?;
+
+        // A machine `TEMP` named after a profile variable resolves into the run's profile, a new folder only administrators can change, which the broker removes after the run.
+        // Keeping folders open there would keep the broker from removing the profile, for each run.
+        if let Some(profile) = run_profile {
+            let profile = open_folder(profile)
+                .and_then(|folder| policy_security::final_path_from_handle(&folder).map_err(std::io::Error::other))
+                .with_context(|| format!("failed to resolve the run's profile '{}'", profile.display()))?;
+            if temp.starts_with(&profile) {
+                return Ok(());
+            }
+        }
+
+        // Plans and the broker's startup wait for each other only while folders are being secured, which checks every entry below a folder found there.
+        let mut folders = self.folders.lock();
+        for name in names {
+            let path = temp.join(name);
+            // Only administrators can change a folder kept open here, and opening it again would fail on the broker's own handle.
+            if folders.iter().any(|(pinned, _)| *pinned == path) {
+                continue;
+            }
+            let folder = secure_cleanup_folder(&temp_folder, &path, name)?;
+            folders.push((path, folder));
+        }
+
+        Ok(())
+    }
+}
+
+/// The machine `TEMP` value `temp` as Chocolatey resolves it in a process whose environment is `vars`.
+///
+/// .NET expands a `REG_EXPAND_SZ` value as it reads it, and Chocolatey expands the result again.
+fn chocolatey_temp_folder(temp: RegistryString, vars: &HashMap<String, String>) -> String {
+    let temp = if temp.expandable {
+        elevated_env::expand_variables(&temp.value, vars)
+    } else {
+        temp.value
+    };
+
+    elevated_env::expand_variables(&temp, vars)
+}
+
+/// Leave the entry `name` of `temp_folder`, at `path`, as a folder only administrators can change, keeping the folder there if only they can change it and every entry below it, and return a handle to it.
+///
+/// Anything else is cleared first: a reparse point is deleted through its own handle, so the deletion never follows it, and any other entry is renamed aside, so nothing below it is opened.
+fn secure_cleanup_folder(temp_folder: &File, path: &Path, name: &str) -> anyhow::Result<File> {
+    let descriptor = OwnedSecurityDescriptor::from_sddl(ADMIN_ONLY_DIRECTORY_DACL)
+        .context("failed to build the cleanup folder security descriptor")?;
+
+    // UNTESTED: An entry another process creates after the folder was cleared is cleared in turn, and the run is refused only once every attempt lost that race.
+    // Tests can't create the entry between the clearing and the creation; check that a failed creation goes back to opening the entry.
+    for _ in 0..CREATE_ATTEMPTS {
+        match open_entry(temp_folder, name) {
+            Ok(entry) => {
+                if clear_unless_admin_only(&entry, temp_folder, path, name)? == Existing::Kept {
+                    return Ok(entry.file);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Nothing can delete or rename an entry another process keeps open without delete sharing.
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0.cast_signed()) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "another process keeps '{}' open, so the broker can't clear it before LocalSystem Chocolatey deletes it; close that process",
+                        path.display()
+                    )
+                });
+            }
+            Err(error) => return Err(error).with_context(|| format!("failed to open '{}'", path.display())),
+        }
+
+        // UNTESTED: The kept handle comes from the call that creates the folder, so it is that folder even if something deletes it and a user plants a junction at its name before the broker would reopen it.
+        // Tests can't delete the folder between a creation and an open; keep the handle this call returns rather than opening the path again.
+        match nt_create_file(
+            temp_folder,
+            name,
+            (DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE).0,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            Some(&descriptor),
+        ) {
+            Ok(folder) => return Ok(folder),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("failed to create '{}'", path.display())),
+        }
+    }
+
+    bail!(
+        "another process created '{}' each time the broker cleared it",
+        path.display()
+    )
+}
+
+/// What became of an entry found at a cleanup folder's path.
+#[derive(PartialEq, Eq)]
+enum Existing {
+    Kept,
+    Cleared,
+}
+
+/// An entry at a cleanup folder's path, opened itself even if it is a reparse point.
+struct Entry {
+    file: File,
+    /// Whether the handle can read the entry's owner and DACL.
+    inspectable: bool,
+}
+
+/// Open the entry `name` of `temp_folder` itself, even if it is a reparse point.
+fn open_entry(temp_folder: &File, name: &str) -> std::io::Result<Entry> {
+    let open = |access: u32| nt_create_file(temp_folder, name, access, FILE_OPEN, 0, None);
+
+    match open((DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE).0) {
+        Ok(file) => Ok(Entry {
+            file,
+            inspectable: true,
+        }),
+        // The owner of an entry can deny SYSTEM every access, while the parent still grants `DELETE` and `FILE_READ_ATTRIBUTES`, which suffice to clear it.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => open((DELETE | FILE_READ_ATTRIBUTES).0)
+            .map(|file| Entry {
+                file,
+                inspectable: false,
+            }),
+        Err(error) => Err(error),
+    }
+}
+
+/// Open or create the entry `name` of `folder` itself, even if it is a reparse point, with no access beyond `access`, and with `descriptor` if it creates the entry.
+///
+/// Unlike `CreateFileW`, which always adds `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES`, `NtCreateFile` asks only for `access`, so it opens an entry whose own DACL grants nothing when the parent grants `access`.
+/// A handle without `SYNCHRONIZE` doesn't support synchronous I/O, only the attribute, rename and deletion requests made here.
+/// Without `FILE_SHARE_DELETE`, nobody else can rename or delete the entry while the handle is open.
+fn nt_create_file(
+    folder: &File,
+    name: &str,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    descriptor: Option<&OwnedSecurityDescriptor>,
+) -> std::io::Result<File> {
+    // An empty name would open `folder` itself, and a separator would follow reparse points before the last component.
+    debug_assert!(
+        !name.is_empty() && !name.contains(['\\', '/']),
+        "'{name}' is not a single path component"
+    );
+    let mut name: Vec<u16> = name.encode_utf16().collect();
+    let name_byte_len = u16::try_from(name.len() * size_of::<u16>()).expect("a cleanup folder name is short");
+    let object_name = UNICODE_STRING {
+        Length: name_byte_len,
+        MaximumLength: name_byte_len,
+        Buffer: windows::core::PWSTR(name.as_mut_ptr()),
+    };
+    let object_attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("OBJECT_ATTRIBUTES size fits u32"),
+        RootDirectory: HANDLE(folder.as_raw_handle()),
+        ObjectName: &raw const object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: descriptor.map_or(std::ptr::null(), |descriptor| descriptor.0.0.cast_const()),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let synchronous = if access & SYNCHRONIZE.0 != 0 {
+        FILE_SYNCHRONOUS_IO_NONALERT
+    } else {
+        0
+    };
+    let mut handle = HANDLE::default();
+    let mut io_status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+
+    // SAFETY: The folder handle, the object attributes with the name and descriptor they point to, the output handle and the I/O status block all outlive the call.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &object_attributes,
+            &mut io_status,
+            std::ptr::null(),
+            0,
+            (FILE_SHARE_READ | FILE_SHARE_WRITE).0,
+            disposition,
+            options | synchronous | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status.is_err() {
+        // SAFETY: `RtlNtStatusToDosError` accepts any status.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(std::io::Error::from_raw_os_error(code.cast_signed()));
+    }
+
+    // SAFETY: A successful `NtCreateFile` returns a new handle that nothing else owns.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
+}
+
+/// Clear `entry`, opened from `path` in `temp_folder`, unless it is a folder only administrators can change, with no entry below it that others can change.
+fn clear_unless_admin_only(entry: &Entry, temp_folder: &File, path: &Path, name: &str) -> anyhow::Result<Existing> {
+    let subject = format!("cleanup folder '{}'", path.display());
+    let is_reparse_point =
+        policy_security::is_reparse_point(&entry.file).with_context(|| format!("failed to inspect {subject}"))?;
+    if is_reparse_point {
+        match delete_by_handle(&entry.file) {
+            Ok(()) => {
+                warn!(path = %path.display(), "Deleted a reparse point at a folder LocalSystem Chocolatey deletes");
+                return Ok(Existing::Cleared);
+            }
+            // UNTESTED: A reparse point that can't be deleted through its handle is renamed aside.
+            // NTFS volumes, which tests use, delete it; check on a volume without POSIX delete semantics.
+            Err(error) => warn!(
+                path = %path.display(),
+                error = format!("{error:#}"),
+                "Failed to delete a reparse point at a folder LocalSystem Chocolatey deletes; renaming it aside"
+            ),
+        }
+    } else if !entry.inspectable {
+        warn!(
+            path = %path.display(),
+            "Found a folder LocalSystem Chocolatey deletes whose security SYSTEM can't read; renaming it aside"
+        );
+    } else {
+        match policy_security::verify_admin_only_folder_tree(&entry.file, path, &subject) {
+            Ok(()) => return Ok(Existing::Kept),
+            Err(error) => warn!(
+                path = %path.display(),
+                error = format!("{error:#}"),
+                "Found a folder LocalSystem Chocolatey deletes that non-administrators can change; renaming it aside"
+            ),
+        }
+    }
+
+    let aside = format!("{name}.untrusted-{}", uuid::Uuid::new_v4());
+    rename_file_handle(&entry.file, temp_folder, OsStr::new(&aside))
+        .with_context(|| format!("failed to rename {subject} aside to '{aside}'"))?;
+
+    Ok(Existing::Cleared)
+}
+
+/// Delete `file` through its handle, with POSIX semantics so that its name is free at once, even while other handles keep it open, and whatever its ReadOnly attribute.
+fn delete_by_handle(file: &File) -> anyhow::Result<()> {
+    let delete = |flags: u32| {
+        let information = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(flags),
+        };
+        // SAFETY: `file` is an open handle with `DELETE` access, and `information` is a valid structure of the size passed.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfoEx,
+                std::ptr::from_ref(&information).cast(),
+                u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()).expect("disposition structure size fits u32"),
+            )
+        }
+    };
+
+    let posix_delete = FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0;
+    match delete(posix_delete | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0) {
+        // UNTESTED: A Windows version with the extended disposition class but not the flag ignoring the ReadOnly attribute rejects the flag as an invalid parameter, and the deletion is retried without it.
+        // Versions before Windows 10 1709 lack the class, so both attempts fail and the reparse point is renamed aside; the test runners all support the flag, so check on Windows 10 1709 when changing the flags.
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => delete(posix_delete),
+        result => result,
+    }
+    .context("SetFileInformationByHandle failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::os::windows::fs::MetadataExt as _;
+
+    use super::*;
+
+    const NAME: &str = "NuGetScratch";
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    /// The folder's DACL as Windows writes it in SDDL: whether it is protected from inheritance, and the trustee of each entry, by its SDDL name.
+    fn access(path: &Path) -> (bool, BTreeSet<String>) {
+        let sddl = super::super::tests::read_file_dacl_sddl(path);
+        let dacl = sddl
+            .strip_prefix("D:")
+            .unwrap_or_else(|| panic!("{} has no DACL: {sddl}", path.display()));
+        let (flags, entries) = dacl.split_at(dacl.find('(').unwrap_or(dacl.len()));
+        let trustees = entries
+            .split('(')
+            .skip(1)
+            .map(|entry| {
+                entry
+                    .trim_end_matches(')')
+                    .rsplit(';')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        (flags.contains('P'), trustees)
+    }
+
+    /// Assert that `path` is a plain folder that only SYSTEM, Administrators and the folder's owner can access.
+    fn assert_admin_only_folder(path: &Path) {
+        let metadata = std::fs::symlink_metadata(path).expect("inspect the cleanup folder");
+        assert!(metadata.is_dir(), "{} is not a folder", path.display());
+        assert_eq!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+            0,
+            "{} is a reparse point",
+            path.display()
+        );
+        let (protected, sids) = access(path);
+        assert!(protected, "{} inherits access from its parent", path.display());
+        // SYSTEM, Administrators and OWNER RIGHTS.
+        let admin_only = BTreeSet::from(["SY", "BA", "OW"].map(str::to_owned));
+        assert!(
+            sids.is_subset(&admin_only),
+            "{} grants access to {sids:?}",
+            path.display()
+        );
+    }
+
+    /// Pin the cleanup folder `NAME` of `temp` in a store of the test's own, which closes it when dropped.
+    fn pin(temp: &Path) -> anyhow::Result<PinnedFolders> {
+        let pinned = PinnedFolders::new();
+        pinned.pin(temp, &[NAME], None)?;
+        Ok(pinned)
+    }
+
+    fn entries(folder: &Path) -> Vec<PathBuf> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(folder)
+            .expect("list the folder")
+            .map(|entry| entry.expect("list the folder").path())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// The single entry of `temp` other than `path`, which must be `path` renamed aside.
+    fn renamed_aside(temp: &Path, path: &Path, case: &str) -> PathBuf {
+        let aside: Vec<PathBuf> = entries(temp).into_iter().filter(|entry| entry != path).collect();
+        let [aside] = aside.as_slice() else {
+            panic!("{case}: expected one renamed entry, found {aside:?}");
+        };
+        let aside_name = aside.file_name().expect("entry name").to_string_lossy();
+        assert!(
+            aside_name.starts_with("NuGetScratch.untrusted-"),
+            "{case}: {aside_name}"
+        );
+        aside.clone()
+    }
+
+    fn create_folder(path: &Path, sddl: &str) -> anyhow::Result<()> {
+        let descriptor = OwnedSecurityDescriptor::from_sddl(sddl)?;
+        elevated_env::create_directory_with_security_descriptor(path, &descriptor)
+    }
+
+    fn create_directory_junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success(), "failed to create junction {}", link.display());
+    }
+
+    fn token_user() -> win_api_wrappers::identity::sid::Sid {
+        crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid
+    }
+
+    /// Whether the test token is elevated, which it must be to make Administrators the owner of a folder.
+    fn is_elevated() -> bool {
+        crate::impersonation::tests::current_process_token()
+            .is_elevated()
+            .expect("query the token elevation")
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_missing_cleanup_folder_is_created_for_administrators_only_and_kept_open() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+
+        let folders = pin(temp.path()).expect("secure the cleanup folder");
+
+        assert_admin_only_folder(&path);
+        assert!(
+            std::fs::remove_dir(&path).is_err(),
+            "the cleanup folder was deleted while the broker kept it open"
+        );
+        drop(folders);
+        std::fs::remove_dir(&path).expect("delete the cleanup folder once the broker closed it");
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_junction_at_a_cleanup_folder_is_deleted_without_touching_its_target() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let target = tempfile::tempdir().expect("create the junction target");
+        let file = target.path().join("kept.txt");
+        std::fs::write(&file, "kept").expect("write the target file");
+        let mut permissions = std::fs::metadata(&file).expect("inspect the target file").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("make the target file read-only");
+        let junction = temp.path().join(NAME);
+        create_directory_junction(&junction, target.path());
+        // A ReadOnly attribute on the junction itself would make a plain deletion fail.
+        let status = std::process::Command::new("attrib")
+            .arg("+R")
+            .arg("/L")
+            .arg(&junction)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("spawn attrib");
+        assert!(status.success(), "failed to make the junction read-only");
+        let attributes = std::fs::symlink_metadata(&junction)
+            .expect("inspect the junction")
+            .file_attributes();
+        assert_ne!(attributes & FILE_ATTRIBUTE_READONLY, 0, "the junction is not read-only");
+
+        let _folders = pin(temp.path()).expect("secure the cleanup folder");
+
+        assert_admin_only_folder(&temp.path().join(NAME));
+        assert_eq!(
+            entries(temp.path()),
+            [temp.path().join(NAME)],
+            "the junction was renamed rather than deleted"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("read the target file"), "kept");
+        let metadata = std::fs::metadata(&file).expect("inspect the target file");
+        assert!(
+            metadata.permissions().readonly(),
+            "the target file lost its ReadOnly attribute"
+        );
+        let mut permissions = metadata.permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "lets the temporary folder remove the file"
+        )]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).expect("make the target file writable");
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn cleanup_folders_others_can_change_are_renamed_aside() {
+        let owned_by_the_user = format!("O:{}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)", token_user());
+        let writable_by_users = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
+
+        for (case, sddl) in [
+            ("owned by the requester", owned_by_the_user.as_str()),
+            ("writable by users", writable_by_users),
+        ] {
+            let temp = tempfile::tempdir().expect("create the temporary folder");
+            let path = temp.path().join(NAME);
+            create_folder(&path, sddl).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            std::fs::write(path.join("planted.txt"), "planted").unwrap_or_else(|error| panic!("{case}: {error}"));
+
+            let folders = pin(temp.path()).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+
+            assert_admin_only_folder(&path);
+            assert!(
+                entries(&path).is_empty(),
+                "{case}: the cleanup folder holds the planted entry"
+            );
+            let aside = renamed_aside(temp.path(), &path, case);
+            // The planted file inherits only the SYSTEM and Administrators entries, so a test token outside Administrators can't read it, only see it.
+            assert!(
+                std::fs::symlink_metadata(aside.join("planted.txt")).is_ok_and(|metadata| metadata.is_file()),
+                "{case}: the planted entry is not in the renamed folder"
+            );
+            drop(folders);
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_file_at_a_cleanup_folder_path_is_renamed_aside() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        std::fs::write(&path, "planted").expect("plant the file");
+
+        let _folders = pin(temp.path()).expect("secure the cleanup folder");
+
+        assert_admin_only_folder(&path);
+        let aside = renamed_aside(temp.path(), &path, "a file");
+        assert_eq!(
+            std::fs::read_to_string(aside).expect("read the renamed file"),
+            "planted"
+        );
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_cleanup_folder_whose_security_the_broker_cant_read_is_renamed_aside() {
+        // Neither folder grants the test token, which owns them, `SYNCHRONIZE`, which only a folder's own DACL can grant, so the full open fails as it does for SYSTEM on a folder a user created with no entry for SYSTEM, or with one denying it everything.
+        // In the first, an `OWNER RIGHTS` entry also replaces the owner's implicit `READ_CONTROL`.
+        let user = token_user();
+        let grants_listing_only = format!("O:{user}D:P(A;;0x1;;;OW)");
+        let denies_everyone = format!("O:{user}D:P(D;;FA;;;WD)");
+
+        for (case, sddl) in [
+            ("grants listing only", grants_listing_only),
+            ("denies everyone", denies_everyone),
+        ] {
+            let temp = tempfile::tempdir().expect("create the temporary folder");
+            let path = temp.path().join(NAME);
+            create_folder(&path, &sddl).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+
+            let folders = pin(temp.path()).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+
+            assert_admin_only_folder(&path);
+            let aside = renamed_aside(temp.path(), &path, case);
+            drop(folders);
+            let temp_folder = OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(temp.path())
+                .expect("open the temporary folder");
+            let aside_name = aside
+                .file_name()
+                .and_then(OsStr::to_str)
+                .expect("the renamed folder name");
+            let renamed = nt_create_file(
+                &temp_folder,
+                aside_name,
+                (DELETE | FILE_READ_ATTRIBUTES).0,
+                FILE_OPEN,
+                0,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            delete_by_handle(&renamed).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_cleanup_folder_another_process_keeps_open_refuses_the_plan() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        std::fs::create_dir(&path).expect("create the folder");
+        // The error names the folder as Windows resolves it, which differs from the runners' `TEMP`, written with short names.
+        let resolved = std::fs::canonicalize(&path).expect("resolve the folder");
+        let resolved = resolved
+            .to_str()
+            .and_then(|resolved| resolved.strip_prefix(r"\\?\"))
+            .expect("a local path");
+        // Only a handle with read, write or delete access, such as listing the folder, takes part in sharing checks.
+        let _held = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&path)
+            .expect("keep the folder open without delete sharing");
+
+        let error = pin(temp.path())
+            .map(drop)
+            .expect_err("a folder nobody can clear must refuse the plan");
+
+        assert!(
+            format!("{error:#}").contains(&format!("another process keeps '{resolved}' open")),
+            "{error:#}"
+        );
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_cleanup_folder_only_administrators_can_change_is_kept() {
+        // Making Administrators the owner requires an elevated token.
+        if !is_elevated() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        let admin_owned = format!("O:BA{ADMIN_ONLY_DIRECTORY_DACL}");
+        create_folder(&path, &admin_owned).expect("create the folder");
+        create_folder(&path.join("entry"), &admin_owned).expect("create an entry");
+
+        let folders = pin(temp.path()).expect("secure the cleanup folder");
+
+        assert_eq!(
+            entries(temp.path()),
+            std::slice::from_ref(&path),
+            "the folder was renamed aside"
+        );
+        assert_eq!(entries(&path), [path.join("entry")], "the folder was replaced");
+        std::fs::remove_dir(path.join("entry")).expect("delete the entry");
+        assert!(
+            std::fs::remove_dir(&path).is_err(),
+            "the kept folder was deleted while the broker kept it open"
+        );
+        drop(folders);
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn an_administrator_owned_cleanup_folder_holding_an_entry_others_can_change_is_renamed_aside() {
+        // Making Administrators the owner requires an elevated token.
+        if !is_elevated() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        create_folder(&path, &format!("O:BA{ADMIN_ONLY_DIRECTORY_DACL}")).expect("create the folder");
+        create_folder(
+            &path.join("planted"),
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+        )
+        .expect("create an entry users can write");
+
+        let _folders = pin(temp.path()).expect("secure the cleanup folder");
+
+        assert!(entries(&path).is_empty(), "the cleanup folder holds the planted entry");
+        let aside = renamed_aside(temp.path(), &path, "planted entry");
+        assert_eq!(entries(&aside), [aside.join("planted")]);
+    }
+
+    // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/chocolatey/infrastructure/filesystem/DotNetFileSystem.cs:126-136 GetTempPath, as SYSTEM, calls Environment.ExpandEnvironmentVariables on Environment.GetEnvironmentVariable("TEMP", EnvironmentVariableTarget.Machine), whose registry read expands a REG_EXPAND_SZ value, per Microsoft's RegistryKey.GetValue documentation
+    // oracle: reference Windows PowerShell 5.1.26100, where [Environment]::ExpandEnvironmentVariables expands %ÉTAPE%\Temp to C:\Data\Temp once the process variable étape is C:\Data, and leaves %KEY%\Temp spelled with the Kelvin sign U+212A as written once key is C:\Key
+    #[test]
+    fn the_machine_temp_is_expanded_as_chocolatey_expands_it() {
+        let vars = HashMap::from([
+            ("OUTER".to_owned(), "%INNER%".to_owned()),
+            ("INNER".to_owned(), r"C:\Inner".to_owned()),
+            ("\u{E9}tape".to_owned(), r"C:\Data".to_owned()),
+            ("key".to_owned(), r"C:\Key".to_owned()),
+        ]);
+
+        for (value, expandable, expected) in [
+            (r"%OUTER%\Temp", false, r"%INNER%\Temp"),
+            (r"%OUTER%\Temp", true, r"C:\Inner\Temp"),
+            (r"C:\Temp", true, r"C:\Temp"),
+            ("%\u{C9}TAPE%\\Temp", true, r"C:\Data\Temp"),
+            // Unicode lowercasing turns the Kelvin sign into `k`, but Windows keeps the names apart.
+            ("%\u{212A}EY%\\Temp", true, "%\u{212A}EY%\\Temp"),
+        ] {
+            let temp = RegistryString {
+                value: value.to_owned(),
+                expandable,
+            };
+
+            assert_eq!(
+                chocolatey_temp_folder(temp, &vars),
+                expected,
+                "{value}, expandable: {expandable}"
+            );
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_later_plan_reuses_the_pinned_cleanup_folders() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        let pinned = PinnedFolders::new();
+        pinned
+            .pin(temp.path(), &[NAME], None)
+            .expect("secure the cleanup folder");
+
+        // Securing the folder again would meet the broker's own handle, which doesn't share deletion.
+        pinned
+            .pin(temp.path(), &[NAME, "x"], None)
+            .expect("a later plan reuses the pinned folder");
+
+        assert_eq!(
+            entries(temp.path()),
+            [path.clone(), temp.path().join("x")],
+            "the pinned folder was renamed aside"
+        );
+        for name in [NAME, "x"] {
+            let folder = temp.path().join(name);
+            assert_admin_only_folder(&folder);
+            assert!(
+                std::fs::remove_dir(&folder).is_err(),
+                "{name} was deleted while the broker kept it open"
+            );
+        }
+        drop(pinned);
+        std::fs::remove_dir(&path).expect("delete the cleanup folder once the broker closed it");
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_machine_temp_inside_the_run_profile_is_left_alone() {
+        let profile = tempfile::tempdir().expect("create the run's profile");
+        let elsewhere = tempfile::tempdir().expect("create another folder");
+        let inside = profile.path().join(r"AppData\Local\Temp");
+        std::fs::create_dir_all(&inside).expect("create the profile's temporary folder");
+
+        // Spelled through the profile, but resolving outside it.
+        let through_profile = profile
+            .path()
+            .join("..")
+            .join(elsewhere.path().file_name().expect("a folder name"));
+
+        for (case, temp, pinned) in [
+            ("inside", inside.as_path(), false),
+            ("elsewhere", elsewhere.path(), true),
+            ("spelled through the profile", through_profile.as_path(), true),
+        ] {
+            let store = PinnedFolders::new();
+
+            store
+                .pin(temp, &[NAME], Some(profile.path()))
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+
+            assert_eq!(temp.join(NAME).exists(), pinned, "{case}");
+            assert_eq!(store.folders.lock().len(), usize::from(pinned), "{case}");
+            drop(store);
+            if pinned {
+                std::fs::remove_dir(temp.join(NAME)).unwrap_or_else(|error| panic!("{case}: {error}"));
+            }
+        }
+    }
+}

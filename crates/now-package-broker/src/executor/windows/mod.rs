@@ -20,13 +20,14 @@ use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows::Win32::Security::TOKEN_ALL_ACCESS;
 
 use super::{
-    BROKER_SUPPORTED_MANAGERS, CommandExecutor, ExecutionContext, ExecutionOutput, OperationCanceled,
+    BROKER_SUPPORTED_MANAGERS, CommandExecutor, ElevatedAccount, ExecutionContext, ExecutionOutput, OperationCanceled,
     ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
 };
 use crate::command_builder::BATCH_METACHARACTERS;
 use crate::policy_security;
 
 mod elevated_env;
+mod machine_temp;
 mod privileges;
 mod process;
 mod token;
@@ -73,6 +74,9 @@ impl WindowsExecutor {
         let is_system = detect_running_as_system();
         if is_system {
             info!("Executor initialized in SYSTEM (service) mode");
+            // UNTESTED: The broker secures the machine `TEMP` folders LocalSystem Chocolatey deletes when it starts as SYSTEM, and starts even if that fails.
+            // Tests don't run as SYSTEM, and the end-to-end step runs plans without an executor; check that nothing here waits for the thread or handles its outcome.
+            machine_temp::pin_cleanup_folders_in_background();
         } else {
             info!("Executor initialized in user (development) mode");
         }
@@ -222,7 +226,7 @@ fn path_contains_executable(env: &UserEnv<'_>, names: &[&str]) -> bool {
 ///
 /// Steps:
 /// 1. Query the user token of the pipe client's session, which must belong to the client user.
-/// 2. If elevated execution is requested, obtain the linked elevated token.
+/// 2. If elevated execution is requested, obtain the linked elevated token, and switch to a LocalSystem token in session 0 when the context selects that account.
 /// 3. Set the token session ID and create the process.
 /// 4. Wait for the process to exit and return the exit code.
 fn execute_as_system(
@@ -269,7 +273,19 @@ fn execute_as_system(
 
     let mut execution_token = if requires_elevation {
         debug!("Attempting to get elevated token");
+        // SECURITY: A LocalSystem run needs the requester's linked token too, so only a requester who would get an elevated run with it gets one as LocalSystem.
+        // UNTESTED: A requester without an elevated linked token gets no LocalSystem run.
+        // CI runners have no account with a linked token, so no test reaches this point with one; keep `get_elevated_token` and the elevation check before the account switch.
         let elevated = get_elevated_token(&primary_token).context("failed to obtain elevated token")?;
+        if !elevated
+            .is_elevated()
+            .context("failed to query the elevation of the linked token")?
+        {
+            bail!("the linked token of the requester is not elevated");
+        }
+        if ctx.elevated_account == ElevatedAccount::LocalSystem {
+            return run_as_local_system(ctx, process_started);
+        }
         info!("Using elevated (linked) token");
         elevated
     } else {
@@ -352,6 +368,67 @@ fn execute_as_current_user(
     Ok(output)
 }
 
+/// Session of a plan that runs as LocalSystem, which has no interactive desktop.
+const LOCAL_SYSTEM_SESSION_ID: u32 = 0;
+
+/// Run the elevated plan `ctx` as LocalSystem in session 0, once the caller has obtained the requester's elevated linked token.
+///
+/// The broker runs as a LocalSystem service with no service SID or privilege restriction, so a duplicate of its own token is a full LocalSystem token.
+/// Kills still target the requester's processes in the requester's session.
+// UNTESTED: The Agent service's token is a full LocalSystem token, so installers get every group and privilege of SYSTEM.
+// The end-to-end test runs this code through PsExec, not the service; check an elevated Chocolatey install through the service after restricting its SID type or required privileges.
+fn run_as_local_system(
+    ctx: &ExecutionContext,
+    process_started: Option<ProcessStartedCallback>,
+) -> anyhow::Result<ExecutionOutput> {
+    check_local_system_plan(ctx)?;
+
+    let own = Process::current_process()
+        .token(TOKEN_ALL_ACCESS)
+        .context("failed to open the broker process token")?;
+    let mut token = token::duplicate_as_primary(&own).context("failed to duplicate the broker token as primary")?;
+    token
+        .set_session_id(LOCAL_SYSTEM_SESSION_ID)
+        .context("failed to set token session ID")?;
+
+    info!(
+        effective_user = %ctx.effective_user,
+        "Running the elevated plan as LocalSystem in session 0"
+    );
+    let output = run_plan(&token, ctx, LOCAL_SYSTEM_SESSION_ID, process_started)?;
+    info!(
+        effective_user = %ctx.effective_user,
+        exit_code = output.exit_code,
+        "Plan completed as LocalSystem"
+    );
+
+    Ok(output)
+}
+
+/// Refuse to run `ctx` as LocalSystem unless it is a silent elevated Chocolatey plan, the only plan the routes give that account.
+///
+/// The plan runs in session 0, where nobody sees an installer's window, so an interactive installer would wait until the operation is canceled.
+/// Chocolatey's option parser reads an option name after one `--`, `-` or `/` prefix, ignoring case, up to a value after `=` or `:`, and reads a trailing `+` or `-` as a boolean toggle, so the check recognizes each of these forms.
+fn check_local_system_plan(ctx: &ExecutionContext) -> anyhow::Result<()> {
+    if !ctx.requires_elevation() || !executable_is(&ctx.command, "choco.exe") {
+        bail!("only elevated Chocolatey plans run as LocalSystem");
+    }
+    let is_not_silent = |arg: &String| {
+        let Some(option) = arg.strip_prefix("--").or_else(|| arg.strip_prefix(['-', '/'])) else {
+            return false;
+        };
+        let name = option.find(['=', ':']).map_or(option, |end| &option[..end]);
+        let name = name.strip_suffix(['+', '-']).unwrap_or(name);
+        name.eq_ignore_ascii_case("notsilent") || name.eq_ignore_ascii_case("not-silent")
+    };
+    if ctx.command.iter().any(is_not_silent) {
+        bail!(
+            "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on"
+        );
+    }
+    Ok(())
+}
+
 fn verify_token_elevation(required: bool, actual: bool) -> anyhow::Result<()> {
     if required != actual {
         bail!(
@@ -365,11 +442,13 @@ fn verify_token_elevation(required: bool, actual: bool) -> anyhow::Result<()> {
 /// optional pre-operation command (must succeed), the main package-manager
 /// command, then an optional post-operation command (failures are logged).
 ///
+/// Processes start in `spawn_session_id`, which is the requester's session except for a LocalSystem plan, while kills target the requester's session.
+///
 /// Returns the exit code and captured output of the main command.
 fn run_plan(
     token: &Token,
     ctx: &ExecutionContext,
-    session_id: u32,
+    spawn_session_id: u32,
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     if ctx.cancel_token.is_cancelled() {
@@ -439,7 +518,32 @@ fn run_plan(
         None => None,
     };
 
-    // Elevated kills are limited to the requester's processes in the requester's session.
+    if let Some(elevated) = &elevated_env
+        && ctx.elevated_account == ElevatedAccount::LocalSystem
+    {
+        // SECURITY: Package scripts of a LocalSystem run keep `TEMP` in the run's profile only if Chocolatey's environment refresh reads the user variables; see `set_account_variables`.
+        // UNTESTED: A LocalSystem plan whose requester's account name is unknown, can't be compared, or equals `SYSTEM` or the computer account as Chocolatey compares names, is refused before any process starts.
+        // No test has an elevated requester with such a name; check that this call stays before the first process.
+        elevated
+            .verify_refresh_keeps_profile_temp()
+            .context("refused to run Chocolatey as LocalSystem")?;
+
+        // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
+        // The broker keeps the cleanup folders open until it exits, so nothing deletes or renames them while this run, a later one, or one that outlives this plan may still delete them.
+        // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan reuses the folders.
+        // UNTESTED: The plan passes its profile, so a machine `TEMP` named after a profile variable keeps no folder open in it and the profile can be removed after the run.
+        // No runner has such a machine `TEMP`; check that this argument stays the plan's own profile.
+        let pinned = machine_temp::pin_cleanup_folders(elevated.vars(), Some(elevated.profile()));
+        // A plan can wait here while another secures the folders, and a cancellation meanwhile takes precedence over the outcome.
+        // UNTESTED: A LocalSystem plan canceled while the folders were being secured reports the cancellation, even when securing them failed.
+        // Tests can't obtain an elevated token; check that this test stays between securing the folders and the first process.
+        if ctx.cancel_token.is_cancelled() {
+            return Err(anyhow::Error::new(OperationCanceled));
+        }
+        pinned?;
+    }
+
+    // Elevated kills are limited to the requester's processes in the requester's session, also when the plan itself runs as LocalSystem in session 0.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
         Some(account_display_name(&ctx.user_sid)?)
     } else {
@@ -449,11 +553,11 @@ fn run_plan(
     // 1. Kill requested processes (best-effort; a missing process is not an error,
     //    but a cancellation request must still be honored).
     for process_name in &ctx.kill_processes {
-        let kill_cmd = kill_command(process_name, session_id, kill_user.as_deref());
+        let kill_cmd = kill_command(process_name, ctx.session_id, kill_user.as_deref());
         match create_process(
             token,
             &kill_cmd,
-            session_id,
+            spawn_session_id,
             OutputCapture::disabled(),
             child_env,
             None,
@@ -472,7 +576,7 @@ fn run_plan(
         let out = create_process(
             token,
             command.args(),
-            session_id,
+            spawn_session_id,
             OutputCapture::new(ctx.capture_output, ctx.event_sink.as_ref()),
             child_env,
             None,
@@ -502,7 +606,7 @@ fn run_plan(
     let output = create_process(
         token,
         command.args(),
-        session_id,
+        spawn_session_id,
         OutputCapture::new(ctx.capture_output, ctx.event_sink.as_ref()),
         child_env,
         process_started,
@@ -522,7 +626,7 @@ fn run_plan(
                     match create_process(
                         token,
                         command.args(),
-                        session_id,
+                        spawn_session_id,
                         OutputCapture::disabled(),
                         child_env,
                         None,
@@ -545,8 +649,9 @@ fn run_plan(
         user_env: &UserEnv<'_>,
         elevated: &ElevatedEnvironment,
     ) -> anyhow::Result<PreparedCommand> {
-        let command = prepare_main_command_in(&ctx.command, None, Some(user_env), true)?;
-        for folder in elevated_module_folders(&ctx.command, &command, elevated)? {
+        let main_command = elevated_main_command(&ctx.command, elevated)?;
+        let command = prepare_main_command_in(&main_command, None, Some(user_env), true)?;
+        for folder in elevated_plan_module_folders(ctx, &command, elevated)? {
             policy_security::verify_elevated_module_folder(&folder)
                 .context("failed to verify the module folders of the elevated run")?;
         }
@@ -744,6 +849,7 @@ fn powershell_machine_module_path(is_windows_powershell: bool) -> &'static str {
 /// Other managers load no PowerShell modules themselves.
 ///
 /// SECURITY: Chocolatey adds the module folders of the user's environment and Documents folder to that path before it runs a package script, so these folders don't cover what those scripts can load.
+/// For a plan that runs as LocalSystem, `local_system_chocolatey_module_folders` lists those folders.
 fn elevated_module_folders(
     command: &[String],
     prepared: &PreparedCommand,
@@ -776,11 +882,189 @@ fn elevated_module_folders(
         return Ok(module_path
             .split(';')
             .filter(|folder| !folder.is_empty())
-            .map(PathBuf::from)
+            .map(normalized_module_folder)
             .collect());
     }
 
     Ok(Vec::new())
+}
+
+/// Module folders the main command of the elevated plan `ctx` loads from, each once, which must pass the module folder check.
+fn elevated_plan_module_folders(
+    ctx: &ExecutionContext,
+    prepared: &PreparedCommand,
+    elevated: &ElevatedEnvironment,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut folders = elevated_module_folders(&ctx.command, prepared, elevated)?;
+    if ctx.elevated_account == ElevatedAccount::LocalSystem {
+        folders.extend(local_system_chocolatey_module_folders(elevated)?);
+    }
+
+    // The machine value usually repeats the folders of the process value, and checking a folder means reading every module in it.
+    let mut seen = std::collections::HashSet::new();
+    folders.retain(|folder| seen.insert(folder.as_os_str().to_ascii_lowercase()));
+    Ok(folders)
+}
+
+/// Returns the main command of an elevated plan, with Chocolatey's cache in the run's temporary folder.
+///
+/// SECURITY: Chocolatey downloads packages and installers into its cache folder, `%TEMP%\chocolatey` by default, and runs them from there.
+/// As LocalSystem it takes `TEMP` from the machine environment, `C:\Windows\Temp`, where users can create entries, so a user could swap a download before the run executes it, while the run's temporary folder is in a profile only administrators can write.
+/// The argument also overrides a `cacheLocation` set in Chocolatey's configuration, which could name a shared folder.
+///
+/// The argument doesn't cover the folders Chocolatey deletes from the machine `TEMP` at the end of a LocalSystem run; `machine_temp` secures those.
+fn elevated_main_command<'a>(
+    command: &'a [String],
+    elevated: &ElevatedEnvironment,
+) -> anyhow::Result<std::borrow::Cow<'a, [String]>> {
+    if !executable_is(command, "choco.exe") {
+        return Ok(std::borrow::Cow::Borrowed(command));
+    }
+
+    let temp = elevated.var("TEMP").context("the elevated environment has no TEMP")?;
+    let mut command = command.to_vec();
+    command.push(format!(r"--cache-location={temp}\chocolatey"));
+    Ok(std::borrow::Cow::Owned(command))
+}
+
+/// Module folders the PowerShell host inside Chocolatey may load from when it runs as LocalSystem, besides those of the process `PSModulePath`.
+///
+/// Chocolatey adds the `PSModulePath` values of `HKCU\Environment` and of the machine environment, which it reads from the registry, and a Documents module folder.
+/// As LocalSystem, the `HKCU` value is SYSTEM's own, and the machine value lists any folder an administrator or an installer added, which can be one users can write.
+/// Chocolatey resolves Documents through the process `USERPROFILE`, inside the run's administrator-only profile; the list also holds SYSTEM's own Documents module folder, which a host resolving it from the token would use.
+// UNTESTED: The folders include those of SYSTEM's `HKCU\Environment` value.
+// No runner sets a `PSModulePath` value under `HKEY_USERS\S-1-5-18\Environment`; check with one that names a folder users can write.
+fn local_system_chocolatey_module_folders(elevated: &ElevatedEnvironment) -> anyhow::Result<Vec<PathBuf>> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, HKEY_USERS};
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DONT_VERIFY};
+
+    // The broker runs as LocalSystem here, so its own Documents folder is SYSTEM's.
+    // The folder need not exist, and a missing one gets the check of its nearest existing ancestor.
+    let documents = known_folder_path(&FOLDERID_Documents, KF_FLAG_DONT_VERIFY)
+        .context("failed to resolve SYSTEM's Documents folder")?;
+    let values = [
+        registry_string(HKEY_USERS, r"S-1-5-18\Environment", "PSModulePath")?,
+        registry_string(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "PSModulePath",
+        )?,
+    ];
+
+    Ok(chocolatey_module_folders(
+        &documents,
+        values.iter().flatten(),
+        elevated.vars(),
+    ))
+}
+
+/// Module folders of Chocolatey's PowerShell host: the `documents` module folder, then the folders each registry value lists.
+///
+/// A value of type `REG_EXPAND_SZ` is expanded against `vars`, the process environment, as Chocolatey reads it through .NET.
+fn chocolatey_module_folders<'a>(
+    documents: &Path,
+    values: impl IntoIterator<Item = &'a RegistryString>,
+    vars: &HashMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut folders = vec![documents.join("WindowsPowerShell").join("Modules")];
+    for value in values {
+        let value = if value.expandable {
+            elevated_env::expand_variables(&value.value, vars)
+        } else {
+            value.value.clone()
+        };
+        folders.extend(
+            value
+                .split(';')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(normalized_module_folder),
+        );
+    }
+    folders
+}
+
+/// The folder a `PSModulePath` entry under a drive letter names, resolved by `GetFullPathNameW` as Windows resolves it before opening it, without a trailing separator, so the folder checks see that path.
+///
+/// Installers write entries with repeated or trailing separators, as SQL Server writes a trailing backslash, or with `..` components, and the checks refuse a path that resolves to another spelling.
+/// An entry that is not under a drive letter, such as a UNC or relative path, is kept as written, and the checks refuse what they can't verify, as they refuse an 8.3 short name.
+fn normalized_module_folder(entry: &str) -> PathBuf {
+    let bytes = entry.as_bytes();
+    let is_drive_path =
+        3 <= bytes.len() && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+    let resolved = match std::path::absolute(entry) {
+        Ok(resolved) if is_drive_path => resolved,
+        _ => return PathBuf::from(entry),
+    };
+
+    match resolved.to_str() {
+        // Keep the separator of a drive root, which names the root rather than the drive's current folder.
+        Some(path) if 3 < path.len() => PathBuf::from(path.trim_end_matches('\\')),
+        _ => resolved,
+    }
+}
+
+/// A string value read from the registry as written, and whether it is `REG_EXPAND_SZ`.
+struct RegistryString {
+    value: String,
+    expandable: bool,
+}
+
+/// Reads the string value `name` of the key `subkey` under `root`, without expanding it.
+///
+/// Returns `None` when the key or the value is missing.
+fn registry_string(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+) -> anyhow::Result<Option<RegistryString>> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA};
+    use windows::Win32::System::Registry::{
+        REG_EXPAND_SZ, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    let subkey_wide = WideString::from(subkey);
+    let name_wide = WideString::from(name);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let mut buffer: Vec<u16> = Vec::new();
+    loop {
+        let mut value_type = REG_VALUE_TYPE::default();
+        let mut size = u32::try_from(buffer.len() * size_of::<u16>()).context("registry value buffer too large")?;
+        // SAFETY: Both names are valid null-terminated UTF-16 strings, and `buffer` holds `size` bytes, which bounds what the call writes.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                subkey_wide.as_pcwstr(),
+                name_wide.as_pcwstr(),
+                flags,
+                Some(&mut value_type),
+                (!buffer.is_empty()).then(|| buffer.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        // The first call only measures the value, and a value that grew since is measured again.
+        if status == ERROR_MORE_DATA || (status.is_ok() && buffer.is_empty()) {
+            let length = usize::try_from(size).context("registry value too large")?;
+            buffer = vec![0; length.div_ceil(size_of::<u16>()) + 1];
+            continue;
+        }
+        status
+            .ok()
+            .with_context(|| format!(r"failed to read the registry value '{subkey}\{name}'"))?;
+
+        let length = usize::try_from(size).context("registry value too large")? / size_of::<u16>();
+        let value = &buffer[..length];
+        let value = value.strip_suffix(&[0]).unwrap_or(value);
+        let value = String::from_utf16(value)
+            .with_context(|| format!(r"registry value '{subkey}\{name}' is not valid UTF-16"))?;
+        return Ok(Some(RegistryString {
+            value,
+            expandable: value_type == REG_EXPAND_SZ,
+        }));
+    }
 }
 
 /// Returns the `-Command` text that runs `script` inline and exits with the script's own exit code.
@@ -1413,20 +1697,31 @@ fn resolve_powershell7_executable(
 }
 
 fn system_program_data_dir() -> anyhow::Result<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT};
+
+    known_folder_path(&FOLDERID_ProgramData, KF_FLAG_DEFAULT).context("failed to resolve system ProgramData folder")
+}
+
+/// Path of the known folder `id` of the broker's own account.
+fn known_folder_path(
+    id: &windows::core::GUID,
+    flags: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG,
+) -> anyhow::Result<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::UI::Shell::SHGetKnownFolderPath;
 
     // SAFETY: The known-folder ID is valid and no token handle is supplied.
-    let raw_path = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None) }
-        .context("failed to resolve system ProgramData folder")?;
+    let raw_path = unsafe { SHGetKnownFolderPath(id, flags, None) }.context("SHGetKnownFolderPath failed")?;
 
     // SAFETY: `SHGetKnownFolderPath` returns a valid null-terminated UTF-16 string on success.
-    let path = unsafe { raw_path.to_string() }.context("system ProgramData folder is not valid UTF-16")?;
+    let path = unsafe { raw_path.to_string() };
 
     // SAFETY: The returned string is allocated by the shell with `CoTaskMemAlloc`.
     unsafe { CoTaskMemFree(Some(raw_path.as_ptr().cast())) };
 
-    Ok(PathBuf::from(path))
+    Ok(PathBuf::from(
+        path.context("the known folder path is not valid UTF-16")?,
+    ))
 }
 
 fn default_chocolatey_install_dir() -> anyhow::Result<PathBuf> {
@@ -1689,7 +1984,7 @@ pub(crate) fn output_of_prepared_for_test(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::path::{Path, PathBuf};
 
     use now_policy_api::{Elevation, Scope};
@@ -1710,7 +2005,7 @@ mod tests {
         reject_unsupported_vcpkg_elevation, resolve_trusted_chocolatey_executable, resolve_winget_executable, run_plan,
         trusted_system32_executable, verify_token_elevation,
     };
-    use crate::executor::{CommandExecutor as _, ExecutionContext, TokenElevationCheck};
+    use crate::executor::{CommandExecutor as _, ElevatedAccount, ExecutionContext, TokenElevationCheck};
 
     fn grant(permissions: u32, sid: Sid) -> ExplicitAccess {
         ExplicitAccess {
@@ -1981,6 +2276,533 @@ mod tests {
         let folder = host.parent().expect("the host has a folder").join("Modules");
 
         crate::policy_security::verify_elevated_module_folder(&folder).expect("the Windows PowerShell modules folder");
+    }
+
+    fn plan_context(command: &[&str], elevation: Elevation) -> ExecutionContext {
+        ExecutionContext {
+            kill_processes: Vec::new(),
+            pre_command: None,
+            command: command.iter().map(|arg| (*arg).to_owned()).collect(),
+            post_command: None,
+            effective_user: "DOMAIN\\user".to_owned(),
+            user_sid: Sid::from_well_known(WinWorldSid, None).expect("well-known Everyone SID"),
+            session_id: 1,
+            elevation,
+            scope: None,
+            token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::LocalSystem,
+            custom_install_location: None,
+            capture_output: false,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            event_sink: None,
+        }
+    }
+
+    // oracle: mutant running a plan other than an elevated Chocolatey plan as LocalSystem
+    #[test]
+    fn only_elevated_chocolatey_plans_run_as_local_system() {
+        super::check_local_system_plan(&plan_context(
+            &["choco.exe", "install", "example", "-y"],
+            Elevation::Elevated,
+        ))
+        .expect("an elevated Chocolatey plan runs as LocalSystem");
+
+        for (name, command, elevation) in [
+            ("standard Chocolatey", ["choco.exe", "--version"], Elevation::Standard),
+            ("elevated WinGet", ["winget.exe", "--version"], Elevation::Elevated),
+            ("elevated PowerShell 7", ["pwsh.exe", "-Version"], Elevation::Elevated),
+        ] {
+            // Run through the entry point, which must refuse before it switches the account.
+            let error = super::run_as_local_system(&plan_context(&command, elevation), None).expect_err(name);
+            assert_eq!(
+                error.to_string(),
+                "only elevated Chocolatey plans run as LocalSystem",
+                "{name}"
+            );
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn interactive_chocolatey_plans_never_run_as_local_system() {
+        // `--not-silent` is the other spelling Chocolatey accepts for the option, and it matches option names without regard to case.
+        // It runs the option whatever value follows `=` or `:`, and reads `+` as turning a boolean option on.
+        for option in [
+            "--notsilent",
+            "--not-silent",
+            "--NotSilent",
+            "-notsilent",
+            "/notsilent",
+            "--notsilent=true",
+            "/not-silent:1",
+            "-notsilent+",
+        ] {
+            let error = super::run_as_local_system(
+                &plan_context(&["choco.exe", "--version", option], Elevation::Elevated),
+                None,
+            )
+            .expect_err(option);
+            assert_eq!(
+                error.to_string(),
+                "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on",
+                "{option}"
+            );
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn elevated_chocolatey_keeps_its_cache_in_the_run_profile() {
+        let profile_parent = tempfile::tempdir().expect("create profile parent");
+        let user = crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid;
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+            .expect("build the elevated environment");
+        let chocolatey = ["choco.exe", "install", "example", "-y"].map(str::to_owned);
+
+        let command = super::elevated_main_command(&chocolatey, &elevated).expect("build the command");
+
+        let cache = elevated.profile().join(r"AppData\Local\Temp\chocolatey");
+        assert_eq!(command[..chocolatey.len()], chocolatey);
+        assert_eq!(
+            command[chocolatey.len()..],
+            [format!("--cache-location={}", cache.display())]
+        );
+
+        let winget = ["winget.exe", "install", "example"].map(str::to_owned);
+        assert_eq!(
+            *super::elevated_main_command(&winget, &elevated).expect("build the command"),
+            winget
+        );
+    }
+
+    // oracle: reference .NET's Documents folder and machine `PSModulePath`, compared in the spelling `normalized_module_folder` gives
+    #[test]
+    fn local_system_chocolatey_plans_check_the_folders_powershell_loads_as_system() {
+        let output = std::process::Command::new(super::trusted_windows_powershell_executable())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$text = [Environment]::GetFolderPath('MyDocuments', 'DoNotVerify') + \"`n\" + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine'); \
+                 $bytes = [Text.Encoding]::UTF8.GetBytes($text); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run Windows PowerShell");
+        assert!(output.status.success(), "{output:?}");
+        let output = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let (documents, machine) = output
+            .split_once('\n')
+            .expect("the Documents folder, then the machine value");
+        let resolved = |value: &str| -> BTreeSet<String> {
+            value
+                .split(';')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| {
+                    super::normalized_module_folder(entry)
+                        .display()
+                        .to_string()
+                        .to_lowercase()
+                })
+                .collect()
+        };
+        let machine = resolved(machine);
+        assert!(!machine.is_empty(), "the machine has no PSModulePath");
+        let documents_modules = Path::new(documents)
+            .join(r"WindowsPowerShell\Modules")
+            .display()
+            .to_string()
+            .to_lowercase();
+
+        let profile_parent = tempfile::tempdir().expect("create profile parent");
+        let user = crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid;
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+            .expect("build the elevated environment");
+        let mut ctx = plan_context(&["choco.exe", "install", "example", "-y"], Elevation::Elevated);
+        let prepared = super::PreparedCommand::raw(&ctx.command);
+        let lowercase = |folders: Vec<PathBuf>| -> Vec<String> {
+            folders
+                .iter()
+                .map(|folder| folder.display().to_string().to_lowercase())
+                .collect()
+        };
+
+        // The broker's own Documents folder, which is SYSTEM's when the broker runs as a service.
+        let local_system = lowercase(
+            super::elevated_plan_module_folders(&ctx, &prepared, &elevated).expect("list the LocalSystem folders"),
+        );
+        assert!(
+            local_system.contains(&documents_modules),
+            "{documents_modules} is missing from {local_system:?}"
+        );
+        let unique: BTreeSet<&String> = local_system.iter().collect();
+        assert_eq!(unique.len(), local_system.len(), "{local_system:?} repeats a folder");
+
+        let system_folders = lowercase(
+            super::local_system_chocolatey_module_folders(&elevated).expect("list the folders of SYSTEM's environment"),
+        );
+        for entry in &machine {
+            assert!(
+                system_folders.contains(entry),
+                "{entry} is missing from {system_folders:?}"
+            );
+        }
+
+        // The linked token's own folders are not SYSTEM's, so its plans keep the folders of the process value.
+        ctx.elevated_account = ElevatedAccount::RequesterLinkedToken;
+        let linked = lowercase(
+            super::elevated_plan_module_folders(&ctx, &prepared, &elevated).expect("list the linked token folders"),
+        );
+        let process_value = elevated
+            .var("PSModulePath")
+            .expect("the elevated environment has a PSModulePath");
+        assert_eq!(linked.into_iter().collect::<BTreeSet<_>>(), resolved(process_value));
+    }
+
+    // oracle: reference Microsoft's "File path formats on Windows", where `C:` without a separator names drive C's current folder, and the rule that entries not under a drive letter stay as written for the checks to refuse
+    #[test]
+    fn module_folder_entries_keep_a_root_separator_and_other_spellings() {
+        for (entry, expected) in [
+            (r"C:\", r"C:\"),
+            (r"C:\Modules\", r"C:\Modules"),
+            (r"\\server\share\Modules\", r"\\server\share\Modules\"),
+            (r"Modules\", r"Modules\"),
+        ] {
+            assert_eq!(super::normalized_module_folder(entry), Path::new(expected), "{entry}");
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn machine_module_folders_written_in_another_spelling_pass_the_module_folder_check() {
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let profile_parent = tempfile::tempdir().expect("create profile parent");
+        let user = crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid;
+        let mut elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+            .expect("build the elevated environment");
+        let command = vec!["choco.exe".to_owned(), "install".to_owned(), "example".to_owned()];
+        let prepared = super::PreparedCommand::raw(&command);
+        for written in [
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\Modules\"),
+            format!(r"{system_root}\\System32\WindowsPowerShell\\v1.0\Modules"),
+            format!(r"{system_root}/System32/WindowsPowerShell/v1.0/Modules"),
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\..\v1.0\Modules"),
+        ] {
+            crate::policy_security::verify_elevated_module_folder(Path::new(&written))
+                .expect_err("the check refuses a spelling Windows resolves to another path");
+
+            let folders = super::chocolatey_module_folders(
+                Path::new(r"C:\Documents"),
+                &[super::RegistryString {
+                    value: written.clone(),
+                    expandable: false,
+                }],
+                &HashMap::new(),
+            );
+
+            crate::policy_security::verify_elevated_module_folder(&folders[1])
+                .unwrap_or_else(|error| panic!("{written}: {error:#}"));
+
+            // The process value carries the machine entries as written too.
+            elevated.set_var("PSModulePath", &written);
+            let folders =
+                super::elevated_module_folders(&command, &prepared, &elevated).expect("list the process value folders");
+            crate::policy_security::verify_elevated_module_folder(&folders[0])
+                .unwrap_or_else(|error| panic!("process value {written}: {error:#}"));
+        }
+    }
+
+    // oracle: reference .NET `RegistryKey.GetValue`, through which Chocolatey reads the values and expands only `REG_EXPAND_SZ` ones against its environment
+    #[test]
+    fn chocolatey_module_folders_follow_each_registry_value() {
+        let vars = HashMap::from([("ProgramFiles".to_owned(), r"C:\Program Files".to_owned())]);
+        let values = [
+            super::RegistryString {
+                value: r"%ProgramFiles%\Contoso\Modules; ;\\server\share\Modules".to_owned(),
+                expandable: true,
+            },
+            super::RegistryString {
+                value: r"%ProgramFiles%\Fabrikam\Modules;".to_owned(),
+                expandable: false,
+            },
+        ];
+
+        let folders = super::chocolatey_module_folders(Path::new(r"C:\Users\Documents"), &values, &vars);
+
+        assert_eq!(
+            folders,
+            [
+                r"C:\Users\Documents\WindowsPowerShell\Modules",
+                r"C:\Program Files\Contoso\Modules",
+                r"\\server\share\Modules",
+                r"%ProgramFiles%\Fabrikam\Modules",
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    /// Runs an elevated Chocolatey plan as LocalSystem from session 0, as the broker does once it has the requester's linked token.
+    ///
+    /// CI prepares the runner first: it sets `BROKER_E2E_USER_VARIABLE` and a user module folder in the logged-on user's `HKCU\Environment`, shows that a Chocolatey run as that user sees both, and publishes a probe package whose script reports what it sees.
+    /// The plan also kills a process the user runs, while a process of the same name in session 0 must survive.
+    // oracle: reference the identity, session and environment the package script of a Chocolatey run reports, and Windows' own process list
+    #[test]
+    #[ignore = "requires LocalSystem in session 0, a logged-on user and the probe package CI publishes"]
+    fn local_system_runs_an_elevated_chocolatey_plan_in_session_0() {
+        use std::time::{Duration, Instant};
+
+        use win_api_wrappers::security::privilege;
+        use win_api_wrappers::token::Token;
+        use win_api_wrappers::wts;
+        use windows::Win32::Security::TOKEN_QUERY;
+
+        use super::privileges::SharedPrivileges;
+        use super::token::{detect_running_as_system, duplicate_as_primary, user_session_token};
+
+        assert!(detect_running_as_system(), "this test must run as LocalSystem");
+        let own_session = Process::current_process()
+            .token(TOKEN_QUERY)
+            .expect("open process token")
+            .session_id()
+            .expect("query own session id");
+        assert_eq!(own_session, 0, "this test must run in session 0, as the service does");
+        let source = std::env::var("BROKER_E2E_CHOCOLATEY_SOURCE").expect("BROKER_E2E_CHOCOLATEY_SOURCE is set");
+        let package = std::env::var("BROKER_E2E_CHOCOLATEY_PACKAGE").expect("BROKER_E2E_CHOCOLATEY_PACKAGE is set");
+
+        // These are the privileges `execute_as_system` enables.
+        let _privileges = SharedPrivileges::acquire(&[
+            privilege::SE_TCB_NAME,
+            privilege::SE_ASSIGNPRIMARYTOKEN_NAME,
+            privilege::SE_INCREASE_QUOTA_NAME,
+        ])
+        .expect("enable privileges");
+
+        let session_id = wts::get_sessions()
+            .expect("enumerate sessions")
+            .iter()
+            .find(|session| session.session_id != 0 && session.state == wts::WTSConnectState::Active)
+            .map(|session| session.session_id)
+            .expect("no user is logged on to an active session");
+        let user_sid = Token::for_session(session_id)
+            .expect("query the session's user token")
+            .sid_and_attributes()
+            .expect("query the session's user")
+            .sid;
+
+        // A process the requester runs in their session, and one of the same name in session 0.
+        // The runner's user has a full administrator token, and an elevated process must start from a folder only administrators can change.
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let program_data = std::env::var("ProgramData").expect("ProgramData is set");
+        let victim_folder = Path::new(&program_data).join(format!("broker-e2e-victim-{}", uuid::Uuid::new_v4()));
+        let descriptor = super::OwnedSecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+            .expect("build the folder security descriptor");
+        super::elevated_env::create_directory_with_security_descriptor(&victim_folder, &descriptor)
+            .expect("create the victim folder");
+        let victim_name = "broker-e2e-victim.exe";
+        let victim = victim_folder.join(victim_name);
+        std::fs::copy(format!(r"{system_root}\System32\PING.EXE"), &victim).expect("copy ping");
+        let victim_command = vec![
+            victim.display().to_string(),
+            "-n".to_owned(),
+            "300".to_owned(),
+            "127.0.0.1".to_owned(),
+        ];
+        let mut decoy = std::process::Command::new(&victim)
+            .args(&victim_command[1..])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start the session 0 process");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let victim_cancel = tokio_util::sync::CancellationToken::new();
+        let user_process = {
+            let user_sid = user_sid.clone();
+            let victim_cancel = victim_cancel.clone();
+            std::thread::spawn(move || {
+                let session_token = user_session_token(session_id, &user_sid).expect("session token");
+                let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
+                token.set_session_id(session_id).expect("set token session");
+                let elevated = token
+                    .is_elevated()
+                    .expect("query token elevation")
+                    .then(|| super::ElevatedEnvironment::create(None, &user_sid).expect("elevated environment"));
+                let started: crate::executor::ProcessStartedCallback = std::sync::Arc::new(move |_| {
+                    let _ = started_tx.send(());
+                });
+                super::create_process(
+                    &token,
+                    &victim_command,
+                    session_id,
+                    super::OutputCapture::disabled(),
+                    elevated
+                        .as_ref()
+                        .map_or(super::ChildEnvironment::User, super::ChildEnvironment::Elevated),
+                    Some(started),
+                    Some(&victim_cancel),
+                )
+                .map(|output| output.exit_code)
+            })
+        };
+        if started_rx.recv_timeout(Duration::from_secs(60)).is_err() {
+            victim_cancel.cancel();
+            let _ = decoy.kill();
+            panic!("the user's process did not start: {:?}", user_process.join());
+        }
+
+        let ctx = ExecutionContext {
+            kill_processes: vec![victim_name.to_owned()],
+            pre_command: None,
+            command: [
+                "choco.exe",
+                "install",
+                &package,
+                "-y",
+                "--no-progress",
+                "--source",
+                &source,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            post_command: None,
+            effective_user: "requester".to_owned(),
+            user_sid,
+            session_id,
+            elevation: Elevation::Elevated,
+            scope: Some(Scope::Machine),
+            token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::LocalSystem,
+            custom_install_location: None,
+            capture_output: true,
+            cancel_token: tokio_util::sync::CancellationToken::new(),
+            event_sink: None,
+        };
+        let output = super::run_as_local_system(&ctx, None);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !user_process.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let user_process_killed = user_process.is_finished();
+        victim_cancel.cancel();
+        let user_process_exit = user_process.join().expect("join the user's process");
+        let decoy_survived = decoy.try_wait().expect("query the session 0 process").is_none();
+        let _ = decoy.kill();
+        let _ = decoy.wait();
+        let _ = std::fs::remove_dir_all(&victim_folder);
+
+        let output = output.expect("run the plan as LocalSystem");
+        assert_eq!(output.exit_code, 0, "Chocolatey failed: {}", output.stdout);
+        assert!(
+            user_process_killed,
+            "the plan did not kill the requester's process: {user_process_exit:?}"
+        );
+        assert!(
+            decoy_survived,
+            "the plan killed a process outside the requester's session"
+        );
+
+        let reported = |key: &str| {
+            output
+                .stdout
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("BROKER_E2E ")?.strip_prefix(key))
+                .unwrap_or_else(|| panic!("the package script did not report {key}: {}", output.stdout))
+                .to_owned()
+        };
+        assert_eq!(reported("identity="), r"NT AUTHORITY\SYSTEM");
+        assert_eq!(reported("session="), "0");
+        assert_eq!(reported("user-variable="), "");
+        assert_eq!(reported("user-module="), "False");
+        assert_eq!(reported("refreshed-user-variable="), "");
+        // The requester would get `WRITE_DAC` on what the run creates if the run's token made them the default owner.
+        let owner = reported("created-owner=");
+        assert!(
+            ["S-1-5-18", "S-1-5-32-544"].contains(&owner.as_str()),
+            "a file the plan created is owned by {owner}, not SYSTEM or Administrators"
+        );
+        let profile_prefix = std::env::temp_dir()
+            .join("devolutions-broker-profile-")
+            .display()
+            .to_string()
+            .to_lowercase();
+        for key in ["temp=", "refreshed-temp="] {
+            let temp = reported(key);
+            assert!(
+                temp.to_lowercase().starts_with(&profile_prefix)
+                    && temp.to_lowercase().contains(r"\appdata\local\temp"),
+                "{key}{temp} is not in the run's profile"
+            );
+        }
+
+        // The broker's startup pass, which expands the machine `TEMP` with the machine environment, finds the folders the plan secured with its own environment.
+        super::machine_temp::pin_cleanup_folders_with_machine_environment()
+            .expect("the startup pass reuses the folders the plan secured");
+
+        // A second plan reuses the cleanup folders the broker still keeps open, and its Chocolatey run, whose cleanup can't delete them, still succeeds.
+        let mut command = ctx.command.clone();
+        command.push("--force".to_owned());
+        let again = ExecutionContext {
+            kill_processes: Vec::new(),
+            command,
+            ..ctx
+        };
+        let second = super::run_as_local_system(&again, None).expect("run a second plan as LocalSystem");
+        assert_eq!(
+            second.exit_code, 0,
+            "the second Chocolatey run failed: {}",
+            second.stdout
+        );
+        assert!(
+            second.stdout.contains("BROKER_E2E identity="),
+            "the second Chocolatey run didn't reinstall the package: {}",
+            second.stdout
+        );
+    }
+
+    // oracle: reference .NET `Microsoft.Win32.Registry`, read without expansion
+    #[test]
+    fn registry_strings_are_read_as_written() {
+        use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+
+        let key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+        let output = std::process::Command::new(super::trusted_windows_powershell_executable())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('{key}'); \
+                     $text = [string]$key.GetValueKind('Path') + \"`r`n\" + $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'); \
+                     $bytes = [Text.Encoding]::UTF8.GetBytes($text); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)"
+                ),
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run Windows PowerShell");
+        assert!(output.status.success(), "{output:?}");
+        let reported = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let (kind, value) = reported.split_once("\r\n").expect("kind and value");
+
+        let read = super::registry_string(HKEY_LOCAL_MACHINE, key, "Path")
+            .expect("read the value")
+            .expect("the value exists");
+        assert_eq!(read.value, value);
+        assert_eq!(read.expandable, kind == "ExpandString");
+
+        assert!(
+            super::registry_string(HKEY_LOCAL_MACHINE, key, "DevolutionsBrokerMissingValue")
+                .expect("read a missing value")
+                .is_none()
+        );
     }
 
     /// Runs `script` as the executor prepares it, under a `Restricted` execution policy for this process only, as on a default Windows client.
@@ -2900,6 +3722,7 @@ mod tests {
             elevation: Elevation::Elevated,
             scope: None,
             token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -2967,6 +3790,7 @@ mod tests {
             elevation: Elevation::Elevated,
             scope: None,
             token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -3000,6 +3824,7 @@ mod tests {
             elevation: Elevation::Standard,
             scope: Some(Scope::User),
             token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -3034,6 +3859,7 @@ mod tests {
             elevation: Elevation::Standard,
             scope: Some(Scope::Machine),
             token_elevation_check: TokenElevationCheck::Exact,
+            elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -3078,6 +3904,7 @@ mod tests {
             },
             scope: Some(Scope::User),
             token_elevation_check: TokenElevationCheck::Exact,
+            elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -3109,6 +3936,7 @@ mod tests {
             elevation: Elevation::Standard,
             scope: Some(Scope::User),
             token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -3136,6 +3964,7 @@ mod tests {
             elevation: Elevation::Standard,
             scope: None,
             token_elevation_check: TokenElevationCheck::Unchecked,
+            elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
