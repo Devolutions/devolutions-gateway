@@ -32,7 +32,7 @@ const MAX_CONSECUTIVE_FRAME_SKIPS: u32 = 1;
 const FIRST_FRAME_DURATION_MS: u64 = 30;
 const MAX_FRAME_DURATION_MS: u64 = 1_000;
 // One frame at 30 fps: the first live frame shows right after the picture the viewer joined on.
-const MAX_FIRST_LIVE_FRAME_GAP_MS: u64 = 30;
+const MAX_FIRST_LIVE_FRAME_GAP: RecordedSpan = RecordedSpan(30);
 // Media Foundation waits for 256 KiB per read, so at this rate a still screen fills one read in about a second.
 const SYNTHETIC_KEY_FRAME_BYTES_PER_SECOND: u64 = 300_000;
 
@@ -338,34 +338,46 @@ struct TrackEntryState {
     codec_id: Option<String>,
 }
 
+/// When a frame was recorded, on the recording's own timeline.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct AbsoluteTime(u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CutFrameTimestamp(u64);
+/// How far apart two frames were recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RecordedSpan(u64);
 
+/// When a frame plays, on the viewer's timeline of one output segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RelativeTime(u64);
 
 impl AbsoluteTime {
-    fn into_cut_frame_timestamp(self) -> CutFrameTimestamp {
-        CutFrameTimestamp(self.0)
+    fn since(self, earlier: Self) -> RecordedSpan {
+        RecordedSpan(self.0.saturating_sub(earlier.0))
     }
+}
 
-    fn relative_to(self, cut: CutFrameTimestamp) -> RelativeTime {
-        RelativeTime(self.0.saturating_sub(cut.0))
-    }
-
-    fn ms_since(self, earlier: Self) -> u64 {
-        self.0.saturating_sub(earlier.0)
+impl RecordedSpan {
+    fn as_millis(self) -> u64 {
+        self.0
     }
 }
 
 impl RelativeTime {
     const ZERO: Self = Self(0);
 
-    fn after(self, ms: u64) -> Self {
-        Self(self.0.saturating_add(ms))
+    fn after_recorded(self, span: RecordedSpan) -> Self {
+        Self(self.0.saturating_add(span.0))
+    }
+
+    fn after_elapsed(self, elapsed: Duration) -> Self {
+        Self(
+            self.0
+                .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+
+    fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
     }
 
     fn ms_since(self, earlier: Self) -> u64 {
@@ -381,105 +393,194 @@ impl RelativeTime {
     }
 }
 
+/// Ties the recording's timeline to the viewer's: the frame recorded at `cut` plays at `base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Anchor {
+    cut: AbsoluteTime,
+    base: RelativeTime,
+}
+
+impl Anchor {
+    fn output_of(self, timestamp: AbsoluteTime) -> RelativeTime {
+        self.base.after_recorded(timestamp.since(self.cut))
+    }
+}
+
+/// How far the viewer can have played: the last output time plus the real time passed since.
+///
+/// A live viewer plays a frame when the stream says so, and runs dry between frames. A frame placed later than this
+/// clock makes the viewer wait for a moment that has already passed here, and it stays that far behind for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveClock {
+    started_at: Instant,
+    started_output: RelativeTime,
+}
+
+impl LiveClock {
+    fn output_at(self, now: Instant) -> RelativeTime {
+        self.started_output
+            .after_elapsed(now.saturating_duration_since(self.started_at))
+    }
+}
+
 /// How a segment's output times follow from the recording's times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentAnchor {
+    /// The viewer is still catching up with what was recorded before it joined, faster than real time.
+    Replaying(Anchor),
     /// A live-edge viewer got the picture that was already on screen when it joined.
     ///
     /// That picture can be much older than the join: on a still screen its time says when it was drawn, not when
     /// the viewer arrived. So the cut waits for the first frame recorded after it.
     AwaitingFirstLiveFrame {
         preview: AbsoluteTime,
+        clock: LiveClock,
     },
-    Anchored {
-        cut: CutFrameTimestamp,
-        base: RelativeTime,
+    Live {
+        anchor: Anchor,
+        clock: LiveClock,
     },
-}
-
-/// A frame from the recording and where it went on the output timeline.
-#[derive(Debug, Clone, Copy)]
-struct RecordedFrame {
-    timestamp: AbsoluteTime,
-    output: RelativeTime,
 }
 
 /// Places the frames of one output segment on the viewer's timeline.
+///
+/// Output times only go up. Once the segment is live, the stream never moves further between two frames than real
+/// time did, apart from the one frame time the first live frame gets.
 #[derive(Debug)]
 struct OutputTimeline {
     anchor: SegmentAnchor,
-    last_recorded: RecordedFrame,
     last_output: Option<RelativeTime>,
 }
 
 impl OutputTimeline {
-    fn starting_at(first_frame: AbsoluteTime) -> Self {
+    /// The timeline of a segment that opens with `first_frame`.
+    fn opening_with(first_frame: AbsoluteTime, origin: FrameOrigin, phase: &ClipPhase, now: Instant) -> Self {
+        match (origin, phase) {
+            (FrameOrigin::LiveEdgePicture, _) => Self::previewing(first_frame, now),
+            (FrameOrigin::Recorded, ClipPhase::History(_)) => Self::replaying_from(first_frame),
+            (FrameOrigin::Recorded, ClipPhase::Live) => Self::live_from(first_frame, now),
+        }
+    }
+
+    fn replaying_from(first_frame: AbsoluteTime) -> Self {
         Self {
-            anchor: SegmentAnchor::Anchored {
-                cut: first_frame.into_cut_frame_timestamp(),
+            anchor: SegmentAnchor::Replaying(Anchor {
+                cut: first_frame,
                 base: RelativeTime::ZERO,
-            },
-            last_recorded: RecordedFrame {
-                timestamp: first_frame,
-                output: RelativeTime::ZERO,
-            },
+            }),
             last_output: None,
         }
     }
 
-    fn previewing(picture: AbsoluteTime) -> Self {
+    fn live_from(first_frame: AbsoluteTime, now: Instant) -> Self {
         Self {
-            anchor: SegmentAnchor::AwaitingFirstLiveFrame { preview: picture },
-            last_recorded: RecordedFrame {
-                timestamp: picture,
-                output: RelativeTime::ZERO,
+            anchor: SegmentAnchor::Live {
+                anchor: Anchor {
+                    cut: first_frame,
+                    base: RelativeTime::ZERO,
+                },
+                clock: LiveClock {
+                    started_at: now,
+                    started_output: RelativeTime::ZERO,
+                },
             },
             last_output: None,
         }
     }
 
-    fn place(&mut self, timestamp: AbsoluteTime) -> RelativeTime {
-        let output = match (self.anchor, self.last_output) {
+    fn previewing(picture: AbsoluteTime, now: Instant) -> Self {
+        Self {
+            anchor: SegmentAnchor::AwaitingFirstLiveFrame {
+                preview: picture,
+                clock: LiveClock {
+                    started_at: now,
+                    started_output: RelativeTime::ZERO,
+                },
+            },
+            last_output: None,
+        }
+    }
+
+    /// The viewer has caught up with the recording: from now on frames arrive as they are recorded.
+    fn go_live(&mut self, now: Instant) {
+        if let SegmentAnchor::Replaying(anchor) = self.anchor {
+            self.anchor = SegmentAnchor::Live {
+                anchor,
+                clock: LiveClock {
+                    started_at: now,
+                    started_output: self.last_output.unwrap_or(RelativeTime::ZERO),
+                },
+            };
+        }
+    }
+
+    fn place(&mut self, timestamp: AbsoluteTime, now: Instant) -> RelativeTime {
+        let wanted = match (self.anchor, self.last_output) {
+            (SegmentAnchor::Replaying(anchor), _) => anchor.output_of(timestamp),
             (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
-            (SegmentAnchor::AwaitingFirstLiveFrame { .. }, Some(last_output)) => {
-                self.anchor_after(last_output, timestamp)
+            (SegmentAnchor::AwaitingFirstLiveFrame { preview, .. }, Some(last_output)) => {
+                let base = last_output.after_recorded(timestamp.since(preview).min(MAX_FIRST_LIVE_FRAME_GAP));
+                self.anchor = SegmentAnchor::Live {
+                    anchor: Anchor { cut: timestamp, base },
+                    clock: LiveClock {
+                        started_at: now,
+                        started_output: base,
+                    },
+                };
+                base
             }
-            (SegmentAnchor::Anchored { cut, base }, last_output) => {
-                let output = base.after(timestamp.relative_to(cut).as_u64());
-                match last_output {
-                    // Moving the anchor for a late frame would also delay every frame that follows it.
-                    Some(last_output) if output <= last_output => last_output.after(1),
-                    _ => output,
+            (SegmentAnchor::Live { anchor, clock }, _) => {
+                let wanted = anchor.output_of(timestamp);
+                let live = clock.output_at(now);
+                if live < wanted {
+                    // The frames before this one reached us later than it did, so its recorded place is ahead
+                    // of real time by the difference.
+                    self.anchor = SegmentAnchor::Live {
+                        anchor: Anchor {
+                            cut: timestamp,
+                            base: live,
+                        },
+                        clock,
+                    };
+                    live
+                } else {
+                    wanted
                 }
             }
         };
-        self.last_recorded = RecordedFrame { timestamp, output };
-        self.last_output = Some(output);
-        output
+        self.take(wanted, now)
     }
 
-    fn place_current_picture(&mut self, since_last_recorded_frame: Duration) -> RelativeTime {
-        let elapsed_ms = u64::try_from(since_last_recorded_frame.as_millis()).unwrap_or(u64::MAX);
-        let output = self.last_recorded.output.after(elapsed_ms);
+    /// Places a key frame of the picture already on screen: it plays now.
+    fn place_current_picture(&mut self, now: Instant) -> anyhow::Result<RelativeTime> {
+        let clock = match self.anchor {
+            SegmentAnchor::Replaying(_) => anyhow::bail!("a segment that is still replaying has no current picture"),
+            SegmentAnchor::AwaitingFirstLiveFrame { clock, .. } | SegmentAnchor::Live { clock, .. } => clock,
+        };
+        Ok(self.take(clock.output_at(now), now))
+    }
+
+    fn take(&mut self, wanted: RelativeTime, now: Instant) -> RelativeTime {
         let output = match self.last_output {
-            Some(last_output) if output <= last_output => last_output.after(1),
-            _ => output,
+            // Moving the anchor for a late frame would also delay every frame that follows it.
+            Some(last_output) if wanted <= last_output => last_output.next(),
+            _ => wanted,
         };
         self.last_output = Some(output);
-        output
-    }
 
-    /// Cuts the timeline at `timestamp` and places that frame one frame time after the last output.
-    fn anchor_after(&mut self, last_output: RelativeTime, timestamp: AbsoluteTime) -> RelativeTime {
-        let gap = timestamp
-            .ms_since(self.last_recorded.timestamp)
-            .clamp(1, MAX_FIRST_LIVE_FRAME_GAP_MS);
-        let base = last_output.after(gap);
-        self.anchor = SegmentAnchor::Anchored {
-            cut: timestamp.into_cut_frame_timestamp(),
-            base,
+        let (SegmentAnchor::AwaitingFirstLiveFrame { clock, .. } | SegmentAnchor::Live { clock, .. }) =
+            &mut self.anchor
+        else {
+            return output;
         };
-        base
+        // Restarting the clock on every frame would drop a fraction of a millisecond each time.
+        if clock.output_at(now) != output {
+            *clock = LiveClock {
+                started_at: now,
+                started_output: output,
+            };
+        }
+        output
     }
 }
 
@@ -540,14 +641,8 @@ struct ClipNormalizer {
     first_frame_timestamp: Option<AbsoluteTime>,
     frames_since_last_encode: u32,
     source_frames_processed: u64,
-    last_source_frame: Option<SourceFrameClock>,
     sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
     config: SessionConfig,
-}
-
-#[derive(Clone, Copy)]
-struct SourceFrameClock {
-    processed_at: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -603,7 +698,6 @@ impl ClipNormalizer {
             first_frame_timestamp: None,
             frames_since_last_encode: 0,
             source_frames_processed: 0,
-            last_source_frame: None,
             sender,
             config,
         })
@@ -629,9 +723,6 @@ impl ClipNormalizer {
         if last_synthetic_key_frame.is_some_and(|previous| Instant::now() < previous.next_allowed_at()) {
             return Ok(());
         }
-        let Some(source) = self.last_source_frame else {
-            return Ok(());
-        };
         let (Some(segment), Some(picture)) = (
             self.output_segment.as_mut(),
             self.input_decoder.as_ref().and_then(InputDecoder::picture),
@@ -650,7 +741,7 @@ impl ClipNormalizer {
             request.wanted = false;
         }
 
-        let (timestamp, bytes) = segment.encode_current_picture(picture, source.processed_at.elapsed())?;
+        let (timestamp, bytes) = segment.encode_current_picture(picture)?;
         trace!(timestamp = timestamp.as_u64(), bytes, "Sent a synthetic key frame");
         let key_frame = SyntheticKeyFrame {
             sent_at: Instant::now(),
@@ -724,6 +815,9 @@ impl ClipNormalizer {
             ClipPhase::History(history) => history,
             ClipPhase::Live => anyhow::bail!("clip {} sent caught-up twice", self.clip_sequence),
         };
+        if let Some(segment) = self.output_segment.as_mut() {
+            segment.timeline.go_live(Instant::now());
+        }
         if matches!(history, HistoryPolicy::KeepLatestGop)
             && let Some(replay_point) = self.replay_point
         {
@@ -964,9 +1058,6 @@ impl ClipNormalizer {
             .get_or_insert_with(|| InputDecoder::new(frame.codec, self.config.encoder_threads));
         let dimensions = input_decoder.decode(&frame.data)?;
         self.source_frames_processed = self.source_frames_processed.saturating_add(1);
-        self.last_source_frame = Some(SourceFrameClock {
-            processed_at: Instant::now(),
-        });
         let new_segment = next_segment_info(
             self.output_segment.as_ref().map(|segment| segment.dimensions),
             dimensions,
@@ -987,10 +1078,7 @@ impl ClipNormalizer {
         }
 
         if let Some(info) = new_segment {
-            let timeline = match origin {
-                FrameOrigin::Recorded => OutputTimeline::starting_at(frame.timestamp),
-                FrameOrigin::LiveEdgePicture => OutputTimeline::previewing(frame.timestamp),
-            };
+            let timeline = OutputTimeline::opening_with(frame.timestamp, origin, &self.phase, Instant::now());
             self.output_segment = Some(OutputSegment::new(self.sender.clone(), info, self.config, timeline)?);
             self.next_segment_sequence = self
                 .next_segment_sequence
@@ -1011,7 +1099,7 @@ impl ClipNormalizer {
 
     fn should_skip_encode(&mut self, timestamp: AbsoluteTime) -> bool {
         let first_timestamp = *self.first_frame_timestamp.get_or_insert(timestamp);
-        let media_advanced_ms = timestamp.ms_since(first_timestamp);
+        let media_advanced_ms = timestamp.since(first_timestamp).as_millis();
         let processing_ms = u64::try_from(self.processing_time.as_millis()).unwrap_or(u64::MAX);
 
         self.config.adaptive_frame_skip
@@ -1267,7 +1355,7 @@ impl OutputSegment {
 
     fn encode(&mut self, image: &VpxImage<'_>, timestamp: AbsoluteTime) -> anyhow::Result<()> {
         let previous_output = self.timeline.last_output;
-        let relative_timestamp = self.timeline.place(timestamp);
+        let relative_timestamp = self.timeline.place(timestamp, Instant::now());
         self.encode_at(image, relative_timestamp, previous_output, false)?;
         Ok(())
     }
@@ -1275,13 +1363,9 @@ impl OutputSegment {
     /// Encodes a key frame of the picture already on screen.
     ///
     /// Returns where it went on the output timeline and how many frame bytes it wrote.
-    fn encode_current_picture(
-        &mut self,
-        image: &VpxImage<'_>,
-        since_last_recorded_frame: Duration,
-    ) -> anyhow::Result<(RelativeTime, u64)> {
+    fn encode_current_picture(&mut self, image: &VpxImage<'_>) -> anyhow::Result<(RelativeTime, u64)> {
         let previous_output = self.timeline.last_output;
-        let relative_timestamp = self.timeline.place_current_picture(since_last_recorded_frame);
+        let relative_timestamp = self.timeline.place_current_picture(Instant::now())?;
         let bytes = self.encode_at(image, relative_timestamp, previous_output, true)?;
         Ok((relative_timestamp, bytes))
     }

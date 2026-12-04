@@ -441,52 +441,60 @@ async fn synthetic_key_frames_wait_for_the_byte_budget_and_source_frames_do_not(
     );
 }
 
-// oracle: mutant synthetic key frames leaving a still-screen gap or shifting later recorded frames
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
-async fn resuming_after_a_still_screen_keeps_the_timeline_without_replaying_the_wait() {
+/// Streams a clip through a still screen, then hands over the rest of the recording in one late batch.
+///
+/// The viewer plays a frame when the stream says so. So from the moment it is live, the stream may not move further
+/// than real time did: every millisecond more is a millisecond the viewer waits and then stays behind.
+async fn assert_never_ahead_of_real_time(start_at: StartAt) {
     init_xmf();
     let clip = record_clip(WIDTH, HEIGHT, flat_picture);
+    let shown = shown_before_still(start_at);
 
-    let recorded: Vec<u64> = output_frames(&clip).iter().map(|frame| frame.timestamp).collect();
-    assert_eq!(recorded.len(), SOURCE_FRAMES);
-
-    let streamed = stream_through_a_still_screen(
-        clip,
-        StartAt::Beginning,
-        SYNTHETIC_KEY_FRAMES,
-        Duration::from_millis(1_650),
-    )
-    .await;
+    let streamed =
+        stream_through_a_still_screen(clip, start_at, SYNTHETIC_KEY_FRAMES, Duration::from_millis(1_650)).await;
 
     let timestamps: Vec<u64> = output_frames(&streamed.segment)
         .iter()
         .map(|frame| frame.timestamp)
         .collect();
     assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
-    assert_eq!(timestamps.len(), SOURCE_FRAMES + SYNTHETIC_KEY_FRAMES);
+    assert_eq!(
+        timestamps.len(),
+        shown + SYNTHETIC_KEY_FRAMES + SOURCE_FRAMES - FRAMES_BEFORE_STILL
+    );
     assert_eq!(streamed.arrivals.len(), timestamps.len());
-    // The viewer receives the initial recording in a batch, before the live clock starts.
-    let live = FRAMES_BEFORE_STILL - 1;
-    for (pts, arrival) in timestamps[live..].windows(2).zip(streamed.arrivals[live..].windows(2)) {
-        let step = Duration::from_millis(pts[1] - pts[0]);
-        let elapsed = arrival[1] - arrival[0];
+
+    // The last frame shown before the still screen is where the viewer became live.
+    let live = shown - 1;
+    for index in live + 1..timestamps.len() {
+        let stream_moved = Duration::from_millis(timestamps[index] - timestamps[live]);
+        let time_passed = streamed.arrivals[index] - streamed.arrivals[live];
         assert!(
-            step <= elapsed + Duration::from_millis(500),
-            "{pts:?}: {step:?} over {elapsed:?}"
+            stream_moved <= time_passed + Duration::from_millis(100),
+            "frame {index} of {timestamps:?}: the stream moved {stream_moved:?} in {time_passed:?}"
         );
     }
 
-    let resumed = FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES;
+    // The key frames kept the stream moving through the still screen, so the viewer has no gap to wait through.
+    let still_ended = shown + SYNTHETIC_KEY_FRAMES - 1;
+    let stream_moved = Duration::from_millis(timestamps[still_ended] - timestamps[live]);
+    let time_passed = streamed.arrivals[still_ended] - streamed.arrivals[live];
     assert!(
-        recorded[FRAMES_BEFORE_STILL] - recorded[0] < timestamps[resumed - 1],
-        "{timestamps:?}"
+        time_passed <= stream_moved + Duration::from_millis(500),
+        "the stream moved {stream_moved:?} through a still screen of {time_passed:?}"
     );
-    assert_eq!(timestamps[resumed], timestamps[resumed - 1] + 1);
-    for (output, source) in timestamps[resumed + 1..]
-        .iter()
-        .zip(&recorded[FRAMES_BEFORE_STILL + 1..])
-    {
-        assert_eq!(*output, source - recorded[0]);
-    }
+}
+
+// oracle: mutant a late batch of recorded frames keeping recorded times that real time has not reached yet
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
+async fn a_viewer_that_replayed_the_recording_never_runs_ahead_of_real_time() {
+    assert_never_ahead_of_real_time(StartAt::Beginning).await;
+}
+
+// oracle: mutant the first live frame anchoring the segment although it was recorded long before it arrived
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
+async fn a_viewer_that_joined_a_still_screen_never_runs_ahead_of_real_time() {
+    assert_never_ahead_of_real_time(StartAt::LiveEdge).await;
 }
