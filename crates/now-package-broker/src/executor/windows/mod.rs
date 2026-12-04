@@ -544,7 +544,7 @@ fn require_machine_installation(
         .join("WindowsPackageManager.dll");
     let dll = policy_security::verify_elevated_executable_security(user_env, &dll, true)?
         .context("WinGet's in-process API was not verified")?;
-    machine_install::winget::verify_microsoft_signature(dll.path(), dll.file())?;
+    machine_install::winget::verify_app_installer_dll(dll.path(), dll.file())?;
 
     let local_id =
         machine_install::winget::installed_package_in_child(cancel, dll.path(), &installation.source, package_id)

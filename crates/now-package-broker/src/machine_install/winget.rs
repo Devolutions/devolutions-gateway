@@ -65,8 +65,28 @@ const MICROSOFT_ROOT_THUMBPRINTS: [&str; 2] = [
     "3b1efd3a66ea28b16697394703a72ca340a05bd5", // Microsoft Root Certificate Authority 2010
 ];
 
+/// Verifies that `file`, opened from its final path `path`, is App Installer's `WindowsPackageManager.dll`, signed by Microsoft.
+///
+/// The name and package folder bind the signature to App Installer, since Microsoft signs many other DLLs.
+pub(crate) fn verify_app_installer_dll(path: &Path, file: &File) -> anyhow::Result<()> {
+    let architecture = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let in_app_installer = path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("WindowsPackageManager.dll"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|folder| folder.to_str())
+            .and_then(|folder| app_installer_version(folder, architecture))
+            .is_some();
+    if !in_app_installer {
+        bail!("'{}' is not App Installer's WinGet in-process API", path.display());
+    }
+    verify_microsoft_signature(path, file)
+}
+
 /// Verifies that `file`, opened from `path`, carries a valid Authenticode signature by Microsoft Corporation, chaining to a Microsoft root.
-pub(crate) fn verify_microsoft_signature(path: &Path, file: &File) -> anyhow::Result<()> {
+fn verify_microsoft_signature(path: &Path, file: &File) -> anyhow::Result<()> {
     let result = authenticode_status_for_file(path, file)
         .with_context(|| format!("failed to read the signature of '{}'", path.display()))?;
     if !matches!(result.status, AuthenticodeSignatureStatus::Valid) {
@@ -152,7 +172,7 @@ fn warm_up(cancel: &CancellationToken) -> anyhow::Result<()> {
         true,
     )?
     .context("WinGet's in-process API was not verified")?;
-    verify_microsoft_signature(dll.path(), dll.file())?;
+    verify_app_installer_dll(dll.path(), dll.file())?;
 
     match run_child(cancel, dll.path(), "", "", WARM_UP_TIMEOUT)? {
         Some((true, _, _)) => Ok(()),
@@ -320,16 +340,10 @@ pub fn query_installed_package(dll: &Path, source: &str, package_id: &str) -> an
     type GetActivationFactoryFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
 
     // Anyone can start the Agent with this command, so the DLL is verified here too, before it runs any code in the Agent.
-    if !dll
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("WindowsPackageManager.dll"))
-    {
-        bail!("'{}' is not WinGet's in-process API", dll.display());
-    }
     let dll =
         crate::policy_security::verify_elevated_executable_security(&crate::policy_security::ServiceOpener, dll, true)?
             .context("WinGet's in-process API was not verified")?;
-    verify_microsoft_signature(dll.path(), dll.file())?;
+    verify_app_installer_dll(dll.path(), dll.file())?;
     // The module stays loaded, and so pinned, until the process exits.
     let dll = std::mem::ManuallyDrop::new(dll);
 
@@ -446,6 +460,20 @@ pub fn query_installed_package(dll: &Path, source: &str, package_id: &str) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[test]
+    fn microsoft_signed_dll_outside_app_installer_is_refused() {
+        let system32 = format!(
+            r"{}\System32\kernel32.dll",
+            std::env::var("SystemRoot").expect("SystemRoot")
+        );
+        let path = Path::new(&system32);
+        let file = File::open(path).expect("open kernel32.dll");
+
+        let error = verify_app_installer_dll(path, &file).expect_err("kernel32.dll is not App Installer's");
+        assert!(error.to_string().contains("not App Installer's"), "{error:#}");
+    }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
     #[test]
