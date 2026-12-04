@@ -8,6 +8,9 @@ use super::uses_default_source;
 /// Build the Pip command line from a validated request.
 ///
 /// The Windows executor resolves `python.exe` from the target user's environment.
+/// When that resolves to a Microsoft Store app execution alias, the executor launches Pip through
+/// a batch script, which cannot carry `!`; a version with an epoch such as `1!2.0` then fails
+/// before Pip runs, while the same request runs through any other `python.exe`.
 pub fn build_pip_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     validate_pip_request(request)?;
 

@@ -57,6 +57,7 @@ fn build_manager_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
 pub(crate) fn build_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     match request.manager {
         ManagerName::PowerShell7 => powershell::build_powershell7_remote_grant_command(request),
+        ManagerName::Scoop => scoop::build_scoop_remote_grant_command(request),
         _ => build_manager_command(request),
     }
 }
