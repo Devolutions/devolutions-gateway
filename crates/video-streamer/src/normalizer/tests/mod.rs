@@ -266,26 +266,29 @@ fn the_first_live_frame_follows_the_key_frames_sent_while_the_screen_was_still()
         RelativeTime(3_300)
     );
     assert_eq!(timeline.place(AbsoluteTime(58_600)), RelativeTime(3_330));
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(100)),
+        RelativeTime(3_430)
+    );
     assert_eq!(timeline.place(AbsoluteTime(59_400)), RelativeTime(4_130));
 }
 
-// oracle: mutant a late batch of recorded frames being placed after the key frames sent while it was late
+// oracle: mutant a late recorded frame shifting the next frame off its recorded time
 #[test]
-fn key_frames_sent_while_recorded_frames_are_late_do_not_push_them_back() {
+fn a_late_recorded_frame_does_not_shift_the_next_frame() {
     let mut timeline = OutputTimeline::starting_at(AbsoluteTime(10_000));
 
     assert_eq!(timeline.place(AbsoluteTime(10_000)), RelativeTime(0));
     assert_eq!(timeline.place(AbsoluteTime(24_746)), RelativeTime(14_746));
-    // Ten seconds pass with no new frame, although five were recorded in that time.
     assert_eq!(
         timeline.place_current_picture(Duration::from_millis(5_000)),
-        RelativeTime(14_747)
+        RelativeTime(19_746)
     );
     assert_eq!(
         timeline.place_current_picture(Duration::from_millis(10_000)),
-        RelativeTime(14_748)
+        RelativeTime(24_746)
     );
-    assert_eq!(timeline.place(AbsoluteTime(30_246)), RelativeTime(20_246));
+    assert_eq!(timeline.place(AbsoluteTime(30_246)), RelativeTime(24_747));
     assert_eq!(timeline.place(AbsoluteTime(34_856)), RelativeTime(24_856));
 }
 
@@ -295,15 +298,14 @@ fn a_recorded_frame_whose_place_was_taken_moves_alone() {
     let mut timeline = OutputTimeline::starting_at(AbsoluteTime(1_000));
 
     assert_eq!(timeline.place(AbsoluteTime(1_000)), RelativeTime(0));
-    for expected in [1, 2, 3] {
+    for expected in [100, 101, 102] {
         assert_eq!(
             timeline.place_current_picture(Duration::from_millis(100)),
             RelativeTime(expected)
         );
     }
-    // Its own place is 2 ms, already taken.
-    assert_eq!(timeline.place(AbsoluteTime(1_002)), RelativeTime(4));
-    assert_eq!(timeline.place(AbsoluteTime(1_100)), RelativeTime(100));
+    assert_eq!(timeline.place(AbsoluteTime(1_102)), RelativeTime(103));
+    assert_eq!(timeline.place(AbsoluteTime(1_200)), RelativeTime(200));
 }
 
 // oracle: mutant the second of two recorded frames whose places were taken going back in time
@@ -312,21 +314,18 @@ fn recorded_frames_whose_places_were_taken_stay_in_order() {
     let mut timeline = OutputTimeline::starting_at(AbsoluteTime(1_000));
 
     assert_eq!(timeline.place(AbsoluteTime(1_000)), RelativeTime(0));
-    for expected in 1..=80 {
-        assert_eq!(
-            timeline.place_current_picture(Duration::from_millis(100)),
-            RelativeTime(expected)
-        );
-    }
-    // Their own places are 33 ms and 66 ms, both already taken.
+    assert_eq!(
+        timeline.place_current_picture(Duration::from_millis(80)),
+        RelativeTime(80)
+    );
     assert_eq!(timeline.place(AbsoluteTime(1_033)), RelativeTime(81));
     assert_eq!(timeline.place(AbsoluteTime(1_066)), RelativeTime(82));
     assert_eq!(timeline.place(AbsoluteTime(1_100)), RelativeTime(100));
 }
 
-// oracle: mutant synthetic key frames following the clock again after the first live frame
+// oracle: mutant synthetic key frames advancing only one millisecond after the first live frame
 #[test]
-fn key_frames_take_no_time_after_the_first_live_frame() {
+fn key_frames_follow_elapsed_time_after_the_first_live_frame() {
     let mut timeline = OutputTimeline::previewing(AbsoluteTime(31_300));
 
     assert_eq!(timeline.place(AbsoluteTime(31_300)), RelativeTime(0));
@@ -337,9 +336,39 @@ fn key_frames_take_no_time_after_the_first_live_frame() {
     assert_eq!(timeline.place(AbsoluteTime(58_600)), RelativeTime(370));
     assert_eq!(
         timeline.place_current_picture(Duration::from_millis(4_000)),
-        RelativeTime(371)
+        RelativeTime(4_370)
     );
-    assert_eq!(timeline.place(AbsoluteTime(59_400)), RelativeTime(1_170));
+    assert_eq!(timeline.place(AbsoluteTime(59_400)), RelativeTime(4_371));
+}
+
+// oracle: mutant synthetic key frames advancing only one millisecond and leaving the still-screen gap to replay
+#[test]
+fn a_late_batch_after_a_still_screen_does_not_replay_the_wait() {
+    let mut timeline = OutputTimeline::starting_at(AbsoluteTime(0));
+    let mut samples = vec![
+        (0, timeline.place(AbsoluteTime(0))),
+        (16_304, timeline.place(AbsoluteTime(16_304))),
+    ];
+    for elapsed in (100..=22_900).step_by(100) {
+        samples.push((
+            16_304 + elapsed,
+            timeline.place_current_picture(Duration::from_millis(elapsed)),
+        ));
+    }
+
+    let batch_arrival = 16_304 + 22_900;
+    let late = timeline.place(AbsoluteTime(16_304 + 141));
+    let caught_up = timeline.place(AbsoluteTime(16_304 + 141 + 22_897));
+    samples.extend([(batch_arrival, late), (batch_arrival, caught_up)]);
+    for pair in samples.windows(2) {
+        let (before, previous) = pair[0];
+        let (now, current) = pair[1];
+        assert!(
+            previous < current && current.ms_since(previous) <= now - before + 1_000,
+            "{pair:?}"
+        );
+    }
+    assert_eq!(caught_up, RelativeTime(39_342));
 }
 
 // oracle: mutant a replayed segment being cut anywhere but at its first frame

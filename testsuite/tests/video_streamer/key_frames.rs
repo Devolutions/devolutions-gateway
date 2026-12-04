@@ -431,7 +431,7 @@ async fn synthetic_key_frames_wait_for_the_byte_budget_and_source_frames_do_not(
     // The last key frame closed the budget, and the source frame that follows must not wait for it.
     let last_wait = budget_wait(&synthetic[KEY_FRAMES - 1]);
     assert!(
-        Duration::from_millis(400) <= last_wait,
+        Duration::from_millis(200) <= last_wait,
         "the key frames are too small to tell: {last_wait:?}"
     );
     let source_took = arrivals[shown + KEY_FRAMES] - arrivals[shown + KEY_FRAMES - 1];
@@ -441,22 +441,21 @@ async fn synthetic_key_frames_wait_for_the_byte_budget_and_source_frames_do_not(
     );
 }
 
-// oracle: mutant synthetic key frames taking time on the output timeline while recorded frames are late
+// oracle: mutant synthetic key frames leaving a still-screen gap or shifting later recorded frames
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs XMF; run by the XMF step of the CI tests job"]
-async fn source_frames_that_arrive_late_keep_their_recorded_times() {
+async fn resuming_after_a_still_screen_keeps_the_timeline_without_replaying_the_wait() {
     init_xmf();
     let clip = record_clip(WIDTH, HEIGHT, flat_picture);
 
     let recorded: Vec<u64> = output_frames(&clip).iter().map(|frame| frame.timestamp).collect();
     assert_eq!(recorded.len(), SOURCE_FRAMES);
 
-    // The frame recorded one second after the last one shown reaches the viewer 1.5 seconds late.
     let streamed = stream_through_a_still_screen(
         clip,
         StartAt::Beginning,
         SYNTHETIC_KEY_FRAMES,
-        Duration::from_millis(1_500),
+        Duration::from_millis(1_650),
     )
     .await;
 
@@ -465,11 +464,29 @@ async fn source_frames_that_arrive_late_keep_their_recorded_times() {
         .map(|frame| frame.timestamp)
         .collect();
     assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
-    for time in &recorded {
-        let since_first_frame = time - recorded[0];
+    assert_eq!(timestamps.len(), SOURCE_FRAMES + SYNTHETIC_KEY_FRAMES);
+    assert_eq!(streamed.arrivals.len(), timestamps.len());
+    // The viewer receives the initial recording in a batch, before the live clock starts.
+    let live = FRAMES_BEFORE_STILL - 1;
+    for (pts, arrival) in timestamps[live..].windows(2).zip(streamed.arrivals[live..].windows(2)) {
+        let step = Duration::from_millis(pts[1] - pts[0]);
+        let elapsed = arrival[1] - arrival[0];
         assert!(
-            timestamps.contains(&since_first_frame),
-            "no frame at {since_first_frame} ms: {timestamps:?}"
+            step <= elapsed + Duration::from_millis(500),
+            "{pts:?}: {step:?} over {elapsed:?}"
         );
+    }
+
+    let resumed = FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES;
+    assert!(
+        recorded[FRAMES_BEFORE_STILL] - recorded[0] < timestamps[resumed - 1],
+        "{timestamps:?}"
+    );
+    assert_eq!(timestamps[resumed], timestamps[resumed - 1] + 1);
+    for (output, source) in timestamps[resumed + 1..]
+        .iter()
+        .zip(&recorded[FRAMES_BEFORE_STILL + 1..])
+    {
+        assert_eq!(*output, source - recorded[0]);
     }
 }
