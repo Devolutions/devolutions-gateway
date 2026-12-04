@@ -4,8 +4,10 @@
 //! options passed there take effect even when the corresponding request field is unset.
 //! The other command builders reject custom parameters.
 //!
-//! Both readers follow the option grammar that the policy contract states for WinGet and Scoop,
+//! Both readers follow the option grammar of the "Winget" and "Scoop" sections of the [policy contract][contract],
 //! so the broker evaluates and refuses the options the contract reads.
+//!
+//! [contract]: https://github.com/Devolutions/now-libraries/blob/fd4c8f548a3cea840e8f8526331b52b93730789c/policies/CONTRACT.policy.md#managers
 
 use now_policy_api::{Architecture, CustomParameterString, ManagerName, Operation, Scope};
 
@@ -62,6 +64,8 @@ pub(crate) fn has_non_ascii_option_name(parameter: &str) -> bool {
 
 /// Parse WinGet options for `operation`.
 ///
+/// See the "Winget" section of the [policy contract][contract].
+///
 /// An element that is exactly `--` ends the options.
 /// Before it, `--name` names a long option, matched ignoring ASCII case, and `-xy` names one short option
 /// for each character before its first `=`, matched exactly, so `-ei` names `-e` and `-i`.
@@ -81,6 +85,8 @@ pub(crate) fn has_non_ascii_option_name(parameter: &str) -> bool {
 /// a value.
 /// Values are kept exactly as WinGet receives them.
 /// Empty elements are skipped, because the command builder does not pass them.
+///
+/// [contract]: https://github.com/Devolutions/now-libraries/blob/fd4c8f548a3cea840e8f8526331b52b93730789c/policies/CONTRACT.policy.md#manager-winget
 fn winget_options(operation: Operation, parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     let mut options = CustomOptions::default();
     let mut parameters = parameters
@@ -188,10 +194,14 @@ fn winget_options(operation: Operation, parameters: &[CustomParameterString]) ->
 
 /// Parse Scoop options.
 ///
+/// See the "Scoop" section of the [policy contract][contract].
+///
 /// Scoop matches option names ignoring letter case.
 /// An element starting with `--` names the long option before its first `=`, and every character after
 /// the `-` of a short cluster, `=` and what follows it included, is one of its option names.
 /// An architecture set here is treated as unrecognized because its value may be attached to the cluster.
+///
+/// [contract]: https://github.com/Devolutions/now-libraries/blob/fd4c8f548a3cea840e8f8526331b52b93730789c/policies/CONTRACT.policy.md#manager-scoop
 fn scoop_options(parameters: &[CustomParameterString]) -> CustomOptions<'_> {
     let mut options = CustomOptions::default();
 
