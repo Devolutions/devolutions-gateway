@@ -497,6 +497,47 @@ fn recorded_times_that_went_back_before_the_viewer_caught_up_keep_their_gaps() {
     assert_eq!(timeline.place(AbsoluteTime(1_300), wall.at(200)), RelativeTime(60_101));
 }
 
+// oracle: mutant recorded times that went back during the replay piling up 1 ms apart, then and once live
+#[test]
+fn recorded_times_that_go_back_during_the_replay_keep_their_gaps() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::replaying_from(AbsoluteTime(1_000));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(61_000), wall.at(0)), RelativeTime(60_000));
+    assert_eq!(timeline.place(AbsoluteTime(1_200), wall.at(0)), RelativeTime(60_001));
+    assert_eq!(timeline.place(AbsoluteTime(1_300), wall.at(0)), RelativeTime(60_101));
+    timeline.go_live(wall.at(0));
+    assert_eq!(timeline.place(AbsoluteTime(1_400), wall.at(100)), RelativeTime(60_201));
+}
+
+// oracle: mutant only a large step back, or only one that does not reach zero, cutting the timeline again
+#[test]
+fn any_step_back_in_recorded_time_cuts_the_timeline_again() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(100), wall.at(100)), RelativeTime(100));
+    assert_eq!(timeline.place(AbsoluteTime(99), wall.at(101)), RelativeTime(101));
+    assert_eq!(timeline.place(AbsoluteTime(149), wall.at(151)), RelativeTime(151));
+
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(100), wall.at(100)), RelativeTime(100));
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(200)), RelativeTime(101));
+    assert_eq!(timeline.place(AbsoluteTime(100), wall.at(300)), RelativeTime(201));
+}
+
+// oracle: mutant the joined picture not telling the clock where the viewer is when it goes out late
+#[test]
+fn key_frames_follow_the_moment_the_joined_picture_went_out() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(31_300), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(31_300), wall.at(300)), RelativeTime(0));
+    assert_eq!(key_frame(&mut timeline, wall.at(400)), RelativeTime(100));
+}
+
 // oracle: mutant a frame with the same recorded time as the one before it cutting the timeline again
 #[test]
 fn a_frame_with_the_recorded_time_of_the_one_before_it_does_not_move_later_frames() {

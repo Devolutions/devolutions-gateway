@@ -532,6 +532,12 @@ impl OutputTimeline {
         self.last_recorded = Some(timestamp);
 
         let wanted = match (self.anchor, self.last_output) {
+            (SegmentAnchor::Replaying(_), Some(last_output)) if went_back => {
+                // The same holds while replaying: without a new cut, the frames after it would go out 1 ms apart.
+                let base = last_output.next();
+                self.anchor = SegmentAnchor::Replaying(Anchor { cut: timestamp, base });
+                base
+            }
             (SegmentAnchor::Replaying(anchor), _) => anchor.output_of(timestamp),
             (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
             (SegmentAnchor::AwaitingFirstLiveFrame { preview, .. }, Some(last_output)) => {
