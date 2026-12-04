@@ -409,11 +409,9 @@ fn run_plan(
         _ => None,
     };
 
-    // SECURITY: Every elevated process of the plan gets the machine environment, with profile folders that only
-    // administrators can write; see `elevated_env`.
-    // UNTESTED: Elevated plans pass this environment to every process they create. Tests can't obtain an elevated
-    // token, and a call that passed `ChildEnvironment::User` would run an elevated process with the user's
-    // environment, or fail in `create_process`; check that each `create_process` call below passes `child_env`.
+    // SECURITY: Every elevated process of the plan gets the machine environment, with profile folders that only administrators can write; see `elevated_env`.
+    // UNTESTED: Elevated plans pass this environment to every process they create.
+    // Tests can't obtain an elevated token, and a call that passed `ChildEnvironment::User` would run an elevated process with the user's environment, or fail in `create_process`; check that each `create_process` call below passes `child_env`.
     let elevated_env = if requires_elevation {
         Some(ElevatedEnvironment::create(None, &ctx.user_sid)?)
     } else {
@@ -666,9 +664,7 @@ fn prepare_powershell_script(
     command.first().context("empty PowerShell command")?;
     let is_windows_powershell = executable_is(command, "powershell.exe");
 
-    // SECURITY: PowerShell adds the user's module folders to `PSModulePath` when it starts, from
-    // `HKCU\Environment`, the user's Documents folder and the user's PowerShell configuration, so an elevated run
-    // could load the user's version of a module it imports, such as PowerShellGet.
+    // SECURITY: PowerShell adds the user's module folders to `PSModulePath` when it starts, from `HKCU\Environment`, the user's Documents folder and the user's PowerShell configuration, so an elevated run could load the user's version of a module it imports, such as PowerShellGet.
     // The script first resets the path to the host's own modules and the machine-wide modules folder.
     let script = if requires_elevation {
         format!("{}\r\n{script}", powershell_machine_module_path(is_windows_powershell))
@@ -694,8 +690,7 @@ fn prepare_powershell_script(
     Ok(PreparedCommand::raw(&prepared).with_exe_guard(exe_guard))
 }
 
-/// Returns the statement that sets `PSModulePath` to the PowerShell host's own modules folder, then the
-/// machine-wide modules folder of that PowerShell edition.
+/// Returns the statement that sets `PSModulePath` to the PowerShell host's own modules folder, then the machine-wide modules folder of that PowerShell edition.
 ///
 /// Elevated runs get `ProgramFiles` from the machine environment.
 fn powershell_machine_module_path(is_windows_powershell: bool) -> &'static str {
@@ -847,18 +842,12 @@ const CHOCOLATEY_HTTP_CACHE_FOLDER: &str = "ChocolateyHttpCache";
 /// DACL Chocolatey gives its HTTP cache folder: administrators change it, and users read it.
 const CHOCOLATEY_HTTP_CACHE_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
-/// Create the HTTP cache folder of elevated Chocolatey runs in `program_data` when it is missing, and verify that
-/// only administrators can change it.
+/// Create the HTTP cache folder of elevated Chocolatey runs in `program_data` when it is missing, and verify that only administrators can change it.
 ///
-/// SECURITY: An elevated Chocolatey run keeps its HTTP cache of feed responses in this folder, and a feed response
-/// names where each package is downloaded from.
-/// Users can create folders in `ProgramData`, so one could create this folder before Chocolatey does and plant
-/// responses that make an elevated run install a package of their choice.
-// UNTESTED: A folder the broker creates as SYSTEM, or the one Chocolatey created, passes the verification with
-// the feed responses elevated Chocolatey runs wrote into it, and elevated Chocolatey 2.x runs use this folder.
-// Tests can't create SYSTEM-owned folders, so a verification that refused the broker's own folder or its entries
-// would block every elevated Chocolatey run; check two elevated Chocolatey installs in a row on a machine without
-// the folder, and one on a machine where Chocolatey already created it.
+/// SECURITY: An elevated Chocolatey run keeps its HTTP cache of feed responses in this folder, and a feed response names where each package is downloaded from.
+/// Users can create folders in `ProgramData`, so one could create this folder before Chocolatey does and plant responses that make an elevated run install a package of their choice.
+// UNTESTED: A folder the broker creates as SYSTEM, or the one Chocolatey created, passes the verification with the feed responses elevated Chocolatey runs wrote into it, and elevated Chocolatey 2.x runs use this folder.
+// Tests can't create SYSTEM-owned folders, so a verification that refused the broker's own folder or its entries would block every elevated Chocolatey run; check two elevated Chocolatey installs in a row on a machine without the folder, and one on a machine where Chocolatey already created it.
 fn ensure_chocolatey_http_cache(program_data: &Path) -> anyhow::Result<()> {
     let folder = program_data.join(CHOCOLATEY_HTTP_CACHE_FOLDER);
     let descriptor = OwnedSecurityDescriptor::from_sddl(CHOCOLATEY_HTTP_CACHE_DACL)

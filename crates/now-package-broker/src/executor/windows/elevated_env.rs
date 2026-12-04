@@ -1,13 +1,8 @@
 //! Environment of the processes the broker runs with an elevated token.
 //!
 //! The elevated token is the requesting user's linked token.
-//! The environment block Windows builds for it holds the variables the user sets under `HKCU\Environment` and
-//! `HKCU\Volatile Environment`, and several of those make a process load code the user chose:
-//! `COR_PROFILER` for .NET Framework, `DOTNET_STARTUP_HOOKS` for .NET, `PSModulePath` for PowerShell,
-//! `NUGET_PLUGIN_PATHS` for NuGet credential providers, and the proxy variables, which route downloads through a
-//! server the user picks.
-//! An elevated process therefore gets the machine environment and a few variables the broker sets, with its
-//! profile folders in a folder that only administrators can write.
+//! The environment block Windows builds for it holds the variables the user sets under `HKCU\Environment` and `HKCU\Volatile Environment`, and several of those make a process load code the user chose: `COR_PROFILER` for .NET Framework, `DOTNET_STARTUP_HOOKS` for .NET, `PSModulePath` for PowerShell, `NUGET_PLUGIN_PATHS` for NuGet credential providers, and the proxy variables, which route downloads through a server the user picks.
+//! An elevated process therefore gets the machine environment and a few variables the broker sets, with its profile folders in a folder that only administrators can write.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,18 +29,13 @@ pub(super) struct ElevatedEnvironment {
 }
 
 impl ElevatedEnvironment {
-    /// Builds the environment of a process elevated for `user`, with a new profile folder inside `parent`, or inside
-    /// the broker's temporary folder.
+    /// Builds the environment of a process elevated for `user`, with a new profile folder inside `parent`, or inside the broker's temporary folder.
     ///
-    /// The folder has a random name and gets its DACL at creation, so other users can't predict, enter or rename it,
-    /// even when the parent folder lets them add entries, as SYSTEM's `Windows\Temp` does on older Windows versions.
-    // UNTESTED: An elevated process can create files in these folders, and WinGet, Chocolatey and Windows
-    // PowerShell installs succeed with this profile. Tests can't obtain an elevated token or create SYSTEM-owned
-    // folders, so a profile the elevated token can't write would break elevated runs; check an elevated install
-    // with each manager when changing the folders or their DACL.
+    /// The folder has a random name and gets its DACL at creation, so other users can't predict, enter or rename it, even when the parent folder lets them add entries, as SYSTEM's `Windows\Temp` does on older Windows versions.
+    // UNTESTED: An elevated process can create files in these folders, and WinGet, Chocolatey and Windows PowerShell installs succeed with this profile.
+    // Tests can't obtain an elevated token or create SYSTEM-owned folders, so a profile the elevated token can't write would break elevated runs; check an elevated install with each manager when changing the folders or their DACL.
     pub(super) fn create(parent: Option<&Path>, user: &Sid) -> anyhow::Result<Self> {
-        // SECURITY: Without a token, `CreateEnvironmentBlock` reads only the machine variables, so nothing from the
-        // user's registry hive or the broker's own environment reaches the elevated process.
+        // SECURITY: Without a token, `CreateEnvironmentBlock` reads only the machine variables, so nothing from the user's registry hive or the broker's own environment reaches the elevated process.
         let machine = utils::environment_block(None, false).context("failed to load the machine environment block")?;
 
         let parent = parent.map_or_else(std::env::temp_dir, Path::to_owned);
@@ -119,11 +109,9 @@ impl ProfileFolders {
     }
 }
 
-/// Returns the environment of an elevated process: the `machine` variables, with the profile variables pointing
-/// into `folders`.
+/// Returns the environment of an elevated process: the `machine` variables, with the profile variables pointing into `folders`.
 ///
-/// Package managers find their caches, downloads and per-user configuration through these variables, and .NET
-/// and the shell resolve the AppData known folders through them, so the user can't plant or swap files there.
+/// Package managers find their caches, downloads and per-user configuration through these variables, and .NET and the shell resolve the AppData known folders through them, so the user can't plant or swap files there.
 fn elevated_variables(
     mut vars: HashMap<String, String>,
     folders: &ProfileFolders,
@@ -147,16 +135,12 @@ fn elevated_variables(
     Ok(vars)
 }
 
-/// Returns the `PSModulePath` of an elevated process: the Windows PowerShell module folders under the system
-/// folder, then under Program Files.
+/// Returns the `PSModulePath` of an elevated process: the Windows PowerShell module folders under the system folder, then under Program Files.
 ///
-/// SECURITY: Windows PowerShell, including a PowerShell host inside another process such as Chocolatey, puts the
-/// user's module folders first when the process `PSModulePath` equals the machine value.
-/// It reads them from `HKCU\Environment` and the user's Documents folder, not from the process environment, so the
-/// value must differ from the machine value, which lists Program Files first.
+/// SECURITY: Windows PowerShell, including a PowerShell host inside another process such as Chocolatey, puts the user's module folders first when the process `PSModulePath` equals the machine value.
+/// It reads them from `HKCU\Environment` and the user's Documents folder, not from the process environment, so the value must differ from the machine value, which lists Program Files first.
 // UNTESTED: A PowerShell host inside another process applies the same rule as `powershell.exe`, which the tests run.
-// If Chocolatey's host computed the path differently, its package scripts could import the user's modules; check
-// with a package script that prints `$env:PSModulePath` in an elevated run.
+// If Chocolatey's host computed the path differently, its package scripts could import the user's modules; check with a package script that prints `$env:PSModulePath` in an elevated run.
 fn windows_powershell_module_path(machine: &HashMap<String, String>) -> anyhow::Result<String> {
     let system_root = var(machine, "SystemRoot").context("the machine environment has no SystemRoot")?;
     let program_files = var(machine, "ProgramFiles").context("the machine environment has no ProgramFiles")?;
@@ -175,8 +159,7 @@ fn windows_powershell_module_path(machine: &HashMap<String, String>) -> anyhow::
     Ok(module_path)
 }
 
-/// Expands each `%NAME%` reference in `value` that names a variable in `vars`, as the machine block can hold
-/// references to variables defined after the one that uses them.
+/// Expands each `%NAME%` reference in `value` that names a variable in `vars`, as the machine block can hold references to variables defined after the one that uses them.
 fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
     let mut expanded = String::with_capacity(value.len());
     let mut rest = value;
@@ -207,8 +190,7 @@ fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
 
 /// Sets `USERNAME` and `USERDOMAIN` to the account of `user`.
 ///
-/// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script
-/// that grants rights to `%USERNAME%` would then apply to an account the user chose.
+/// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script that grants rights to `%USERNAME%` would then apply to an account the user chose.
 fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
     match user.lookup_account(None) {
         Ok(account) => {
@@ -254,8 +236,7 @@ pub(super) fn create_directory_with_security_descriptor(
     };
     let path = WideString::from(path);
 
-    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to
-    // a valid structure that outlives the call; the kernel copies the descriptor at creation.
+    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to a valid structure that outlives the call; the kernel copies the descriptor at creation.
     unsafe {
         CreateDirectoryW(
             path.as_pcwstr(),
@@ -310,8 +291,7 @@ mod tests {
         for name in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"] {
             let folder = Path::new(var(vars, name).unwrap_or_else(|| panic!("{name} is set")));
             assert!(folder.starts_with(elevated.profile()), "{name} is {}", folder.display());
-            // Protected DACL: SYSTEM and Administrators get full access to the folder and what it holds, and the
-            // folder's owner gets full access to the folder only.
+            // Protected DACL: SYSTEM and Administrators get full access to the folder and what it holds, and the folder's owner gets full access to the folder only.
             assert_eq!(
                 super::super::tests::read_file_dacl_sddl(folder),
                 "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)",

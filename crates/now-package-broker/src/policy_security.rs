@@ -117,12 +117,9 @@ enum TrustedWriters {
     /// it is a low-privilege shared service identity, and accepting it for elevated
     /// executables would open a privilege-escalation path.
     AdminOrTrustedInstaller,
-    /// SYSTEM, the built-in Administrators group, and `NT SERVICE\TrustedInstaller`, for an
-    /// elevated custom install location or another folder an elevated process writes into.
+    /// SYSTEM, the built-in Administrators group, and `NT SERVICE\TrustedInstaller`, for an elevated custom install location or another folder an elevated process writes into.
     ///
-    /// Inheritable ACEs are checked too, since they grant their rights on the folders and files
-    /// the elevated process creates; `CREATOR OWNER` is accepted on inherit-only ACEs because the
-    /// administrator token creates those objects.
+    /// Inheritable ACEs are checked too, since they grant their rights on the folders and files the elevated process creates; `CREATOR OWNER` is accepted on inherit-only ACEs because the administrator token creates those objects.
     InstallLocation,
 }
 
@@ -820,12 +817,10 @@ pub(crate) fn verify_elevated_executable_security(
     }))
 }
 
-/// Verify that only administrators can change the folder at `path` or what an elevated process creates in it,
-/// and that other principals can't rename or retarget it or its ancestors.
+/// Verify that only administrators can change the folder at `path` or what an elevated process creates in it, and that other principals can't rename or retarget it or its ancestors.
 ///
 /// The folder must be on a local disk volume and must not be a reparse point.
-/// Its owner and DACL, including inheritable ACEs, must not let principals other than SYSTEM, Administrators and
-/// TrustedInstaller write it.
+/// Its owner and DACL, including inheritable ACEs, must not let principals other than SYSTEM, Administrators and TrustedInstaller write it.
 /// Its ancestors may let other principals add entries, as `ProgramData` does, but not rename or delete them.
 /// Every entry it already holds must pass the same owner and DACL check and must not be a reparse point.
 pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow::Result<()> {
@@ -850,17 +845,14 @@ pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow
     )?;
 
     // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
-    // UNTESTED: The entries of the folder are checked. Tests can't create a folder that passes the checks above and
-    // holds an entry users can change, so dropping this call would go unnoticed and let an elevated process read
-    // files users replaced; check that the call stays after the folder checks.
+    // UNTESTED: The entries of the folder are checked.
+    // Tests can't create a folder that passes the checks above and holds an entry users can change, so dropping this call would go unnoticed and let an elevated process read files users replaced; check that the call stays after the folder checks.
     verify_folder_contents(path, &subject)
 }
 
-/// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM,
-/// Administrators and TrustedInstaller.
+/// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
 ///
-/// A folder secured after non-administrators wrote into it, or entries given their own DACL, can still hold files
-/// they can change even though the folder itself passes.
+/// A folder secured after non-administrators wrote into it, or entries given their own DACL, can still hold files they can change even though the folder itself passes.
 fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
     options
@@ -911,8 +903,7 @@ fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verify that `handle`, opened from `path`, is a directory on a local disk volume, is not a reparse point, and
-/// resolves to `path`, so the folder later used through `path` is the one verified.
+/// Verify that `handle`, opened from `path`, is a directory on a local disk volume, is not a reparse point, and resolves to `path`, so the folder later used through `path` is the one verified.
 fn verify_local_plain_directory(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
     verify_local_volume_file(handle).with_context(|| format!("failed to verify {subject}"))?;
     if is_reparse_point(handle).with_context(|| format!("failed to inspect {subject}"))? {
@@ -2926,8 +2917,7 @@ mod tests {
         assert!(message.contains("is a reparse point"), "unexpected error: {message}");
     }
 
-    /// A folder under the Windows folder whose entries, like itself, only administrators and TrustedInstaller can
-    /// change.
+    /// A folder under the Windows folder whose entries, like itself, only administrators and TrustedInstaller can change.
     const PROTECTED_SYSTEM_FOLDER: &str = r"System32\drivers\etc";
 
     #[test]

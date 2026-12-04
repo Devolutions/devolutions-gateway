@@ -67,11 +67,9 @@ impl<'a> OutputCapture<'a> {
 /// Whether a process runs with an elevated token, and the environment block it gets.
 #[derive(Clone, Copy)]
 pub(super) enum ChildEnvironment<'a> {
-    /// The process runs with the user's standard token and gets the user's own environment, loaded when the
-    /// process is created.
+    /// The process runs with the user's standard token and gets the user's own environment, loaded when the process is created.
     User,
-    /// The process runs with an elevated token, so its executable must be one only administrators can change, and
-    /// it gets this fixed environment.
+    /// The process runs with an elevated token, so its executable must be one only administrators can change, and it gets this fixed environment.
     Elevated(&'a ElevatedEnvironment),
 }
 
@@ -87,8 +85,7 @@ pub(super) enum ChildEnvironment<'a> {
 ///
 /// Returns the process exit code and (when captured) its output.
 ///
-/// A process whose token is elevated must be given [`ChildEnvironment::Elevated`], so that it never inherits
-/// variables the user controls.
+/// A process whose token is elevated must be given [`ChildEnvironment::Elevated`], so that it never inherits variables the user controls.
 ///
 /// When `cancel` is provided and fires while the process is running, the process is
 /// stopped (gracefully first, forcefully after [`CANCEL_GRACE_PERIOD`]) and an error
@@ -105,8 +102,7 @@ pub(super) fn create_process(
 ) -> anyhow::Result<ExecutionOutput> {
     let requires_elevation = matches!(environment, ChildEnvironment::Elevated(_));
 
-    // SECURITY: An elevated process that inherits the user's environment loads code the user chose, such as a
-    // .NET profiler or startup hook, or PowerShell modules from the user's folders.
+    // SECURITY: An elevated process that inherits the user's environment loads code the user chose, such as a .NET profiler or startup hook, or PowerShell modules from the user's folders.
     // UNTESTED: A standard plan run with an elevated token is refused here, as `run_plan` already refuses it.
     // Tests can't obtain an elevated token; check with a broker started from an elevated shell in user mode.
     if !requires_elevation && token.is_elevated().context("failed to query process token elevation")? {
@@ -1088,8 +1084,7 @@ mod tests {
         assert!(!join_output_reader(handle).complete);
     }
 
-    /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the
-    /// test's token is elevated, as for an administrator without UAC.
+    /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the test's token is elevated, as for an administrator without UAC.
     fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
         token
             .is_elevated()
