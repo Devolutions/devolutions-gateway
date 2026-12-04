@@ -47,6 +47,14 @@ const WARM_UP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How often the background task opens WinGet's sources, so that queries find them stored and recent.
 const WARM_UP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// How long the background task waits after each of the first consecutive failures before it tries again, after which it waits [`WARM_UP_INTERVAL`].
+const WARM_UP_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(60),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+];
+
 /// How long after the broker starts the background task first opens WinGet's sources.
 const WARM_UP_DELAY: Duration = Duration::from_secs(30);
 
@@ -139,26 +147,45 @@ pub(crate) fn installed_package_in_child(
 pub(crate) fn spawn_source_warm_up(shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut delay = WARM_UP_DELAY;
+        let mut failures = 0;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = tokio::time::sleep(delay) => {}
             }
-            delay = WARM_UP_INTERVAL;
 
             let cancel = shutdown.clone();
             let warmed = tokio::task::spawn_blocking(move || warm_up(&cancel)).await;
-            match warmed {
-                Ok(Ok(())) => debug!("Opened WinGet's sources as SYSTEM"),
+            failures = match warmed {
+                Ok(Ok(())) => {
+                    debug!("Opened WinGet's sources as SYSTEM");
+                    0
+                }
                 Ok(Err(error)) if crate::executor::is_canceled_error(&error) => return,
-                Ok(Err(error)) => warn!(
-                    error = format!("{error:#}"),
-                    "Failed to open WinGet's sources as SYSTEM"
-                ),
-                Err(error) => warn!(%error, "WinGet source warm-up task failed"),
-            }
+                Ok(Err(error)) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "Failed to open WinGet's sources as SYSTEM"
+                    );
+                    failures + 1
+                }
+                Err(error) => {
+                    warn!(%error, "WinGet source warm-up task failed");
+                    failures + 1
+                }
+            };
+            delay = warm_up_delay(failures);
         }
     })
+}
+
+/// How long to wait before the next warm-up after `failures` consecutive failed ones.
+fn warm_up_delay(failures: usize) -> Duration {
+    failures
+        .checked_sub(1)
+        .and_then(|index| WARM_UP_RETRY_DELAYS.get(index))
+        .copied()
+        .unwrap_or(WARM_UP_INTERVAL)
 }
 
 /// Opens WinGet's sources as SYSTEM once, through App Installer's own in-process API.
@@ -460,6 +487,15 @@ pub fn query_installed_package(dll: &Path, source: &str, package_id: &str) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[test]
+    fn failed_warm_ups_retry_after_1_2_5_and_15_minutes_then_hourly() {
+        let minutes = |failures| warm_up_delay(failures).as_secs() / 60;
+
+        assert_eq!([1, 2, 3, 4, 5, 9].map(minutes), [1, 2, 5, 15, 60, 60]);
+        assert_eq!(minutes(0), 60, "after a success");
+    }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
     #[test]

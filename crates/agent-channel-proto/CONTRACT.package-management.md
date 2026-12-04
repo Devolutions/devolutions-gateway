@@ -589,7 +589,7 @@ The exact requested-version semantics for each operation are provisional as desc
 Local policy can allow elevated WinGet updates without naming packages, so the Broker proves before each one that an administrator installed the package machine-wide.
 The rule applies to a request on the local-policy route whose manager is WinGet, whose operation is `Update` and that runs elevated; audit mode does not lift it.
 Remote grants follow `CONTRACT.package-management.md §operations` instead.
-When such a request selects no scope, neither typed nor through custom parameters, the Broker passes `--scope machine` to WinGet.
+When such a request selects no scope, neither typed nor through custom parameters, the Broker treats it as a request for the machine scope, both when it matches policy rules and in the `--scope machine` it passes to WinGet.
 
 Before the update starts, the Broker asks WinGet which installed package the update would act on.
 It takes `WindowsPackageManager.dll` from the folder of the `winget.exe` it resolved for the update, so the query correlates packages as that `winget.exe` does.
@@ -610,6 +610,7 @@ SYSTEM sees machine-wide installations and its own profile, not the requesting u
 A session that logged on while `TSUserEnabled` was nonzero keeps `TERMINAL SERVER USER` in its token until it logs off, so until then it can still write machine uninstall entries that pass the proof; only an administrator can turn that legacy mode on.
 SYSTEM keeps its own WinGet sources, and opening them for the first time needs the network and can take several minutes.
 The Broker therefore opens them as SYSTEM in the same kind of child process 30 seconds after it starts and every hour after that, letting WinGet update those that are out of date, with a 15-minute limit.
+After a failed attempt, it tries again after 1, 2, 5 and 15 minutes, then hourly.
 An update that arrives before the sources exist fails after the 60-second limit, with a message to try again shortly.
 
 <a id="broker-grant-response"></a>

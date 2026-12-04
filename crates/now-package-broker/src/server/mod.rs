@@ -1178,6 +1178,7 @@ impl PackageRequestClientOwner for PackageRequest {
 /// An empty or whitespace-only custom install location means "not set", so every component
 /// (policy evaluation, the command builders and operation tracking) sees `None`.
 /// Kill-before-operation names without an extension get `.exe` appended.
+/// An elevated WinGet update that selects no scope selects the machine scope.
 fn normalize_request(mut request: PackageRequest) -> PackageRequest {
     if request
         .options
@@ -1191,6 +1192,10 @@ fn normalize_request(mut request: PackageRequest) -> PackageRequest {
         if let Cow::Owned(name) = evaluator::normalize_kill_process_name(&process.0) {
             process.0 = name;
         }
+    }
+    // An elevated WinGet update acts on a machine-wide installation, so policy rules and WinGet both see the machine scope.
+    if MachineInstallation::required_by(&request).is_some() && evaluator::effective_scope(&request).is_none() {
+        request.options.scope = Some(now_policy_api::Scope::Machine);
     }
     request
 }
@@ -2297,6 +2302,58 @@ mod tests {
             "{:?}",
             context.command
         );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
+    async fn elevated_winget_update_without_a_scope_matches_rules_as_machine_scope() {
+        use std::collections::BTreeSet;
+
+        let policy = |default_decision, rule_decision, scope| {
+            let mut policy = permissive_policy();
+            policy.enforcement.audit_mode = Some(false);
+            policy.enforcement.default_decision = default_decision;
+            policy.rules.push(now_policy::PolicyRule {
+                id: ResourceId::from("scope-rule"),
+                enabled: true,
+                priority: 100,
+                decision: rule_decision,
+                reason: None,
+                match_criteria: now_policy::PolicyMatch {
+                    scopes: BTreeSet::from([scope]),
+                    ..Default::default()
+                },
+                constraints: None,
+            });
+            policy
+        };
+        let mut request = request();
+        request.operation = api::Operation::Update;
+
+        for (name, policy) in [
+            (
+                "allow machine",
+                policy(
+                    now_policy::Decision::Deny,
+                    now_policy::Decision::Allow,
+                    now_policy::Scope::Machine,
+                ),
+            ),
+            (
+                "deny user",
+                policy(
+                    now_policy::Decision::Allow,
+                    now_policy::Decision::Deny,
+                    now_policy::Scope::User,
+                ),
+            ),
+        ] {
+            let response = shared_state(Some(policy))
+                .evaluate(request.clone())
+                .await
+                .expect("evaluate");
+            assert_eq!(response.decision.decision, Decision::Allow, "{name}");
+        }
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
