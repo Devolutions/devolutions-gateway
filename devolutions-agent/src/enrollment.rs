@@ -157,6 +157,7 @@ fn generate_key_and_csr(agent_name: &str) -> Result<(String, String)> {
 }
 
 async fn request_enrollment(gateway_url: &str, enrollment_token: &str, csr_pem: &str) -> Result<EnrollResponse> {
+    #[cfg(not(windows))]
     let client = reqwest::Client::builder();
     #[cfg(windows)]
     let client = {
@@ -170,9 +171,9 @@ async fn request_enrollment(gateway_url: &str, enrollment_token: &str, csr_pem: 
             // With a hostname-matching certificate from a CA Windows does not trust, verify TLS fails before the POST.
             // Reqwest does not set ALPN when given a preconfigured TLS config.
             tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            client.use_preconfigured_tls(tls_config)
+            reqwest::Client::builder().use_preconfigured_tls(tls_config)
         } else {
-            client
+            crate::native_roots_http_client_builder()
         }
     };
     let client = client.build().context("build enrollment HTTP client")?;

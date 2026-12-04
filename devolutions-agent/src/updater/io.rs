@@ -35,10 +35,10 @@ pub(crate) fn parse_file_url(url: &str) -> Option<&Utf8Path> {
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     match crate::windows_tls_client_config() {
         Ok(Some(tls_config)) => reqwest::Client::builder().use_preconfigured_tls(tls_config),
-        Ok(None) => reqwest::Client::builder(),
+        Ok(None) => crate::native_roots_http_client_builder(),
         Err(error) => {
             warn!(%error, "Failed to configure platform certificate verifier; falling back to native root certificates");
-            reqwest::Client::builder()
+            crate::native_roots_http_client_builder()
         }
     }
 }
