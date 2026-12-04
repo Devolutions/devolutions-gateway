@@ -20,9 +20,9 @@ mod windows;
 
 pub use output::{ExecutionOutput, MAX_CAPTURED_OUTPUT_BYTES, describe_exit_code, tail_utf8};
 #[cfg(windows)]
-pub use windows::WindowsExecutor;
-#[cfg(windows)]
 pub(crate) use windows::ensure_session_user;
+#[cfg(windows)]
+pub use windows::{SessionUser, WindowsExecutor};
 #[cfg(all(test, windows))]
 pub(crate) use windows::{output_of_prepared_for_test, run_prepared_for_test};
 
