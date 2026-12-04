@@ -564,14 +564,7 @@ fn prepare_main_command_in(
     requires_elevation: bool,
 ) -> anyhow::Result<PreparedCommand> {
     if let Some((script, command_arg_index)) = powershell_inline_script(command) {
-        return prepare_powershell_script(
-            command,
-            command_arg_index,
-            script,
-            temp_dir,
-            user_env,
-            requires_elevation,
-        );
+        return prepare_powershell_script(command, command_arg_index, script, user_env, requires_elevation);
     }
 
     if executable_is(command, "winget.exe") {
@@ -671,34 +664,11 @@ fn prepare_powershell_script(
     command: &[String],
     command_arg_index: usize,
     script: &str,
-    temp_dir: Option<&Path>,
     user_env: Option<&UserEnv<'_>>,
     requires_elevation: bool,
 ) -> anyhow::Result<PreparedCommand> {
     command.first().context("empty PowerShell command")?;
     let is_windows_powershell = executable_is(command, "powershell.exe");
-
-    // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
-    // PowerShellGet reads repository registrations from `$env:LOCALAPPDATA`, which the user can edit.
-    // It has no machine-wide registrations.
-    // Pointed at an empty administrator-only folder, it registers only its built-in PSGallery there.
-    // UNTESTED: PowerShellGet 1.0.0.1 and 2.x read `$env:LOCALAPPDATA` when the module is imported, and create the built-in PSGallery in an empty store.
-    // If a PowerShellGet version reads the store from elsewhere, an elevated install could use the user's repositories again.
-    // Check with an edited PSGallery `SourceLocation` in the user's `PSRepositories.xml`.
-    let (script, store) = if is_windows_powershell && requires_elevation {
-        let store = AdminOnlyTempDir::create(temp_dir)?;
-        let path = store
-            .path()
-            .to_str()
-            .context("PowerShellGet store path is not valid Unicode")?;
-        let script = format!(
-            "$env:LOCALAPPDATA = {};\r\n{script}",
-            crate::command_builder::quote_powershell_literal(path)
-        );
-        (script, Some(store))
-    } else {
-        (script.to_owned(), None)
-    };
 
     let mut prepared = command[..command_arg_index].to_vec();
     let mut exe_guard = None;
@@ -713,11 +683,9 @@ fn prepare_powershell_script(
         executable.display().to_string()
     };
     prepared.push("-Command".to_owned());
-    prepared.push(powershell_inline_command(&script));
+    prepared.push(powershell_inline_command(script));
 
-    Ok(PreparedCommand::raw(&prepared)
-        .with_exe_guard(exe_guard)
-        .with_temp_dir(store))
+    Ok(PreparedCommand::raw(&prepared).with_exe_guard(exe_guard))
 }
 
 /// Returns the `-Command` text that runs `script` inline and exits with the script's own exit code.
@@ -1761,44 +1729,17 @@ mod tests {
         assert_eq!(script, "@chcp 65001 > nul\r\necho héllo");
     }
 
-    // oracle: reference PowerShellGet v2 2.2.5.1 `PartOne.ps1`, which locates the repository store under
-    // `$env:LOCALAPPDATA` when the module is imported
+    // oracle: mutant creating the folder with permissions inherited from its parent, or leaving it behind
     #[test]
-    fn elevated_windows_powershell_uses_an_admin_only_repository_store() {
+    fn admin_only_folder_is_protected_and_removed_on_drop() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let command = [
-            "powershell.exe",
-            "-NoProfile",
-            "-Command",
-            "Install-Module -Name 'Pester'; exit 0",
-        ]
-        .map(str::to_owned);
+        let folder = super::AdminOnlyTempDir::create(Some(temp_dir.path())).expect("create folder");
+        let path = folder.path().to_owned();
+        assert_eq!(path.parent(), Some(temp_dir.path()));
+        assert_eq!(read_file_dacl_sddl(&path), super::ADMIN_ONLY_DIRECTORY_DACL);
 
-        let prepared =
-            prepare_main_command_in(&command, Some(temp_dir.path()), None, true).expect("prepare elevated command");
-        let store = prepared
-            .temp_dir
-            .as_ref()
-            .expect("elevated run gets a store")
-            .path()
-            .to_owned();
-        assert_eq!(store.parent(), Some(temp_dir.path()));
-        assert_eq!(read_file_dacl_sddl(&store), super::ADMIN_ONLY_DIRECTORY_DACL);
-        let script = prepared.args().last().expect("inline script");
-        let assignment = script
-            .find(&format!("$env:LOCALAPPDATA = '{}';", store.display()))
-            .expect("the store replaces LOCALAPPDATA");
-        assert!(
-            assignment < script.find("Install-Module").expect("script body"),
-            "{script}"
-        );
-        drop(prepared);
-        assert!(!store.exists(), "the store is removed with the command");
-
-        let prepared =
-            prepare_main_command_in(&command, Some(temp_dir.path()), None, false).expect("prepare standard command");
-        assert!(prepared.temp_dir.is_none());
-        assert!(!prepared.args().last().expect("inline script").contains("LOCALAPPDATA"));
+        drop(folder);
+        assert!(!path.exists(), "the folder is removed on drop");
     }
 
     // oracle: mutant writing the script to a temporary `.ps1` file, which a `Restricted` execution policy refuses to run
