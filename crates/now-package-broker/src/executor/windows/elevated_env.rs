@@ -153,13 +153,23 @@ fn windows_powershell_module_path(machine: &HashMap<String, String>) -> anyhow::
     let program_files_folder = format!(r"{program_files}\WindowsPowerShell\Modules");
     let system_first = format!("{system_folder};{program_files_folder}");
 
-    let machine_lists_system_first = var(machine, "PSModulePath")
-        .is_some_and(|machine_value| expand_variables(machine_value, machine).eq_ignore_ascii_case(&system_first));
+    // Entries are compared without case, surrounding spaces, trailing backslashes or empty entries, so a machine value that differs only in how it is written still counts as the same order.
+    // Choosing the other order costs nothing, so the comparison errs toward a match.
+    let machine_lists_system_first = var(machine, "PSModulePath").is_some_and(|machine_value| {
+        normalized_entries(&expand_variables(machine_value, machine)).eq(normalized_entries(&system_first))
+    });
     if machine_lists_system_first {
         return Ok(format!("{program_files_folder};{system_folder}"));
     }
 
-    Ok(system_first)
+    return Ok(system_first);
+
+    fn normalized_entries(module_path: &str) -> impl Iterator<Item = String> + '_ {
+        module_path
+            .split(';')
+            .map(|entry| entry.trim().trim_end_matches('\\').to_ascii_lowercase())
+            .filter(|entry| !entry.is_empty())
+    }
 }
 
 /// Expands each `%NAME%` reference in `value` that names a variable in `vars`, as the machine block can hold references to variables defined after the one that uses them.
@@ -341,33 +351,35 @@ mod tests {
         }
     }
 
-    // oracle: reference Windows PowerShell 5.1, which adds the user's module folders when the process PSModulePath equals the machine value
+    // oracle: regression DGW-509
     #[test]
-    fn a_machine_module_path_listing_the_system_folder_first_gets_the_other_order() {
-        let machine = HashMap::from([
-            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
-            ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
+    fn a_machine_module_path_listing_the_system_folder_first_gets_the_program_files_folder_first() {
+        let cases = [
             (
-                "PSModulePath".to_owned(),
-                r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%ProgramFiles%\WindowsPowerShell\Modules"
-                    .to_owned(),
+                "with references",
+                r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%ProgramFiles%\WindowsPowerShell\Modules",
             ),
-        ]);
+            (
+                "written differently",
+                r"c:\windows\system32\WindowsPowerShell\v1.0\Modules\; C:\Program Files\WindowsPowerShell\Modules;",
+            ),
+        ];
 
-        let module_path = windows_powershell_module_path(&machine).expect("build the module path");
+        for (name, machine_value) in cases {
+            let machine = HashMap::from([
+                ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+                ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
+                ("PSModulePath".to_owned(), machine_value.to_owned()),
+            ]);
 
-        let machine_value =
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules;C:\Program Files\WindowsPowerShell\Modules";
-        assert!(!module_path.eq_ignore_ascii_case(machine_value), "{module_path}");
-        let mut folders: Vec<&str> = module_path.split(';').collect();
-        folders.sort_unstable();
-        assert_eq!(
-            folders,
-            [
-                r"C:\Program Files\WindowsPowerShell\Modules",
-                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
-            ]
-        );
+            let module_path = windows_powershell_module_path(&machine).expect("build the module path");
+
+            assert_eq!(
+                module_path,
+                r"C:\Program Files\WindowsPowerShell\Modules;C:\Windows\System32\WindowsPowerShell\v1.0\Modules",
+                "{name}"
+            );
+        }
     }
 
     // oracle: regression DGW-509
