@@ -352,6 +352,7 @@ An install may replace an existing installation when the manager cannot prevent 
 The Authority-to-Agent request contains an operation ID, operation type, manager, source, package ID, requested version when applicable, scope, target user UUID, registry epoch and selected row's reported scope when applicable, but no bypass token.
 An update may name its current execution feed or leave the source empty to use the manager's normal default feed.
 Uninstall uses no feed and carries an empty source.
+A nonempty source is a canonical Broker `Source.Name`, the identity that an inventory entry's `source_name` reports, never a display label.
 `PackageOperationRequest.reported_scope` is optional string field 11 and is present for update and uninstall, even when empty, and absent for install.
 The Authority copies that field from the selected observation without changing it.
 The Agent rejects an update or uninstall when that field is absent.
@@ -455,7 +456,7 @@ Each response to UniGetUI's request ([`CONTRACT.wire.md §bypass`][wire bypass])
 
 - the bypass response used the token and started the operation;
 - the replayed bypass response started nothing and names the operation that the token started;
-- `BypassTokenRejected`, `ProtectedPackage`, `BypassRequestUnreadable` and `BrokerBusy` started nothing and did not use the token, so unless a later request uses the token, the operation ends with the known failure when the wait ends;
+- `BypassTokenRejected`, `ProtectedPackage`, `BypassRequestUnreadable` and `BrokerBusy` started nothing and did not use the token, so unless another request has used or uses the token, the operation ends with the known failure when the wait ends;
 - after any other response, such as `InternalError`, or none, whether a request used the token is only what the Broker shows.
 
 [`CONTRACT.wire.md §bypass`][wire bypass] limits when a request presenting a token that the Broker holds is `BrokerBusy`, so requests that present another token, or none, do not make UniGetUI's request `BrokerBusy`; they can still make the Broker close the connection of UniGetUI's request without reading it or responding ([`CONTRACT.wire.md §transport`][wire transport], `CONTRACT.package-management.md §broker-grant-errors`).
