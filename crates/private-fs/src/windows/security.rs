@@ -23,7 +23,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    FILE_GENERIC_WRITE, FILE_TRAVERSE, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
@@ -408,18 +408,22 @@ pub(super) fn mask(access: Access, kind: Kind) -> u32 {
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD).0
         }
         (Access::AddOnly, _) => (FILE_ADD_FILE | SYNCHRONIZE).0,
-        // Without FILE_GENERIC_EXECUTE, so that a read grant never lets a file run; traversing a directory needs no
-        // FILE_TRAVERSE for an account holding SeChangeNotifyPrivilege, which Windows gives Everyone by default.
-        (Access::Read, _) => FILE_GENERIC_READ.0,
+        // Without FILE_GENERIC_EXECUTE, so that a read grant never lets a file run.
+        (Access::Read, Kind::File) => FILE_GENERIC_READ.0,
+        // FILE_TRAVERSE, for an account that policy denies the bypass-traverse privilege, which Windows otherwise gives
+        // everyone; on a file the same bit is FILE_EXECUTE, so the directory entry is never inherited by files.
+        (Access::Read, Kind::Directory) => (FILE_GENERIC_READ | FILE_TRAVERSE).0,
     }
 }
 
-/// Returns the ACE flags of a grant: full, read-write and read entries of a directory are inherited by what it holds.
+/// Returns the ACE flags of a grant: full and read-write entries of a directory are inherited by what it holds, and read
+/// entries only by the directories it holds, since their mask includes FILE_TRAVERSE, which on a file is FILE_EXECUTE.
 fn inheritance(access: Access, kind: Kind) -> u8 {
     match (access, kind) {
-        (Access::Full | Access::ReadWrite | Access::Read, Kind::Directory) => {
+        (Access::Full | Access::ReadWrite, Kind::Directory) => {
             u8::try_from((CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE).0).expect("ACE flags are one byte")
         }
+        (Access::Read, Kind::Directory) => u8::try_from(CONTAINER_INHERIT_ACE.0).expect("ACE flags are one byte"),
         (Access::AddOnly, _) | (_, Kind::File) => 0,
     }
 }

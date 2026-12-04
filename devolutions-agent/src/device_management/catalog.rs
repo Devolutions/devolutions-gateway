@@ -86,6 +86,10 @@ impl Rules {
 struct State {
     revision: i64,
     document: Option<String>,
+    /// Whether the catalog file was made to hold this revision, which a failure or crash after recording it can leave
+    /// undone.
+    #[serde(default)]
+    completed: bool,
 }
 
 /// The authority and revision whose catalog, or deletion, the catalog file was last made to hold.
@@ -98,9 +102,13 @@ struct Installed {
 /// Applies `request` from the authority `authority_id`, and fails when the catalog is not left as the request asks.
 ///
 /// The revision last applied is applied again when requested again, so a catalog that a crash left unwritten or that
-/// someone else changed matches it again, unless another authority's catalog was installed since, which it never
-/// replaces; that request succeeds without changing anything, because its revision was applied.
+/// someone else changed matches it again.
+/// Once that revision completed, another authority's catalog installed since is never replaced, and the request
+/// succeeds without changing anything, because its revision was applied.
 /// An older revision, or the revision applied with other content, fails and changes nothing.
+///
+/// A deletion removes only this authority's catalog: when another authority's catalog is installed, it is recorded
+/// without changing that catalog.
 ///
 /// Revisions are kept for each authority rather than each identity, because an authority numbers its catalogs once for
 /// every device, so a request that an identity's replacement left queued is never newer than what the replacement
@@ -135,6 +143,7 @@ pub(super) fn sync(
     let requested = State {
         revision: request.revision,
         document,
+        completed: false,
     };
 
     let _guard = SYNC.lock();
@@ -176,6 +185,9 @@ pub(super) fn sync(
                 "software catalog revision {} was applied with other content",
                 applied.revision
             );
+            if !applied.completed {
+                return apply(&parent, &state_dir, rules, authority_id, &state_name, applied);
+            }
             let installed = read_json::<Installed>(&state_dir, &rules.state, INSTALLED_NAME)?;
             let ours = Installed {
                 authority: authority_id,
@@ -190,19 +202,39 @@ pub(super) fn sync(
             }
             write_catalog(&parent, &rules.catalog, &applied)
         }
-        _ => {
-            // INVARIANT: the installed record and the state are durable before the catalog changes, in that order, so
-            // that after a crash in between, the newer revision is the one a later request compares with and applies
-            // again, and its retry finds itself installed.
-            let installed = Installed {
-                authority: authority_id,
-                revision: requested.revision,
-            };
-            write_json(&state_dir, &rules.state, INSTALLED_NAME, &installed)?;
-            write_json(&state_dir, &rules.state, &state_name, &requested)?;
-            write_catalog(&parent, &rules.catalog, &requested)
-        }
+        _ => apply(&parent, &state_dir, rules, authority_id, &state_name, requested),
     }
+}
+
+/// Makes the catalog hold `state` for `authority_id`, recording each step so that a retry completes what a failure or
+/// crash left undone.
+///
+/// INVARIANT: the state is recorded as not completed before the installed record and the catalog change, and as
+/// completed only after them, so a retry of the same revision finds it not completed and applies it again whatever
+/// step failed.
+fn apply(
+    parent: &Dir,
+    state_dir: &Dir,
+    rules: &Rules,
+    authority_id: Uuid,
+    state_name: &str,
+    mut state: State,
+) -> anyhow::Result<()> {
+    state.completed = false;
+    write_json(state_dir, &rules.state, state_name, &state)?;
+    let installed = read_json::<Installed>(state_dir, &rules.state, INSTALLED_NAME)?;
+    let other_installed = installed.is_some_and(|installed| installed.authority != authority_id);
+    // A deletion means this authority publishes no catalog, so another authority's catalog stays.
+    if !(state.document.is_none() && other_installed) {
+        let installed = Installed {
+            authority: authority_id,
+            revision: state.revision,
+        };
+        write_json(state_dir, &rules.state, INSTALLED_NAME, &installed)?;
+        write_catalog(parent, &rules.catalog, &state)?;
+    }
+    state.completed = true;
+    write_json(state_dir, &rules.state, state_name, &state)
 }
 
 /// Rejects a document that UniGetUI's `SoftwareCatalog.Parse` would reject, so that the Agent never records a revision
@@ -501,14 +533,14 @@ fn open_catalog_dir(parent: &Dir, rule: &Rule) -> anyhow::Result<Dir> {
     for _ in 1..ATTEMPTS {
         match parent.create_dir(CATALOG_DIR, rule, Existing::Check) {
             Ok(dir) => return Ok(dir),
-            // UNTESTED: an entry owned by an account the rule doesn't allow is set aside like a link.
-            // Tests can't make another account own an entry without the restore privilege.
-            // When changing this, keep every failure on an existing entry setting it aside.
             // A sharing violation comes from another process holding the entry open, not from the entry itself, so it
             // is reported and the entry kept, for a later retry to use once that process closes it.
             Err(error) if is_sharing_violation(&error) => {
                 return Err(error).context("open software catalog directory");
             }
+            // UNTESTED: an entry owned by an account the rule doesn't allow is set aside like a link.
+            // Tests can't make another account own an entry without the restore privilege.
+            // When changing this, keep every other failure on an existing entry setting it aside.
             Err(error) => {
                 // A failure with no entry to set aside, such as one on the parent, is the one reported.
                 if let Err(set_aside_error) = set_aside(parent, CATALOG_DIR) {
@@ -1027,6 +1059,46 @@ mod tests {
         assert_eq!(machine.catalog(), Some(document("other")));
     }
 
+    // A revision recorded but not installed, because the catalog write failed, is installed by its retry even after
+    // another authority published, so the authority's retries never stop at a catalog that never reached the file.
+    // oracle: regression DGW-523
+    #[test]
+    fn a_retry_installs_a_revision_whose_write_failed_after_another_authority_published() {
+        let machine = Machine::new();
+        let other = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
+        machine.publish(1, &document("first")).expect("publish revision 1");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x4)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(machine.catalog_dir())
+            .expect("hold the catalog directory open");
+        assert!(machine.publish(2, &document("second")).is_err());
+        drop(holder);
+        machine
+            .sync_as(other, 7, catalog_sync::Content::Document(document("other")))
+            .expect("publish the other authority's revision 7");
+
+        machine.publish(2, &document("second")).expect("retry revision 2");
+        assert_eq!(machine.catalog(), Some(document("second")));
+    }
+
+    // A deletion means its authority publishes no catalog, not that no catalog may exist.
+    // oracle: regression DGW-523
+    #[test]
+    fn a_deletion_keeps_another_authority_s_catalog() {
+        let machine = Machine::new();
+        let other = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
+        machine.publish(1, &document("first")).expect("publish revision 1");
+        machine
+            .sync_as(other, 7, catalog_sync::Content::Document(document("other")))
+            .expect("publish the other authority's revision 7");
+
+        machine.delete(2).expect("delete at revision 2");
+        assert_eq!(machine.catalog(), Some(document("other")));
+        machine.delete(2).expect("retry the deletion");
+        assert_eq!(machine.catalog(), Some(document("other")));
+    }
     // oracle: regression DGW-523
     #[test]
     fn a_catalog_directory_another_process_holds_open_is_kept_for_a_retry() {

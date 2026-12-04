@@ -134,7 +134,7 @@ pub(crate) fn handle(
         if *shutdown.borrow() {
             return;
         }
-        let is_operation = matches!(&request, Request::PackageOperation(_));
+        let settles_through_shutdown = settles_through_shutdown(&request);
         #[cfg(windows)]
         let catalog_shutdown = shutdown.clone();
         let processing = async move {
@@ -158,6 +158,10 @@ pub(crate) fn handle(
                     }
                 }
                 Request::CatalogSync(request) => {
+                    // UNTESTED: revisions are kept for the sending authority, so this passes `authority_id`, never the
+                    // receiving identity, whose successor would otherwise accept a stale request the outgoing one left
+                    // queued.
+                    // Tests call `catalog::sync` directly; when changing this, keep the authority's ID here.
                     #[cfg(windows)]
                     let response = sync_catalog(authority_id, request, catalog_shutdown).await;
                     #[cfg(not(windows))]
@@ -166,12 +170,24 @@ pub(crate) fn handle(
                 }
             }
         };
-        finish_request(is_operation, processing, shutdown).await;
+        finish_request(settles_through_shutdown, processing, shutdown).await;
     });
 }
 
-async fn finish_request(is_operation: bool, processing: impl Future<Output = ()>, mut shutdown: watch::Receiver<bool>) {
-    if is_operation {
+/// Reports whether a request runs to its end once started, even when its identity's workers are shutting down.
+///
+/// A package operation must settle its journal entry, and a catalog synchronization runs a blocking job that dropping its
+/// future would not stop, so its worker permit is held until that job ends.
+fn settles_through_shutdown(request: &Request) -> bool {
+    matches!(request, Request::PackageOperation(_) | Request::CatalogSync(_))
+}
+
+async fn finish_request(
+    settles_through_shutdown: bool,
+    processing: impl Future<Output = ()>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if settles_through_shutdown {
         processing.await;
     } else {
         tokio::select! {
@@ -820,7 +836,11 @@ mod tests {
         assert_eq!(result.revision, 42);
         assert!(!result.ok);
         assert!(result.error.contains("catalog directory is locked"));
+    }
 
+    // oracle: reference Devolutions/RDM@90dbb49ba1ba:DVLS/Server/server/Common/V2/Infractructure/Persistence/DeviceManagementCatalogDeploymentDataStore.cs
+    #[test]
+    fn an_applied_catalog_synchronization_is_reported_as_applied_for_its_revision() {
         let Some(Report::CatalogSyncResult(result)) = catalog_report(43, Ok(())).report else {
             panic!("expected a catalog synchronization result");
         };
@@ -828,6 +848,16 @@ mod tests {
         assert!(result.ok);
         assert!(result.error.is_empty());
     }
+
+    // A catalog synchronization's blocking job outlives a dropped future, so its permit must outlive the job.
+    // oracle: mutant a catalog synchronization dropped at shutdown while its blocking job still runs
+    #[test]
+    fn a_catalog_synchronization_runs_to_its_end_through_shutdown() {
+        assert!(settles_through_shutdown(&Request::CatalogSync(
+            agent_channel_proto::CatalogSync::default()
+        )));
+    }
+
     // oracle: mutant unavailable catalog synchronization is reported as successful
     #[cfg(not(windows))]
     #[test]
