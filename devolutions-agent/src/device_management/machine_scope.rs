@@ -225,9 +225,12 @@ fn machine_entry(
     // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
     let check = || unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.is_ok();
     let (name, version, windows_installer, install_location) = read_unchanged(read, check)?;
-    let outside_profiles = install_location
-        .as_deref()
-        .is_some_and(|location| profiles.is_some_and(|profiles| profiles.exclude(location)));
+    // The location is compared as written, so it must also name its directory without a link, junction, mount point or drive alias that could lead into a profile.
+    let outside_profiles = install_location.as_deref().is_some_and(|location| {
+        profiles.is_some_and(|profiles| profiles.exclude(location))
+            && super::windows_installer::plain_install_location(location)
+                .is_some_and(|location| now_package_broker::is_unaliased_directory(std::path::Path::new(location)))
+    });
     let owner =
         super::windows_installer::read_entry_owner(trust, registrations, key, windows_installer, outside_profiles);
     return Some(MachineEntry { name, version, owner });

@@ -244,6 +244,45 @@ pub fn path_within(path: &Path, directory: &Path) -> bool {
     boundary && unsafe { CompareStringOrdinal(head, &directory, true) == CSTR_EQUAL }
 }
 
+/// Returns whether the existing directory `path` is reached without any link, junction or mount point and the system resolves it to `path` itself.
+///
+/// Each component is opened on its own without following a reparse point, so the check never follows a link, not even to a remote share.
+/// The final path then also rules out a drive letter that `subst` or a mapping points into another directory, and a short name.
+pub fn is_unaliased_directory(path: &Path) -> bool {
+    let mut current = PathBuf::new();
+    let mut last = None;
+    for component in path.components() {
+        current.push(component);
+        if matches!(component, std::path::Component::Prefix(_)) {
+            continue;
+        }
+        let Ok(handle) = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(&current)
+        else {
+            return false;
+        };
+        if is_reparse_point(&handle).unwrap_or(true) {
+            return false;
+        }
+        last = Some(handle);
+    }
+    let Some(handle) = last else {
+        return false;
+    };
+    handle.metadata().is_ok_and(|metadata| metadata.is_dir())
+        && final_path_from_handle(&handle).is_ok_and(|resolved| {
+            let trimmed = path.as_os_str().to_string_lossy();
+            let trimmed = match trimmed.strip_suffix('\\') {
+                Some(rest) if !rest.ends_with(':') => rest.to_owned(),
+                _ => trimmed.into_owned(),
+            };
+            windows_paths_equal(&resolved, Path::new(&trimmed))
+        })
+}
+
 /// Compare Windows paths using the operating system's ordinal case folding.
 pub(crate) fn windows_paths_equal(left: &Path, right: &Path) -> bool {
     os_strings_match_case_insensitive(left.as_os_str(), right.as_os_str())
@@ -3114,6 +3153,35 @@ mod tests {
             message.contains("is writable by non-administrators"),
             "unexpected error: {message}"
         );
+    }
+
+    #[test]
+    fn only_a_directory_reached_without_links_and_spelled_as_resolved_is_unaliased() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        let real = folder.join("real");
+        std::fs::create_dir_all(real.join("app")).unwrap();
+        std::fs::write(folder.join("file"), b"").unwrap();
+        // A junction, which needs no privilege to create, unlike a symbolic link.
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(folder.join("link"))
+            .arg(&real)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success());
+
+        assert!(is_unaliased_directory(&real.join("app")));
+        assert!(is_unaliased_directory(Path::new(&format!(
+            r"{}\",
+            real.join("app").display()
+        ))));
+        assert!(!is_unaliased_directory(&folder.join("link")));
+        assert!(!is_unaliased_directory(&folder.join("link").join("app")));
+        assert!(!is_unaliased_directory(&folder.join("missing")));
+        assert!(!is_unaliased_directory(&folder.join("file")));
     }
 
     // oracle: regression DGW-509

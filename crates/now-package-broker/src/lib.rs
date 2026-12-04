@@ -28,7 +28,7 @@ pub mod policy_loader;
 #[cfg(windows)]
 mod policy_security;
 #[cfg(windows)]
-pub use policy_security::{MachineRegistryTrust, path_within};
+pub use policy_security::{MachineRegistryTrust, is_unaliased_directory, path_within};
 #[cfg(windows)]
 pub mod policy_store;
 #[cfg(windows)]
