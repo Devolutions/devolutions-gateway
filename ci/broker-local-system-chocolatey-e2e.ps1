@@ -11,7 +11,8 @@ It publishes a probe package, whose script reports its identity, session, `TEMP`
 It then installs the probe as the runner user, which must see the variable and the module, so the test's checks can fail.
 
 As LocalSystem, Chocolatey deletes `NuGetScratch` from the machine `TEMP` at the end of every run, after clearing the attributes of every file below it, through any junction.
-The runner user plants such a junction to a read-only file: a LocalSystem Chocolatey run outside the broker must clear the file's attribute, and the broker's run must leave it, and leave `x` there as a folder only administrators can change.
+The runner user plants such a junction to a read-only file: a LocalSystem Chocolatey run outside the broker must clear the file's attribute, and the broker's run must leave it.
+The broker's run must also delete the junction rather than rename it, and leave `NuGetScratch` and `x` there as folders only administrators can change; `NuGetScratch` is still there because the broker keeps it open while Chocolatey tries to delete it.
 
 Changing machine ACLs and Chocolatey sources is only allowed on a disposable GitHub-hosted runner.
 #>
@@ -152,6 +153,7 @@ try {
         throw 'a LocalSystem Chocolatey run kept the attribute of a file below a junction at NuGetScratch, so the junction check could not fail'
     }
     Set-ScratchJunction
+    $renamedBefore = @(Get-ChildItem -LiteralPath $machineTemp -Filter 'NuGetScratch.untrusted-*' -Force -Name)
 
     # PsExec drops the end of a LocalSystem process's output, so a batch file redirects it on that side.
     # Requiring one passed test keeps a renamed test from matching nothing and passing.
@@ -178,12 +180,24 @@ try {
     if (-not (Get-Item -LiteralPath $targetFile).IsReadOnly -or (Get-Content -LiteralPath $targetFile) -ne 'kept') {
         throw 'the LocalSystem plan changed a file below the junction the runner user planted at NuGetScratch'
     }
-    $x = Get-Item -LiteralPath (Join-Path $machineTemp 'x') -Force
-    $acl = Get-Acl -LiteralPath $x.FullName
-    $grantees = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value })
-    $others = @($grantees | Where-Object { $_ -notin 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4' })
-    if ($x.LinkType -or -not $x.PSIsContainer -or -not $acl.AreAccessRulesProtected -or $others) {
-        throw "after the LocalSystem plan, $($x.FullName) is not a folder only administrators can change: $($acl.Sddl)"
+    $renamedAfter = @(Get-ChildItem -LiteralPath $machineTemp -Filter 'NuGetScratch.untrusted-*' -Force -Name)
+    if ($renamedAfter | Where-Object { $_ -notin $renamedBefore }) {
+        throw 'the LocalSystem plan renamed the junction the runner user planted at NuGetScratch rather than deleting it'
+    }
+    $administrators = 'S-1-5-18', 'S-1-5-32-544'
+    foreach ($name in 'NuGetScratch', 'x') {
+        $folder = Get-Item -LiteralPath (Join-Path $machineTemp $name) -Force -ErrorAction SilentlyContinue
+        if (-not $folder) {
+            throw "after the LocalSystem plan, the machine TEMP has no $name, so something deleted it while the broker kept it open"
+        }
+        $acl = Get-Acl -LiteralPath $folder.FullName
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        $grantees = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value })
+        # OWNER RIGHTS grants the owner, which must be one of the administrators.
+        $others = @($grantees | Where-Object { $_ -notin ($administrators + 'S-1-3-4') })
+        if ($folder.LinkType -or -not $folder.PSIsContainer -or $owner -notin $administrators -or -not $acl.AreAccessRulesProtected -or $others) {
+            throw "after the LocalSystem plan, $($folder.FullName) is not a folder only administrators can change: $($acl.Sddl)"
+        }
     }
 } finally {
     [Environment]::SetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', $previousVariable, 'User')

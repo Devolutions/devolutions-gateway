@@ -519,11 +519,14 @@ fn run_plan(
     };
 
     // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
-    if let Some(elevated) = &elevated_env
-        && ctx.elevated_account == ElevatedAccount::LocalSystem
-    {
-        machine_temp::secure_cleanup_folders(elevated.vars())?;
-    }
+    // The plan keeps the cleanup folders open until it ends, so nothing deletes or renames them while its Chocolatey run may still delete them.
+    // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch`.
+    let _cleanup_folders = match &elevated_env {
+        Some(elevated) if ctx.elevated_account == ElevatedAccount::LocalSystem => {
+            Some(machine_temp::secure_cleanup_folders(elevated.vars())?)
+        }
+        _ => None,
+    };
 
     // Elevated kills are limited to the requester's processes in the requester's session, also when the plan itself runs as LocalSystem in session 0.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
@@ -973,7 +976,7 @@ fn chocolatey_module_folders<'a>(
 fn normalized_module_folder(entry: &str) -> PathBuf {
     let bytes = entry.as_bytes();
     let is_drive_path =
-        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+        3 <= bytes.len() && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
     let resolved = match std::path::absolute(entry) {
         Ok(resolved) if is_drive_path => resolved,
         _ => return PathBuf::from(entry),
@@ -981,7 +984,7 @@ fn normalized_module_folder(entry: &str) -> PathBuf {
 
     match resolved.to_str() {
         // Keep the separator of a drive root, which names the root rather than the drive's current folder.
-        Some(path) if path.len() > 3 => PathBuf::from(path.trim_end_matches('\\')),
+        Some(path) if 3 < path.len() => PathBuf::from(path.trim_end_matches('\\')),
         _ => resolved,
     }
 }

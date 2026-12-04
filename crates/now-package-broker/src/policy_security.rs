@@ -50,7 +50,7 @@ use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurit
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, INHERIT_ONLY_ACE,
     IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, WinBuiltinAdministratorsSid,
-    WinCreatorOwnerSid, WinLocalSystemSid,
+    WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
@@ -1705,6 +1705,12 @@ unsafe fn verify_owner_and_dacl(
                     continue;
                 }
 
+                // `OWNER RIGHTS` grants the object's current owner, verified trusted above.
+                // SAFETY: `SidStart` is the first DWORD of the trustee SID stored inline in the ACE.
+                if !inherit_only && unsafe { IsWellKnownSid(trustee, WinCreatorOwnerRightsSid) }.as_bool() {
+                    continue;
+                }
+
                 // SAFETY: `SidStart` is the first DWORD of the trustee SID stored inline in the ACE.
                 if !unsafe { is_trusted_sid(trustee, trusted_writers) } {
                     // SAFETY: `trustee` points to a valid SID inside the ACE.
@@ -2184,6 +2190,23 @@ mod tests {
             let sd = SddlDescriptor::parse(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){ace}"));
             assert!(sd.verify_as_install_location().is_err(), "{ace}");
         }
+    }
+
+    #[test]
+    fn owner_rights_are_trusted_only_for_a_trusted_owner() {
+        // oracle: reference Microsoft's "Well-known SIDs", where OWNER RIGHTS (S-1-3-4) represents the current owner of the object
+        let trusted_owner = SddlDescriptor::parse("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)");
+        trusted_owner
+            .verify_as_install_location()
+            .expect("OWNER RIGHTS grants the trusted owner");
+        trusted_owner
+            .verify_as_managed_policy(WRITE_ACCESS_MASK)
+            .expect("OWNER RIGHTS grants the trusted owner");
+        let untrusted_owner = SddlDescriptor::parse("O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)");
+        assert!(untrusted_owner.verify_as_install_location().is_err());
+        // An inherit-only entry grants the owners of the objects created later, which the folder's owner doesn't decide.
+        let inherited = SddlDescriptor::parse("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;OW)");
+        assert!(inherited.verify_as_install_location().is_err());
     }
 
     #[test]
