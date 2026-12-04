@@ -22,6 +22,8 @@ const CATALOG_TEMP_NAME: &str = "SoftwareCatalog.json.agent.tmp";
 /// Where the applied revisions live below the Agent data directory.
 const STATE_DIR: [&str; 2] = ["device-management", "software-catalog"];
 const STATE_TEMP_NAME: &str = "state.tmp";
+/// The record of which authority's revision the catalog file holds.
+const INSTALLED_NAME: &str = "installed.json";
 const LOCK_NAME: &str = ".lock";
 /// The largest state read back, far above a document that fits the 64 KiB channel envelope that carried it.
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -86,10 +88,18 @@ struct State {
     document: Option<String>,
 }
 
+/// The authority and revision whose catalog, or deletion, the catalog file was last made to hold.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Installed {
+    authority: Uuid,
+    revision: i64,
+}
+
 /// Applies `request` from the authority `authority_id`, and fails when the catalog is not left as the request asks.
 ///
 /// The revision last applied is applied again when requested again, so a catalog that a crash left unwritten or that
-/// someone else changed matches it again.
+/// someone else changed matches it again, unless another authority's catalog was installed since, which it never
+/// replaces; that request succeeds without changing anything, because its revision was applied.
 /// An older revision, or the revision applied with other content, fails and changes nothing.
 ///
 /// Revisions are kept for each authority rather than each identity, because an authority numbers its catalogs once for
@@ -153,7 +163,7 @@ pub(super) fn sync(
         .context("lock software catalog state; another process may hold it")?;
     let state_name = format!("{authority_id}.json");
 
-    match read_state(&state_dir, &rules.state, &state_name)? {
+    match read_json::<State>(&state_dir, &rules.state, &state_name)? {
         // Another authority's catalog may have replaced this one's since, so an obsolete request writes nothing.
         Some(applied) if requested.revision < applied.revision => bail!(
             "software catalog revision {} is older than the applied revision {}",
@@ -166,12 +176,30 @@ pub(super) fn sync(
                 "software catalog revision {} was applied with other content",
                 applied.revision
             );
+            let installed = read_json::<Installed>(&state_dir, &rules.state, INSTALLED_NAME)?;
+            let ours = Installed {
+                authority: authority_id,
+                revision: applied.revision,
+            };
+            if installed.is_some_and(|installed| installed != ours) {
+                debug!(
+                    revision = applied.revision,
+                    "Software catalog revision was replaced by another authority's"
+                );
+                return Ok(());
+            }
             write_catalog(&parent, &rules.catalog, &applied)
         }
         _ => {
-            // INVARIANT: the state is durable before the catalog changes, so that after a crash in between, the newer
-            // revision is the one a later request compares with and applies again.
-            write_state(&state_dir, &rules.state, &state_name, &requested)?;
+            // INVARIANT: the installed record and the state are durable before the catalog changes, in that order, so
+            // that after a crash in between, the newer revision is the one a later request compares with and applies
+            // again, and its retry finds itself installed.
+            let installed = Installed {
+                authority: authority_id,
+                revision: requested.revision,
+            };
+            write_json(&state_dir, &rules.state, INSTALLED_NAME, &installed)?;
+            write_json(&state_dir, &rules.state, &state_name, &requested)?;
             write_catalog(&parent, &rules.catalog, &requested)
         }
     }
@@ -223,7 +251,7 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
             .and_then(Value::as_array)
             .with_context(|| format!("software catalog {index} has no packages array"))?;
         ensure!(
-            catalog_ids.insert(fold_case(id)),
+            catalog_ids.insert(fold_ordinal_ignore_case(id)),
             "software catalog {index} repeats the id of another catalog"
         );
         match catalog.get("pkgFeed") {
@@ -253,7 +281,11 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
                 "package {entry_index} of software catalog {index} has a version that is not a string"
             );
             ensure!(
-                identities.insert((fold_case(id), fold_case(manager), fold_case(source))),
+                identities.insert((
+                    fold_upper_invariant(id),
+                    fold_upper_invariant(manager),
+                    fold_upper_invariant(source)
+                )),
                 "package {entry_index} of software catalog {index} repeats another package"
             );
         }
@@ -267,32 +299,51 @@ fn validate_document(document: &str) -> anyhow::Result<()> {
             .filter(|value| !value.chars().all(char::is_whitespace))
     }
 
-    /// Maps each character to its simple uppercase, as .NET's `OrdinalIgnoreCase` and `ToUpperInvariant` compare.
+    /// Uppercases as .NET's `StringComparer.OrdinalIgnoreCase` compares, which UniGetUI uses for catalog identifiers:
+    /// ICU's simple uppercase of each character, except that dotless i (U+0131) and long s (U+017F) stay themselves.
+    fn fold_ordinal_ignore_case(value: &str) -> String {
+        value
+            .chars()
+            .map(|character| match character {
+                '\u{0131}' | '\u{017F}' => character,
+                _ => simple_uppercase(character),
+            })
+            .collect()
+    }
+
+    /// Uppercases as .NET's `string.ToUpperInvariant` does, which UniGetUI uses for package identities: ICU's simple
+    /// uppercase of each character, except that dotless i (U+0131) stays itself.
+    fn fold_upper_invariant(value: &str) -> String {
+        value
+            .chars()
+            .map(|character| match character {
+                '\u{0131}' => character,
+                _ => simple_uppercase(character),
+            })
+            .collect()
+    }
+
+    /// Returns the simple uppercase of `character`, as ICU's `u_toupper` does.
     ///
     /// Rust's uppercase is the full mapping, which differs from the simple one only where SpecialCasing.txt expands a
     /// character to several.
     /// Of those, only the Greek letters with ypogegrammeni have a simple uppercase in UnicodeData.txt, the
     /// corresponding letter with prosgegrammeni; every other one is its own simple uppercase.
-    fn fold_case(value: &str) -> String {
-        value
-            .chars()
-            .map(|character| {
-                let mut upper = character.to_uppercase();
-                match (upper.next(), upper.next()) {
-                    (Some(upper), None) => upper,
-                    _ => match u32::from(character) {
-                        // U+1F80..U+1F87, U+1F90..U+1F97 and U+1FA0..U+1FA7 map to U+1F88..U+1F8F, U+1F98..U+1F9F and
-                        // U+1FA8..U+1FAF.
-                        code @ (0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7) => {
-                            char::from_u32(code + 8).unwrap_or(character)
-                        }
-                        // U+1FB3, U+1FC3 and U+1FF3 map to U+1FBC, U+1FCC and U+1FFC.
-                        code @ (0x1FB3 | 0x1FC3 | 0x1FF3) => char::from_u32(code + 9).unwrap_or(character),
-                        _ => character,
-                    },
+    fn simple_uppercase(character: char) -> char {
+        let mut upper = character.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(upper), None) => upper,
+            _ => match u32::from(character) {
+                // U+1F80..U+1F87, U+1F90..U+1F97 and U+1FA0..U+1FA7 map to U+1F88..U+1F8F, U+1F98..U+1F9F and
+                // U+1FA8..U+1FAF.
+                code @ (0x1F80..=0x1F87 | 0x1F90..=0x1F97 | 0x1FA0..=0x1FA7) => {
+                    char::from_u32(code + 8).unwrap_or(character)
                 }
-            })
-            .collect()
+                // U+1FB3, U+1FC3 and U+1FF3 map to U+1FBC, U+1FCC and U+1FFC.
+                code @ (0x1FB3 | 0x1FC3 | 0x1FF3) => char::from_u32(code + 9).unwrap_or(character),
+                _ => character,
+            },
+        }
     }
 
     /// Walks a JSON value and fails on an object that names a member twice.
@@ -453,6 +504,11 @@ fn open_catalog_dir(parent: &Dir, rule: &Rule) -> anyhow::Result<Dir> {
             // UNTESTED: an entry owned by an account the rule doesn't allow is set aside like a link.
             // Tests can't make another account own an entry without the restore privilege.
             // When changing this, keep every failure on an existing entry setting it aside.
+            // A sharing violation comes from another process holding the entry open, not from the entry itself, so it
+            // is reported and the entry kept, for a later retry to use once that process closes it.
+            Err(error) if is_sharing_violation(&error) => {
+                return Err(error).context("open software catalog directory");
+            }
             Err(error) => {
                 // A failure with no entry to set aside, such as one on the parent, is the one reported.
                 if let Err(set_aside_error) = set_aside(parent, CATALOG_DIR) {
@@ -468,6 +524,13 @@ fn open_catalog_dir(parent: &Dir, rule: &Rule) -> anyhow::Result<Dir> {
         .context("open software catalog directory")
 }
 
+fn is_sharing_violation(error: &private_fs::Error) -> bool {
+    /// `ERROR_SHARING_VIOLATION`.
+    const SHARING_VIOLATION: i32 = 32;
+
+    matches!(error.kind(), ErrorKind::Io { source, .. } if source.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
 /// Renames the entry `name` of `dir` to a unique name, renaming a link itself rather than what it points to.
 fn set_aside(dir: &Dir, name: &str) -> anyhow::Result<()> {
     let aside = format!("{name}.set-aside-{}", Uuid::new_v4().simple());
@@ -477,7 +540,7 @@ fn set_aside(dir: &Dir, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_state(dir: &Dir, rule: &Rule, name: &str) -> anyhow::Result<Option<State>> {
+fn read_json<T: serde::de::DeserializeOwned>(dir: &Dir, rule: &Rule, name: &str) -> anyhow::Result<Option<T>> {
     let Some(file) = dir
         .open_file(name, rule, FileOptions::new().read(true))
         .context("open software catalog state")?
@@ -492,13 +555,12 @@ fn read_state(dir: &Dir, rule: &Rule, name: &str) -> anyhow::Result<Option<State
         u64::try_from(bytes.len())? <= MAX_STATE_BYTES,
         "software catalog state is larger than {MAX_STATE_BYTES} bytes"
     );
-    let state: State = serde_json::from_slice(&bytes).context("software catalog state is malformed")?;
-    ensure!(0 < state.revision, "software catalog state has an invalid revision");
-    Ok(Some(state))
+    let value = serde_json::from_slice(&bytes).context("software catalog state is malformed")?;
+    Ok(Some(value))
 }
 
-fn write_state(dir: &Dir, rule: &Rule, name: &str, state: &State) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(state).context("encode software catalog state")?;
+fn write_json<T: Serialize>(dir: &Dir, rule: &Rule, name: &str, value: &T) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(value).context("encode software catalog state")?;
     // The lock is held, so a temporary left in place was never installed.
     dir.remove_file(STATE_TEMP_NAME)
         .context("remove abandoned temporary software catalog state")?;
@@ -896,6 +958,23 @@ mod tests {
         assert_eq!(machine.catalog(), Some(document("a")));
     }
 
+    // OrdinalIgnoreCase keeps dotless i and long s apart from I and S, and ToUpperInvariant keeps dotless i apart from I.
+    // oracle: reference dotnet/runtime@6d574553e558:src/native/libs/System.Globalization.Native/pal_common.c
+    #[rstest::rstest]
+    #[case::catalog_ids_dotless_i(
+        r#"{"version":1,"catalogs":[{"id":"ı","name":"a","packages":[]},{"id":"I","name":"b","packages":[]}]}"#
+    )]
+    #[case::catalog_ids_long_s(
+        r#"{"version":1,"catalogs":[{"id":"ſ","name":"a","packages":[]},{"id":"s","name":"b","packages":[]}]}"#
+    )]
+    #[case::package_ids_dotless_i(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"ı","Name":"x","Source":"s","ManagerName":"m"},{"Id":"I","Name":"y","Source":"s","ManagerName":"m"}]}]}"#
+    )]
+    fn identifiers_that_dotnet_keeps_distinct_are_accepted(#[case] document: &str) {
+        let machine = Machine::new();
+        machine.publish(1, document).expect("publish revision 1");
+        assert_eq!(machine.catalog().as_deref(), Some(document));
+    }
     // .NET's OrdinalIgnoreCase and ToUpperInvariant use simple case mapping, which keeps ß and SS distinct.
     // oracle: spec Unicode "UAX 44 Unicode Character Database" §Simple_Uppercase_Mapping
     #[test]
@@ -922,14 +1001,59 @@ mod tests {
     #[test]
     fn a_hard_link_planted_as_the_catalog_is_replaced_not_written_through() {
         let machine = Machine::new();
+        machine.publish(1, &document("a")).expect("publish revision 1");
+        std::fs::remove_file(machine.catalog_path()).expect("remove catalog");
         let victim = machine.path().join("victim.txt");
         std::fs::write(&victim, "victim").expect("write victim");
-        std::fs::create_dir_all(machine.catalog_dir()).expect("create catalog directory");
-        std::fs::hard_link(&victim, machine.catalog_path()).expect("plant hard link");
+        std::fs::hard_link(&victim, machine.catalog_path()).expect("plant hard link in the checked directory");
 
-        machine.publish(1, &document("a")).expect("publish revision 1");
-        assert_eq!(machine.catalog(), Some(document("a")));
+        machine.publish(2, &document("b")).expect("publish revision 2");
+        assert_eq!(machine.catalog(), Some(document("b")));
         assert_eq!(std::fs::read_to_string(&victim).expect("read victim"), "victim");
+    }
+
+    // DVLS resends a revision whose result it didn't receive, and another authority may have published in between.
+    // oracle: regression DGW-523
+    #[test]
+    fn a_retry_of_an_applied_revision_keeps_another_authority_s_later_catalog() {
+        let machine = Machine::new();
+        let other = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
+        machine.publish(1, &document("first")).expect("publish revision 1");
+        machine
+            .sync_as(other, 7, catalog_sync::Content::Document(document("other")))
+            .expect("publish the other authority's revision 7");
+
+        machine.publish(1, &document("first")).expect("retry revision 1");
+        assert_eq!(machine.catalog(), Some(document("other")));
+    }
+
+    // oracle: regression DGW-523
+    #[test]
+    fn a_catalog_directory_another_process_holds_open_is_kept_for_a_retry() {
+        let machine = Machine::new();
+        machine.publish(1, &document("a")).expect("publish revision 1");
+        // FILE_SHARE_DELETE alone, so that the Agent's open fails on sharing while a rename still could succeed.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x4)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(machine.catalog_dir())
+            .expect("hold the catalog directory open");
+
+        assert!(machine.publish(2, &document("b")).is_err());
+        assert_eq!(machine.catalog(), Some(document("a")));
+        drop(holder);
+        machine
+            .publish(2, &document("b"))
+            .expect("publish revision 2 once the directory is closed");
+        assert_eq!(machine.catalog(), Some(document("b")));
+        assert_eq!(
+            std::fs::read_dir(&machine.locations.catalog_parent)
+                .expect("list the shared directory")
+                .count(),
+            1,
+            "nothing was set aside"
+        );
     }
 
     // UniGetUI's catalog editor creates the directory with the entries ProgramData passes down, which let Users add files,
@@ -1016,6 +1140,11 @@ mod tests {
     // oracle: spec Unicode "UAX 44 Unicode Character Database" §Simple_Uppercase_Mapping
     #[case::one_package_twice_under_simple_case_mapping(
         r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"ᾀ","Name":"x","Source":"s","ManagerName":"m"},{"Id":"ᾈ","Name":"y","Source":"s","ManagerName":"m"}]}]}"#
+    )]
+    // ToUpperInvariant maps long s to S, so UniGetUI's package keys merge ſ and s.
+    // oracle: reference dotnet/runtime@6d574553e558:src/native/libs/System.Globalization.Native/pal_casing.c
+    #[case::one_package_twice_under_invariant_uppercase(
+        r#"{"version":1,"catalogs":[{"id":"a","name":"a","packages":[{"Id":"ſ","Name":"x","Source":"s","ManagerName":"m"},{"Id":"s","Name":"y","Source":"s","ManagerName":"m"}]}]}"#
     )]
     fn a_document_unigetui_rejects_is_refused_and_leaves_its_revision_open(#[case] invalid: &str) {
         let machine = Machine::new();
