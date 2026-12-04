@@ -850,6 +850,58 @@ pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow
     verify_folder_contents(path, &subject)
 }
 
+/// Verify that only administrators can change the PowerShell module folder at `path` or the modules it holds, or create it when it is missing.
+///
+/// An existing folder gets the checks of [`verify_elevated_cache_folder`].
+/// For a missing folder, its nearest existing ancestor gets the same checks except for its entries, so that only administrators can create the folder.
+///
+/// SECURITY: The check rejects the rights to change a folder's DACL or owner, so a folder that passes stays closed to non-administrators.
+/// Two exceptions remain: a handle opened while a non-administrator could still write the folder keeps that access, and backup and restore privileges bypass the DACL.
+pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
+    let mut existing = path;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing
+                    .parent()
+                    .with_context(|| format!("no folder of module folder '{}' exists", path.display()))?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to inspect module folder '{}'", path.display()));
+            }
+        }
+    }
+    if existing == path {
+        return verify_elevated_cache_folder(path, "module folder");
+    }
+
+    let subject = format!(
+        "folder '{}', where module folder '{}' would be created,",
+        existing.display(),
+        path.display()
+    );
+    let handle = install_location_pin_options()
+        .open(existing)
+        .with_context(|| format!("failed to open {subject}"))?;
+    verify_local_plain_directory(&handle, existing, &subject)?;
+    verify_handle_security(
+        &handle,
+        &subject,
+        TrustedWriters::InstallLocation,
+        INSTALL_LOCATION_TAMPER_MASK,
+    )
+    .with_context(|| format!("{subject} is writable by non-administrators"))?;
+    retain_ancestor_directories(
+        existing.parent(),
+        TrustedWriters::AdminOrTrustedInstaller,
+        DIRECTORY_TAMPER_MASK,
+        &subject,
+    )?;
+
+    Ok(())
+}
+
 /// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
 ///
 /// A folder secured after non-administrators wrote into it, or entries given their own DACL, can still hold files they can change even though the folder itself passes.
@@ -2915,6 +2967,48 @@ mod tests {
 
         let message = format!("{error:#}");
         assert!(message.contains("is a reparse point"), "unexpected error: {message}");
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn module_folder_a_user_can_change_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+
+        let error = verify_elevated_module_folder(&folder).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("module folder") && message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn missing_module_folder_a_user_can_create_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = canonical_dir(temp.path());
+
+        let error = verify_elevated_module_folder(&parent.join("PowerShell").join("Modules")).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("folder '{}'", parent.display()))
+                && message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: mutant refusing every missing module folder, or checking the nearest existing folder's entries
+    #[test]
+    fn missing_module_folder_only_administrators_can_create_is_accepted() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        // The Windows folder holds entries users can write, such as its Temp folder, which a missing module folder doesn't depend on.
+        let folder = Path::new(&system_root).join(r"NoSuchEdition\Modules");
+
+        verify_elevated_module_folder(&folder)
+            .expect("only administrators and TrustedInstaller can create folders in the Windows folder");
     }
 
     /// A folder under the Windows folder whose entries, like itself, only administrators and TrustedInstaller can change.

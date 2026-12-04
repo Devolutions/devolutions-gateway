@@ -421,6 +421,22 @@ fn run_plan(
         .as_ref()
         .map_or(ChildEnvironment::User, ChildEnvironment::Elevated);
 
+    // SECURITY: An elevated PowerShell run loads modules from the folders on its module path, so a non-administrator who can write one of them chooses code the administrator token runs.
+    // Elevated plans have no pre-operation command, so their main command is prepared, and those folders verified, before any process starts.
+    // UNTESTED: The folders are verified before the first process of an elevated plan starts.
+    // Tests can't obtain an elevated token; check that an elevated plan whose module folder grants users write access fails without running its kill commands.
+    let elevated_command = match &elevated_env {
+        Some(elevated) => {
+            let command = prepare_main_command_in(&ctx.command, None, Some(&user_env), true)?;
+            for folder in elevated_module_folders(&ctx.command, &command, elevated)? {
+                policy_security::verify_elevated_module_folder(&folder)
+                    .context("elevated PowerShell and Chocolatey runs are refused until an administrator removes non-administrators' write access to the module folder")?;
+            }
+            Some(command)
+        }
+        None => None,
+    };
+
     // Elevated kills are limited to the requester's processes in the requester's session.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
         Some(account_display_name(&ctx.user_sid)?)
@@ -472,10 +488,15 @@ fn run_plan(
 
     // 3. Main package-manager command. The environment is reloaded because the pre-operation
     //    command may have updated persisted variables such as `PATH`.
-    let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
-        .context("failed to load user environment block")?;
-    let main_env = UserEnv::for_user(&main_vars, token)?;
-    let command = prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?;
+    let command = match elevated_command {
+        Some(command) => command,
+        None => {
+            let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
+                .context("failed to load user environment block")?;
+            let main_env = UserEnv::for_user(&main_vars, token)?;
+            prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?
+        }
+    };
     let output = create_process(
         token,
         command.args(),
@@ -699,6 +720,51 @@ fn powershell_machine_module_path(is_windows_powershell: bool) -> &'static str {
     } else {
         r"$env:PSModulePath = $PSHOME + '\Modules;' + $env:ProgramFiles + '\PowerShell\Modules'"
     }
+}
+
+/// Returns the folders on the module path of an elevated run of `command`, prepared as `prepared` with the `elevated` environment.
+///
+/// A PowerShell script resets the path to its host's own modules folder and the machine-wide modules folder of its edition, as `powershell_machine_module_path` writes it.
+/// Chocolatey runs package scripts in a Windows PowerShell host that starts from the elevated environment's path.
+// SECURITY: Chocolatey adds the module folders of the user's environment and Documents folder to that path before it runs a package script, so these folders don't cover what those scripts can load.
+/// Other managers load no PowerShell modules themselves.
+fn elevated_module_folders(
+    command: &[String],
+    prepared: &PreparedCommand,
+    elevated: &ElevatedEnvironment,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if powershell_inline_script(command).is_some() {
+        let host = prepared
+            .args()
+            .first()
+            .and_then(|executable| Path::new(executable).parent())
+            .context("the prepared PowerShell command has no host folder")?;
+        let program_files = elevated
+            .var("ProgramFiles")
+            .context("the elevated environment has no ProgramFiles")?;
+        let edition = if executable_is(command, "powershell.exe") {
+            "WindowsPowerShell"
+        } else {
+            "PowerShell"
+        };
+        return Ok(vec![
+            host.join("Modules"),
+            Path::new(program_files).join(edition).join("Modules"),
+        ]);
+    }
+
+    if executable_is(command, "choco.exe") {
+        let module_path = elevated
+            .var("PSModulePath")
+            .context("the elevated environment has no PSModulePath")?;
+        return Ok(module_path
+            .split(';')
+            .filter(|folder| !folder.is_empty())
+            .map(PathBuf::from)
+            .collect());
+    }
+
+    Ok(Vec::new())
 }
 
 /// Returns the `-Command` text that runs `script` inline and exits with the script's own exit code.
@@ -1807,7 +1873,7 @@ mod tests {
 
     // oracle: contract Devolutions/now-libraries@4fea10364e8227d26f26680f3095ef1d69b73f07:policies/CONTRACT.policy.md §manager-powershell
     #[test]
-    fn elevated_powershell_module_path_lists_only_folders_users_cannot_change() {
+    fn elevated_module_folder_check_covers_the_module_path_powershell_uses() {
         use std::os::windows::process::CommandExt as _;
 
         let user_modules = tempfile::tempdir().expect("create module folder");
@@ -1816,6 +1882,13 @@ mod tests {
             user_modules.path().display(),
             std::env::var("PSModulePath").unwrap_or_default()
         );
+        let profile_parent = tempfile::tempdir().expect("create profile parent");
+        let user = crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid;
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+            .expect("build the elevated environment");
 
         for host in powershell_hosts() {
             let command = powershell_under_restricted_policy(host, "Write-Output $env:PSModulePath; exit 0");
@@ -1830,27 +1903,19 @@ mod tests {
                 .expect("run PowerShell");
             assert_eq!(output.status.code(), Some(0), "{host}: {output:?}");
 
-            let elevated_path = String::from_utf8_lossy(&output.stdout);
-            let folders: Vec<&str> = elevated_path
+            let used = String::from_utf8_lossy(&output.stdout);
+            let used: Vec<String> = used
                 .trim()
                 .split(';')
                 .filter(|folder| !folder.is_empty())
+                .map(str::to_lowercase)
                 .collect();
-            assert!(
-                !folders.is_empty(),
-                "{host}: the elevated script set an empty module path"
-            );
-            for folder in folders {
-                // A user who can't change a folder's content can't create a missing module folder in it either.
-                let folder = Path::new(folder);
-                let checked = if folder.exists() {
-                    folder
-                } else {
-                    folder.parent().expect("module folder has a parent")
-                };
-                crate::policy_security::verify_elevated_cache_folder(checked, "module folder")
-                    .unwrap_or_else(|error| panic!("{host}: {error:#}"));
-            }
+            let checked: Vec<String> = super::elevated_module_folders(&command, &prepared, &elevated)
+                .expect("list the module folders")
+                .iter()
+                .map(|folder| folder.display().to_string().to_lowercase())
+                .collect();
+            assert_eq!(checked, used, "{host}: the checked folders differ from the module path");
         }
     }
 

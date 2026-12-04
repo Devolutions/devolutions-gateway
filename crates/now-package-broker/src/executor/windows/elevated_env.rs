@@ -71,6 +71,10 @@ impl ElevatedEnvironment {
         &self.vars
     }
 
+    pub(super) fn var(&self, name: &str) -> Option<&str> {
+        var(&self.vars, name)
+    }
+
     #[cfg(test)]
     pub(super) fn profile(&self) -> &Path {
         &self.profile
