@@ -1014,11 +1014,16 @@ mod tests {
             u32::from(header.AceType),
             windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE
         );
-        // SAFETY: This is an access-allowed ACE, so Mask and SidStart exist.
-        let ace = unsafe { &*ace.cast::<Security::ACCESS_ALLOWED_ACE>() };
-        assert_eq!(ace.Mask, windows::Win32::Foundation::GENERIC_ALL.0);
-        // SAFETY: An access-allowed ACE holds a valid SID starting at SidStart.
-        let trustee = unsafe { Sid::from_psid(Security::PSID(ptr::addr_of!(ace.SidStart).cast_mut().cast())) }.unwrap();
+        // SAFETY: This is an access-allowed ACE, so Mask exists.
+        let mask = unsafe { (*ace.cast::<Security::ACCESS_ALLOWED_ACE>()).Mask };
+        assert_eq!(mask, windows::Win32::Foundation::GENERIC_ALL.0);
+        // SAFETY: An access-allowed ACE holds a valid SID starting at SidStart, within the entry GetAce returned.
+        let sid_start = unsafe {
+            ace.cast::<u8>()
+                .add(std::mem::offset_of!(Security::ACCESS_ALLOWED_ACE, SidStart))
+        };
+        // SAFETY: `sid_start` points to that SID.
+        let trustee = unsafe { Sid::from_psid(Security::PSID(sid_start.cast())) }.unwrap();
         assert_eq!(trustee, user);
     }
 

@@ -143,9 +143,9 @@ pub(super) fn get_elevated_token(token: &Token) -> anyhow::Result<Token> {
 /// The default DACL grants full access to Administrators and SYSTEM, and read and execute access to the logon session, so it never names the user either.
 /// Windows lets the Administrators group be the default owner of an elevated token, where the group has the `SE_GROUP_OWNER` attribute, and refuses it otherwise, which refuses the run.
 fn set_administrators_default_security(token: &mut Token) -> anyhow::Result<()> {
-    // UNTESTED: Elevated tokens get Administrators as their default owner and a default DACL that doesn't name the user.
-    // Without them, the user's standard token could make writable what an elevated run creates.
-    // Tests can't obtain an elevated token from a user session; check the owner and DACL of a file an elevated install creates in a folder without inheritable ACEs, on a machine whose "Default owner for objects created by members of the Administrators group" policy is "Object creator".
+    // UNTESTED: On a machine whose "Default owner for objects created by members of the Administrators group" policy is "Object creator", the Administrators group of a user's linked elevated token can still be its default owner.
+    // Otherwise every elevated run there is refused; the tests only stand in for that policy's defaults on the test process's own token.
+    // Check it with an elevated install on such a machine, which must succeed and create files owned by Administrators.
     let administrators =
         Sid::from_well_known(WinBuiltinAdministratorsSid, None).context("failed to build the Administrators SID")?;
     token
@@ -178,16 +178,20 @@ fn set_administrators_default_security(token: &mut Token) -> anyhow::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
     use std::ptr;
 
     use win_api_wrappers::handle::{Handle, HandleWrapper as _};
     use win_api_wrappers::security::acl::{InheritableAcl, InheritableAclKind, set_named_security_info};
     use win_api_wrappers::security::descriptor::SecurityDescriptor;
     use win_api_wrappers::str::U16CString;
-    use windows::Win32::Foundation::{ERROR_INVALID_OWNER, HANDLE};
+    use windows::Win32::Foundation::{ERROR_INVALID_OWNER, GENERIC_WRITE, HANDLE};
     use windows::Win32::Security::Authorization::SE_FILE_OBJECT;
     use windows::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateRestrictedToken, GetAce, GetSecurityDescriptorDacl, LUA_TOKEN, PSID,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
     };
     use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
     use windows::core::BOOL;
@@ -202,11 +206,16 @@ mod tests {
         clippy::print_stdout,
         reason = "the test reports when it skips for lack of elevation"
     )]
-    fn a_file_an_elevated_run_creates_belongs_to_administrators_and_grants_the_user_nothing() {
+    fn a_file_an_elevated_run_creates_belongs_to_administrators_and_only_they_and_system_can_change_it() {
         let process_token = crate::impersonation::tests::current_process_token();
         if !process_token.is_elevated().expect("query elevation") {
             assert!(std::env::var_os("CI").is_none(), "this test requires elevation in CI");
             println!("SKIP: the elevated token test requires elevation");
+            return;
+        }
+        // The elevated token of a user session never belongs to SYSTEM, which the default DACL grants full access.
+        if detect_running_as_system() {
+            println!("SKIP: the elevated token test needs a user's token, not SYSTEM's");
             return;
         }
         let user = process_token.sid_and_attributes().expect("query the user").sid;
@@ -217,7 +226,7 @@ mod tests {
             trustee: Trustee::Sid(user.clone()),
         };
         let mut token = duplicate_as_primary(&process_token).expect("duplicate the process token");
-        // These are the defaults of an elevated token under the "Object creator" default owner policy.
+        // These stand in for the defaults of an elevated token under the "Object creator" default owner policy.
         token.set_default_owner(&user).expect("make the user the default owner");
         let user_dacl = Acl::new()
             .and_then(|empty| empty.set_entries(&[grant_user(NO_INHERITANCE)]))
@@ -249,16 +258,32 @@ mod tests {
         let file_name = U16CString::from_os_str(file.as_os_str()).expect("no NUL in the file path");
         let descriptor = SecurityDescriptor::of_path(&file_name, SE_FILE_OBJECT).expect("read the file security");
         let administrators = Sid::from_well_known(WinBuiltinAdministratorsSid, None).expect("Administrators SID");
-        assert_eq!(descriptor.owner().expect("read the owner"), Some(administrators));
-        let trustees = allowed_trustees(&descriptor);
+        let system = Sid::from_well_known(WinLocalSystemSid, None).expect("SYSTEM SID");
+        assert_eq!(
+            descriptor.owner().expect("read the owner"),
+            Some(administrators.clone())
+        );
+        // The user's standard token holds groups such as the logon session, Users and Everyone, so no entry but these two may grant a right that changes the file.
+        let change_rights = GENERIC_ALL.0
+            | GENERIC_WRITE.0
+            | FILE_WRITE_DATA.0
+            | FILE_APPEND_DATA.0
+            | FILE_WRITE_EA.0
+            | FILE_WRITE_ATTRIBUTES.0
+            | DELETE.0
+            | WRITE_DAC.0
+            | WRITE_OWNER.0;
+        let entries = allowed_entries(&descriptor);
         assert!(
-            !trustees.contains(&user),
-            "the file grants the user access: {trustees:?}"
+            entries
+                .iter()
+                .all(|(sid, mask)| *sid == administrators || *sid == system || mask & change_rights == 0),
+            "the file lets others than Administrators and SYSTEM change it: {entries:?}"
         );
     }
 
-    /// Returns the trustees of the DACL of `descriptor`, which must hold only access-allowed entries.
-    fn allowed_trustees(descriptor: &SecurityDescriptor<'_>) -> Vec<Sid> {
+    /// Returns the trustee and access mask of each entry of the DACL of `descriptor`, which must hold only access-allowed entries.
+    fn allowed_entries(descriptor: &SecurityDescriptor<'_>) -> Vec<(Sid, u32)> {
         let mut present = BOOL::default();
         let mut defaulted = BOOL::default();
         let mut acl: *mut ACL = ptr::null_mut();
@@ -280,10 +305,13 @@ mod tests {
                     ACCESS_ALLOWED_ACE_TYPE,
                     "unexpected ACE type"
                 );
-                // SAFETY: This is an access-allowed ACE, so SidStart exists.
-                let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                // SAFETY: An access-allowed ACE holds a valid SID starting at SidStart.
-                unsafe { Sid::from_psid(PSID(ptr::addr_of!(ace.SidStart).cast_mut().cast())) }.expect("read a trustee")
+                // SAFETY: This is an access-allowed ACE, so Mask exists.
+                let mask = unsafe { (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask };
+                // SAFETY: An access-allowed ACE holds a valid SID starting at SidStart, within the entry GetAce returned.
+                let sid_start = unsafe { ace.cast::<u8>().add(offset_of!(ACCESS_ALLOWED_ACE, SidStart)) };
+                // SAFETY: `sid_start` points to that SID.
+                let sid = unsafe { Sid::from_psid(PSID(sid_start.cast())) }.expect("read a trustee");
+                (sid, mask)
             })
             .collect()
     }
