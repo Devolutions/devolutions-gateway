@@ -234,11 +234,27 @@ pub(super) fn classify_rows_if_unchanged<I: Installations>(
     evidence: &[Evidence],
     unchanged: impl FnOnce(&I) -> bool,
 ) {
-    let mut classified = packages.to_vec();
-    classify_rows(installations, user_sid, &mut classified, evidence);
-    if unchanged(installations) {
-        packages.clone_from_slice(&classified);
+    let scopes: Vec<String> = packages.iter().map(|package| package.scope.clone()).collect();
+    classify_rows(installations, user_sid, packages, evidence);
+    if !unchanged(installations) {
+        for (package, scope) in packages.iter_mut().zip(scopes) {
+            package.scope = scope;
+        }
     }
+}
+
+/// Returns what `read` returns both before and after `check` passes, or `None` when the two reads differ.
+///
+/// Values read one at a time while an entry changes can combine into a state the entry never had, such as the name of one version with the number of the next; a second read after the check catches any change between the first read and the check.
+pub(super) fn read_unchanged<T: PartialEq>(
+    mut read: impl FnMut() -> Option<T>,
+    check: impl FnOnce() -> bool,
+) -> Option<T> {
+    let first = read()?;
+    if !check() {
+        return None;
+    }
+    (read()? == first).then_some(first)
 }
 
 /// The installation a row is classified from.
@@ -322,10 +338,12 @@ fn is_entry_key(key: &str) -> bool {
 ///
 /// The ID's leading components compare after full Unicode uppercasing, as package IDs do in §inventory, while the name is checked as sent, because uppercasing can lengthen it.
 fn package_id_named(id: &str) -> Option<Named<'_>> {
-    let parts: Vec<&str> = id.splitn(4, '\\').collect();
-    match parts.as_slice() {
-        [msix, full_name] if msix.to_uppercase() == "MSIX" => is_plain(full_name).then_some(Named::Msix(full_name)),
-        [arp, hive, architecture, key] if arp.to_uppercase() == "ARP" && is_entry_key(key) => {
+    let mut parts = id.splitn(4, '\\');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(msix), Some(full_name), None, None) if msix.to_uppercase() == "MSIX" => {
+            is_plain(full_name).then_some(Named::Msix(full_name))
+        }
+        (Some(arp), Some(hive), Some(architecture), Some(key)) if arp.to_uppercase() == "ARP" && is_entry_key(key) => {
             let view = match architecture.to_uppercase().as_str() {
                 "X64" | "ARM64" => View::Wide,
                 "X86" => View::Narrow,
@@ -359,25 +377,30 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
     let msix = windows::Management::Deployment::PackageManager::new()
         .inspect_err(|error| warn!(%error, "Cannot query MSIX packages; no MSIX package reports a user scope"))
         .ok();
+    let trust_profiles = trust.as_ref().and_then(super::windows_installer::Profiles::read);
     let mut installations = DeviceInstallations {
         trust,
         registrations: super::windows_installer::Registrations::read(),
+        profiles: trust_profiles,
         user_sid,
         msix,
     };
     classify_rows_if_unchanged(&mut installations, user_sid, packages, evidence, |installations| {
         // Legacy application compatibility mode turned on, or a registration added after the SIDs were listed, could have let a proof rest on state a user wrote or on a missed registration.
-        let unchanged = now_package_broker::MachineRegistryTrust::establish().is_ok()
-            && installations
-                .registrations
-                .as_ref()
-                .is_none_or(|registrations| registrations.are_current());
-        if !unchanged {
+        if now_package_broker::MachineRegistryTrust::establish().is_err() {
+            warn!("Machine registry keys are not trusted after the inventory; every package reports an unknown scope");
+            return false;
+        }
+        let current = installations
+            .registrations
+            .as_ref()
+            .is_none_or(|registrations| registrations.are_current());
+        if !current {
             warn!(
-                "Machine registry trust or Windows Installer registrations changed during the inventory; every package reports an unknown scope"
+                "Windows Installer registrations changed during the inventory; every package reports an unknown scope"
             );
         }
-        unchanged
+        current
     });
 }
 
@@ -386,6 +409,8 @@ struct DeviceInstallations<'a> {
     trust: Option<now_package_broker::MachineRegistryTrust>,
     /// The accounts Windows Installer registers products for, or `None` when they could not be read.
     registrations: Option<super::windows_installer::Registrations>,
+    /// The profile directories install locations must lie outside, or `None` when they could not be read.
+    profiles: Option<super::windows_installer::Profiles>,
     user_sid: &'a str,
     msix: Option<windows::Management::Deployment::PackageManager>,
 }
@@ -401,6 +426,7 @@ const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstal
 #[cfg(windows)]
 impl Installations for DeviceInstallations<'_> {
     fn machine_entry(&mut self, view: View, key: &str) -> Option<MachineEntry> {
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{HKEY, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
 
         let trust = self.trust.as_ref()?;
@@ -414,12 +440,34 @@ impl Installations for DeviceInstallations<'_> {
             access,
         )?;
 
-        let name = reg_sz(&entry, "DisplayName")?;
-        let version = reg_sz(&entry, "DisplayVersion")?;
-
+        let read = || {
+            let windows_installer = match entry.get_type("WindowsInstaller") {
+                Ok(_) => true,
+                Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => false,
+                Err(_) => return None,
+            };
+            Some((
+                reg_sz(&entry, "DisplayName")?,
+                reg_sz(&entry, "DisplayVersion")?,
+                windows_installer,
+                reg_sz(&entry, "InstallLocation"),
+            ))
+        };
         // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
-        unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.ok()?;
-        let owner = super::windows_installer::read_entry_owner(trust, self.registrations.as_ref(), &entry, key);
+        let check = || unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.is_ok();
+        let (name, version, windows_installer, install_location) = read_unchanged(read, check)?;
+        let outside_profiles = install_location.as_deref().is_some_and(|location| {
+            self.profiles
+                .as_ref()
+                .is_some_and(|profiles| profiles.exclude(location))
+        });
+        let owner = super::windows_installer::read_entry_owner(
+            trust,
+            self.registrations.as_ref(),
+            key,
+            windows_installer,
+            outside_profiles,
+        );
         Some(MachineEntry { name, version, owner })
     }
 
@@ -649,6 +697,19 @@ mod tests {
                 assert_eq!(classify(&mut installations, vec![row]), [expected], "{owner:?}");
             }
         }
+    }
+
+    #[test]
+    fn values_read_while_an_entry_changes_prove_nothing() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut reads = [("A", "1"), ("B", "1")].into_iter();
+        assert_eq!(read_unchanged(|| reads.next(), || true), None);
+
+        let mut reads = [("A", "2"), ("A", "2")].into_iter();
+        assert_eq!(read_unchanged(|| reads.next(), || true), Some(("A", "2")));
+
+        let mut reads = [("A", "2"), ("A", "2")].into_iter();
+        assert_eq!(read_unchanged(|| reads.next(), || false), None);
     }
 
     #[test]
