@@ -61,6 +61,8 @@ const ADD_ENTRIES: u32 = 0x0010_0006;
 const INHERITED_BY_CHILDREN: u32 = 0x3;
 /// `CONTAINER_INHERIT_ACE`, inherited by directories only.
 const CONTAINER_INHERIT: u32 = 0x2;
+/// `OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE`, inherited by files only and not applying to the directory itself.
+const FILES_INHERIT_ONLY: u32 = 0x9;
 /// `ERROR_SHARING_VIOLATION`.
 const SHARING_VIOLATION: i32 = 32;
 /// `ERROR_INVALID_OWNER`, which setting an owner without the restore privilege fails with.
@@ -428,12 +430,42 @@ fn a_read_grant_to_users_gives_builtin_users_read_and_traverse_on_directories_an
             sorted(vec![
                 (user(), FULL, INHERITED_BY_CHILDREN),
                 (users(), READ | TRAVERSE, CONTAINER_INHERIT),
+                (users(), READ, FILES_INHERIT_ONLY),
             ])
         )
     );
     assert_eq!(
         security(&test.path().join("file"))?,
         (user(), sorted(vec![(user(), FULL, 0), (users(), READ, 0)]))
+    );
+    // A file another program creates in the directory, without setting its access, inherits read without execute.
+    std::fs::write(test.path().join("inherited"), "saved by another program")?;
+    let inherited = dacl_sddl(&test.path().join("inherited"))?;
+    assert!(inherited.contains("(A;ID;FR;;;BU)"), "{inherited}");
+    assert_eq!(inherited.matches(";;;BU)").count(), 1, "{inherited}");
+    Ok(())
+}
+
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_EXECUTE
+#[test]
+fn a_read_entry_that_passes_traverse_on_to_files_fails_a_read_rule() -> anyhow::Result<()> {
+    // Catches a check that compares a directory entry's mask with the directory's access alone, accepting a read entry
+    // with FILE_TRAVERSE that files inherit as FILE_EXECUTE.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    std::fs::create_dir(test.path().join("dir"))?;
+    set_dacl(
+        &test.path().join("dir"),
+        &[
+            (user(), FULL, INHERITED_BY_CHILDREN),
+            (users(), READ | TRAVERSE, INHERITED_BY_CHILDREN),
+        ],
+        InheritableAclKind::Protected,
+    )?;
+    let error = refusal(base.open_dir("dir", &user_rule().grant(Account::Users, Access::Read), Share::Shared));
+    assert!(
+        is_refused(&error, |refusal| matches!(refusal, Refusal::Access)),
+        "{error:?}"
     );
     Ok(())
 }
