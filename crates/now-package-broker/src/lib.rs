@@ -29,9 +29,8 @@ pub mod policy_loader;
 mod policy_security;
 #[cfg(windows)]
 pub use policy_security::{
-pub use policy_security::{
-    MachineDirectory, MachineRegistryTrust, ResolvedDirectory, is_unaliased_directory, open_machine_directory, open_user_entry, path_within, resolve_directory,
-};
+    MachineDirectory, MachineRegistryTrust, ResolvedDirectory, is_unaliased_directory, open_machine_directory,
+    open_user_entry, path_within, resolve_directory,
 };
 #[cfg(windows)]
 pub mod policy_store;

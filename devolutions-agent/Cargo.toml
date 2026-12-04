@@ -120,8 +120,6 @@ features = [
     # Used by `psu_agent::process_tree`, see its module documentation.
     "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp",
-    # Used by `device_management::ownership` to expand profile directories.
-    "Win32_System_Environment",
 ]
 
 [target.'cfg(unix)'.dependencies]
