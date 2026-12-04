@@ -22,7 +22,7 @@ use windows::Win32::Security::{
     SetSecurityDescriptorOwner,
 };
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_TRAVERSE, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::{
@@ -167,12 +167,21 @@ impl Policy {
             .map(|(_, access)| *access)
     }
 
-    /// Returns the canonical entries of the rule: one per SID, with its mask and inheritance.
+    /// Returns the canonical entries of the rule: one per SID with its mask and inheritance, and for read access to a
+    /// directory, a second one that only files inherit.
     fn entries(&self) -> Vec<Entry> {
-        self.grants
-            .iter()
-            .map(|(sid, access)| (sid.clone(), mask(*access, self.kind), inheritance(*access, self.kind)))
-            .collect()
+        let mut entries = Vec::new();
+        for (sid, access) in &self.grants {
+            entries.push((sid.clone(), mask(*access, self.kind), inheritance(*access, self.kind)));
+            if (*access, self.kind) == (Access::Read, Kind::Directory) {
+                // The directory's own entry has FILE_TRAVERSE, which on a file is FILE_EXECUTE, so files that others
+                // create in it, such as the catalog UniGetUI's editor saves, inherit read access from this one instead.
+                let files_only =
+                    u8::try_from((OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE).0).expect("ACE flags are one byte");
+                entries.push((sid.clone(), mask(Access::Read, Kind::File), files_only));
+            }
+        }
+        entries
     }
 
     /// Returns the mask of the OWNER RIGHTS entry for `owner`: exactly the access the rule gives the owner, so that the
@@ -251,16 +260,21 @@ impl Policy {
             if u32::from(ace.flags) & !allowed_flags != 0 {
                 return Err(refused(Refusal::Access));
             }
-            let granted = if *sid == self.accounts.owner_rights {
+            let access = if *sid == self.accounts.owner_rights {
                 owner_rights.push((ace.mask, ace.flags));
-                owner_rights_mask
+                owner_access
             } else {
                 others.push((sid.clone(), ace.mask, ace.flags));
-                self.access_of(sid)
-                    .map(|access| mask(access, self.kind))
-                    .ok_or_else(|| refused(Refusal::Access))?
+                Some(self.access_of(sid).ok_or_else(|| refused(Refusal::Access))?)
             };
+            let granted = access.map_or(0, |access| mask(access, self.kind));
             if ace.mask & !granted != 0 {
+                return Err(refused(Refusal::Access));
+            }
+            // A directory entry that files inherit gives them its mask, in which FILE_TRAVERSE is FILE_EXECUTE.
+            let files_inherit = self.kind == Kind::Directory && u32::from(ace.flags) & OBJECT_INHERIT_ACE.0 != 0;
+            let files_may_execute = access.is_some_and(|access| mask(access, Kind::File) & FILE_EXECUTE.0 != 0);
+            if files_inherit && ace.mask & FILE_EXECUTE.0 != 0 && !files_may_execute {
                 return Err(refused(Refusal::Access));
             }
         }
@@ -416,8 +430,9 @@ pub(super) fn mask(access: Access, kind: Kind) -> u32 {
     }
 }
 
-/// Returns the ACE flags of a grant: full and read-write entries of a directory are inherited by what it holds, and read
-/// entries only by the directories it holds, since their mask includes FILE_TRAVERSE, which on a file is FILE_EXECUTE.
+/// Returns the ACE flags of a grant's main entry: full and read-write entries of a directory are inherited by what it
+/// holds, and read entries only by the directories it holds, since their mask includes FILE_TRAVERSE, which on a file is
+/// FILE_EXECUTE; [`Policy::entries`] adds the entry files inherit.
 fn inheritance(access: Access, kind: Kind) -> u8 {
     match (access, kind) {
         (Access::Full | Access::ReadWrite, Kind::Directory) => {

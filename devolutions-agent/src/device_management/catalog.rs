@@ -209,9 +209,11 @@ pub(super) fn sync(
 /// Makes the catalog hold `state` for `authority_id`, recording each step so that a retry completes what a failure or
 /// crash left undone.
 ///
-/// INVARIANT: the state is recorded as not completed before the installed record and the catalog change, and as
-/// completed only after them, so a retry of the same revision finds it not completed and applies it again whatever
-/// step failed.
+/// INVARIANT: the state is recorded as not completed before the catalog changes, and as completed only after the
+/// installed record names this revision, so a retry of the same revision finds it not completed and applies it again
+/// whatever step failed.
+/// The installed record changes only once the catalog holds this revision, so it never names an authority whose catalog
+/// is not the one installed.
 fn apply(
     parent: &Dir,
     state_dir: &Dir,
@@ -226,12 +228,12 @@ fn apply(
     let other_installed = installed.is_some_and(|installed| installed.authority != authority_id);
     // A deletion means this authority publishes no catalog, so another authority's catalog stays.
     if !(state.document.is_none() && other_installed) {
+        write_catalog(parent, &rules.catalog, &state)?;
         let installed = Installed {
             authority: authority_id,
             revision: state.revision,
         };
         write_json(state_dir, &rules.state, INSTALLED_NAME, &installed)?;
-        write_catalog(parent, &rules.catalog, &state)?;
     }
     state.completed = true;
     write_json(state_dir, &rules.state, state_name, &state)
@@ -1083,6 +1085,34 @@ mod tests {
         assert_eq!(machine.catalog(), Some(document("second")));
     }
 
+    // A failed publication leaves the catalog of the authority that published before, so that authority's deletion still
+    // removes it, and the failed authority's deletion does not.
+    // oracle: regression DGW-523
+    #[test]
+    fn a_failed_publication_leaves_the_catalog_to_the_authority_that_installed_it() {
+        let machine = Machine::new();
+        let other = Uuid::from_u128(0xfedc_ba98_7654_4321_8fed_cba9_8765_4321);
+        machine.publish(1, &document("first")).expect("publish revision 1");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x4)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(machine.catalog_dir())
+            .expect("hold the catalog directory open");
+        assert!(
+            machine
+                .sync_as(other, 7, catalog_sync::Content::Document(document("other")))
+                .is_err()
+        );
+        drop(holder);
+
+        machine
+            .sync_as(other, 8, catalog_sync::Content::Delete(true))
+            .expect("the other authority deletes at revision 8");
+        assert_eq!(machine.catalog(), Some(document("first")));
+        machine.delete(2).expect("delete at revision 2");
+        assert_eq!(machine.catalog(), None);
+    }
     // A deletion means its authority publishes no catalog, not that no catalog may exist.
     // oracle: regression DGW-523
     #[test]
