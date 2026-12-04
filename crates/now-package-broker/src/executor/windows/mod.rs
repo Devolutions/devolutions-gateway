@@ -404,15 +404,18 @@ fn run_as_local_system(
 /// Refuse to run `ctx` as LocalSystem unless it is a silent elevated Chocolatey plan, the only plan the routes give that account.
 ///
 /// The plan runs in session 0, where nobody sees an installer's window, so an interactive installer would wait until the operation is canceled.
-/// Chocolatey's option parser reads an option after `-`, `--` or `/`, so the check accepts each prefix.
+/// Chocolatey's option parser reads an option name after one `--`, `-` or `/` prefix, ignoring case, up to a value after `=` or `:`, and reads a trailing `+` or `-` as a boolean toggle, so the check recognizes each of these forms.
 fn check_local_system_plan(ctx: &ExecutionContext) -> anyhow::Result<()> {
     if !ctx.requires_elevation() || !executable_is(&ctx.command, "choco.exe") {
         bail!("only elevated Chocolatey plans run as LocalSystem");
     }
     let is_not_silent = |arg: &String| {
-        let option = arg.trim_start_matches(['-', '/']);
-        option.len() < arg.len()
-            && (option.eq_ignore_ascii_case("notsilent") || option.eq_ignore_ascii_case("not-silent"))
+        let Some(option) = arg.strip_prefix("--").or_else(|| arg.strip_prefix(['-', '/'])) else {
+            return false;
+        };
+        let name = option.find(['=', ':']).map_or(option, |end| &option[..end]);
+        let name = name.strip_suffix(['+', '-']).unwrap_or(name);
+        name.eq_ignore_ascii_case("notsilent") || name.eq_ignore_ascii_case("not-silent")
     };
     if ctx.command.iter().any(is_not_silent) {
         bail!(
@@ -881,7 +884,7 @@ fn elevated_plan_module_folders(
 /// The argument also overrides a `cacheLocation` set in Chocolatey's configuration, which could name a shared folder.
 ///
 /// SECURITY: The argument doesn't cover the folders Chocolatey removes from the machine `TEMP` at the end of a LocalSystem run, `NuGetScratch` and `x\nuget`.
-/// Before removing them, it clears the ReadOnly, Hidden and System attributes of every file below them, through any junction a user created there.
+/// It deletes them recursively after clearing the ReadOnly, Hidden and System attributes of every file below them, so a junction a user creates at `x` or below either folder can make the run change or delete files anywhere.
 fn elevated_main_command<'a>(
     command: &'a [String],
     elevated: &ElevatedEnvironment,
@@ -2295,7 +2298,17 @@ mod tests {
     #[test]
     fn interactive_chocolatey_plans_never_run_as_local_system() {
         // `--not-silent` is the other spelling Chocolatey accepts for the option, and it matches option names without regard to case.
-        for option in ["--notsilent", "--not-silent", "--NotSilent", "-notsilent", "/notsilent"] {
+        // It runs the option whatever value follows `=` or `:`, and reads `+` as turning a boolean option on.
+        for option in [
+            "--notsilent",
+            "--not-silent",
+            "--NotSilent",
+            "-notsilent",
+            "/notsilent",
+            "--notsilent=true",
+            "/not-silent:1",
+            "-notsilent+",
+        ] {
             let error = super::run_as_local_system(
                 &plan_context(&["choco.exe", "--version", option], Elevation::Elevated),
                 None,
@@ -2337,7 +2350,7 @@ mod tests {
         );
     }
 
-    // oracle: reference .NET's Documents folder and machine `PSModulePath`, with each entry resolved by `GetFullPathNameW`
+    // oracle: reference .NET's Documents folder and machine `PSModulePath`, compared in the spelling `normalized_module_folder` gives
     #[test]
     fn local_system_chocolatey_plans_check_the_folders_powershell_loads_as_system() {
         let output = std::process::Command::new(super::trusted_windows_powershell_executable())
@@ -2362,8 +2375,10 @@ mod tests {
                 .map(str::trim)
                 .filter(|entry| !entry.is_empty())
                 .map(|entry| {
-                    let resolved = std::path::absolute(entry).expect("resolve the entry");
-                    resolved.display().to_string().trim_end_matches('\\').to_lowercase()
+                    super::normalized_module_folder(entry)
+                        .display()
+                        .to_string()
+                        .to_lowercase()
                 })
                 .collect()
         };
@@ -2421,6 +2436,19 @@ mod tests {
             .var("PSModulePath")
             .expect("the elevated environment has a PSModulePath");
         assert_eq!(linked.into_iter().collect::<BTreeSet<_>>(), resolved(process_value));
+    }
+
+    // oracle: reference Microsoft's "File path formats on Windows", where `C:` without a separator names drive C's current folder, and the rule that entries not under a drive letter stay as written for the checks to refuse
+    #[test]
+    fn module_folder_entries_keep_a_root_separator_and_other_spellings() {
+        for (entry, expected) in [
+            (r"C:\", r"C:\"),
+            (r"C:\Modules\", r"C:\Modules"),
+            (r"\\server\share\Modules\", r"\\server\share\Modules\"),
+            (r"Modules\", r"Modules\"),
+        ] {
+            assert_eq!(super::normalized_module_folder(entry), Path::new(expected), "{entry}");
+        }
     }
 
     // oracle: regression DGW-515
