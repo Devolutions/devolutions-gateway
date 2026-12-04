@@ -28,7 +28,7 @@ pub(super) fn rule_matches(
 
     operations_match(request.operation, &m.operations)
         && managers_match(request.manager, &m.managers)
-        && source_names_match(request.manager, &request.source.name, &m.source_names)
+        && source_names_match(request.manager, &request.source.name, &m.source_names, rule.decision)
         && package_identifiers_match(
             request.manager,
             &request.package.id.0,
@@ -142,7 +142,7 @@ pub(super) fn effective_scope(request: &PackageRequest) -> Option<now_policy_api
     if matches!(request.manager, M::PowerShell | M::PowerShell7 | M::Pip) && request.operation == O::Uninstall {
         return None;
     }
-    let custom = custom_options(request.manager, &request.options.custom_parameters);
+    let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
     if let Some(scope) = resolve(request.options.scope, &custom.scopes) {
         return scope;
     }
@@ -177,7 +177,7 @@ fn effective_architecture(request: &PackageRequest) -> Option<now_policy_api::Ar
     if matches!(request.manager, M::PowerShell | M::PowerShell7) {
         return Some(A::Neutral);
     }
-    let custom = custom_options(request.manager, &request.options.custom_parameters);
+    let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
     if let Some(architecture) = resolve(request.package.architecture, &custom.architectures) {
         return architecture;
     }
@@ -228,15 +228,25 @@ fn elevation_match(elevation: now_policy_api::Elevation, allowed: &BTreeSet<Elev
     allowed.is_empty() || allowed.contains(&policy_elevation(elevation))
 }
 
+/// Whether the request's source is one of `allowed`.
+///
+/// A Scoop manifest URL matches an Allow rule only with its exact characters, because a server may serve
+/// different manifests at URLs that differ only in case; a Deny rule still matches it ignoring case.
 fn source_names_match(
     manager: now_policy_api::ManagerName,
     value: &str,
     allowed: &BTreeSet<now_policy::SourceName>,
+    decision: Decision,
 ) -> bool {
     allowed.is_empty()
         || allowed.iter().any(|source| {
             if super::is_powershell_manager(manager) {
                 literal_case_insensitive_match(value, source.as_ref())
+            } else if manager == now_policy_api::ManagerName::Scoop
+                && decision == Decision::Allow
+                && crate::command_builder::scoop::is_manifest_location(value)
+            {
+                source.as_ref() == value
             } else {
                 source.as_ref().eq_ignore_ascii_case(value)
             }
@@ -347,6 +357,48 @@ mod tests {
             source_names: BTreeSet::from([now_policy::SourceName::parse("wing*").expect("valid source")]),
             ..Default::default()
         }));
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
+    #[test]
+    fn scoop_manifest_sources_match_allow_rules_only_with_their_exact_case() {
+        let mut request = request();
+        request.manager = api::ManagerName::Scoop;
+        request.source.name = "https://example.test/trusted.json".to_owned();
+        request.package.id = api::PackageIdentifier(request.source.name.clone());
+        let flags = RequestFlags::from_request(&request);
+
+        for (source, decision, expected) in [
+            ("https://example.test/trusted.json", Decision::Allow, true),
+            ("https://example.test/Trusted.json", Decision::Allow, false),
+            ("https://example.test/Trusted.json", Decision::Deny, true),
+            ("https://example.test/other.json", Decision::Deny, false),
+        ] {
+            let mut rule = rule(PolicyMatch {
+                source_names: BTreeSet::from([now_policy::SourceName::parse(source).expect("valid source")]),
+                ..Default::default()
+            });
+            rule.decision = decision;
+            assert_eq!(
+                rule_matches(&rule, &request, &flags, None),
+                expected,
+                "{source} {decision:?}"
+            );
+        }
+
+        // Bucket names still ignore case.
+        request.source.name = "Main".to_owned();
+        request.package.id = api::PackageIdentifier("7zip".to_owned());
+        let rule = rule(PolicyMatch {
+            source_names: BTreeSet::from([now_policy::SourceName::parse("main").expect("valid source")]),
+            ..Default::default()
+        });
+        assert!(rule_matches(
+            &rule,
+            &request,
+            &RequestFlags::from_request(&request),
+            None
+        ));
     }
 
     #[test]

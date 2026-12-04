@@ -15,7 +15,9 @@
 //! `Update-Module` updates from the repository a module was installed from. Those commands
 //! first check that every installed version came from the requested source instead.
 //! Options that don't apply to PowerShell modules (interactive, custom install
-//! location, winget's no-upgrade / uninstall-previous) are intentionally omitted.
+//! location, skip hash check, winget's no-upgrade / uninstall-previous) are intentionally omitted.
+//! PowerShellGet has no installer hash check to skip: its `-SkipPublisherCheck` skips the
+//! publisher signature check instead, which a request to skip the hash check does not ask for.
 
 use anyhow::bail;
 use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest, Scope};
@@ -90,15 +92,10 @@ fn build_powershell5(request: &PackageRequest, elevation: Elevation) -> anyhow::
         }
     }
 
-    if matches!(request.operation, Operation::Install | Operation::Update) {
-        // `Update-Module` has no `-SkipPublisherCheck`, so updates keep the publisher check.
-        if request.options.skip_hash_check && request.operation == Operation::Install {
-            append_raw(&mut script, "-SkipPublisherCheck");
-        }
-
-        if let Some(version) = request.package.version.as_deref() {
-            append_flag_value(&mut script, "-RequiredVersion", version);
-        }
+    if request.operation != Operation::Uninstall
+        && let Some(version) = request.package.version.as_deref()
+    {
+        append_flag_value(&mut script, "-RequiredVersion", version);
     }
 
     script.push_str(SCRIPT_SUFFIX);
@@ -292,6 +289,11 @@ fn append_repository(script: &mut String, request: &PackageRequest) -> anyhow::R
 /// the requested source, so a command without `-Repository` only acts on modules from the
 /// source that policy evaluation matched.
 /// An empty source acts on the installed module whatever repository it came from.
+///
+/// The recorded repository must equal the source ignoring ASCII case only.
+/// PowerShell's `-ne` compares linguistically, which ignores characters such as a soft hyphen,
+/// and `OrdinalIgnoreCase` maps some non-ASCII letters such as a long s to ASCII ones, so either
+/// alone would accept a differently named repository.
 fn append_installed_repository_check(
     script: &mut String,
     lookup: &str,
@@ -303,7 +305,7 @@ fn append_installed_repository_check(
     append_raw(
         script,
         &format!(
-            "if (@({lookup} | Where-Object {{ $_.Repository -ne {} }}).Count -ne 0) {{ throw 'The installed module was not installed from the requested repository.' }};",
+            r"if (@({lookup} | Where-Object {{ -not ($_.Repository -is [string] -and $_.Repository -cmatch '\A[\x00-\x7F]*\z' -and [string]::Equals($_.Repository, {}, [System.StringComparison]::OrdinalIgnoreCase)) }}).Count -ne 0) {{ throw 'The installed module was not installed from the requested repository.' }};",
             quote_powershell_literal(repository),
         ),
     );
@@ -512,6 +514,8 @@ mod tests {
         assert!(script.contains("-Scope AllUsers"));
     }
 
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §opt-ins
+    // oracle: reference PowerShellGet 2.2.5 `Install-Module`, whose `-SkipPublisherCheck` skips the publisher signature check, not a hash check
     #[test]
     fn powershell5_prerelease_and_skiphash() {
         let mut request = make_request(ManagerName::PowerShell);
@@ -520,7 +524,7 @@ mod tests {
         let cmd = build_powershell5_command(&request).expect("build command");
         let script = script_of(&cmd);
         assert!(script.contains("-AllowPrerelease"));
-        assert!(script.contains("-SkipPublisherCheck"));
+        assert!(!script.contains("-SkipPublisherCheck"));
     }
 
     #[test]
@@ -565,9 +569,9 @@ mod tests {
             let cmd = crate::command_builder::build_command(&request).expect("build command");
             let (check, _) = split_at_call(script_of(&cmd), verb);
             assert!(
-                check.contains(&format!(
-                    "if (@({lookup} | Where-Object {{ $_.Repository -ne 'PSGallery' }}).Count -ne 0) {{ throw "
-                )),
+                check.contains(&format!("if (@({lookup} | Where-Object {{"))
+                    && check.contains("'PSGallery'")
+                    && check.contains("throw "),
                 "{verb}: {check}"
             );
         }
@@ -791,6 +795,41 @@ mod tests {
         let mut cmd = build(&request).expect("build command");
         cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), "Restricted".to_owned()]);
         crate::executor::run_prepared_for_test(&cmd, None)
+    }
+
+    /// Runs the PowerShell 5 update script against stand-ins for PowerShellGet whose installed module
+    /// records `recorded_repository`, a PowerShell expression.
+    #[cfg(windows)]
+    fn run_update_with_recorded_repository(recorded_repository: &str) -> Option<i32> {
+        let mut request = make_request(ManagerName::PowerShell);
+        request.operation = Operation::Update;
+        let mut cmd = build_powershell5_command(&request).expect("build command");
+        let script = cmd.last_mut().expect("script argument");
+        assert!(script.starts_with(SCRIPT_PREFIX));
+        script.insert_str(
+            SCRIPT_PREFIX.len(),
+            &format!(
+                " function Get-InstalledModule {{ [CmdletBinding()] param($Name, [switch]$AllVersions) [pscustomobject]@{{ Name = $Name; Repository = {recorded_repository} }} }}; function Update-Module {{ [CmdletBinding(SupportsShouldProcess)] param($Name, [switch]$Force, $Scope, $RequiredVersion) }};"
+            ),
+        );
+        crate::executor::run_prepared_for_test(&cmd, None)
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §managers
+    #[cfg(windows)]
+    #[test]
+    fn powershell5_update_requires_the_recorded_repository_to_equal_the_source_ignoring_ascii_case() {
+        for recorded in ["'PSGallery'", "'psgallery'"] {
+            assert_eq!(run_update_with_recorded_repository(recorded), Some(0), "{recorded}");
+        }
+        for recorded in [
+            "'Other'",
+            "$null",
+            "'PSGallery' + [char]0xAD",
+            "'P' + [char]0x17F + 'Gallery'",
+        ] {
+            assert_ne!(run_update_with_recorded_repository(recorded), Some(0), "{recorded}");
+        }
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations

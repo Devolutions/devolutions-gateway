@@ -173,11 +173,17 @@ fn winget_parameter_selects_version(parameter: &str) -> bool {
     };
 
     match name.strip_prefix('-') {
+        // WinGet strips every leading `-` of a long option.
         Some(long) => long
+            .trim_start_matches('-')
             .split(['=', ':'])
             .next()
             .is_some_and(|long| long.eq_ignore_ascii_case("version")),
-        None => name.starts_with(['v', 'V']),
+        // A short cluster names one option for each character before its first `=`, so `-ev` names `-v`.
+        None => name
+            .split('=')
+            .next()
+            .is_some_and(|cluster| cluster.contains(['v', 'V'])),
     }
 }
 
@@ -473,6 +479,21 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn winget_version_in_a_cluster_or_after_surplus_hyphens_makes_the_version_unknown() {
+        for value in ["-ev", "-ve=x", "---version=9.9.9"] {
+            assert!(
+                custom_parameters_may_select_version(ManagerName::Winget, &parameters(&[value])),
+                "{value}"
+            );
+        }
+        assert!(!custom_parameters_may_select_version(
+            ManagerName::Winget,
+            &parameters(&["-e=v"])
+        ));
     }
 
     #[test]

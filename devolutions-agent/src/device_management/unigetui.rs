@@ -4,7 +4,7 @@
 //! Required data that is missing or malformed fails the whole conversion, and error messages never carry response content.
 //! Source data that may expose local paths or credentials is omitted rather than reported.
 
-use agent_channel_proto::{InstalledPackage, PackageManager, PackageSource};
+use agent_channel_proto::{InstalledPackage, ManagerScanState, PackageManager, PackageSource};
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value};
 
@@ -17,13 +17,10 @@ pub(super) fn parse_snapshot(value: Value) -> anyhow::Result<Snapshot> {
         bail!("inventory snapshot is not an object");
     };
 
-    let scan_completed_at = parse_timestamp(required_str(&snapshot, "completedAt")?).context("completedAt")?;
-
-    let update_scan_completed_at = match snapshot.get("updateCompletedAt") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(text)) => Some(parse_timestamp(text).context("updateCompletedAt")?),
-        Some(_) => bail!("updateCompletedAt is not a string"),
-    };
+    // A UniGetUI that still reports one scan time for every manager does not report per-manager scans.
+    if snapshot.contains_key("completedAt") || snapshot.contains_key("updateCompletedAt") {
+        bail!("inventory snapshot uses the report-wide scan times");
+    }
 
     let managers = required_array(&snapshot, "managers")?
         .iter()
@@ -48,21 +45,35 @@ pub(super) fn parse_snapshot(value: Value) -> anyhow::Result<Snapshot> {
         .map(|item| parse_package(item).map(|package| package.installed))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    // Updates are advisory and only meaningful with a completed update scan.
-    if update_scan_completed_at.is_some() {
-        let updates = required_array(&snapshot, "updates")?
-            .iter()
-            .map(parse_package)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        merge_updates(&mut packages, updates);
+    // Only a completed scan of a manager may replace that manager's previous rows.
+    let completed: std::collections::HashSet<&str> = managers
+        .iter()
+        .filter(|manager| manager.installed_scan() == ManagerScanState::Completed)
+        .map(|manager| manager.name.as_str())
+        .collect();
+    if !packages
+        .iter()
+        .all(|package| completed.contains(package.manager.as_str()))
+    {
+        bail!("installed package of a manager that is not listed or whose scan did not complete");
     }
+
+    // Updates are advisory and only meaningful with a completed update scan of their manager.
+    let mut updates = required_array(&snapshot, "updates")?
+        .iter()
+        .map(parse_package)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    updates.retain(|update| {
+        managers
+            .iter()
+            .any(|manager| manager.name == update.installed.manager && manager.update_scan_completed_at.is_some())
+    });
+    merge_updates(&mut packages, updates);
 
     Ok(Snapshot {
         packages,
         managers,
         sources,
-        scan_completed_at,
-        update_scan_completed_at,
     })
 }
 
@@ -97,12 +108,38 @@ fn parse_package(item: &Value) -> anyhow::Result<ParsedPackage> {
 fn parse_manager(item: &Value) -> anyhow::Result<PackageManager> {
     let item = item.as_object().context("manager entry is not an object")?;
 
+    // A state this Agent does not know is reported as unspecified, which keeps the manager's previous rows.
+    let installed_scan = match required_str(item, "installedScan")? {
+        "Completed" => ManagerScanState::Completed,
+        "Failed" => ManagerScanState::Failed,
+        "TimedOut" => ManagerScanState::TimedOut,
+        "NotScanned" => ManagerScanState::NotScanned,
+        "Disabled" => ManagerScanState::Disabled,
+        "NotInstalled" => ManagerScanState::NotInstalled,
+        _ => ManagerScanState::Unspecified,
+    };
+    let installed_scan_completed_at = optional_timestamp(item, "installedCompletedAt")?;
+    let update_scan_completed_at = optional_timestamp(item, "updatesCompletedAt")?;
+
+    let completed = installed_scan == ManagerScanState::Completed;
+    anyhow::ensure!(
+        completed == installed_scan_completed_at.is_some(),
+        "installedCompletedAt contradicts installedScan"
+    );
+    anyhow::ensure!(
+        completed || update_scan_completed_at.is_none(),
+        "updatesCompletedAt is set for a manager whose installed scan did not complete"
+    );
+
     Ok(PackageManager {
         name: required_nonempty_str(item, "name")?.to_owned(),
         installed: required_bool(item, "ready")?,
         enabled: required_bool(item, "enabled")?,
         // UniGetUI IPC does not expose manager versions.
         version: String::new(),
+        installed_scan: installed_scan.into(),
+        installed_scan_completed_at,
+        update_scan_completed_at,
     })
 }
 
@@ -125,7 +162,7 @@ fn parse_source(item: &Value) -> anyhow::Result<Option<PackageSource>> {
     }))
 }
 
-/// Sets `available_version` only when exactly one installed package matches and all updates for it agree.
+/// Sets `available_version` only when exactly one installed package matches, it has the update's installed version, and all updates for it agree.
 fn merge_updates(packages: &mut [InstalledPackage], updates: Vec<ParsedPackage>) {
     // `Some(None)` marks a package whose updates conflict.
     let mut merged: std::collections::HashMap<usize, Option<String>> = std::collections::HashMap::new();
@@ -138,9 +175,13 @@ fn merge_updates(packages: &mut [InstalledPackage], updates: Vec<ParsedPackage>)
             .enumerate()
             .filter(|(_, package)| is_same_package(package, update.0));
 
-        let (Some((index, _)), None) = (candidates.next(), candidates.next()) else {
+        let (Some((index, package)), None) = (candidates.next(), candidates.next()) else {
             continue;
         };
+        // The two scans saw different installations, so the update may not apply.
+        if package.version != update.0.version {
+            continue;
+        }
 
         match merged.entry(index) {
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -211,6 +252,13 @@ fn optional_str<'a>(object: &'a Object, key: &str) -> anyhow::Result<Option<&'a 
         Some(Value::String(text)) => Ok(Some(text)),
         Some(_) => bail!("{key} is not a string"),
     }
+}
+
+fn optional_timestamp(object: &Object, key: &str) -> anyhow::Result<Option<prost_types::Timestamp>> {
+    optional_str(object, key)?
+        .map(parse_timestamp)
+        .transpose()
+        .with_context(|| format!("invalid {key}"))
 }
 
 /// A conservative filter: a false positive only omits optional source data.
@@ -308,11 +356,20 @@ mod tests {
         value
     }
 
+    fn manager(name: &str, state: &str, completed_at: Value, updates_completed_at: Value) -> Value {
+        json!({
+            "name": name,
+            "enabled": true,
+            "ready": true,
+            "installedScan": state,
+            "installedCompletedAt": completed_at,
+            "updatesCompletedAt": updates_completed_at,
+        })
+    }
+
     fn snapshot(update_completed_at: Value, packages: Vec<Value>, updates: Vec<Value>) -> Value {
         json!({
-            "completedAt": "2024-01-01T00:00:00Z",
-            "updateCompletedAt": update_completed_at,
-            "managers": [{ "name": "winget", "enabled": true, "ready": true }],
+            "managers": [manager("winget", "Completed", json!("2024-01-01T00:00:00Z"), update_completed_at)],
             "sources": [{ "manager": "winget", "name": "winget", "url": "https://cdn.winget.microsoft.com/cache" }],
             "installedPackages": packages,
             "updates": updates,
@@ -365,13 +422,13 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
     #[rstest::rstest]
-    #[case::installed_positive_offset("completedAt", "2024-01-01T09:00:00+09:00")]
-    #[case::installed_negative_offset("completedAt", "2023-12-31T19:00:00-05:00")]
-    #[case::update_positive_offset("updateCompletedAt", "2024-01-01T09:00:00+09:00")]
-    #[case::update_negative_offset("updateCompletedAt", "2023-12-31T19:00:00-05:00")]
+    #[case::installed_positive_offset("installedCompletedAt", "2024-01-01T09:00:00+09:00")]
+    #[case::installed_negative_offset("installedCompletedAt", "2023-12-31T19:00:00-05:00")]
+    #[case::update_positive_offset("updatesCompletedAt", "2024-01-01T09:00:00+09:00")]
+    #[case::update_negative_offset("updatesCompletedAt", "2023-12-31T19:00:00-05:00")]
     fn non_utc_scan_timestamps_are_rejected(#[case] field: &str, #[case] timestamp: &str) {
         let mut value = snapshot(Value::Null, vec![], vec![]);
-        value[field] = json!(timestamp);
+        value["managers"][0][field] = json!(timestamp);
 
         assert!(parse_snapshot(value).is_err());
     }
@@ -387,8 +444,6 @@ mod tests {
 
         let snapshot = parse_snapshot(value).expect("snapshot is valid");
 
-        assert_eq!(snapshot.scan_completed_at.seconds, 1_704_067_200);
-        assert_eq!(snapshot.update_scan_completed_at, None);
         assert_eq!(
             snapshot.packages,
             vec![InstalledPackage {
@@ -411,52 +466,50 @@ mod tests {
                 installed: true,
                 enabled: true,
                 version: String::new(),
+                installed_scan: ManagerScanState::Completed.into(),
+                installed_scan_completed_at: Some(prost_types::Timestamp {
+                    seconds: 1_704_067_200,
+                    nanos: 0,
+                }),
+                update_scan_completed_at: None,
             }]
         );
         assert_eq!(snapshot.sources.len(), 1);
     }
 
     #[test]
-    fn empty_snapshot_is_valid_and_omitted_update_timestamp_is_none() {
+    fn empty_snapshot_is_valid() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
-        let mut value = snapshot(Value::Null, vec![], vec![]);
-        let object = value.as_object_mut().expect("snapshot is an object");
-        object.remove("updateCompletedAt");
-        object.insert("managers".to_owned(), json!([]));
-        object.insert("sources".to_owned(), json!([]));
+        let value = json!({ "managers": [], "sources": [], "installedPackages": [], "updates": [] });
 
         let snapshot = parse_snapshot(value).expect("empty snapshot is valid");
 
         assert!(snapshot.packages.is_empty() && snapshot.managers.is_empty() && snapshot.sources.is_empty());
-        assert_eq!(snapshot.update_scan_completed_at, None);
     }
 
     #[test]
     fn update_scan_merges_unambiguous_versions_with_its_own_timestamp() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
-        let value = json!({
-            "completedAt": "2024-01-01T00:00:00Z",
-            "updateCompletedAt": "2024-01-01T00:00:10Z",
-            "managers": [],
-            "sources": [],
-            "installedPackages": [
+        let value = snapshot(
+            json!("2024-01-01T00:00:10Z"),
+            vec![
                 package(json!({})),
                 package(json!({ "id": "other", "reportedScope": "User" })),
                 package(json!({ "id": "other", "reportedScope": "Machine" })),
             ],
-            "updates": [
+            vec![
                 package(json!({ "newVersion": "2.0" })),
                 package(json!({ "id": "other", "reportedScope": "User", "newVersion": "3.0" })),
                 package(json!({ "id": "absent", "newVersion": "4.0" })),
             ],
-        });
+        );
 
         let snapshot = parse_snapshot(value).expect("snapshot is valid");
 
         let versions: Vec<_> = snapshot.packages.iter().map(|p| p.available_version.as_str()).collect();
         assert_eq!(versions, ["2.0", "", ""]);
         assert_eq!(
-            snapshot
+            snapshot.managers[0]
                 .update_scan_completed_at
                 .expect("update timestamp is present")
                 .seconds,
@@ -519,7 +572,7 @@ mod tests {
                 "newVersion": new_version,
             }))
         };
-        let value = snapshot(
+        let mut value = snapshot(
             json!("2024-01-01T00:00:10Z"),
             vec![
                 unreported("winget", "WinGet: winget", ""),
@@ -530,6 +583,15 @@ mod tests {
                 unreported("scoop", "Scoop: main", "3.0"),
             ],
         );
+        value["managers"]
+            .as_array_mut()
+            .expect("managers is an array")
+            .push(manager(
+                "scoop",
+                "Completed",
+                json!("2024-01-01T00:00:00Z"),
+                json!("2024-01-01T00:00:10Z"),
+            ));
 
         let packages = parse_snapshot(value).expect("snapshot is valid").packages;
 
@@ -636,25 +698,31 @@ mod tests {
             snapshot(json!("SECRET-TIME"), vec![], vec![]),
             snapshot(json!("2024-01-01T00:00:10Z"), vec![], vec![json!({})]),
         ];
-        for key in ["completedAt", "managers", "sources", "installedPackages"] {
+        for key in ["managers", "sources", "installedPackages", "updates"] {
             let mut value = snapshot(Value::Null, vec![], vec![]);
             value.as_object_mut().expect("snapshot is an object").remove(key);
             cases.push(value);
         }
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §registration
+        for key in ["completedAt", "updateCompletedAt"] {
+            cases.push(json!({ "managers": [], "sources": [], "installedPackages": [], "updates": [], key: "2024-01-01T00:00:00Z" }));
+        }
         let mut value = snapshot(Value::Null, vec![], vec![]);
-        value["completedAt"] = json!("SECRET-TIME");
+        value["managers"][0]["installedCompletedAt"] = json!("SECRET-TIME");
         cases.push(value);
-        let mut value = snapshot(Value::Null, vec![], vec![]);
-        value["managers"] = json!([{ "name": "winget", "enabled": true }]);
-        cases.push(value);
+        for key in ["ready", "installedScan"] {
+            let mut value = snapshot(Value::Null, vec![], vec![]);
+            value["managers"][0]
+                .as_object_mut()
+                .expect("manager is an object")
+                .remove(key);
+            cases.push(value);
+        }
         let mut value = snapshot(Value::Null, vec![], vec![]);
         value["managers"] = json!([
-            { "name": "winget", "enabled": true, "ready": true },
-            { "name": "winget", "enabled": false, "ready": false },
+            manager("winget", "Completed", json!("2024-01-01T00:00:00Z"), Value::Null),
+            manager("winget", "Disabled", Value::Null, Value::Null),
         ]);
-        cases.push(value);
-        let mut value = snapshot(json!("2024-01-01T00:00:10Z"), vec![], vec![]);
-        value.as_object_mut().expect("snapshot is an object").remove("updates");
         cases.push(value);
 
         for value in cases {
@@ -662,5 +730,142 @@ mod tests {
             // oracle: mutant a parse error carries the rejected UniGetUI value into a log or report
             assert!(!error.contains("SECRET"), "{error}");
         }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+    // oracle: mutant one manager's timed-out scan makes the whole inventory unavailable
+    #[test]
+    fn a_failed_manager_does_not_withhold_the_packages_of_another() {
+        let mut value = snapshot(Value::Null, vec![package(json!({}))], vec![]);
+        value["managers"]
+            .as_array_mut()
+            .expect("managers is an array")
+            .push(manager("npm", "TimedOut", Value::Null, Value::Null));
+
+        let snapshot = parse_snapshot(value).expect("snapshot is valid");
+
+        assert_eq!(snapshot.packages.len(), 1);
+        assert_eq!(snapshot.managers[1].installed_scan(), ManagerScanState::TimedOut);
+        assert_eq!(snapshot.managers[1].installed_scan_completed_at, None);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §registration
+    #[rstest::rstest]
+    #[case::failed("Failed", ManagerScanState::Failed)]
+    #[case::timed_out("TimedOut", ManagerScanState::TimedOut)]
+    #[case::not_scanned("NotScanned", ManagerScanState::NotScanned)]
+    #[case::disabled("Disabled", ManagerScanState::Disabled)]
+    #[case::not_installed("NotInstalled", ManagerScanState::NotInstalled)]
+    #[case::unrecognized("Repairing", ManagerScanState::Unspecified)]
+    #[case::wrong_case("completed", ManagerScanState::Unspecified)]
+    fn incomplete_scan_states_map_to_the_wire_enum(#[case] text: &str, #[case] expected: ManagerScanState) {
+        let value = json!({
+            "managers": [manager("winget", text, Value::Null, Value::Null)],
+            "sources": [],
+            "installedPackages": [],
+            "updates": [],
+        });
+
+        let snapshot = parse_snapshot(value).expect("snapshot is valid");
+
+        assert_eq!(snapshot.managers[0].installed_scan(), expected);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §registration
+    #[rstest::rstest]
+    #[case::failed(manager("winget", "Failed", Value::Null, Value::Null))]
+    #[case::unrecognized_state(manager("winget", "Repairing", Value::Null, Value::Null))]
+    #[case::unlisted(manager("npm", "Completed", json!("2024-01-01T00:00:00Z"), Value::Null))]
+    fn packages_of_a_manager_without_a_completed_scan_fail_closed(#[case] manager: Value) {
+        let value = json!({
+            "managers": [manager],
+            "sources": [],
+            "installedPackages": [package(json!({}))],
+            "updates": [],
+        });
+
+        assert!(parse_snapshot(value).is_err());
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §registration
+    #[rstest::rstest]
+    #[case::completed_without_a_time(manager("winget", "Completed", Value::Null, Value::Null))]
+    #[case::failed_with_a_time(manager("winget", "Failed", json!("2024-01-01T00:00:00Z"), Value::Null))]
+    #[case::failed_with_an_update_time(manager("winget", "Failed", Value::Null, json!("2024-01-01T00:00:00Z")))]
+    fn completion_times_contradicting_the_state_fail_closed(#[case] manager: Value) {
+        let value = json!({ "managers": [manager], "sources": [], "installedPackages": [], "updates": [] });
+
+        assert!(parse_snapshot(value).is_err());
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+    #[test]
+    fn updates_apply_only_to_managers_with_a_completed_update_scan() {
+        let value = json!({
+            "managers": [
+                manager("winget", "Completed", json!("2024-01-01T00:00:00Z"), json!("2024-01-01T00:00:10Z")),
+                manager("npm", "Completed", json!("2024-01-01T00:00:20Z"), Value::Null),
+            ],
+            "sources": [],
+            "installedPackages": [package(json!({})), package(json!({ "manager": "npm" }))],
+            "updates": [
+                package(json!({ "newVersion": "2.0" })),
+                package(json!({ "manager": "npm", "newVersion": "3.0" })),
+                package(json!({ "manager": "pip", "newVersion": "4.0" })),
+            ],
+        });
+
+        let snapshot = parse_snapshot(value).expect("snapshot is valid");
+
+        let versions: Vec<_> = snapshot.packages.iter().map(|p| p.available_version.as_str()).collect();
+        assert_eq!(versions, ["2.0", ""]);
+        // oracle: mutant one manager's completion times are reported for another
+        let times: Vec<_> = snapshot
+            .managers
+            .iter()
+            .map(|manager| {
+                (
+                    manager.installed_scan_completed_at.map(|time| time.seconds),
+                    manager.update_scan_completed_at.map(|time| time.seconds),
+                )
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [(Some(1_704_067_200), Some(1_704_067_210)), (Some(1_704_067_220), None)]
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+    #[test]
+    fn an_update_listed_for_another_installed_version_is_not_merged() {
+        let value = snapshot(
+            json!("2024-01-01T00:00:10Z"),
+            vec![package(json!({ "version": "2.0" }))],
+            vec![package(json!({ "version": "1.0", "newVersion": "2.0" }))],
+        );
+
+        let packages = parse_snapshot(value).expect("snapshot is valid").packages;
+
+        assert_eq!(packages[0].available_version, "");
+    }
+
+    // oracle: mutant a stale update of one installation attaches to another installation at its old version
+    #[test]
+    fn a_stale_update_is_not_moved_to_another_installation_of_the_package() {
+        let value = snapshot(
+            json!("2024-01-01T00:00:10Z"),
+            vec![
+                package(json!({ "version": "2.47", "reportedScope": "User" })),
+                package(json!({ "version": "2.46", "reportedScope": "Machine" })),
+            ],
+            vec![package(
+                json!({ "version": "2.46", "reportedScope": "User", "newVersion": "2.47" }),
+            )],
+        );
+
+        let packages = parse_snapshot(value).expect("snapshot is valid").packages;
+
+        assert!(packages.iter().all(|package| package.available_version.is_empty()));
     }
 }
