@@ -142,7 +142,7 @@ fn entry_key(key: &str) -> Option<&str> {
 }
 
 /// Marks the WinGet rows of `packages` that a machine-wide uninstall entry proves, leaving every row unknown when the registry cannot be trusted.
-// UNTESTED: When `MachineRegistryTrust::establish` fails, or the Windows Installer registrations change before every row is checked, no row is marked; tests can neither turn on legacy application compatibility mode nor change `UserData`.
+// UNTESTED: When `MachineRegistryTrust::establish` fails, or the Windows Installer registrations or the profile list change before every row is checked, no row is marked; tests can neither turn on legacy application compatibility mode nor change `UserData` or `ProfileList`.
 #[cfg(windows)]
 pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
     let trust = match now_package_broker::MachineRegistryTrust::establish() {
@@ -156,7 +156,13 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
         }
     };
     let registrations = super::windows_installer::Registrations::read();
+    if registrations.is_none() {
+        warn!("Cannot read Windows Installer registrations; no Windows Installer product reports a machine scope");
+    }
     let profiles = super::windows_installer::Profiles::read(&trust);
+    if profiles.is_none() {
+        warn!("Cannot read the profile list; no entry outside Windows Installer reports a machine scope");
+    }
     mark_machine_rows_if_unchanged(
         packages,
         |view, key| machine_entry(&trust, registrations.as_ref(), profiles.as_ref(), view, key),
@@ -165,10 +171,11 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
             let unchanged = now_package_broker::MachineRegistryTrust::establish().is_ok()
                 && registrations
                     .as_ref()
-                    .is_none_or(|registrations| registrations.are_current());
+                    .is_none_or(|registrations| registrations.are_current())
+                && profiles.as_ref().is_none_or(|profiles| profiles.are_current());
             if !unchanged {
                 warn!(
-                    "Machine registry trust or Windows Installer registrations changed during the inventory; every package reports an unknown scope"
+                    "Machine registry trust, Windows Installer registrations or the profile list changed during the inventory; every package reports an unknown scope"
                 );
             }
             unchanged

@@ -67,7 +67,7 @@ pub(super) fn packed_product_code(key: &str) -> Option<String> {
     Some(packed.to_ascii_uppercase())
 }
 
-/// Returns `location` without the double quotes some installers put around it, when it is a plain local drive path: `<letter>:\` followed by a path with no other `:`, no `/` and no NUL.
+/// Returns `location` without the double quotes some installers put around it, when it is a plain local drive path that names one directory only one way: `<letter>:\` followed by components with no `:`, `/`, NUL or `~`, none empty or ending in `.` or a space, and an optional trailing `\`.
 pub(super) fn plain_install_location(location: &str) -> Option<&str> {
     let location = location
         .strip_prefix('"')
@@ -76,25 +76,83 @@ pub(super) fn plain_install_location(location: &str) -> Option<&str> {
     let [drive, b':', b'\\', rest @ ..] = location.as_bytes() else {
         return None;
     };
-    (drive.is_ascii_alphabetic() && !rest.iter().any(|byte| matches!(byte, b':' | b'/' | b'\0'))).then_some(location)
+    if !drive.is_ascii_alphabetic() || rest.iter().any(|byte| matches!(byte, b':' | b'/' | b'\0')) {
+        return None;
+    }
+    // Windows drops `.` components, resolves `..`, merges empty components, trims trailing dots and spaces, and resolves short names, so a path spelled with any of them can name a profile while reading as another directory.
+    let rest = &location[3..];
+    let components = rest.strip_suffix('\\').unwrap_or(rest);
+    let aliased = |component: &str| component.is_empty() || component.ends_with(['.', ' ']) || component.contains('~');
+    (components.is_empty() || !components.split('\\').any(aliased)).then_some(location)
 }
 
 /// Where Windows Installer registers products for each account.
 #[cfg(windows)]
 const USER_DATA_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
 
-/// The accounts Windows Installer keeps product registrations for, read once per inventory.
+/// The subkeys of a registry key, with the state of the key, of each subkey and optionally of one child of each subkey, as listed.
 #[cfg(windows)]
-pub(super) struct Registrations {
-    user_data: windows_registry::Key,
-    sids: Vec<String>,
-    /// The state of `UserData`, then of each SID's key and its `Products` key, when the SIDs were listed.
+struct Listing {
+    key: windows_registry::Key,
+    names: Vec<String>,
+    child: Option<&'static str>,
     states: Vec<Option<KeyState>>,
 }
 
 /// A key's subkey count and last write time.
 #[cfg(windows)]
 type KeyState = (u32, u32, u32);
+
+#[cfg(windows)]
+impl Listing {
+    /// Lists the subkeys of `key`, failing when the list changes while it is read or cannot be read whole.
+    ///
+    /// Enumeration goes by index, so a subkey removed meanwhile can shift another past it, and a failed step can end it early.
+    /// The subkey count and last write time must match before and after, and the names read must match that count.
+    fn read(key: windows_registry::Key, child: Option<&'static str>) -> Option<Self> {
+        let before = subkey_state(&key)?;
+        let names: Vec<String> = key.keys().ok()?.collect();
+        let states = states(&key, &names, child)?;
+        let complete = u32::try_from(names.len()).ok() == Some(before.0);
+        (complete && states.first() == Some(&Some(before))).then_some(Self {
+            key,
+            names,
+            child,
+            states,
+        })
+    }
+
+    /// Returns whether the key, its subkeys and their children are still in the state they were listed in.
+    fn is_current(&self) -> bool {
+        states(&self.key, &self.names, self.child).as_ref() == Some(&self.states)
+    }
+}
+
+/// Returns the state of `key`, then of each subkey `names` lists and, when `child` is set, of that child of each, `None` standing for a child that does not exist.
+///
+/// Changing a subkey's values changes that subkey's state, and adding a key below a child changes the child's state, or the subkey's when it creates that child.
+#[cfg(windows)]
+fn states(key: &windows_registry::Key, names: &[String], child: Option<&str>) -> Option<Vec<Option<KeyState>>> {
+    use windows::Win32::System::Registry::KEY_WOW64_64KEY;
+
+    let mut states = vec![Some(subkey_state(key)?)];
+    for name in names {
+        let subkey = super::machine_scope::open_existing_without_links(key, name, KEY_WOW64_64KEY.0).ok()??;
+        states.push(Some(subkey_state(&subkey)?));
+        if let Some(child) = child {
+            let child = super::machine_scope::open_existing_without_links(&subkey, child, KEY_WOW64_64KEY.0).ok()?;
+            states.push(match child {
+                Some(child) => Some(subkey_state(&child)?),
+                None => None,
+            });
+        }
+    }
+    Some(states)
+}
+
+/// The accounts Windows Installer keeps product registrations for, read once per inventory.
+#[cfg(windows)]
+pub(super) struct Registrations(Listing);
 
 #[cfg(windows)]
 impl Registrations {
@@ -104,59 +162,32 @@ impl Registrations {
     }
 
     /// Lists the SIDs under the key `path` below `root`, laid out as `Installer\UserData`.
-    ///
-    /// Enumeration goes by index, so a SID removed meanwhile can shift another past it, and a failed step can end it early.
-    /// The subkey count and last write time must match before and after, and the SIDs read must match that count, or a missed registration could make a per-user product machine-wide.
     fn read_at(root: &windows_registry::Key, path: &str) -> Option<Self> {
         use windows::Win32::System::Registry::KEY_WOW64_64KEY;
 
         let user_data = super::machine_scope::open_without_links(root, path, KEY_WOW64_64KEY.0)?;
-        let before = subkey_state(&user_data)?;
-        let sids: Vec<String> = user_data.keys().ok()?.collect();
-        let states = states(&user_data, &sids)?;
-        let complete = u32::try_from(sids.len()).ok() == Some(before.0);
-        (complete && states.first() == Some(&Some(before))).then_some(Self {
-            user_data,
-            sids,
-            states,
-        })
+        Listing::read(user_data, Some("Products")).map(Self)
     }
 
     /// Returns whether the SIDs under `Installer\UserData` and the products registered under each are still in the state they were listed in, so that no registration added since can have been missed.
     pub(super) fn are_current(&self) -> bool {
-        states(&self.user_data, &self.sids).as_ref() == Some(&self.states)
+        self.0.is_current()
     }
-}
-
-/// Returns the state of `user_data`, then of each SID's key and its `Products` key, `None` standing for a `Products` key that does not exist.
-///
-/// Adding a registration changes the state of the `Products` key it is added to, or of the SID's key when it creates that `Products` key.
-#[cfg(windows)]
-fn states(user_data: &windows_registry::Key, sids: &[String]) -> Option<Vec<Option<KeyState>>> {
-    use windows::Win32::System::Registry::KEY_WOW64_64KEY;
-
-    let mut states = vec![Some(subkey_state(user_data)?)];
-    for sid in sids {
-        let key = super::machine_scope::open_existing_without_links(user_data, sid, KEY_WOW64_64KEY.0).ok()??;
-        states.push(Some(subkey_state(&key)?));
-        let products = super::machine_scope::open_existing_without_links(&key, "Products", KEY_WOW64_64KEY.0).ok()?;
-        states.push(match products {
-            Some(products) => Some(subkey_state(&products)?),
-            None => None,
-        });
-    }
-    Some(states)
 }
 
 /// The profile directories of every account and the directory Windows creates new profiles in, as administrators recorded them.
 #[cfg(windows)]
-pub(super) struct Profiles(Vec<std::path::PathBuf>);
+pub(super) struct Profiles {
+    directories: Vec<std::path::PathBuf>,
+    /// The profile list the directories were read from.
+    listing: Option<Listing>,
+}
 
 #[cfg(windows)]
 impl Profiles {
-    /// Reads `ProfilesDirectory` and every `ProfileImagePath` under `ProfileList`, from keys reached without a registry link that only trusted principals can change.
+    /// Reads `ProfilesDirectory` and every `ProfileImagePath` under `ProfileList`, from keys reached without a registry link that only trusted principals can change, failing when the list changes while it is read.
     // UNTESTED: `ProfilesDirectory` and the `ProfileImagePath` of every profile are read from `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList` in the 64-bit view, expanded as Windows expands them, and any failure other than a profile without `ProfileImagePath` withholds every directory.
-    // A missed directory would let an entry recording an installation in that profile prove `MACHINE`; check the key path and the trust checks when changing this function.
+    // A missed directory would let an entry recording an installation in that profile prove `MACHINE`; check the key path, the trust checks and the listing checks when changing this function.
     pub(super) fn read(trust: &now_package_broker::MachineRegistryTrust) -> Option<Self> {
         use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{HKEY, KEY_WOW64_64KEY};
@@ -169,8 +200,9 @@ impl Profiles {
         // SAFETY: `list` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
         unsafe { trust.verify_key(HKEY(list.as_raw()), "profile list") }.ok()?;
         let mut directories = vec![expand_environment(&list.get_hstring("ProfilesDirectory").ok()?)?];
-        for sid in list.keys().ok()? {
-            let key = super::machine_scope::open_without_links(&list, &sid, KEY_WOW64_64KEY.0)?;
+        let listing = Listing::read(list, None)?;
+        for sid in &listing.names {
+            let key = super::machine_scope::open_without_links(&listing.key, sid, KEY_WOW64_64KEY.0)?;
             // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
             unsafe { trust.verify_key(HKEY(key.as_raw()), "profile key") }.ok()?;
             match key.get_hstring("ProfileImagePath") {
@@ -179,7 +211,15 @@ impl Profiles {
                 Err(_) => return None,
             }
         }
-        Some(Self(directories))
+        Some(Self {
+            directories,
+            listing: Some(listing),
+        })
+    }
+
+    /// Returns whether the profile list is still in the state it was read in, so that no profile added or moved since can have been missed.
+    pub(super) fn are_current(&self) -> bool {
+        self.listing.as_ref().is_none_or(Listing::is_current)
     }
 
     /// Returns whether `location` is a plain local drive path outside every directory, compared as written.
@@ -187,13 +227,12 @@ impl Profiles {
         plain_install_location(location).is_some_and(|location| {
             let location = std::path::Path::new(location);
             !self
-                .0
+                .directories
                 .iter()
                 .any(|directory| now_package_broker::path_within(location, directory))
         })
     }
 }
-
 /// Expands environment references the way Windows expands a `REG_EXPAND_SZ` value, from the Agent's environment.
 #[cfg(windows)]
 fn expand_environment(text: &windows_registry::HSTRING) -> Option<std::path::PathBuf> {
@@ -268,11 +307,10 @@ pub(super) fn read_entry_owner(
     };
 
     let mut found = Vec::new();
-    for sid in &registrations.sids {
+    for sid in &registrations.0.names {
         let path = format!(r"{sid}\Products\{packed}");
         let registration =
-            match super::machine_scope::open_existing_without_links(&registrations.user_data, &path, KEY_WOW64_64KEY.0)
-            {
+            match super::machine_scope::open_existing_without_links(&registrations.0.key, &path, KEY_WOW64_64KEY.0) {
                 Ok(Some(registration)) => registration,
                 Ok(None) => continue,
                 Err(()) => return EntryOwner::Unknown,
@@ -377,6 +415,12 @@ mod tests {
             r"C:\App:stream",
             "C:\\App\0",
             r#""C:\App"#,
+            r"C:\Program Files\..\Users\alice\App",
+            r"C:\Program Files\.\App",
+            r"C:\\Users\alice\App",
+            r"C:\Users.\alice\App",
+            r"C:\Users \alice\App",
+            r"C:\PROGRA~1\App",
         ] {
             assert_eq!(plain_install_location(location), None, "{location}");
         }
@@ -386,7 +430,10 @@ mod tests {
     #[test]
     fn install_location_inside_a_profile_or_the_profiles_directory_is_not_outside_them() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
-        let profiles = Profiles(vec![r"C:\Users".into(), r"D:\Profiles\alice".into()]);
+        let profiles = Profiles {
+            directories: vec![r"C:\Users".into(), r"D:\Profiles\alice".into()],
+            listing: None,
+        };
 
         assert!(profiles.exclude(r"C:\Program Files\Git\"));
         assert!(profiles.exclude(r"D:\Profiles\alice2\App"));
