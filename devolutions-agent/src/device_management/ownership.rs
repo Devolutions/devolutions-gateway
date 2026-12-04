@@ -507,43 +507,57 @@ fn install_location_scope(
     Some((scope.filter(|_| belongs), fold_key_case(&identity)))
 }
 
-/// Returns the version a NuGet manifest's `version` element declares, ignoring comments and character data, or `None` unless exactly one such element exists.
+/// Returns the text of a NuGet manifest's only `version` element, or `None` when the manifest has none, several, or one this reading cannot take at face value.
+///
+/// Comments and processing instructions are skipped, and character data is skipped outside the `version` element.
+/// A `version` element holding character data or another element, a prefixed `version` element, a document type declaration, or a tag left open makes the result `None`.
+/// The manifest is read in one pass, so its length bounds the work.
 fn nuspec_version(nuspec: &str) -> Option<String> {
-    let mut text = String::with_capacity(nuspec.len());
-    let mut rest = nuspec;
-    loop {
-        let comment = rest.find("<!--");
-        let data = rest.find("<![CDATA[");
-        let (start, close) = match (comment, data) {
-            (Some(comment), Some(data)) if data < comment => (data, "]]>"),
-            (Some(comment), _) => (comment, "-->"),
-            (None, Some(data)) => (data, "]]>"),
-            (None, None) => break,
-        };
-        text.push_str(&rest[..start]);
-        let end = rest[start..].find(close)?;
-        rest = &rest[start + end + close.len()..];
-    }
-    text.push_str(rest);
-
     let mut found = None;
-    let mut rest = text.as_str();
-    while let Some(start) = rest.find("<version") {
-        let after = &rest[start + "<version".len()..];
-        if !after.starts_with(|next: char| next == '>' || next == '/' || next.is_whitespace()) {
-            rest = after;
-            continue;
+    let mut text: Option<String> = None;
+    let mut rest = nuspec;
+    while let Some(start) = rest.find('<') {
+        if let Some(text) = &mut text {
+            text.push_str(&rest[..start]);
         }
-        let open_end = after.find('>')?;
-        if found.is_some() || after[..open_end].trim_end().ends_with('/') {
+        let tag = &rest[start..];
+        let past = |close: &str| tag.find(close).map(|end| end + close.len());
+        let consumed = if tag.starts_with("<!--") {
+            past("-->")?
+        } else if tag.starts_with("<![CDATA[") {
+            if text.is_some() {
+                return None;
+            }
+            past("]]>")?
+        } else if tag.starts_with("<?") {
+            past("?>")?
+        } else if tag.starts_with("<!") {
             return None;
-        }
-        let body = &after[open_end + 1..];
-        let end = body.find("</version")?;
-        found = Some(body[..end].trim().to_owned());
-        rest = &body[end..];
+        } else {
+            let end = tag.find('>')?;
+            let inner = &tag[1..end];
+            let (closing, body) = match inner.strip_prefix('/') {
+                Some(body) => (true, body),
+                None => (false, inner),
+            };
+            let name = body
+                .split(|character: char| character.is_whitespace() || character == '/')
+                .next()?;
+            let is_version = name == "version" || name.ends_with(":version");
+            if is_version && name != "version" {
+                return None;
+            }
+            match (is_version, closing, text.take()) {
+                (true, true, Some(version)) if body.trim_end() == "version" => found = Some(version.trim().to_owned()),
+                (true, false, None) if found.is_none() && !body.trim_end().ends_with('/') => text = Some(String::new()),
+                (false, _, None) => {}
+                _ => return None,
+            }
+            end + 1
+        };
+        rest = &tag[consumed..];
     }
-    found
+    text.is_none().then_some(found).flatten()
 }
 
 /// Returns whether the directory `relative` below the checked directory holds the metadata of `id` at `version`, as the Python installed-project specification records it.
@@ -698,7 +712,7 @@ pub(super) fn classify_device_rows(
             .as_ref()
             .is_none_or(|registrations| registrations.are_current())
             && installations
-                .profiles
+                .entry_profiles
                 .as_ref()
                 .is_none_or(|profiles| profiles.are_current());
         if !current {
@@ -773,7 +787,13 @@ impl DeviceInstallations<'_> {
         }
         let session_user = self.session_user.as_ref()?;
         let mut found = None;
-        session_user.run(&mut || found = lookup()).ok()?;
+        if let Err(error) = session_user.run(&mut || found = lookup()) {
+            warn!(
+                error = format!("{error:#}"),
+                "Cannot act as the target user for an install folder lookup"
+            );
+            return None;
+        }
         found
     }
 }
@@ -961,6 +981,9 @@ impl Installations for DeviceInstallations<'_> {
             return Some((DirectoryOwner::TargetUser, final_path));
         }
 
+        if self.deadline <= std::time::Instant::now() {
+            return None;
+        }
         // The volume path holds no drive letter a user could redefine, and every directory on it is opened without following a link.
         let machine = now_package_broker::open_machine_directory(&resolved.volume_path).ok()?;
         self.directory = Some(CheckedDirectory::Machine(machine));
@@ -968,6 +991,9 @@ impl Installations for DeviceInstallations<'_> {
     }
 
     fn contains(&mut self, relative: &[&str], file: bool) -> bool {
+        if self.deadline <= std::time::Instant::now() {
+            return false;
+        }
         match &self.directory {
             Some(CheckedDirectory::Machine(directory)) => directory.contains(relative, file),
             Some(CheckedDirectory::User(directory)) => self
@@ -980,6 +1006,9 @@ impl Installations for DeviceInstallations<'_> {
     fn read(&mut self, relative: &[&str]) -> Option<String> {
         const MAX_METADATA_BYTES: u64 = 1 << 20;
 
+        if self.deadline <= std::time::Instant::now() {
+            return None;
+        }
         let content = match &self.directory {
             Some(CheckedDirectory::Machine(directory)) => directory.read(relative, MAX_METADATA_BYTES).ok()?,
             Some(CheckedDirectory::User(directory)) => self.as_user(|| {
@@ -995,13 +1024,33 @@ impl Installations for DeviceInstallations<'_> {
         String::from_utf8(content).ok()
     }
 
-    // UNTESTED: The roots are Scoop's global `apps` (`SCOOP_GLOBAL`, by default `%ProgramData%\scoop`), Chocolatey's `lib` (`ChocolateyInstall`, by default `%ProgramData%\chocolatey`), and the four module directories of every user that Windows PowerShell and PowerShell 7 search by default, expanded from the Agent's environment, which holds the machine's variables.
+    // UNTESTED: The roots are Scoop's global `apps` (`SCOOP_GLOBAL`, `%ProgramData%\scoop` only when it is unset), Chocolatey's `lib` (`ChocolateyInstall`, `%ProgramData%\chocolatey` only when it is unset), the two module directories of every user that Windows PowerShell searches by default, and those two plus PowerShell 7's two for `pwsh`, expanded from the Agent's environment, which holds the machine's variables.
     // Tests use a fake for this check; a wrong root or a prefix match instead of equality would let an application's private copy prove `MACHINE`, so check each root against its manager's documentation when changing it.
     fn is_machine_root(&mut self, manager: &str, directory: &str) -> bool {
+        // A manager uses its default root only when the variable that moves it is not set.
+        let configured = |variable: &str, root: &'static str, default: &'static str| {
+            if std::env::var_os(variable).is_some() {
+                root
+            } else {
+                default
+            }
+        };
         let roots: &[&str] = match manager {
-            "scoop" => &[r"%SCOOP_GLOBAL%\apps", r"%ProgramData%\scoop\apps"],
-            "chocolatey" => &[r"%ChocolateyInstall%\lib", r"%ProgramData%\chocolatey\lib"],
-            "winps" | "pwsh" => &[
+            "scoop" => &[configured(
+                "SCOOP_GLOBAL",
+                r"%SCOOP_GLOBAL%\apps",
+                r"%ProgramData%\scoop\apps",
+            )],
+            "chocolatey" => &[configured(
+                "ChocolateyInstall",
+                r"%ChocolateyInstall%\lib",
+                r"%ProgramData%\chocolatey\lib",
+            )],
+            "winps" => &[
+                r"%ProgramFiles%\WindowsPowerShell\Modules",
+                r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules",
+            ],
+            "pwsh" => &[
                 r"%ProgramFiles%\WindowsPowerShell\Modules",
                 r"%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules",
                 r"%ProgramFiles%\PowerShell\Modules",
@@ -1998,6 +2047,41 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn nuspec_version_is_the_text_of_its_only_version_element() {
+        // oracle: reference XML 1.0 §2.4-2.7 and §3.1: comments and processing instructions are not character data, CDATA sections are, and an end tag is `</` Name S? `>`, https://www.w3.org/TR/xml/
+        let read = |nuspec: &str| nuspec_version(nuspec);
+
+        assert_eq!(
+            read("<package><metadata><version>2.47.0</version></metadata></package>").as_deref(),
+            Some("2.47.0")
+        );
+        assert_eq!(
+            read("<metadata><version >1.8</version ><releaseNotes><![CDATA[<version>1.7</version>]]></releaseNotes><!-- <version>1.6</version> --></metadata>").as_deref(),
+            Some("1.8")
+        );
+        assert_eq!(read("<version>1<!-- note -->.8</version>").as_deref(), Some("1.8"));
+        assert_eq!(
+            read(&format!("{}<version>3.0</version>", "<!---->".repeat(100_000))).as_deref(),
+            Some("3.0")
+        );
+        for nuspec in [
+            "<version>1<![CDATA[.2]]>.3</version>",
+            "<version>1.0</version",
+            "<version>1.0</versionExtra>",
+            "<version>1.0</version extra>",
+            "<?pi <version>8.0</version> ?><n:version>7.0</n:version>",
+            "<version>1.0</version><version>1.0</version>",
+            "<version>1.<b/>0</version>",
+            "<version/>",
+            "<!DOCTYPE package [<!ENTITY v \"1.0\">]><version>&v;</version>",
+            "<metadata><id>git</id></metadata>",
+            "<version>1.0",
+        ] {
+            assert_eq!(read(nuspec), None, "{nuspec}");
+        }
     }
 
     const MACHINE: DirectoryOwner = DirectoryOwner::Machine;
