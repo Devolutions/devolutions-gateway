@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use tracing::warn;
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::utils::{self, WideString};
@@ -75,9 +75,24 @@ impl ElevatedEnvironment {
         var(&self.vars, name)
     }
 
-    #[cfg(test)]
     pub(super) fn profile(&self) -> &Path {
         &self.profile
+    }
+
+    /// Refuse to run LocalSystem Chocolatey with this environment if Chocolatey's `Update-SessionEnvironment` would move `TEMP` out of the run's profile.
+    ///
+    /// It skips the user variables, which keep `TEMP` in the profile, when `USERNAME` is `SYSTEM` or the computer account; see [`set_account_variables`].
+    pub(super) fn verify_refresh_keeps_profile_temp(&self) -> anyhow::Result<()> {
+        let user = self.var("USERNAME").unwrap_or_default();
+        let computer_account = format!("{}$", self.var("COMPUTERNAME").unwrap_or_default());
+        // Chocolatey 2 compares case-sensitively and Chocolatey 1 case-insensitively.
+        if user.eq_ignore_ascii_case("SYSTEM") || user.eq_ignore_ascii_case(&computer_account) {
+            bail!(
+                "the requester's account name, '{user}', makes Chocolatey's environment refresh move TEMP to the shared machine folder, so its elevated Chocolatey operations can't run as LocalSystem"
+            );
+        }
+
+        Ok(())
     }
 
     #[cfg(test)]
@@ -324,6 +339,29 @@ mod tests {
         let profile = elevated.profile().to_owned();
         drop(elevated);
         assert!(!profile.exists(), "the profile folder is removed with the environment");
+    }
+
+    // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/Chocolatey.PowerShell/Helpers/EnvironmentHelper.cs:220-232 and chocolatey/choco@d310003c28c8c152552dc9fa774f3cd63a5c7819:src/chocolatey.resources/helpers/functions/Update-SessionEnvironment.ps1:69-73 read the user variables unless USERNAME is SYSTEM or COMPUTERNAME followed by $
+    #[test]
+    fn requesters_named_like_system_get_no_local_system_chocolatey_run() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+            .expect("build the elevated environment");
+        elevated.set_var("COMPUTERNAME", "HOST");
+
+        for (user, refused) in [
+            ("SYSTEM", true),
+            ("system", true),
+            ("HOST$", true),
+            ("host$", true),
+            ("alice", false),
+            ("SYSTEM2", false),
+            ("HOST", false),
+        ] {
+            elevated.set_var("USERNAME", user);
+
+            assert_eq!(elevated.verify_refresh_keeps_profile_temp().is_err(), refused, "{user}");
+        }
     }
 
     // oracle: reference powershell.exe (Windows PowerShell 5.1), run live with the elevated environment

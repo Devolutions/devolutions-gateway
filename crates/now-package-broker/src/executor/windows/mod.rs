@@ -518,13 +518,25 @@ fn run_plan(
         None => None,
     };
 
-    // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
-    // The broker keeps the cleanup folders open until it exits, so nothing deletes or renames them while this run, a later one, or one that outlives this plan may still delete them.
-    // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan reuses the folders.
     if let Some(elevated) = &elevated_env
         && ctx.elevated_account == ElevatedAccount::LocalSystem
     {
-        machine_temp::pin_cleanup_folders(elevated.vars())?;
+        // SECURITY: Package scripts of a LocalSystem run keep `TEMP` in the run's profile only if Chocolatey's environment refresh reads the user variables; see `set_account_variables`.
+        // UNTESTED: A LocalSystem plan whose requester is named `SYSTEM` or after the computer account is refused before any process starts.
+        // No test has an elevated requester with such a name; check that this call stays before the first process.
+        elevated.verify_refresh_keeps_profile_temp()?;
+
+        // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
+        // The broker keeps the cleanup folders open until it exits, so nothing deletes or renames them while this run, a later one, or one that outlives this plan may still delete them.
+        // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan reuses the folders.
+        let pinned = machine_temp::pin_cleanup_folders(elevated.vars(), Some(elevated.profile()));
+        // A plan can wait here while another secures the folders, and a cancellation meanwhile takes precedence over the outcome.
+        // UNTESTED: A LocalSystem plan canceled while the folders were being secured reports the cancellation, even when securing them failed.
+        // Tests can't obtain an elevated token; check that this test stays between securing the folders and the first process.
+        if ctx.cancel_token.is_cancelled() {
+            return Err(anyhow::Error::new(OperationCanceled));
+        }
+        pinned?;
     }
 
     // Elevated kills are limited to the requester's processes in the requester's session, also when the plan itself runs as LocalSystem in session 0.
@@ -2370,7 +2382,7 @@ mod tests {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "$text = [Environment]::GetFolderPath('MyDocuments') + \"`n\" + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine'); \
+                "$text = [Environment]::GetFolderPath('MyDocuments', 'DoNotVerify') + \"`n\" + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine'); \
                  $bytes = [Text.Encoding]::UTF8.GetBytes($text); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)",
             ])
             .stdin(std::process::Stdio::null())
@@ -2727,6 +2739,10 @@ mod tests {
             );
         }
 
+        // The broker's startup pass, which expands the machine `TEMP` with the machine environment, finds the folders the plan secured with its own environment.
+        super::machine_temp::pin_cleanup_folders_with_machine_environment()
+            .expect("the startup pass reuses the folders the plan secured");
+
         // A second plan reuses the cleanup folders the broker still keeps open, and its Chocolatey run, whose cleanup can't delete them, still succeeds.
         let mut command = ctx.command.clone();
         command.push("--force".to_owned());
@@ -2739,6 +2755,11 @@ mod tests {
         assert_eq!(
             second.exit_code, 0,
             "the second Chocolatey run failed: {}",
+            second.stdout
+        );
+        assert!(
+            second.stdout.contains("BROKER_E2E identity="),
+            "the second Chocolatey run didn't reinstall the package: {}",
             second.stdout
         );
     }

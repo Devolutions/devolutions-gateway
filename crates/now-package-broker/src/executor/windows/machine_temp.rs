@@ -5,7 +5,8 @@
 //! A user who created a junction at `x`, or at or below `NuGetScratch`, would have SYSTEM change or delete files anywhere.
 //! When it starts, and before each such run for a folder it couldn't secure yet, the broker leaves both folders, `NuGetScratch` and `x`, as folders only administrators can change.
 //! It then keeps them open until it exits, so nothing deletes or renames them, including a Chocolatey run outside the broker or one that outlived its plan.
-//! While the broker runs, administrators can't delete them or rename the machine `TEMP` folder either.
+//! A folder kept open isn't checked again, since only administrators can add entries to it.
+//! While the broker runs, administrators can't delete them or rename the machine `TEMP` folder either, and Chocolatey runs as SYSTEM outside the broker fail to delete `NuGetScratch` as the broker's own runs do.
 //!
 //! The broker trusts the machine `TEMP` folder itself, which administrators choose: users can't rename or replace `C:\Windows\Temp`.
 
@@ -78,16 +79,13 @@ static PINNED: PinnedFolders = PinnedFolders::new();
 
 /// Secure the cleanup folders on a thread of their own, so the broker starts without waiting for them, and log the outcome.
 ///
-/// Securing them at startup rather than at the first LocalSystem Chocolatey plan leaves no window after an Agent restart in which a Chocolatey run outside the broker could meet a junction there.
+/// Securing them at startup rather than at the first LocalSystem Chocolatey plan closes, once it succeeds, the window after an Agent restart in which a Chocolatey run outside the broker could meet a junction there.
 /// A failure only delays the protection: the next LocalSystem Chocolatey plan secures the folders, or is refused.
 pub(super) fn pin_cleanup_folders_in_background() {
     let spawned = std::thread::Builder::new()
         .name("pin-chocolatey-cleanup-folders".to_owned())
         .spawn(|| {
-            // LocalSystem Chocolatey runs get the machine environment, and a plan whose `TEMP` resolves to another folder pins that one too.
-            let pinned = win_api_wrappers::utils::environment_block(None, false)
-                .context("failed to load the machine environment block")
-                .and_then(|vars| pin_cleanup_folders(&vars));
+            let pinned = pin_cleanup_folders_with_machine_environment();
             match pinned {
                 Ok(()) => info!("Secured the machine TEMP folders LocalSystem Chocolatey deletes"),
                 Err(error) => warn!(
@@ -101,8 +99,20 @@ pub(super) fn pin_cleanup_folders_in_background() {
     }
 }
 
+/// Pin the cleanup folders as the broker does at startup, expanding the machine `TEMP` with the machine environment.
+///
+/// LocalSystem Chocolatey runs get the machine environment, and a plan whose `TEMP` resolves to another folder pins that one too.
+pub(super) fn pin_cleanup_folders_with_machine_environment() -> anyhow::Result<()> {
+    let vars = win_api_wrappers::utils::environment_block(None, false)
+        .context("failed to load the machine environment block")?;
+
+    pin_cleanup_folders(&vars, None)
+}
+
 /// Leave each folder Chocolatey deletes from the machine `TEMP` that the broker doesn't keep open yet as a folder only administrators can change, and keep it open until the broker exits.
-pub(super) fn pin_cleanup_folders(vars: &HashMap<String, String>) -> anyhow::Result<()> {
+///
+/// Nothing is pinned when the machine `TEMP` resolves into `run_profile`, the profile folder of the plan whose environment `vars` is.
+pub(super) fn pin_cleanup_folders(vars: &HashMap<String, String>, run_profile: Option<&Path>) -> anyhow::Result<()> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
     let temp = super::registry_string(
@@ -112,7 +122,20 @@ pub(super) fn pin_cleanup_folders(vars: &HashMap<String, String>) -> anyhow::Res
     )?
     .context("the machine environment has no TEMP variable")?;
 
-    PINNED.pin(Path::new(&chocolatey_temp_folder(temp, vars)), &CLEANUP_FOLDERS)
+    PINNED.pin(
+        Path::new(&chocolatey_temp_folder(temp, vars)),
+        &CLEANUP_FOLDERS,
+        run_profile,
+    )
+}
+
+/// Open the folder at `path` to resolve it and open entries relative to it.
+fn open_folder(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
 }
 
 /// Open handles to secured cleanup folders, with each folder's path.
@@ -131,19 +154,26 @@ impl PinnedFolders {
         }
     }
 
-    /// Leave each of `names` in the folder `temp` that isn't open here yet as a folder only administrators can change, and keep it open.
-    fn pin(&self, temp: &Path, names: &[&str]) -> anyhow::Result<()> {
-        let temp_folder = OpenOptions::new()
-            .access_mode((FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES).0)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-            .open(temp)
-            .with_context(|| format!("failed to open the temporary folder '{}'", temp.display()))?;
+    /// Leave each of `names` in the folder `temp` that isn't open here yet as a folder only administrators can change, and keep it open, unless `temp` is inside the folder `run_profile`.
+    fn pin(&self, temp: &Path, names: &[&str], run_profile: Option<&Path>) -> anyhow::Result<()> {
+        let temp_folder =
+            open_folder(temp).with_context(|| format!("failed to open the temporary folder '{}'", temp.display()))?;
         // The folder checks compare the path of each folder with the path its handle resolves to, so they need the spelling Windows resolves `TEMP` to.
         let temp = policy_security::final_path_from_handle(&temp_folder)
             .with_context(|| format!("failed to resolve the temporary folder '{}'", temp.display()))?;
 
-        // Plans and the broker's startup wait for each other only while a folder is being secured, which takes a few file operations.
+        // A machine `TEMP` named after a profile variable resolves into the run's profile, a new folder only administrators can change, which the broker removes after the run.
+        // Keeping folders open there would keep the broker from removing the profile, for each run.
+        if let Some(profile) = run_profile {
+            let profile = open_folder(profile)
+                .and_then(|folder| policy_security::final_path_from_handle(&folder).map_err(std::io::Error::other))
+                .with_context(|| format!("failed to resolve the run's profile '{}'", profile.display()))?;
+            if temp.starts_with(&profile) {
+                return Ok(());
+            }
+        }
+
+        // Plans and the broker's startup wait for each other only while folders are being secured, which checks every entry below a folder found there.
         let mut folders = self.folders.lock();
         for name in names {
             let path = temp.join(name);
@@ -452,7 +482,7 @@ mod tests {
     /// Pin the cleanup folder `NAME` of `temp` in a store of the test's own, which closes it when dropped.
     fn pin(temp: &Path) -> anyhow::Result<PinnedFolders> {
         let pinned = PinnedFolders::new();
-        pinned.pin(temp, &[NAME])?;
+        pinned.pin(temp, &[NAME], None)?;
         Ok(pinned)
     }
 
@@ -675,6 +705,12 @@ mod tests {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let path = temp.path().join(NAME);
         std::fs::create_dir(&path).expect("create the folder");
+        // The error names the folder as Windows resolves it, which differs from the runners' `TEMP`, written with short names.
+        let resolved = std::fs::canonicalize(&path).expect("resolve the folder");
+        let resolved = resolved
+            .to_str()
+            .and_then(|resolved| resolved.strip_prefix(r"\\?\"))
+            .expect("a local path");
         // Only a handle with read, write or delete access, such as listing the folder, takes part in sharing checks.
         let _held = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY.0)
@@ -688,7 +724,7 @@ mod tests {
             .expect_err("a folder nobody can clear must refuse the plan");
 
         assert!(
-            format!("{error:#}").contains(&format!("another process keeps '{}' open", path.display())),
+            format!("{error:#}").contains(&format!("another process keeps '{resolved}' open")),
             "{error:#}"
         );
     }
@@ -777,11 +813,13 @@ mod tests {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let path = temp.path().join(NAME);
         let pinned = PinnedFolders::new();
-        pinned.pin(temp.path(), &[NAME]).expect("secure the cleanup folder");
+        pinned
+            .pin(temp.path(), &[NAME], None)
+            .expect("secure the cleanup folder");
 
         // Securing the folder again would meet the broker's own handle, which doesn't share deletion.
         pinned
-            .pin(temp.path(), &[NAME, "x"])
+            .pin(temp.path(), &[NAME, "x"], None)
             .expect("a later plan reuses the pinned folder");
 
         assert_eq!(
@@ -799,5 +837,28 @@ mod tests {
         }
         drop(pinned);
         std::fs::remove_dir(&path).expect("delete the cleanup folder once the broker closed it");
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_machine_temp_inside_the_run_profile_is_left_alone() {
+        let profile = tempfile::tempdir().expect("create the run's profile");
+        let elsewhere = tempfile::tempdir().expect("create another folder");
+        let inside = profile.path().join(r"AppData\Local\Temp");
+        std::fs::create_dir_all(&inside).expect("create the profile's temporary folder");
+
+        for (case, temp, pinned) in [
+            ("inside", inside.as_path(), false),
+            ("elsewhere", elsewhere.path(), true),
+        ] {
+            let store = PinnedFolders::new();
+
+            store
+                .pin(temp, &[NAME], Some(profile.path()))
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+
+            assert_eq!(temp.join(NAME).exists(), pinned, "{case}");
+            assert_eq!(store.folders.lock().len(), usize::from(pinned), "{case}");
+        }
     }
 }

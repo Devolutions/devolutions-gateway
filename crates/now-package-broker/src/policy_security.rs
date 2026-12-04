@@ -875,14 +875,7 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
 ///
 /// For a folder whose parent the caller trusts, so that the folder can be verified through a handle that keeps it from being renamed meanwhile.
 pub(crate) fn verify_admin_only_folder_tree(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
-    verify_local_plain_directory(handle, path, subject)?;
-    verify_handle_security(
-        handle,
-        subject,
-        TrustedWriters::InstallLocation,
-        INSTALL_LOCATION_TAMPER_MASK,
-    )
-    .with_context(|| format!("{subject} is writable by non-administrators"))?;
+    verify_admin_only_folder(handle, path, subject)?;
 
     // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
     verify_folder_contents(path, subject)
@@ -893,14 +886,7 @@ fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<F
     let handle = install_location_pin_options()
         .open(path)
         .with_context(|| format!("failed to open {subject}"))?;
-    verify_local_plain_directory(&handle, path, subject)?;
-    verify_handle_security(
-        &handle,
-        subject,
-        TrustedWriters::InstallLocation,
-        INSTALL_LOCATION_TAMPER_MASK,
-    )
-    .with_context(|| format!("{subject} is writable by non-administrators"))?;
+    verify_admin_only_folder(&handle, path, subject)?;
     retain_ancestor_directories(
         path.parent(),
         TrustedWriters::AdminOrTrustedInstaller,
@@ -909,6 +895,18 @@ fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<F
     )?;
 
     Ok(handle)
+}
+
+/// Verify that the folder `handle`, opened from `path`, is a local folder that only administrators can change, not a reparse point.
+fn verify_admin_only_folder(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
+    verify_local_plain_directory(handle, path, subject)?;
+    verify_handle_security(
+        handle,
+        subject,
+        TrustedWriters::InstallLocation,
+        INSTALL_LOCATION_TAMPER_MASK,
+    )
+    .with_context(|| format!("{subject} is writable by non-administrators"))
 }
 
 /// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
