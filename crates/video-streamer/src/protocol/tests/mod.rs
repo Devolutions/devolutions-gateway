@@ -914,7 +914,19 @@ fn spawn_v3_session<S>(
 where
     S: Stream<Item = anyhow::Result<SegmentEvent>> + Send + 'static,
 {
+    spawn_v3_session_with(transport, source, |_| {})
+}
+
+fn spawn_v3_session_with<S>(
+    transport: ChannelTransport,
+    source: S,
+    prepare: impl FnOnce(&NormalizedSession),
+) -> (tokio::task::JoinHandle<anyhow::Result<()>>, mpsc::Receiver<()>)
+where
+    S: Stream<Item = anyhow::Result<SegmentEvent>> + Send + 'static,
+{
     let (session, key_frame_requests) = crate::normalizer::test_session_with_requests(source);
+    prepare(&session);
     let task = tokio::spawn(async move {
         let mut transport = CodecTransport::new(transport);
         let mut segments = SessionSegments::new(session, ShadowProtocolVersion::V3);
@@ -1028,5 +1040,27 @@ async fn a_turned_down_key_frame_request_is_asked_again() {
 
     receive_key_frame_request(&mut key_frame_requests).await;
     receive_key_frame_request(&mut key_frame_requests).await;
+    task.abort();
+}
+
+// oracle: intent devolutions-gateway/src/streaming.intent.md §synthetic-key-frames
+#[tokio::test]
+async fn pull_or_key_frame_asks_as_soon_as_the_budget_allows() {
+    const BUDGET_WAIT: Duration = Duration::from_millis(400);
+
+    let source = stream::iter([first_segment_begin()]).chain(stream::pending());
+    let (transport, client_sender, mut client_receiver) = channel_transport();
+    let allowed_at = std::time::Instant::now() + BUDGET_WAIT;
+    let (task, mut key_frame_requests) = spawn_v3_session_with(transport, source, |session| {
+        session.set_next_key_frame_allowed_at(allowed_at);
+    });
+
+    start_and_send_pull_or_key_frame(&client_sender, &mut client_receiver).await;
+
+    receive_key_frame_request(&mut key_frame_requests).await;
+    assert!(
+        allowed_at <= std::time::Instant::now(),
+        "asked before the budget allowed a key frame"
+    );
     task.abort();
 }

@@ -1,7 +1,6 @@
 use std::io::{self, SeekFrom, Write};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -51,10 +50,30 @@ pub(crate) enum SegmentEvent {
     End,
 }
 
+/// What the viewer's side and the normalizer worker both know about the viewer's key-frame request.
+///
+/// One lock guards it together with the two steps that must not interleave: the viewer taking output, and the
+/// worker deciding to make a key frame because no output is waiting.
+#[derive(Default)]
+struct KeyFrameRequest {
+    wanted: bool,
+    next_allowed_at: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+struct SharedKeyFrameRequest(Arc<Mutex<KeyFrameRequest>>);
+
+impl SharedKeyFrameRequest {
+    fn lock(&self) -> MutexGuard<'_, KeyFrameRequest> {
+        // The state is two plain values, so it stays usable after a panic elsewhere.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub(crate) struct NormalizedSession {
     receiver: mpsc::Receiver<anyhow::Result<SegmentEvent>>,
     key_frame_requests: mpsc::Sender<()>,
-    key_frame_wanted: Arc<AtomicBool>,
+    key_frame_request: SharedKeyFrameRequest,
     supervisor: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -62,7 +81,15 @@ impl Stream for NormalizedSession {
     type Item = anyhow::Result<SegmentEvent>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(cx)
+        let this = &mut *self;
+        // Output the viewer takes answers its request. Withdrawing it under the lock keeps the worker from seeing
+        // the freed slot while the request still looks open, and making a key frame nobody waits for.
+        let mut request = this.key_frame_request.lock();
+        let poll = this.receiver.poll_recv(cx);
+        if matches!(poll, Poll::Ready(Some(_))) {
+            request.wanted = false;
+        }
+        poll
     }
 }
 
@@ -75,13 +102,23 @@ impl NormalizedSession {
     /// The request is dropped when one is already waiting, when there is no picture yet, or when the byte budget
     /// for synthetic key frames does not allow one yet; the caller asks again while it still waits.
     pub(crate) fn request_key_frame(&self) {
-        self.key_frame_wanted.store(true, Ordering::Release);
+        self.key_frame_request.lock().wanted = true;
         let _ = self.key_frame_requests.try_send(());
     }
 
     /// Withdraws the request once the caller got its answer, so a request still in flight makes no key frame.
     pub(crate) fn key_frame_answered(&self) {
-        self.key_frame_wanted.store(false, Ordering::Release);
+        self.key_frame_request.lock().wanted = false;
+    }
+
+    /// When the byte budget allows the next synthetic key frame; a request sent earlier is dropped.
+    pub(crate) fn next_key_frame_allowed_at(&self) -> Option<Instant> {
+        self.key_frame_request.lock().next_allowed_at
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_key_frame_allowed_at(&self, at: Instant) {
+        self.key_frame_request.lock().next_allowed_at = Some(at);
     }
 
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {
@@ -132,7 +169,7 @@ where
         NormalizedSession {
             receiver,
             key_frame_requests,
-            key_frame_wanted: Arc::default(),
+            key_frame_request: SharedKeyFrameRequest::default(),
             supervisor: Some(supervisor),
         },
         request_receiver,
@@ -151,18 +188,21 @@ where
     let (output_sender, output_receiver) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
     let (input_sender, input_receiver) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
     let (key_frame_requests, mut request_receiver) = mpsc::channel(1);
-    let key_frame_wanted = Arc::new(AtomicBool::new(false));
-    let worker_key_frame_wanted = Arc::clone(&key_frame_wanted);
+    let key_frame_request = SharedKeyFrameRequest::default();
+    let worker_key_frame_request = key_frame_request.clone();
 
     let supervisor = tokio::spawn(async move {
         let worker_sender = output_sender.clone();
         let mut worker = tokio::task::spawn_blocking(move || {
-            normalize_events(input_receiver, worker_sender, config, &worker_key_frame_wanted)
+            normalize_events(input_receiver, worker_sender, config, &worker_key_frame_request)
         });
         let mut forward = Box::pin(async move {
             tokio::pin!(source);
             loop {
                 let event = tokio::select! {
+                    // A recording event goes first: a key frame made before a waiting clip change would show
+                    // the picture of the clip that just ended.
+                    biased;
                     event = source.next() => match event {
                         Some(event) => InputEvent::Recording(event),
                         None => break,
@@ -191,7 +231,7 @@ where
     NormalizedSession {
         receiver: output_receiver,
         key_frame_requests,
-        key_frame_wanted,
+        key_frame_request,
         supervisor: Some(supervisor),
     }
 }
@@ -212,7 +252,7 @@ fn normalize_events(
     mut receiver: mpsc::Receiver<InputEvent>,
     sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
     config: SessionConfig,
-    key_frame_wanted: &AtomicBool,
+    key_frame_request: &SharedKeyFrameRequest,
 ) -> anyhow::Result<()> {
     let mut phase = SessionPhase::AwaitClip;
     let mut next_segment_sequence = 0;
@@ -223,7 +263,7 @@ fn normalize_events(
             InputEvent::Recording(event) => event,
             InputEvent::KeyFrameRequested => {
                 if let SessionPhase::InClip(clip) = &mut phase {
-                    clip.provide_key_frame(key_frame_wanted, &mut last_synthetic_key_frame)?;
+                    clip.provide_key_frame(key_frame_request, &mut last_synthetic_key_frame)?;
                 }
                 continue;
             }
@@ -407,11 +447,10 @@ impl OutputTimeline {
             (SegmentAnchor::Anchored { cut, base }, last_output) => {
                 let output = base.after(timestamp.relative_to(cut).as_u64());
                 match last_output {
-                    // Key frames of a still picture took this frame's place. Only this frame moves: moving the
-                    // anchor would push every later frame too, and the viewer would fall behind for good.
-                    Some(last_output) if self.last_recorded.output < last_output && output <= last_output => {
-                        last_output.after(1)
-                    }
+                    // Key frames of a still picture took this frame's place, and maybe the next ones' too. Only
+                    // those frames move: moving the anchor would push every later frame, and the viewer would
+                    // fall behind for good.
+                    Some(last_output) if output <= last_output => last_output.after(1),
                     _ => output,
                 }
             }
@@ -590,7 +629,7 @@ impl ClipNormalizer {
     /// Synthetic key frames share a byte budget, so each one waits until the previous one has had time to drain.
     fn provide_key_frame(
         &mut self,
-        key_frame_wanted: &AtomicBool,
+        key_frame_request: &SharedKeyFrameRequest,
         last_synthetic_key_frame: &mut Option<SyntheticKeyFrame>,
     ) -> anyhow::Result<()> {
         if !matches!(self.phase, ClipPhase::Live) || self.sender.is_closed() {
@@ -602,13 +641,6 @@ impl ClipNormalizer {
         if self.source_frames_processed != processed_before {
             return Ok(());
         }
-        // UNTESTED: output the viewer has not taken yet answers its request, so no key frame is made on top of it.
-        // A source frame queued just before the request would otherwise be followed by a key frame nobody waits for.
-        // When changing this, check that a request handled while output is still queued makes no key frame.
-        if self.sender.capacity() < self.sender.max_capacity() {
-            return Ok(());
-        }
-
         if last_synthetic_key_frame.is_some_and(|previous| Instant::now() < previous.next_allowed_at()) {
             return Ok(());
         }
@@ -621,19 +653,26 @@ impl ClipNormalizer {
         ) else {
             return Ok(());
         };
-        if key_frame_wanted
-            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
         {
-            return Ok(());
+            // UNTESTED: output the viewer has not taken yet answers its request, so no key frame is made on top of
+            // it. The viewer takes output under the same lock, so it cannot take the last of it between these two
+            // checks. When changing this, check that a request handled while output is queued, or just after the
+            // viewer took it, makes no key frame.
+            let mut request = key_frame_request.lock();
+            if !request.wanted || self.sender.capacity() < self.sender.max_capacity() {
+                return Ok(());
+            }
+            request.wanted = false;
         }
 
         let (timestamp, bytes) = segment.encode_current_picture(picture, source.processed_at.elapsed())?;
         trace!(timestamp = timestamp.as_u64(), bytes, "Sent a synthetic key frame");
-        *last_synthetic_key_frame = Some(SyntheticKeyFrame {
+        let key_frame = SyntheticKeyFrame {
             sent_at: Instant::now(),
             bytes,
-        });
+        };
+        key_frame_request.lock().next_allowed_at = Some(key_frame.next_allowed_at());
+        *last_synthetic_key_frame = Some(key_frame);
         Ok(())
     }
 

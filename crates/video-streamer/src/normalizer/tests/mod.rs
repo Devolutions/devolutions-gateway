@@ -306,6 +306,24 @@ fn a_recorded_frame_whose_place_was_taken_moves_alone() {
     assert_eq!(timeline.place(AbsoluteTime(1_100)), RelativeTime(100));
 }
 
+// oracle: mutant the second of two recorded frames whose places were taken going back in time
+#[test]
+fn recorded_frames_whose_places_were_taken_stay_in_order() {
+    let mut timeline = OutputTimeline::starting_at(AbsoluteTime(1_000));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000)), RelativeTime(0));
+    for expected in 1..=80 {
+        assert_eq!(
+            timeline.place_current_picture(Duration::from_millis(100)),
+            RelativeTime(expected)
+        );
+    }
+    // Their own places are 33 ms and 66 ms, both already taken.
+    assert_eq!(timeline.place(AbsoluteTime(1_033)), RelativeTime(81));
+    assert_eq!(timeline.place(AbsoluteTime(1_066)), RelativeTime(82));
+    assert_eq!(timeline.place(AbsoluteTime(1_100)), RelativeTime(100));
+}
+
 // oracle: mutant synthetic key frames following the clock again after the first live frame
 #[test]
 fn key_frames_take_no_time_after_the_first_live_frame() {
@@ -621,7 +639,7 @@ fn truncated_clip_tail_does_not_abort_the_following_clip() {
             encoder_threads: 1,
             adaptive_frame_skip: false,
         },
-        &AtomicBool::new(false),
+        &SharedKeyFrameRequest::default(),
     )
     .expect("normalize reconnecting clips");
     assert!(output_receiver.blocking_recv().is_none());
@@ -658,7 +676,7 @@ fn corruption_before_an_incomplete_tail_still_fails() {
             encoder_threads: 1,
             adaptive_frame_skip: false,
         },
-        &AtomicBool::new(false),
+        &SharedKeyFrameRequest::default(),
     )
     .expect_err("corruption before the incomplete tail must fail");
 

@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cadeau::xmf::recorder::Recorder;
@@ -22,6 +22,8 @@ const SOURCE_FRAMES: usize = 5;
 /// Source frames recorded before the screen goes still; the rest arrive after the synthetic key frames.
 const FRAMES_BEFORE_STILL: usize = 3;
 const SYNTHETIC_KEY_FRAMES: usize = 2;
+/// The byte budget the intent gives synthetic key frames, per second.
+const SYNTHETIC_KEY_FRAME_BUDGET: u64 = 300_000;
 
 const START: &[u8] = &[0];
 const PULL_OR_KEY_FRAME: &[u8] = &[2];
@@ -91,21 +93,36 @@ impl Seek for GrowingClip {
     }
 }
 
+/// A flat grey picture, a different grey for each second.
+fn flat_picture(second: usize, bytes: usize) -> Vec<u8> {
+    let value = u8::try_from(20 + second * 40).expect("small value");
+    vec![value; bytes]
+}
+
+/// A picture of noise, which compresses badly, so its key frames are large.
+fn noisy_picture(second: usize, bytes: usize) -> Vec<u8> {
+    let mut state = u32::try_from(second).expect("small") + 1;
+    (0..bytes)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state.to_be_bytes()[0]
+        })
+        .collect()
+}
+
 /// Records one distinct picture per second, like a 1 fps recorder.
-fn record_clip() -> Vec<u8> {
+fn record_clip(width: usize, height: usize, picture: fn(usize, usize) -> Vec<u8>) -> Vec<u8> {
     let dir = tempfile::tempdir().expect("create temp dir");
     let path = dir.path().join("clip.webm");
-    let mut recorder = Recorder::builder(WIDTH, HEIGHT)
+    let mut recorder = Recorder::builder(width, height)
         .frame_rate(1)
         .current_time(0)
         .init(&path)
         .expect("init recorder");
     for second in 0..SOURCE_FRAMES {
         recorder.set_current_time(u64::try_from(second).expect("small") * 1000);
-        let value = u8::try_from(20 + second * 40).expect("small value");
-        let picture = vec![value; WIDTH * HEIGHT * 4];
         recorder
-            .update_frame(&picture, 0, 0, WIDTH, HEIGHT, WIDTH * 4)
+            .update_frame(&picture(second, width * height * 4), 0, 0, width, height, width * 4)
             .expect("update frame");
         recorder.timeout();
     }
@@ -163,18 +180,39 @@ fn output_frames(segment: &[u8]) -> Vec<OutputFrame> {
     frames
 }
 
-/// Streams a recording to one V3 viewer that only sends `PullOrKeyFrame`, and returns the WebM bytes it got.
+/// How many frames the viewer gets before the screen goes still.
+fn shown_before_still(start_at: StartAt) -> usize {
+    match start_at {
+        StartAt::Beginning => FRAMES_BEFORE_STILL,
+        // Only the latest picture, as a preview.
+        StartAt::LiveEdge => 1,
+    }
+}
+
+struct Streamed {
+    /// The WebM bytes the viewer got.
+    segment: Vec<u8>,
+    /// When each output frame was complete at the viewer.
+    arrivals: Vec<Instant>,
+}
+
+/// Streams a recording to one V3 viewer that only sends `PullOrKeyFrame`.
 ///
 /// No new frame arrives after the first `FRAMES_BEFORE_STILL`. The viewer then waits `wait` before it asks for the
-/// last of `SYNTHETIC_KEY_FRAMES` more frames; once it has them, the rest of the clip is appended and the session ends.
-async fn stream_through_a_still_screen(clip: Vec<u8>, wait: Duration) -> Vec<u8> {
+/// last of `synthetic_key_frames` more frames; once it has them, the rest of the clip is appended and the session ends.
+async fn stream_through_a_still_screen(
+    clip: Vec<u8>,
+    start_at: StartAt,
+    synthetic_key_frames: usize,
+    wait: Duration,
+) -> Streamed {
     let data = Arc::new(clip);
     let visible = Arc::new(AtomicUsize::new(block_offset(&data, FRAMES_BEFORE_STILL)));
     let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
     for event in [
         RecordingEvent::ClipStarted {
             sequence: 0,
-            start_at: StartAt::Beginning,
+            start_at,
             clip: RecordingClip::new(GrowingClip {
                 data: Arc::clone(&data),
                 visible: Arc::clone(&visible),
@@ -207,7 +245,9 @@ async fn stream_through_a_still_screen(clip: Vec<u8>, wait: Duration) -> Vec<u8>
         ShadowProtocolVersion::V3,
     ));
 
+    let frames_when_still_ends = shown_before_still(start_at) + synthetic_key_frames;
     let mut segment = Vec::new();
+    let mut arrivals = Vec::new();
     let mut resumed = false;
     let mut waited = false;
     loop {
@@ -223,11 +263,12 @@ async fn stream_through_a_still_screen(clip: Vec<u8>, wait: Duration) -> Vec<u8>
             other => panic!("unexpected server message {other}"),
         }
         let frames = output_frames(&segment).len();
-        if !waited && frames >= FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES - 1 {
+        arrivals.resize(frames, Instant::now());
+        if !waited && frames_when_still_ends - 1 <= frames {
             waited = true;
             tokio::time::sleep(wait).await;
         }
-        if !resumed && frames >= FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES {
+        if !resumed && frames_when_still_ends <= frames {
             resumed = true;
             visible.store(data.len(), Ordering::Release);
             for event in [
@@ -244,32 +285,11 @@ async fn stream_through_a_still_screen(clip: Vec<u8>, wait: Duration) -> Vec<u8>
     }
     drop(client_sender);
     server.await.expect("join server").expect("stream session");
-    segment
+    Streamed { segment, arrivals }
 }
 
-// oracle: intent devolutions-gateway/src/streaming.intent.md §synthetic-key-frames
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
-async fn a_still_screen_answers_pull_or_key_frame_with_playable_key_frames() {
-    init_xmf();
-    let clip = record_clip();
-
-    let segment = stream_through_a_still_screen(clip, Duration::ZERO).await;
-
-    let frames = output_frames(&segment);
-    assert!(
-        frames.len() >= SOURCE_FRAMES + SYNTHETIC_KEY_FRAMES,
-        "got {} frames",
-        frames.len()
-    );
-    // The frames that follow the last source frame of the still screen can only be synthetic.
-    let synthetic = &frames[FRAMES_BEFORE_STILL..FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES];
-    assert!(synthetic.iter().all(|frame| frame.key_frame));
-
-    // A player needs every frame later than the one before it, also when the source resumes.
-    let timestamps: Vec<u64> = frames.iter().map(|frame| frame.timestamp).collect();
-    assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
-
+/// Decodes every frame in order and returns the average brightness of each picture.
+fn decoded_brightness(frames: &[OutputFrame]) -> Vec<i64> {
     let mut decoder = VpxDecoder::builder()
         .threads(1)
         .width(0)
@@ -277,21 +297,148 @@ async fn a_still_screen_answers_pull_or_key_frame_with_playable_key_frames() {
         .codec(VpxCodec::VP8)
         .build()
         .expect("build decoder");
-    for (index, frame) in frames.iter().enumerate() {
-        decoder
-            .decode(&frame.data)
-            .unwrap_or_else(|error| panic!("output frame {index} does not decode: {error}"));
-        let picture = decoder
-            .next_frame()
-            .unwrap_or_else(|error| panic!("output frame {index} has no picture: {error}"));
-        assert_eq!(
-            (picture.width(), picture.height()),
-            (
-                u32::try_from(WIDTH).expect("small"),
-                u32::try_from(HEIGHT).expect("small")
-            )
+    frames
+        .iter()
+        .enumerate()
+        .map(|(index, frame)| {
+            decoder
+                .decode(&frame.data)
+                .unwrap_or_else(|error| panic!("output frame {index} does not decode: {error}"));
+            let picture = decoder
+                .next_frame()
+                .unwrap_or_else(|error| panic!("output frame {index} has no picture: {error}"));
+            assert_eq!(
+                (picture.width(), picture.height()),
+                (
+                    u32::try_from(WIDTH).expect("small"),
+                    u32::try_from(HEIGHT).expect("small")
+                )
+            );
+            let luma = picture.i420_planes().expect("I420 picture").y;
+            let sum: i64 = luma
+                .rows()
+                .flat_map(|row| &row[..luma.width()])
+                .map(|value| i64::from(*value))
+                .sum();
+            sum / i64::try_from(luma.width() * luma.height()).expect("small picture")
+        })
+        .collect()
+}
+
+/// Checks what a viewer of a still screen got: `shown` frames, then synthetic key frames, then the source again.
+fn assert_playable_through_a_still_screen(segment: &[u8], shown: usize) {
+    let frames = output_frames(segment);
+    let resumed_at = shown + SYNTHETIC_KEY_FRAMES;
+    let source_frames_after_still = SOURCE_FRAMES - FRAMES_BEFORE_STILL;
+    assert!(
+        resumed_at + source_frames_after_still <= frames.len(),
+        "got {} frames",
+        frames.len()
+    );
+    // The frames that follow the last source frame of the still screen can only be synthetic.
+    assert!(frames[shown..resumed_at].iter().all(|frame| frame.key_frame));
+
+    // A player needs every frame later than the one before it, also when the source resumes.
+    let timestamps: Vec<u64> = frames.iter().map(|frame| frame.timestamp).collect();
+    assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
+
+    let brightness = decoded_brightness(&frames);
+    let still = brightness[shown - 1];
+    for synthetic in &brightness[shown..resumed_at] {
+        assert!(
+            (synthetic - still).abs() <= 2,
+            "a synthetic key frame does not show the still picture: {brightness:?}"
         );
     }
+    // Each recorded picture is at least 20 brighter than the one before it.
+    let resumed = &brightness[resumed_at - 1..resumed_at + source_frames_after_still];
+    assert!(
+        resumed.windows(2).all(|pair| pair[0] + 20 <= pair[1]),
+        "the pictures recorded after the still screen are not shown in order: {brightness:?}"
+    );
+}
+
+// oracle: intent devolutions-gateway/src/streaming.intent.md §synthetic-key-frames
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
+async fn a_still_screen_answers_pull_or_key_frame_with_playable_key_frames() {
+    init_xmf();
+    let start_at = StartAt::Beginning;
+
+    let streamed = stream_through_a_still_screen(
+        record_clip(WIDTH, HEIGHT, flat_picture),
+        start_at,
+        SYNTHETIC_KEY_FRAMES,
+        Duration::ZERO,
+    )
+    .await;
+
+    assert_playable_through_a_still_screen(&streamed.segment, shown_before_still(start_at));
+}
+
+// oracle: intent devolutions-gateway/src/streaming.intent.md §synthetic-key-frames
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
+async fn a_viewer_that_joins_a_still_screen_gets_playable_key_frames() {
+    init_xmf();
+    let start_at = StartAt::LiveEdge;
+
+    let streamed = stream_through_a_still_screen(
+        record_clip(WIDTH, HEIGHT, flat_picture),
+        start_at,
+        SYNTHETIC_KEY_FRAMES,
+        Duration::ZERO,
+    )
+    .await;
+
+    assert_playable_through_a_still_screen(&streamed.segment, shown_before_still(start_at));
+}
+
+// oracle: intent devolutions-gateway/src/streaming.intent.md §synthetic-key-frames
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
+async fn synthetic_key_frames_wait_for_the_byte_budget_and_source_frames_do_not() {
+    const KEY_FRAMES: usize = 4;
+
+    init_xmf();
+    let start_at = StartAt::Beginning;
+    let shown = shown_before_still(start_at);
+
+    let streamed = stream_through_a_still_screen(
+        record_clip(1280, 720, noisy_picture),
+        start_at,
+        KEY_FRAMES,
+        Duration::ZERO,
+    )
+    .await;
+
+    let frames = output_frames(&streamed.segment);
+    let arrivals = &streamed.arrivals;
+    let budget_wait = |frame: &OutputFrame| {
+        Duration::from_millis(u64::try_from(frame.data.len()).expect("small frame") * 1000 / SYNTHETIC_KEY_FRAME_BUDGET)
+    };
+    let synthetic = &frames[shown..shown + KEY_FRAMES];
+
+    // Each key frame but the last one makes the next one wait.
+    let waited: Duration = synthetic[..KEY_FRAMES - 1].iter().map(budget_wait).sum();
+    let took = arrivals[shown + KEY_FRAMES - 1] - arrivals[shown];
+    // The viewer sees a key frame a little after it was made, so two arrivals can be a little closer than the wait.
+    assert!(
+        waited <= took + Duration::from_millis(50),
+        "waited {took:?} of {waited:?}"
+    );
+
+    // The last key frame closed the budget, and the source frame that follows must not wait for it.
+    let last_wait = budget_wait(&synthetic[KEY_FRAMES - 1]);
+    assert!(
+        Duration::from_millis(400) <= last_wait,
+        "the key frames are too small to tell: {last_wait:?}"
+    );
+    let source_took = arrivals[shown + KEY_FRAMES] - arrivals[shown + KEY_FRAMES - 1];
+    assert!(
+        source_took < last_wait / 2,
+        "a source frame took {source_took:?} while the budget was closed for {last_wait:?}"
+    );
 }
 
 // oracle: mutant synthetic key frames taking time on the output timeline while recorded frames are late
@@ -299,15 +446,24 @@ async fn a_still_screen_answers_pull_or_key_frame_with_playable_key_frames() {
 #[ignore = "needs XMF; run by the XMF step of the CI tests job"]
 async fn source_frames_that_arrive_late_keep_their_recorded_times() {
     init_xmf();
-    let clip = record_clip();
+    let clip = record_clip(WIDTH, HEIGHT, flat_picture);
 
     let recorded: Vec<u64> = output_frames(&clip).iter().map(|frame| frame.timestamp).collect();
     assert_eq!(recorded.len(), SOURCE_FRAMES);
 
     // The frame recorded one second after the last one shown reaches the viewer 1.5 seconds late.
-    let segment = stream_through_a_still_screen(clip, Duration::from_millis(1_500)).await;
+    let streamed = stream_through_a_still_screen(
+        clip,
+        StartAt::Beginning,
+        SYNTHETIC_KEY_FRAMES,
+        Duration::from_millis(1_500),
+    )
+    .await;
 
-    let timestamps: Vec<u64> = output_frames(&segment).iter().map(|frame| frame.timestamp).collect();
+    let timestamps: Vec<u64> = output_frames(&streamed.segment)
+        .iter()
+        .map(|frame| frame.timestamp)
+        .collect();
     assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
     for time in &recorded {
         let since_first_frame = time - recorded[0];

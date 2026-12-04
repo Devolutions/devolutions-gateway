@@ -8,7 +8,8 @@ use super::message::ServerMessage;
 use crate::normalizer::{NormalizedSession, SegmentEvent};
 use crate::session::ShadowProtocolVersion;
 
-// The normalizer drops a request the byte budget turns down without telling us, so we ask again while we wait.
+// The normalizer drops a request without telling us, for example while output is still queued, so we ask again
+// while we wait.
 const KEY_FRAME_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,13 +114,20 @@ where
 impl SessionSegments<NormalizedSession> {
     /// Answers with new data when it is ready, and otherwise asks the normalizer for a synthetic key frame.
     pub(super) async fn next_or_key_frame(&mut self) -> anyhow::Result<ServerMessage> {
-        let mut retry = tokio::time::interval(KEY_FRAME_RETRY_INTERVAL);
-        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // A request sent before the byte budget allows a key frame is dropped. Waiting for the budget itself,
+        // not for the next retry, lets small key frames come as fast as the budget allows.
+        let mut request_at = tokio::time::Instant::now();
+        if let Some(allowed_at) = self.inner.next_key_frame_allowed_at() {
+            request_at = request_at.max(allowed_at.into());
+        }
         let response = loop {
             tokio::select! {
                 biased;
                 response = self.next() => break response,
-                _ = retry.tick() => self.inner.request_key_frame(),
+                () = tokio::time::sleep_until(request_at) => {
+                    self.inner.request_key_frame();
+                    request_at = tokio::time::Instant::now() + KEY_FRAME_RETRY_INTERVAL;
+                }
             }
         };
         self.inner.key_frame_answered();
