@@ -529,6 +529,8 @@ fn run_plan(
         // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
         // The broker keeps the cleanup folders open until it exits, so nothing deletes or renames them while this run, a later one, or one that outlives this plan may still delete them.
         // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan reuses the folders.
+        // UNTESTED: The plan passes its profile, so a machine `TEMP` named after a profile variable keeps no folder open in it and the profile can be removed after the run.
+        // No runner has such a machine `TEMP`; check that this argument stays the plan's own profile.
         let pinned = machine_temp::pin_cleanup_folders(elevated.vars(), Some(elevated.profile()));
         // A plan can wait here while another secures the folders, and a cancellation meanwhile takes precedence over the outcome.
         // UNTESTED: A LocalSystem plan canceled while the folders were being secured reports the cancellation, even when securing them failed.

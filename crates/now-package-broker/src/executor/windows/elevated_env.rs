@@ -83,10 +83,14 @@ impl ElevatedEnvironment {
     ///
     /// It skips the user variables, which keep `TEMP` in the profile, when `USERNAME` is `SYSTEM` or the computer account; see [`set_account_variables`].
     pub(super) fn verify_refresh_keeps_profile_temp(&self) -> anyhow::Result<()> {
-        let user = self.var("USERNAME").unwrap_or_default();
+        // A refresh copies the machine's `USERNAME`, `SYSTEM`, into the process and puts back only a name that was set, so a later refresh would skip the user variables.
+        let user = self.var("USERNAME").filter(|user| !user.is_empty()).context(
+            "the requester's account name is unknown, so Chocolatey's environment refresh would name SYSTEM and move TEMP to the shared machine folder; its elevated Chocolatey operations can't run as LocalSystem",
+        )?;
         let computer_account = format!("{}$", self.var("COMPUTERNAME").unwrap_or_default());
-        // Chocolatey 2 compares case-sensitively and Chocolatey 1 case-insensitively.
-        if user.eq_ignore_ascii_case("SYSTEM") || user.eq_ignore_ascii_case(&computer_account) {
+        // Chocolatey 2 compares case-sensitively, and Chocolatey 1 case-insensitively with PowerShell's `-notcontains`, which folds case as `to_lowercase` does.
+        let lowercase_user = user.to_lowercase();
+        if lowercase_user == "system" || lowercase_user == computer_account.to_lowercase() {
             bail!(
                 "the requester's account name, '{user}', makes Chocolatey's environment refresh move TEMP to the shared machine folder, so its elevated Chocolatey operations can't run as LocalSystem"
             );
@@ -226,7 +230,7 @@ pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> S
 /// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script that grants rights to `%USERNAME%` would then apply to an account the user chose.
 ///
 /// A LocalSystem plan gets the requester's names too, which keeps its `TEMP` in the run's profile.
-/// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` does not name SYSTEM.
+/// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` is set and is neither `SYSTEM` nor the computer account.
 /// SYSTEM's own value, `%USERPROFILE%\AppData\Local\Temp`, then expands into the run's profile.
 fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
     match user.lookup_account(None) {
@@ -342,25 +346,38 @@ mod tests {
     }
 
     // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/Chocolatey.PowerShell/Helpers/EnvironmentHelper.cs:220-232 and chocolatey/choco@d310003c28c8c152552dc9fa774f3cd63a5c7819:src/chocolatey.resources/helpers/functions/Update-SessionEnvironment.ps1:69-73 read the user variables unless USERNAME is SYSTEM or COMPUTERNAME followed by $
+    // oracle: reference the same files at EnvironmentHelper.cs:258-262 and Update-SessionEnvironment.ps1:93 put back only a USERNAME that was set, after copying the machine's USERNAME, SYSTEM
+    // oracle: reference Windows PowerShell 5.1, where @('HOST-K$') -contains ('host-' + [char]0x212A + '$') is True and @('SYSTEM') -contains ('sy' + [char]0x017F + 'tem') is False
     #[test]
     fn requesters_named_like_system_get_no_local_system_chocolatey_run() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
             .expect("build the elevated environment");
-        elevated.set_var("COMPUTERNAME", "HOST");
 
-        for (user, refused) in [
-            ("SYSTEM", true),
-            ("system", true),
-            ("HOST$", true),
-            ("host$", true),
-            ("alice", false),
-            ("SYSTEM2", false),
-            ("HOST", false),
+        for (computer, user, refused) in [
+            ("HOST", Some("SYSTEM"), true),
+            ("HOST", Some("system"), true),
+            ("HOST", Some("HOST$"), true),
+            ("HOST", Some("host$"), true),
+            ("HOST", Some(""), true),
+            ("HOST", None, true),
+            ("HOST-K", Some("host-\u{212A}$"), true),
+            ("HOST", Some("alice"), false),
+            ("HOST", Some("SYSTEM2"), false),
+            ("HOST", Some("HOST"), false),
+            ("HOST", Some("sy\u{17F}tem"), false),
         ] {
-            elevated.set_var("USERNAME", user);
+            elevated.set_var("COMPUTERNAME", computer);
+            elevated.vars.retain(|name, _| !name.eq_ignore_ascii_case("USERNAME"));
+            if let Some(user) = user {
+                elevated.set_var("USERNAME", user);
+            }
 
-            assert_eq!(elevated.verify_refresh_keeps_profile_temp().is_err(), refused, "{user}");
+            assert_eq!(
+                elevated.verify_refresh_keeps_profile_temp().is_err(),
+                refused,
+                "{user:?} on {computer}"
+            );
         }
     }
 

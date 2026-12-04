@@ -847,9 +847,16 @@ mod tests {
         let inside = profile.path().join(r"AppData\Local\Temp");
         std::fs::create_dir_all(&inside).expect("create the profile's temporary folder");
 
+        // Spelled through the profile, but resolving outside it.
+        let through_profile = profile
+            .path()
+            .join("..")
+            .join(elsewhere.path().file_name().expect("a folder name"));
+
         for (case, temp, pinned) in [
             ("inside", inside.as_path(), false),
             ("elsewhere", elsewhere.path(), true),
+            ("spelled through the profile", through_profile.as_path(), true),
         ] {
             let store = PinnedFolders::new();
 
@@ -859,6 +866,8 @@ mod tests {
 
             assert_eq!(temp.join(NAME).exists(), pinned, "{case}");
             assert_eq!(store.folders.lock().len(), usize::from(pinned), "{case}");
+            drop(store);
+            let _ = std::fs::remove_dir(temp.join(NAME));
         }
     }
 }
