@@ -64,6 +64,7 @@ When inventory is disabled, the Agent reports `SAFE_ENDPOINT_UNAVAILABLE` withou
 When writes are disabled, the Agent rejects a new operation without contacting UniGetUI or issuing a grant.
 Previously journaled operation IDs retain their recorded status.
 Neither switch disables discovery.
+Neither switch gates software catalog synchronization, because a catalog changes what users are offered but installs nothing by itself.
 
 <a id="instances"></a>
 ## Instance discovery and targeting
