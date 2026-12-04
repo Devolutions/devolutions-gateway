@@ -2209,7 +2209,12 @@ mod tests {
         let untrusted_owner = SddlDescriptor::parse("O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)");
         assert!(untrusted_owner.verify_as_install_location().is_err());
         // An entry passed on to the objects created in the folder grants their owners, whom the folder's owner doesn't choose.
-        for passed_on in ["(A;OICI;FA;;;OW)", "(A;OICIIO;FA;;;OW)"] {
+        for passed_on in [
+            "(A;OI;FA;;;OW)",
+            "(A;CI;FA;;;OW)",
+            "(A;OICI;FA;;;OW)",
+            "(A;OICIIO;FA;;;OW)",
+        ] {
             let descriptor = SddlDescriptor::parse(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){passed_on}"));
             assert!(descriptor.verify_as_install_location().is_err(), "{passed_on}");
         }

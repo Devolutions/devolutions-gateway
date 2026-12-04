@@ -201,7 +201,8 @@ fn secure_cleanup_folder(temp_folder: &File, path: &Path, name: &str) -> anyhow:
             Err(error) => return Err(error).with_context(|| format!("failed to open '{}'", path.display())),
         }
 
-        // The handle comes from the call that creates the folder, so it is that folder whatever happens to its name meanwhile.
+        // UNTESTED: The kept handle comes from the call that creates the folder, so it is that folder even if something deletes it and a user plants a junction at its name before the broker would reopen it.
+        // Tests can't delete the folder between a creation and an open; keep the handle this call returns rather than opening the path again.
         match nt_create_file(
             temp_folder,
             name,
@@ -268,6 +269,11 @@ fn nt_create_file(
     options: u32,
     descriptor: Option<&OwnedSecurityDescriptor>,
 ) -> std::io::Result<File> {
+    // An empty name would open `folder` itself, and a separator would follow reparse points before the last component.
+    debug_assert!(
+        !name.is_empty() && !name.contains(['\\', '/']),
+        "'{name}' is not a single path component"
+    );
     let mut name: Vec<u16> = name.encode_utf16().collect();
     let name_byte_len = u16::try_from(name.len() * size_of::<u16>()).expect("a cleanup folder name is short");
     let object_name = UNICODE_STRING {
@@ -381,8 +387,8 @@ fn delete_by_handle(file: &File) -> anyhow::Result<()> {
 
     let posix_delete = FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0;
     match delete(posix_delete | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0) {
-        // UNTESTED: Windows versions that predate the flag ignoring the ReadOnly attribute reject it as an invalid parameter, and the deletion is retried without it.
-        // The test runners all support the flag; check this on Windows Server 2016 when changing the flags.
+        // UNTESTED: A Windows version with the extended disposition class but not the flag ignoring the ReadOnly attribute rejects the flag as an invalid parameter, and the deletion is retried without it.
+        // Versions before Windows 10 1709 lack the class, so both attempts fail and the reparse point is renamed aside; the test runners all support the flag, so check on Windows 10 1709 when changing the flags.
         Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => delete(posix_delete),
         result => result,
     }
@@ -622,8 +628,8 @@ mod tests {
     // oracle: regression DGW-515
     #[test]
     fn a_cleanup_folder_whose_security_the_broker_cant_read_is_renamed_aside() {
-        // An `OWNER RIGHTS` entry replaces the owner's implicit `READ_CONTROL` and `WRITE_DAC`, and neither folder grants `READ_CONTROL` or `SYNCHRONIZE`.
-        // The test token, which owns them, then gets from them what SYSTEM gets from a folder a user created with no entry for SYSTEM, or with one denying it everything.
+        // Neither folder grants the test token, which owns them, `SYNCHRONIZE`, which only a folder's own DACL can grant, so the full open fails as it does for SYSTEM on a folder a user created with no entry for SYSTEM, or with one denying it everything.
+        // In the first, an `OWNER RIGHTS` entry also replaces the owner's implicit `READ_CONTROL`.
         let user = token_user();
         let grants_listing_only = format!("O:{user}D:P(A;;0x1;;;OW)");
         let denies_everyone = format!("O:{user}D:P(D;;FA;;;WD)");
@@ -669,7 +675,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let path = temp.path().join(NAME);
         std::fs::create_dir(&path).expect("create the folder");
-        // Only a handle with data access, such as listing the folder, takes part in sharing checks.
+        // Only a handle with read, write or delete access, such as listing the folder, takes part in sharing checks.
         let _held = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY.0)
             .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
