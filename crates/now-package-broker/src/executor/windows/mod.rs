@@ -881,9 +881,6 @@ fn prepare_chocolatey_script_in_with_default_install_root(
         resolve_trusted_chocolatey_executable(user_env, default_install_root, requires_elevation)?;
     append_batch_set_value(&mut script, "ChocolateyInstall", &install_root.display().to_string())?;
     script.push_str("\r\n");
-    if requires_elevation {
-        ensure_chocolatey_http_cache(&system_program_data_dir()?)?;
-    }
     // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
     // Chocolatey reads its sources from `config\chocolatey.config` under the install root.
     // It reads a name that no configured source has as a folder relative to its current directory, such as the user-writable `System32\Tasks`.
@@ -903,6 +900,7 @@ fn prepare_chocolatey_script_in_with_default_install_root(
             &install_root.join("config").join("chocolatey.config"),
             "Chocolatey configuration file",
         )?;
+        ensure_chocolatey_http_cache(&system_program_data_dir()?)?;
         let working_dir = AdminOnlyTempDir::create(temp_dir)?;
         append_batch_change_directory(&mut script, &working_dir.path().display().to_string())?;
         script.push_str("\r\n");
@@ -1270,11 +1268,7 @@ fn broker_temp_script(extension: &str, temp_dir: Option<&Path>) -> anyhow::Resul
     .context("failed to create broker temporary script")
 }
 
-// Only SYSTEM and built-in Administrators have access to what is created inside, and the owner to the folder itself.
-// The DACL is protected (`P`) so permissive entries are never inherited from the parent directory.
-const ADMIN_ONLY_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)";
-
-/// A folder created for one command with [`ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
+/// A folder created for one command with [`elevated_env::ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
 ///
 /// The SYSTEM broker creates the folder before it launches the command, so the owner is SYSTEM or built-in Administrators.
 /// The command itself runs with the requesting user's linked administrator token, which reaches the folder through the built-in Administrators entry.
@@ -1292,11 +1286,11 @@ impl AdminOnlyTempDir {
     ///
     /// The security descriptor is supplied at creation time, so the folder never exists with permissions inherited from its parent.
     fn create(parent: Option<&Path>) -> anyhow::Result<Self> {
-        let descriptor = OwnedSecurityDescriptor::from_sddl(ADMIN_ONLY_DIRECTORY_DACL)
+        let descriptor = OwnedSecurityDescriptor::from_sddl(elevated_env::ADMIN_ONLY_DIRECTORY_DACL)
             .context("failed to build broker folder security descriptor")?;
         let parent = parent.map_or_else(std::env::temp_dir, Path::to_owned);
         let path = parent.join(format!("devolutions-broker-{}", uuid::Uuid::new_v4()));
-        create_directory_with_security_descriptor(&path, &descriptor)
+        elevated_env::create_directory_with_security_descriptor(&path, &descriptor)
             .with_context(|| format!("failed to create broker folder {}", path.display()))?;
 
         Ok(Self { path })
@@ -1313,31 +1307,6 @@ impl Drop for AdminOnlyTempDir {
             warn!(%error, path = %self.path.display(), "Failed to remove broker folder");
         }
     }
-}
-
-/// Creates the folder at `path` with `descriptor`, failing if it already exists.
-fn create_directory_with_security_descriptor(path: &Path, descriptor: &OwnedSecurityDescriptor) -> anyhow::Result<()> {
-    use windows::Win32::Foundation::FALSE;
-    use windows::Win32::Security::SECURITY_ATTRIBUTES;
-    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
-
-    let security_attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).expect("SECURITY_ATTRIBUTES size fits in u32"),
-        lpSecurityDescriptor: descriptor.0.0,
-        bInheritHandle: FALSE,
-    };
-    let path = WideString::from(path);
-
-    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to a valid structure that outlives the call; the kernel copies the descriptor at creation.
-    unsafe {
-        CreateDirectoryW(
-            path.as_pcwstr(),
-            Some(&security_attributes as *const SECURITY_ATTRIBUTES),
-        )
-    }
-    .context("CreateDirectoryW failed")?;
-
-    Ok(())
 }
 
 /// A self-relative security descriptor allocated with `LocalAlloc`, freed on drop.
@@ -1877,7 +1846,10 @@ mod tests {
         let folder = super::AdminOnlyTempDir::create(Some(temp_dir.path())).expect("create folder");
         let path = folder.path().to_owned();
         assert_eq!(path.parent(), Some(temp_dir.path()));
-        assert_eq!(read_file_dacl_sddl(&path), super::ADMIN_ONLY_DIRECTORY_DACL);
+        assert_eq!(
+            read_file_dacl_sddl(&path),
+            super::elevated_env::ADMIN_ONLY_DIRECTORY_DACL
+        );
 
         drop(folder);
         assert!(!path.exists(), "the folder is removed on drop");
