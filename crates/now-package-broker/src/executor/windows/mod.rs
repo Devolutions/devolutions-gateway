@@ -74,6 +74,9 @@ impl WindowsExecutor {
         let is_system = detect_running_as_system();
         if is_system {
             info!("Executor initialized in SYSTEM (service) mode");
+            // UNTESTED: The broker secures the machine `TEMP` folders LocalSystem Chocolatey deletes when it starts as SYSTEM, and starts even if that fails.
+            // Tests don't run as SYSTEM, and the end-to-end step runs plans without an executor; check that nothing here waits for the thread or handles its outcome.
+            machine_temp::pin_cleanup_folders_in_background();
         } else {
             info!("Executor initialized in user (development) mode");
         }
@@ -379,9 +382,6 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
-    // UNTESTED: The plan holds the lock until `run_plan` returns and closes its cleanup folders, so another LocalSystem Chocolatey plan of the broker never finds them open and fails.
-    // Only the ignored end-to-end test reaches this line, and it runs one plan; check that the guard stays bound to a named variable until the end of the function.
-    let _one_at_a_time = machine_temp::wait_for_other_plans(&ctx.cancel_token)?;
 
     let own = Process::current_process()
         .token(TOKEN_ALL_ACCESS)
@@ -519,14 +519,13 @@ fn run_plan(
     };
 
     // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
-    // The plan keeps the cleanup folders open until it ends, so nothing deletes or renames them while its Chocolatey run may still delete them.
-    // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch`.
-    let _cleanup_folders = match &elevated_env {
-        Some(elevated) if ctx.elevated_account == ElevatedAccount::LocalSystem => {
-            Some(machine_temp::secure_cleanup_folders(elevated.vars())?)
-        }
-        _ => None,
-    };
+    // The broker keeps the cleanup folders open until it exits, so nothing deletes or renames them while this run, a later one, or one that outlives this plan may still delete them.
+    // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan reuses the folders.
+    if let Some(elevated) = &elevated_env
+        && ctx.elevated_account == ElevatedAccount::LocalSystem
+    {
+        machine_temp::pin_cleanup_folders(elevated.vars())?;
+    }
 
     // Elevated kills are limited to the requester's processes in the requester's session, also when the plan itself runs as LocalSystem in session 0.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
@@ -2727,6 +2726,21 @@ mod tests {
                 "{key}{temp} is not in the run's profile"
             );
         }
+
+        // A second plan reuses the cleanup folders the broker still keeps open, and its Chocolatey run, whose cleanup can't delete them, still succeeds.
+        let mut command = ctx.command.clone();
+        command.push("--force".to_owned());
+        let again = ExecutionContext {
+            kill_processes: Vec::new(),
+            command,
+            ..ctx
+        };
+        let second = super::run_as_local_system(&again, None).expect("run a second plan as LocalSystem");
+        assert_eq!(
+            second.exit_code, 0,
+            "the second Chocolatey run failed: {}",
+            second.stdout
+        );
     }
 
     // oracle: reference .NET `Microsoft.Win32.Registry`, read without expansion
