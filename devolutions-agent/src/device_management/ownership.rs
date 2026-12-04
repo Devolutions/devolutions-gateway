@@ -3,7 +3,8 @@
 //! UniGetUI and the package managers run as the target user, so no value in a snapshot establishes ownership.
 //! Code running as that user can forge a row's reported scope, package ID, name, version or evidence.
 //! A row's evidence only names the installation to check; the Agent then reads that installation itself.
-//! `MACHINE` needs state that only administrators can write, and `USER` needs state in the target user's own profile or Windows Installer's registration of a product for that user alone.
+//! `MACHINE` needs state that only administrators can write.
+//! `USER` needs an uninstall entry in the target user's own hive, an MSIX package registered for the target user, or Windows Installer's registration of a product for that user alone.
 //! Every row the Agent cannot prove keeps an unknown scope.
 //!
 //! The rules are in [CONTRACT.package-management.md §inventory "Inventory"][contract].
@@ -394,10 +395,14 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
         let current = installations
             .registrations
             .as_ref()
-            .is_none_or(|registrations| registrations.are_current());
+            .is_none_or(|registrations| registrations.are_current())
+            && installations
+                .profiles
+                .as_ref()
+                .is_none_or(|profiles| profiles.are_current());
         if !current {
             warn!(
-                "Windows Installer registrations changed during the inventory; every package reports an unknown scope"
+                "Windows Installer registrations or the profile list changed during the inventory; every package reports an unknown scope"
             );
         }
         current
