@@ -26,6 +26,17 @@ pub mod session_manager;
 #[cfg(windows)]
 pub mod updater;
 
+#[cfg(windows)]
+pub(crate) fn windows_tls_client_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    use rustls_platform_verifier::BuilderVerifierExt as _;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_platform_verifier()?
+        .with_no_client_auth())
+}
+
 pub enum CustomAgentServiceEvent {}
 
 pub type AgentServiceEvent = ceviche::ServiceEvent<CustomAgentServiceEvent>;
