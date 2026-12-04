@@ -332,6 +332,10 @@ where
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
         let result = std::pin::Pin::new(&mut self.writer).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(written)) = &result {
+            // LOCAL INVESTIGATION ONLY, not for merge.
+            trace!(bytes = *written, "LATENCY recording bytes written to the file");
+        }
         if matches!(&result, std::task::Poll::Ready(Ok(written)) if 0 < *written) {
             // `notify_one` keeps a permit, so progress made while nobody waits is still seen.
             self.progress.notify_one();

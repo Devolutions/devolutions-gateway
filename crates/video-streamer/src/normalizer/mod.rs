@@ -1383,6 +1383,14 @@ impl OutputSegment {
     fn encode(&mut self, image: &VpxImage<'_>, timestamp: AbsoluteTime) -> anyhow::Result<()> {
         let previous_output = self.timeline.last_output;
         let relative_timestamp = self.timeline.place(timestamp, Instant::now());
+        // LOCAL INVESTIGATION ONLY, not for merge.
+        trace!(
+            recorded_ms = timestamp.0,
+            output_ms = relative_timestamp.as_u64(),
+            previous_output_ms = previous_output.map(RelativeTime::as_u64),
+            anchor = ?self.timeline.anchor,
+            "LATENCY placed a recorded frame"
+        );
         self.encode_at(image, relative_timestamp, previous_output, false)?;
         Ok(())
     }
