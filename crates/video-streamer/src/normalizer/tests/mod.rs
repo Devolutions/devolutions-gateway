@@ -423,6 +423,70 @@ fn frames_recorded_before_the_cut_keep_their_gaps() {
     assert_eq!(timeline.place(AbsoluteTime(2_400), wall.at(1_400)), RelativeTime(1_301));
 }
 
+// oracle: mutant recorded times that start over inside the span already played, piling up 1 ms apart
+#[test]
+fn recorded_times_that_start_over_keep_their_gaps() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    assert_eq!(
+        timeline.place(AbsoluteTime(60_000), wall.at(60_000)),
+        RelativeTime(60_000)
+    );
+    assert_eq!(timeline.place(AbsoluteTime(100), wall.at(60_100)), RelativeTime(60_001));
+    assert_eq!(timeline.place(AbsoluteTime(200), wall.at(60_200)), RelativeTime(60_101));
+    assert_eq!(timeline.place(AbsoluteTime(300), wall.at(60_300)), RelativeTime(60_201));
+}
+
+// oracle: mutant recorded times that went back while replaying, piling up 1 ms apart once the viewer is live
+#[test]
+fn recorded_times_that_went_back_before_the_viewer_caught_up_keep_their_gaps() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::replaying_from(AbsoluteTime(1_000));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(61_000), wall.at(0)), RelativeTime(60_000));
+    timeline.go_live(wall.at(0));
+    assert_eq!(timeline.place(AbsoluteTime(1_200), wall.at(100)), RelativeTime(60_001));
+    assert_eq!(timeline.place(AbsoluteTime(1_300), wall.at(200)), RelativeTime(60_101));
+}
+
+// oracle: mutant a frame with the same recorded time as the one before it cutting the timeline again
+#[test]
+fn a_frame_with_the_recorded_time_of_the_one_before_it_does_not_move_later_frames() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(1_000), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    assert_eq!(key_frame(&mut timeline, wall.at(500)), RelativeTime(500));
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(600)), RelativeTime(501));
+    assert_eq!(timeline.place(AbsoluteTime(1_100), wall.at(800)), RelativeTime(502));
+}
+
+// oracle: mutant the clock restarting on every output and losing the part of a millisecond each time
+#[test]
+fn key_frames_do_not_lose_parts_of_a_millisecond() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    for step in 1..=10u64 {
+        let now = wall.at(0) + Duration::from_micros(step * 1_900);
+        assert_eq!(key_frame(&mut timeline, now), RelativeTime(step * 1_900 / 1_000));
+    }
+}
+
+// oracle: mutant a viewer that catches up before any frame went out starting its clock somewhere else than zero
+#[test]
+fn a_viewer_that_caught_up_before_the_first_frame_starts_at_zero() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::replaying_from(AbsoluteTime(1_000));
+
+    timeline.go_live(wall.at(0));
+    assert_eq!(key_frame(&mut timeline, wall.at(250)), RelativeTime(250));
+}
+
 // oracle: mutant a frame held to real time without the anchor being cut on it, so the next frame loses its gap
 #[test]
 fn the_frame_after_one_held_to_real_time_keeps_its_recorded_gap() {

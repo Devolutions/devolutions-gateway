@@ -450,6 +450,7 @@ enum SegmentAnchor {
 struct OutputTimeline {
     anchor: SegmentAnchor,
     last_output: Option<RelativeTime>,
+    last_recorded: Option<AbsoluteTime>,
 }
 
 impl OutputTimeline {
@@ -469,6 +470,7 @@ impl OutputTimeline {
                 base: RelativeTime::ZERO,
             }),
             last_output: None,
+            last_recorded: None,
         }
     }
 
@@ -485,6 +487,7 @@ impl OutputTimeline {
                 },
             },
             last_output: None,
+            last_recorded: None,
         }
     }
 
@@ -498,6 +501,7 @@ impl OutputTimeline {
                 },
             },
             last_output: None,
+            last_recorded: None,
         }
     }
 
@@ -515,6 +519,11 @@ impl OutputTimeline {
     }
 
     fn place(&mut self, timestamp: AbsoluteTime, now: Instant) -> RelativeTime {
+        let went_back = self
+            .last_recorded
+            .is_some_and(|last_recorded| timestamp < last_recorded);
+        self.last_recorded = Some(timestamp);
+
         let wanted = match (self.anchor, self.last_output) {
             (SegmentAnchor::Replaying(anchor), _) => anchor.output_of(timestamp),
             (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
@@ -529,9 +538,9 @@ impl OutputTimeline {
                 };
                 base
             }
-            (SegmentAnchor::Live { anchor, clock }, Some(last_output)) if timestamp < anchor.cut => {
-                // The anchor was cut on a frame from further on in the recording. Every frame recorded before
-                // it would land on the cut and lose its gap to the next one.
+            (SegmentAnchor::Live { clock, .. }, Some(last_output)) if went_back => {
+                // A recorded time that went back no longer says where its frame belongs. Without a new cut,
+                // the frames after it would go out 1 ms apart until the recording passed the old place again.
                 let base = last_output.next();
                 self.anchor = SegmentAnchor::Live {
                     anchor: Anchor { cut: timestamp, base },
