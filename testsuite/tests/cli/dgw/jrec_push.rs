@@ -1,4 +1,5 @@
-//! `/jet/jrec/push` tests: how a producer closes its push decides whether the recording waits for a reconnection.
+//! `/jet/jrec/push` tests: how a producer closes its push decides whether the recording waits for a reconnection,
+//! and what Gateway sends a producer that offers the second push protocol.
 
 use std::time::{Duration, Instant};
 
@@ -7,12 +8,17 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use testsuite::cli::start_dgw;
 use testsuite::dgw_config::DgwConfig;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use uuid::Uuid;
 
 /// The close code a producer sends when its recording is over (`RECORDING_ENDED_CLOSE_CODE` in Gateway).
 const RECORDING_ENDED_CLOSE_CODE: u16 = 4011;
+
+/// The WebSocket subprotocol a producer offers to get push events (`PUSH_PROTOCOL_V2` in Gateway).
+const PUSH_PROTOCOL_V2: &str = "jrec-push.v2";
 
 /// Far longer than any test runs, so only an ended recording can leave the active list.
 const REUSE_WINDOW_SECONDS: u32 = 3600;
@@ -75,7 +81,11 @@ async fn push_and_close(http_port: u16, session_id: Uuid, code: CloseCode) {
         "ws://127.0.0.1:{http_port}/jet/jrec/push/{session_id}?fileType=webm&token={}",
         push_token(session_id)
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.expect("open push");
+    let (mut socket, response) = tokio_tungstenite::connect_async(url).await.expect("open push");
+    assert!(
+        response.headers().get("Sec-WebSocket-Protocol").is_none(),
+        "Gateway selected a subprotocol the producer did not offer"
+    );
     socket
         .send(Message::Binary(vec![0x1A, 0x45, 0xDF, 0xA3].into()))
         .await
@@ -101,10 +111,46 @@ async fn push_and_close(http_port: u16, session_id: Uuid, code: CloseCode) {
         .await
         .expect("Gateway answered the close")
     {
-        if message.is_err() {
-            break;
+        match message {
+            Ok(Message::Text(_) | Message::Binary(_)) => {
+                panic!("Gateway sent {message:?} to a producer that did not offer push events")
+            }
+            Ok(_) => {}
+            Err(_) => break,
         }
     }
+}
+
+type PushSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a push that offers the second push protocol, and returns it with the subprotocol Gateway selected.
+async fn open_push_with_events(http_port: u16, session_id: Uuid, file_type: &str) -> (PushSocket, Option<HeaderValue>) {
+    let mut request = format!(
+        "ws://127.0.0.1:{http_port}/jet/jrec/push/{session_id}?fileType={file_type}&token={}",
+        push_token(session_id)
+    )
+    .into_client_request()
+    .expect("push request");
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(PUSH_PROTOCOL_V2));
+
+    let (socket, response) = tokio_tungstenite::connect_async(request).await.expect("open push");
+
+    (socket, response.headers().get("Sec-WebSocket-Protocol").cloned())
+}
+
+/// Reads the next push event, which must give `count` live viewers.
+async fn expect_viewers(push: &mut PushSocket, count: u64) {
+    let event = tokio::time::timeout(Duration::from_secs(10), push.next())
+        .await
+        .expect("Gateway sent an event")
+        .expect("push stays open")
+        .expect("read event");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&event.into_data()).expect("one JSON object per message"),
+        serde_json::json!({"kind": "viewers", "count": count})
+    );
 }
 
 // oracle: intent devolutions-gateway/src/recording.intent.md §Ending a recording
@@ -183,4 +229,26 @@ async fn a_push_closed_normally_keeps_the_recording_open_for_a_reconnection() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     assert!(active_recordings(config.http_port()).await.contains(&session_id));
+}
+
+// oracle: intent devolutions-gateway/src/recording.intent.md §push-events
+#[tokio::test]
+async fn a_producer_that_offers_the_second_push_protocol_gets_it_and_its_viewer_count() {
+    let recordings = tempfile::tempdir().expect("create recording dir");
+    let config = DgwConfig::builder()
+        .disable_token_validation(true)
+        .recording_path(recordings.path().to_path_buf())
+        .build()
+        .init()
+        .expect("init gateway config");
+    let _gateway = start_dgw(&config).await.expect("start gateway");
+    let session_id = Uuid::new_v4();
+
+    let (mut push, selected) = open_push_with_events(config.http_port(), session_id, "webm").await;
+
+    assert_eq!(
+        selected.as_ref().map(HeaderValue::as_bytes),
+        Some(PUSH_PROTOCOL_V2.as_bytes())
+    );
+    expect_viewers(&mut push, 0).await;
 }
