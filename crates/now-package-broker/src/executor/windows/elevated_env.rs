@@ -79,6 +79,11 @@ impl ElevatedEnvironment {
     pub(super) fn profile(&self) -> &Path {
         &self.profile
     }
+
+    #[cfg(test)]
+    pub(super) fn set_var(&mut self, name: &str, value: &str) {
+        self.vars.insert(name.to_owned(), value.to_owned());
+    }
 }
 
 impl Drop for ElevatedEnvironment {

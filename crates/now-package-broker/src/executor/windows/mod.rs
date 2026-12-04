@@ -2418,6 +2418,15 @@ mod tests {
     #[test]
     fn machine_module_folders_written_with_extra_backslashes_pass_the_module_folder_check() {
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let profile_parent = tempfile::tempdir().expect("create profile parent");
+        let user = crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid;
+        let mut elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+            .expect("build the elevated environment");
+        let command = vec!["choco.exe".to_owned(), "install".to_owned(), "example".to_owned()];
+        let prepared = super::PreparedCommand::raw(&command);
         for written in [
             format!(r"{system_root}\System32\WindowsPowerShell\v1.0\Modules\"),
             format!(r"{system_root}\\System32\WindowsPowerShell\\v1.0\Modules"),
@@ -2437,6 +2446,13 @@ mod tests {
 
             crate::policy_security::verify_elevated_module_folder(&folders[1])
                 .unwrap_or_else(|error| panic!("{written}: {error:#}"));
+
+            // The process value carries the machine entries as written too.
+            elevated.set_var("PSModulePath", &written);
+            let folders =
+                super::elevated_module_folders(&command, &prepared, &elevated).expect("list the process value folders");
+            crate::policy_security::verify_elevated_module_folder(&folders[0])
+                .unwrap_or_else(|error| panic!("process value {written}: {error:#}"));
         }
     }
 
