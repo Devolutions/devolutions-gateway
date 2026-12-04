@@ -114,6 +114,9 @@ features = [
     "Win32_System_Registry",
     "Win32_System_Environment",
     "Win32_System_RemoteDesktop",
+    # Used by `device_management::ownership` to check MSIX package registrations.
+    "ApplicationModel",
+    "Management_Deployment",
     # Used by `psu_agent::process_tree`, see its module documentation.
     "Win32_System_JobObjects",
     "Win32_System_Diagnostics_ToolHelp",
