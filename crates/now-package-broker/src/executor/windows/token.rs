@@ -196,9 +196,8 @@ mod tests {
     use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
     use windows::core::BOOL;
 
-    use crate::impersonation::{ThreadImpersonation, impersonation_token};
-
     use super::*;
+    use crate::impersonation::{ThreadImpersonation, impersonation_token};
 
     // oracle: regression DGW-509
     #[test]
