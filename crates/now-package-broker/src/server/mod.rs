@@ -1035,9 +1035,10 @@ impl BrokerState {
 
         // A request that acts machine-wide with the standard token, without asking for the machine scope, would
         // install, update or uninstall for every user without saying so.
-        // A scope that custom parameters leave unknown may be machine-wide too.
+        // A scope that custom parameters leave unknown may be machine-wide too, or, run as administrator, for
+        // the user alone.
         // Like the gates above, this is not bypassable by audit mode.
-        if evaluator::has_unannounced_machine_scope(request) {
+        if evaluator::has_unannounced_or_unknown_scope(request) {
             warn!(
                 request_id = %request.request_id,
                 "Rejecting request: machine-wide operation without the machine scope, or a scope custom parameters leave unknown"
@@ -1045,7 +1046,8 @@ impl BrokerState {
             return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
                 "an operation that acts machine-wide must request the machine scope, and custom parameters may set \
-                 the scope only when the request leaves it unset, at most once, and with a recognized value",
+                 the scope only when the request leaves it unset, at most once, with a recognized value, and not \
+                 right after an option the broker does not know, such as --verbose-logs, which may take it as a value",
             )));
         }
 
@@ -2131,6 +2133,42 @@ mod tests {
         request.source.name = "chocolatey".to_owned();
         let Ok(evaluated) = state().evaluate_request(&normalize_request(request)) else {
             panic!("expected an elevated Chocolatey request to be evaluated");
+        };
+        assert!(evaluated.would_execute);
+    }
+
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §reading
+    #[test]
+    fn elevated_request_whose_custom_parameters_leave_the_scope_unknown_is_rejected() {
+        let custom = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| api::CustomParameterString((*value).to_owned()))
+                .collect::<Vec<_>>()
+        };
+
+        for (scope, parameters) in [
+            // `--verbose-logs` may take `--scope=user` as its value.
+            (None, &["--verbose-logs", "--scope=user"][..]),
+            (None, &["--scope", "user", "--scope", "machine"]),
+            (Some(Scope::Machine), &["--scope=machine"]),
+        ] {
+            let mut unknown = request();
+            unknown.client.requested_elevation = Elevation::Elevated;
+            unknown.options.scope = scope;
+            unknown.options.custom_parameters = custom(parameters);
+            let Err(error) = state().evaluate_request(&normalize_request(unknown)) else {
+                panic!("expected the elevated request with {scope:?} and {parameters:?} to be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{scope:?} {parameters:?}");
+        }
+
+        // `--scope=machine` after an element that names no option sets the scope.
+        let mut known = request();
+        known.client.requested_elevation = Elevation::Elevated;
+        known.options.custom_parameters = custom(&["--log", "out.txt", "--scope=machine"]);
+        let Ok(evaluated) = state().evaluate_request(&normalize_request(known)) else {
+            panic!("expected the elevated request with the machine scope to be evaluated");
         };
         assert!(evaluated.would_execute);
     }
