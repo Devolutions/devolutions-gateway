@@ -825,6 +825,7 @@ fn stop_canceled_process(process_info: &process::ProcessInformation, session_id:
 
     // UNTESTED: Only the root process is terminated, so its installer children keep running.
     // For a LocalSystem plan they run as SYSTEM in session 0, where nobody can answer an installer that opens a window anyway, and the operation waits for it until canceled.
+    // An orphaned MSI installer also holds the Windows Installer mutex, which blocks later MSI installs until it exits or an administrator ends it.
     // Ending the whole tree instead would interrupt installations; weigh both when changing this.
     process_info
         .process

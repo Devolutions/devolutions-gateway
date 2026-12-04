@@ -371,6 +371,8 @@ const LOCAL_SYSTEM_SESSION_ID: u32 = 0;
 ///
 /// The broker runs as a LocalSystem service with no service SID or privilege restriction, so a duplicate of its own token is a full LocalSystem token.
 /// Kills still target the requester's processes in the requester's session.
+// UNTESTED: The Agent service's token is a full LocalSystem token, so installers get every group and privilege of SYSTEM.
+// The end-to-end test runs this code through PsExec, not the service; check an elevated Chocolatey install through the service after restricting its SID type or required privileges.
 fn run_as_local_system(
     ctx: &ExecutionContext,
     process_started: Option<ProcessStartedCallback>,
@@ -402,15 +404,17 @@ fn run_as_local_system(
 /// Refuse to run `ctx` as LocalSystem unless it is a silent elevated Chocolatey plan, the only plan the routes give that account.
 ///
 /// The plan runs in session 0, where nobody sees an installer's window, so an interactive installer would wait until the operation is canceled.
+/// Chocolatey's option parser reads an option after `-`, `--` or `/`, so the check accepts each prefix.
 fn check_local_system_plan(ctx: &ExecutionContext) -> anyhow::Result<()> {
     if !ctx.requires_elevation() || !executable_is(&ctx.command, "choco.exe") {
         bail!("only elevated Chocolatey plans run as LocalSystem");
     }
-    if ctx
-        .command
-        .iter()
-        .any(|arg| arg.eq_ignore_ascii_case("--notsilent") || arg.eq_ignore_ascii_case("--not-silent"))
-    {
+    let is_not_silent = |arg: &String| {
+        let option = arg.trim_start_matches(['-', '/']);
+        option.len() < arg.len()
+            && (option.eq_ignore_ascii_case("notsilent") || option.eq_ignore_ascii_case("not-silent"))
+    };
+    if ctx.command.iter().any(is_not_silent) {
         bail!(
             "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on"
         );
@@ -873,9 +877,11 @@ fn elevated_plan_module_folders(
 /// Returns the main command of an elevated plan, with Chocolatey's cache in the run's temporary folder.
 ///
 /// SECURITY: Chocolatey downloads packages and installers into its cache folder, `%TEMP%\chocolatey` by default, and runs them from there.
-/// It takes `TEMP` from the registry rather than from its own environment: as LocalSystem from the machine environment, `C:\Windows\Temp`, where users can create entries, and otherwise from the requester's `HKCU\Environment`, which the requester sets.
-/// Either way a user could swap a download before the elevated run executes it, while the run's temporary folder is in a profile only administrators can write.
+/// As LocalSystem it takes `TEMP` from the machine environment, `C:\Windows\Temp`, where users can create entries, so a user could swap a download before the run executes it, while the run's temporary folder is in a profile only administrators can write.
 /// The argument also overrides a `cacheLocation` set in Chocolatey's configuration, which could name a shared folder.
+///
+/// SECURITY: The argument doesn't cover the folders Chocolatey removes from the machine `TEMP` at the end of a LocalSystem run, `NuGetScratch` and `x\nuget`.
+/// Before removing them, it clears the ReadOnly, Hidden and System attributes of every file below them, through any junction a user created there.
 fn elevated_main_command<'a>(
     command: &'a [String],
     elevated: &ElevatedEnvironment,
@@ -890,10 +896,11 @@ fn elevated_main_command<'a>(
     Ok(std::borrow::Cow::Owned(command))
 }
 
-/// Module folders the PowerShell host inside Chocolatey loads from when it runs as LocalSystem, besides those of the process `PSModulePath`.
+/// Module folders the PowerShell host inside Chocolatey may load from when it runs as LocalSystem, besides those of the process `PSModulePath`.
 ///
-/// Chocolatey builds its module path from the Documents module folder of the account it runs as, the Program Files module folder, the process value, and the `PSModulePath` values of `HKCU\Environment` and of the machine environment, which it reads from the registry.
-/// As LocalSystem, the Documents folder and the `HKCU` value are SYSTEM's own, and the machine value lists any folder an administrator or an installer added, which can be one users can write.
+/// Chocolatey adds the `PSModulePath` values of `HKCU\Environment` and of the machine environment, which it reads from the registry, and a Documents module folder.
+/// As LocalSystem, the `HKCU` value is SYSTEM's own, and the machine value lists any folder an administrator or an installer added, which can be one users can write.
+/// Chocolatey resolves Documents through the process `USERPROFILE`, inside the run's administrator-only profile; the list also holds SYSTEM's own Documents module folder, which a host resolving it from the token would use.
 // UNTESTED: The folders include those of SYSTEM's `HKCU\Environment` value.
 // No runner sets a `PSModulePath` value under `HKEY_USERS\S-1-5-18\Environment`; check with one that names a folder users can write.
 fn local_system_chocolatey_module_folders(elevated: &ElevatedEnvironment) -> anyhow::Result<Vec<PathBuf>> {
@@ -946,23 +953,24 @@ fn chocolatey_module_folders<'a>(
     folders
 }
 
-/// The folder a `PSModulePath` entry names, without the repeated and trailing separators Windows ignores and with backslashes only, so the folder checks see the path the entry resolves to.
+/// The folder a `PSModulePath` entry under a drive letter names, resolved by `GetFullPathNameW` as Windows resolves it before opening it, without a trailing separator, so the folder checks see that path.
 ///
-/// Installers write such entries, as SQL Server writes a trailing backslash, and the checks refuse a path that resolves to another spelling.
-/// An entry that is not under a drive letter, such as a UNC or relative path, is kept as written, and the checks refuse what they can't verify.
+/// Installers write entries with repeated or trailing separators, as SQL Server writes a trailing backslash, or with `..` components, and the checks refuse a path that resolves to another spelling.
+/// An entry that is not under a drive letter, such as a UNC or relative path, is kept as written, and the checks refuse what they can't verify, as they refuse an 8.3 short name.
 fn normalized_module_folder(entry: &str) -> PathBuf {
     let bytes = entry.as_bytes();
     let is_drive_path =
         bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
-    if !is_drive_path {
-        return PathBuf::from(entry);
-    }
+    let resolved = match std::path::absolute(entry) {
+        Ok(resolved) if is_drive_path => resolved,
+        _ => return PathBuf::from(entry),
+    };
 
-    let components: Vec<&str> = entry[3..]
-        .split(['\\', '/'])
-        .filter(|component| !component.is_empty())
-        .collect();
-    PathBuf::from(format!(r"{}\{}", &entry[..2], components.join(r"\")))
+    match resolved.to_str() {
+        // Keep the separator of a drive root, which names the root rather than the drive's current folder.
+        Some(path) if path.len() > 3 => PathBuf::from(path.trim_end_matches('\\')),
+        _ => resolved,
+    }
 }
 
 /// A string value read from the registry as written, and whether it is `REG_EXPAND_SZ`.
@@ -2287,7 +2295,7 @@ mod tests {
     #[test]
     fn interactive_chocolatey_plans_never_run_as_local_system() {
         // `--not-silent` is the other spelling Chocolatey accepts for the option, and it matches option names without regard to case.
-        for option in ["--notsilent", "--not-silent", "--NotSilent"] {
+        for option in ["--notsilent", "--not-silent", "--NotSilent", "-notsilent", "/notsilent"] {
             let error = super::run_as_local_system(
                 &plan_context(&["choco.exe", "--version", option], Elevation::Elevated),
                 None,
@@ -2337,7 +2345,8 @@ mod tests {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "[Console]::Out.Write([Environment]::GetFolderPath('MyDocuments') + \"`n\" + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine'))",
+                "$text = [Environment]::GetFolderPath('MyDocuments') + \"`n\" + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine'); \
+                 $bytes = [Text.Encoding]::UTF8.GetBytes($text); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)",
             ])
             .stdin(std::process::Stdio::null())
             .output()
@@ -2382,7 +2391,7 @@ mod tests {
                 .collect()
         };
 
-        // The broker runs as LocalSystem, so its own Documents folder is SYSTEM's.
+        // The broker's own Documents folder, which is SYSTEM's when the broker runs as a service.
         let local_system = lowercase(
             super::elevated_plan_module_folders(&ctx, &prepared, &elevated).expect("list the LocalSystem folders"),
         );
@@ -2416,7 +2425,7 @@ mod tests {
 
     // oracle: regression DGW-515
     #[test]
-    fn machine_module_folders_written_with_extra_backslashes_pass_the_module_folder_check() {
+    fn machine_module_folders_written_in_another_spelling_pass_the_module_folder_check() {
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let profile_parent = tempfile::tempdir().expect("create profile parent");
         let user = crate::impersonation::tests::current_process_token()
@@ -2431,6 +2440,7 @@ mod tests {
             format!(r"{system_root}\System32\WindowsPowerShell\v1.0\Modules\"),
             format!(r"{system_root}\\System32\WindowsPowerShell\\v1.0\Modules"),
             format!(r"{system_root}/System32/WindowsPowerShell/v1.0/Modules"),
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\..\v1.0\Modules"),
         ] {
             crate::policy_security::verify_elevated_module_folder(Path::new(&written))
                 .expect_err("the check refuses a spelling Windows resolves to another path");
@@ -2691,8 +2701,8 @@ mod tests {
                 "-Command",
                 &format!(
                     "$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('{key}'); \
-                     [Console]::Out.WriteLine($key.GetValueKind('Path')); \
-                     [Console]::Out.Write($key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'))"
+                     $text = [string]$key.GetValueKind('Path') + \"`r`n\" + $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames'); \
+                     $bytes = [Text.Encoding]::UTF8.GetBytes($text); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)"
                 ),
             ])
             .stdin(std::process::Stdio::null())

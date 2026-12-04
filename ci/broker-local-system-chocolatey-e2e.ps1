@@ -145,5 +145,7 @@ try {
 } finally {
     [Environment]::SetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', $previousVariable, 'User')
     [Environment]::SetEnvironmentVariable('PSModulePath', $previousModulePath, 'User')
+    choco uninstall $packageId -y --no-progress | Out-Null
     choco source remove --name=$sourceName | Out-Null
+    Remove-Item -Path $packageSource -Recurse -Force -ErrorAction SilentlyContinue
 }
