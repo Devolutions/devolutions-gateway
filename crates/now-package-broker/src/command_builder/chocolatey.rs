@@ -28,6 +28,14 @@ pub fn build_chocolatey_command(request: &PackageRequest) -> anyhow::Result<Vec<
 
     set_if_true(&mut command, "--notsilent", request.options.interactive);
 
+    // Without it, Chocolatey installs a package that an upgrade names but that is not installed.
+    // Dependencies that the new version declares still install, because the installed package declares them and they come from the feed the upgrade uses.
+    set_if_true(
+        &mut command,
+        "--fail-on-not-installed",
+        request.operation == Operation::Update,
+    );
+
     if matches!(request.operation, Operation::Install | Operation::Update) {
         command.push("--no-progress".to_owned());
         if let Some(source) = chocolatey_source(request)? {
@@ -251,6 +259,21 @@ mod tests {
             build_chocolatey_command(&request).expect_err("empty source cannot carry a URL");
         }
     }
+    // oracle: reference chocolatey/choco@e722929a701ae425b0d163661237308ff8ddcf34:src/chocolatey/infrastructure.app/services/NugetService.cs NugetService.Upgrade fails a package that is not installed only when UpgradeCommand.FailOnNotInstalled is set, and installs it otherwise
+    #[test]
+    fn update_fails_rather_than_installing_a_missing_package_on_every_route() {
+        let mut request = make_request();
+        request.operation = Operation::Update;
+
+        for command in [
+            crate::command_builder::build_command(&request).expect("local policy command"),
+            crate::command_builder::build_remote_grant_command(&request).expect("remote grant command"),
+        ] {
+            assert_eq!(command[1], "upgrade");
+            assert!(command.contains(&"--fail-on-not-installed".to_owned()), "{command:?}");
+        }
+    }
+
     #[test]
     fn install_matches_chocolatey_semantics() {
         let request = make_request();
