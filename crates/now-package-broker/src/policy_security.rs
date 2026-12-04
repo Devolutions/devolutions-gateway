@@ -826,6 +826,7 @@ pub(crate) fn verify_elevated_executable_security(
 /// The file must be writable only by SYSTEM, built-in Administrators, or `NT SERVICE\TrustedInstaller`.
 /// Untrusted principals must not be able to add entries to its folder, nor rename or delete any ancestor.
 /// No other handle may be open for writing or deleting it, because a handle opened before the permissions were tightened keeps its access.
+/// A handle opened earlier with only `WRITE_DAC` or `WRITE_OWNER` access doesn't conflict with sharing and can still loosen the permissions afterwards; Windows offers no way to find such a handle.
 /// The file is not kept open, so the package manager can still rewrite it.
 pub(crate) fn verify_elevated_configuration_file(
     opener: &dyn PathOpener,
@@ -1675,6 +1676,7 @@ mod tests {
         Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee, set_named_security_info,
     };
     use win_api_wrappers::str::U16CString;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GRANT_ACCESS, SDDL_REVISION_1,
     };
@@ -2967,10 +2969,15 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let config = canonical_dir(temp_dir.path()).join("chocolatey.config");
         std::fs::write(&config, b"<chocolatey />").unwrap();
-        let _writer = std::fs::OpenOptions::new().write(true).open(&config).unwrap();
+        let _writer = OpenOptions::new().write(true).open(&config).unwrap();
 
         let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
         assert_eq!(error.to_string(), "failed to open test configuration file", "{error:#}");
+        let os_error = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error);
+        assert_eq!(os_error, i32::try_from(ERROR_SHARING_VIOLATION.0).ok(), "{error:#}");
     }
 
     // oracle: mutant checking the target of a link while the package manager opens the configuration by the
