@@ -430,7 +430,7 @@ fn run_plan(
             let command = prepare_main_command_in(&ctx.command, None, Some(&user_env), true)?;
             for folder in elevated_module_folders(&ctx.command, &command, elevated)? {
                 policy_security::verify_elevated_module_folder(&folder)
-                    .context("elevated PowerShell and Chocolatey runs are refused until an administrator removes non-administrators' write access to the module folder")?;
+                    .context("failed to verify the module folders of the elevated run")?;
             }
             Some(command)
         }
@@ -486,8 +486,8 @@ fn run_plan(
         }
     }
 
-    // 3. Main package-manager command. The environment is reloaded because the pre-operation
-    //    command may have updated persisted variables such as `PATH`.
+    // 3. Main package-manager command.
+    //    A standard plan reloads the environment, because its pre-operation command may have updated persisted variables such as `PATH`.
     let command = match elevated_command {
         Some(command) => command,
         None => {
@@ -726,8 +726,9 @@ fn powershell_machine_module_path(is_windows_powershell: bool) -> &'static str {
 ///
 /// A PowerShell script resets the path to its host's own modules folder and the machine-wide modules folder of its edition, as `powershell_machine_module_path` writes it.
 /// Chocolatey runs package scripts in a Windows PowerShell host that starts from the elevated environment's path.
-// SECURITY: Chocolatey adds the module folders of the user's environment and Documents folder to that path before it runs a package script, so these folders don't cover what those scripts can load.
 /// Other managers load no PowerShell modules themselves.
+///
+/// SECURITY: Chocolatey adds the module folders of the user's environment and Documents folder to that path before it runs a package script, so these folders don't cover what those scripts can load.
 fn elevated_module_folders(
     command: &[String],
     prepared: &PreparedCommand,
@@ -1871,7 +1872,7 @@ mod tests {
         }
     }
 
-    // oracle: contract Devolutions/now-libraries@4fea10364e8227d26f26680f3095ef1d69b73f07:policies/CONTRACT.policy.md §manager-powershell
+    // oracle: reference the module path each PowerShell host reports after the elevated script's reset
     #[test]
     fn elevated_module_folder_check_covers_the_module_path_powershell_uses() {
         use std::os::windows::process::CommandExt as _;
@@ -1903,8 +1904,8 @@ mod tests {
                 .expect("run PowerShell");
             assert_eq!(output.status.code(), Some(0), "{host}: {output:?}");
 
-            let used = String::from_utf8_lossy(&output.stdout);
-            let used: Vec<String> = used
+            let reported = String::from_utf8_lossy(&output.stdout);
+            let reported: Vec<String> = reported
                 .trim()
                 .split(';')
                 .filter(|folder| !folder.is_empty())
@@ -1915,8 +1916,56 @@ mod tests {
                 .iter()
                 .map(|folder| folder.display().to_string().to_lowercase())
                 .collect();
-            assert_eq!(checked, used, "{host}: the checked folders differ from the module path");
+            assert_eq!(
+                checked, reported,
+                "{host}: the checked folders differ from the module path"
+            );
         }
+    }
+
+    // oracle: reference the module path Windows PowerShell reports in the elevated environment, which Chocolatey's host starts from
+    #[test]
+    fn elevated_module_folder_check_covers_the_module_path_chocolatey_starts_with() {
+        let profile_parent = tempfile::tempdir().expect("create profile parent");
+        let user = crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid;
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+            .expect("build the elevated environment");
+        let output = std::process::Command::new(super::trusted_windows_powershell_executable())
+            .args(["-NoProfile", "-NonInteractive", "-Command", "$env:PSModulePath"])
+            .env_clear()
+            .envs(elevated.vars())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run Windows PowerShell");
+        assert!(output.status.success(), "{output:?}");
+        let reported: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .split(';')
+            .filter(|folder| !folder.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+
+        let command = ["choco.exe", "install", "example"].map(str::to_owned);
+        let checked: Vec<String> =
+            super::elevated_module_folders(&command, &super::PreparedCommand::raw(&command), &elevated)
+                .expect("list the module folders")
+                .iter()
+                .map(|folder| folder.display().to_string().to_lowercase())
+                .collect();
+
+        assert_eq!(checked, reported, "the checked folders differ from the module path");
+    }
+
+    // oracle: mutant refusing the Windows PowerShell modules folder Windows installs, which every elevated Windows PowerShell and Chocolatey run loads from
+    #[test]
+    fn windows_powershell_modules_folder_passes_the_module_folder_check() {
+        let host = PathBuf::from(super::trusted_windows_powershell_executable());
+        let folder = host.parent().expect("the host has a folder").join("Modules");
+
+        crate::policy_security::verify_elevated_module_folder(&folder).expect("the Windows PowerShell modules folder");
     }
 
     /// Runs `script` as the executor prepares it, under a `Restricted` execution policy for this process only, as on a default Windows client.

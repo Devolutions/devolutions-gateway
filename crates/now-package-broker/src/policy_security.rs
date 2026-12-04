@@ -865,19 +865,21 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 existing = existing
                     .parent()
-                    .with_context(|| format!("no folder of module folder '{}' exists", path.display()))?;
+                    .with_context(|| format!("module folder '{}' has no existing ancestor", path.display()))?;
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to inspect module folder '{}'", path.display()));
             }
         }
     }
+    // UNTESTED: An existing module folder gets the entry checks too.
+    // Tests can't create a folder that passes the folder checks and holds an entry users can change, so checking an existing folder like a missing folder's ancestor would go unnoticed; check that this branch stays.
     if existing == path {
         return verify_elevated_cache_folder(path, "module folder");
     }
 
     let subject = format!(
-        "folder '{}', where module folder '{}' would be created,",
+        "nearest existing folder '{}' of module folder '{}'",
         existing.display(),
         path.display()
     );
@@ -2996,6 +2998,24 @@ mod tests {
         assert!(
             message.contains(&format!("folder '{}'", parent.display()))
                 && message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn missing_module_folder_in_a_folder_users_can_add_to_is_refused() {
+        // `ProgramData` belongs to SYSTEM and lets users add folders, but not change or remove them.
+        let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
+        let folder = Path::new(&program_data)
+            .join(format!("devolutions-broker-test-{}", uuid::Uuid::new_v4()))
+            .join("Modules");
+
+        let error = verify_elevated_module_folder(&folder).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("nearest existing folder") && message.contains("is writable by non-administrators"),
             "unexpected error: {message}"
         );
     }
