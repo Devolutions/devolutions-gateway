@@ -131,6 +131,10 @@ pub(super) fn get_elevated_token(token: &Token) -> anyhow::Result<Token> {
             bail!("token elevation type is Default; cannot elevate (UAC may be disabled)");
         }
     };
+    // UNTESTED: Every token this function returns has gone through `set_administrators_default_security`.
+    // A token that skipped it could keep the user as default owner, whose standard token could then make writable what the elevated run creates.
+    // Tests check the helper directly, because a test process can't count on a token whose elevation type is full or limited.
+    // Keep the call on the only path that returns a token.
     set_administrators_default_security(&mut elevated)?;
 
     Ok(elevated)
