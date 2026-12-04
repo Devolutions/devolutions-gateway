@@ -208,8 +208,8 @@ fn validate_powershell_request(
     allow_default_update_source: bool,
     elevation: Elevation,
 ) -> anyhow::Result<()> {
-    // SECURITY: An elevated run reads only configuration that administrators control.
-    // An elevated run uses the user's linked token, so it reads the user's own registry hive.
+    // SECURITY: Code the user runs unelevated must not get code loaded into the user's elevated run.
+    // An elevated run uses the user's linked administrator token, so it reads the user's own registry hive, which the user's unelevated processes can change.
     // Windows PowerShell's PackageManagement loads the provider assemblies registered there without checking their signatures, and the user's shell folder settings can redirect the folders it searches, whatever the operation.
     // PSResourceGet resolves repository names only through registrations in the user's profile, and its store can't be moved.
     // Uninstall downloads nothing, so it resolves no repository.
@@ -217,7 +217,7 @@ fn validate_powershell_request(
         if request.manager == ManagerName::PowerShell {
             bail!(
                 "elevated Windows PowerShell requests are not supported by the broker, \
-                 because PackageManagement loads package providers that the user's registry can point anywhere"
+                 because PackageManagement would load into the elevated run package providers that the user's unelevated processes can register"
             );
         }
         if request.operation != Operation::Uninstall {
