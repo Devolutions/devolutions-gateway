@@ -2975,20 +2975,25 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status()
             .expect("spawn compact");
-        // `compact` reports success even when it leaves the file uncompressed, so check the size on disk instead.
+        // `compact` reports success even when it leaves the file alone, so ask the overlay filter instead.
         assert!(status.success(), "failed to run compact");
         let module_wide = U16CString::from_os_str(module.as_os_str()).unwrap();
-        // SAFETY: `module_wide` is a valid NUL-terminated path, and no high-order size is requested.
-        let compressed_size = unsafe {
-            windows::Win32::Storage::FileSystem::GetCompressedFileSizeW(
+        let mut is_external = windows::core::BOOL::default();
+        let mut provider = 0;
+        // SAFETY: `module_wide` is a valid NUL-terminated path, both outputs are writable, and no provider data is requested.
+        unsafe {
+            windows::Win32::Storage::FileSystem::WofIsExternalFile(
                 windows::core::PCWSTR(module_wide.as_ptr()),
+                Some(&mut is_external),
+                Some(&mut provider),
+                None,
                 None,
             )
-        };
-        let file_size = std::fs::metadata(&module).unwrap().len();
+        }
+        .unwrap();
         assert!(
-            u64::from(compressed_size) < file_size,
-            "compact left the file uncompressed ({compressed_size} of {file_size} bytes on disk)"
+            is_external.as_bool() && provider == windows::Win32::Storage::FileSystem::WOF_PROVIDER_FILE,
+            "compact didn't make the file overlay-filter backed (external: {is_external:?}, provider: {provider})"
         );
 
         // The folder is the test user's, so the entry is refused, but for its DACL rather than as a reparse point.

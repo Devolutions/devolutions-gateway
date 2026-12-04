@@ -996,14 +996,30 @@ mod tests {
                 access_permissions: windows::Win32::Foundation::GENERIC_ALL.0,
                 access_mode: Security::Authorization::GRANT_ACCESS,
                 inheritance: Security::NO_INHERITANCE,
-                trustee: crate::security::acl::Trustee::Sid(user),
+                trustee: crate::security::acl::Trustee::Sid(user.clone()),
             }])
             .unwrap();
 
         token.set_default_dacl(&dacl).unwrap();
 
         let read_back = token.default_dacl().unwrap().expect("a default DACL");
-        assert_eq!(read_back.as_ref().AceCount, 1);
+        let read_back: &Security::ACL = read_back.as_ref();
+        assert_eq!(read_back.AceCount, 1);
+        let mut ace = ptr::null_mut();
+        // SAFETY: The ACL holds one ACE, and the output pointer is writable.
+        unsafe { Security::GetAce(read_back, 0, &mut ace) }.unwrap();
+        // SAFETY: GetAce returned a live entry that starts with an ACE_HEADER.
+        let header = unsafe { &*ace.cast::<Security::ACE_HEADER>() };
+        assert_eq!(
+            u32::from(header.AceType),
+            windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE
+        );
+        // SAFETY: This is an access-allowed ACE, so Mask and SidStart exist.
+        let ace = unsafe { &*ace.cast::<Security::ACCESS_ALLOWED_ACE>() };
+        assert_eq!(ace.Mask, windows::Win32::Foundation::GENERIC_ALL.0);
+        // SAFETY: An access-allowed ACE holds a valid SID starting at SidStart.
+        let trustee = unsafe { Sid::from_psid(Security::PSID(ptr::addr_of!(ace.SidStart).cast_mut().cast())) }.unwrap();
+        assert_eq!(trustee, user);
     }
 
     #[test]

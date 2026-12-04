@@ -178,11 +178,115 @@ fn set_administrators_default_security(token: &mut Token) -> anyhow::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+
     use win_api_wrappers::handle::{Handle, HandleWrapper as _};
+    use win_api_wrappers::security::acl::{InheritableAcl, InheritableAclKind, set_named_security_info};
+    use win_api_wrappers::security::descriptor::SecurityDescriptor;
+    use win_api_wrappers::str::U16CString;
     use windows::Win32::Foundation::{ERROR_INVALID_OWNER, HANDLE};
-    use windows::Win32::Security::{CreateRestrictedToken, LUA_TOKEN};
+    use windows::Win32::Security::Authorization::SE_FILE_OBJECT;
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateRestrictedToken, GetAce, GetSecurityDescriptorDacl, LUA_TOKEN, PSID,
+    };
+    use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows::core::BOOL;
+
+    use crate::impersonation::{ThreadImpersonation, impersonation_token};
 
     use super::*;
+
+    // oracle: regression DGW-509
+    #[test]
+    #[expect(
+        clippy::print_stdout,
+        reason = "the test reports when it skips for lack of elevation"
+    )]
+    fn a_file_an_elevated_run_creates_belongs_to_administrators_and_grants_the_user_nothing() {
+        let process_token = crate::impersonation::tests::current_process_token();
+        if !process_token.is_elevated().expect("query elevation") {
+            assert!(std::env::var_os("CI").is_none(), "this test requires elevation in CI");
+            println!("SKIP: the elevated token test requires elevation");
+            return;
+        }
+        let user = process_token.sid_and_attributes().expect("query the user").sid;
+        let grant_user = |inheritance| ExplicitAccess {
+            access_permissions: GENERIC_ALL.0,
+            access_mode: GRANT_ACCESS,
+            inheritance,
+            trustee: Trustee::Sid(user.clone()),
+        };
+        let mut token = duplicate_as_primary(&process_token).expect("duplicate the process token");
+        // These are the defaults of an elevated token under the "Object creator" default owner policy.
+        token.set_default_owner(&user).expect("make the user the default owner");
+        let user_dacl = Acl::new()
+            .and_then(|empty| empty.set_entries(&[grant_user(NO_INHERITANCE)]))
+            .expect("build a default DACL granting the user");
+        token
+            .set_default_dacl(&user_dacl)
+            .expect("set a default DACL granting the user");
+
+        set_administrators_default_security(&mut token).expect("set the default security");
+
+        // A folder without inheritable entries leaves a new file the creator's default owner and DACL.
+        let folder = tempfile::tempdir().expect("create a folder");
+        let folder_dacl = InheritableAcl {
+            kind: InheritableAclKind::Protected,
+            acl: Acl::new()
+                .and_then(|empty| empty.set_entries(&[grant_user(NO_INHERITANCE)]))
+                .expect("build the folder DACL"),
+        };
+        let folder_name = U16CString::from_os_str(folder.path().as_os_str()).expect("no NUL in the folder path");
+        set_named_security_info(&folder_name, SE_FILE_OBJECT, None, None, Some(&folder_dacl), None)
+            .expect("protect the folder DACL");
+        let file = folder.path().join("installed.txt");
+        {
+            let impersonated = impersonation_token(&token).expect("duplicate for impersonation");
+            let _impersonation = ThreadImpersonation::enter(&impersonated).expect("impersonate");
+            std::fs::write(&file, "installed").expect("create the file");
+        }
+
+        let file_name = U16CString::from_os_str(file.as_os_str()).expect("no NUL in the file path");
+        let descriptor = SecurityDescriptor::of_path(&file_name, SE_FILE_OBJECT).expect("read the file security");
+        let administrators = Sid::from_well_known(WinBuiltinAdministratorsSid, None).expect("Administrators SID");
+        assert_eq!(descriptor.owner().expect("read the owner"), Some(administrators));
+        let trustees = allowed_trustees(&descriptor);
+        assert!(
+            !trustees.contains(&user),
+            "the file grants the user access: {trustees:?}"
+        );
+    }
+
+    /// Returns the trustees of the DACL of `descriptor`, which must hold only access-allowed entries.
+    fn allowed_trustees(descriptor: &SecurityDescriptor<'_>) -> Vec<Sid> {
+        let mut present = BOOL::default();
+        let mut defaulted = BOOL::default();
+        let mut acl: *mut ACL = ptr::null_mut();
+        // SAFETY: The descriptor is live, and all output pointers are writable.
+        unsafe { GetSecurityDescriptorDacl(descriptor.as_raw(), &mut present, &mut acl, &mut defaulted) }
+            .expect("read the DACL");
+        assert!(present.as_bool() && !acl.is_null(), "the file has no DACL");
+        // SAFETY: GetSecurityDescriptorDacl returned a live ACL within the descriptor.
+        let count = unsafe { (*acl).AceCount };
+        (0..u32::from(count))
+            .map(|index| {
+                let mut ace = ptr::null_mut();
+                // SAFETY: The index is less than the ACL's ACE count, and the output pointer is writable.
+                unsafe { GetAce(acl, index, &mut ace) }.expect("read an ACE");
+                // SAFETY: GetAce returned a live entry that starts with an ACE_HEADER.
+                let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+                assert_eq!(
+                    u32::from(header.AceType),
+                    ACCESS_ALLOWED_ACE_TYPE,
+                    "unexpected ACE type"
+                );
+                // SAFETY: This is an access-allowed ACE, so SidStart exists.
+                let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                // SAFETY: An access-allowed ACE holds a valid SID starting at SidStart.
+                unsafe { Sid::from_psid(PSID(ptr::addr_of!(ace.SidStart).cast_mut().cast())) }.expect("read a trustee")
+            })
+            .collect()
+    }
 
     // oracle: spec Microsoft TOKEN_OWNER structure §Members, which accepts only the user or a group with the SE_GROUP_OWNER attribute
     #[test]
