@@ -226,11 +226,13 @@ fn machine_entry(
     let check = || unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.is_ok();
     let (name, version, windows_installer, install_location) = read_unchanged(read, check)?;
     // The location is compared as written, so it must also name its directory without a link, junction, mount point or drive alias that could lead into a profile.
-    let outside_profiles = install_location.as_deref().is_some_and(|location| {
-        profiles.is_some_and(|profiles| profiles.exclude(location))
-            && super::windows_installer::plain_install_location(location)
-                .is_some_and(|location| now_package_broker::is_unaliased_directory(std::path::Path::new(location)))
-    });
+    // Only an entry outside Windows Installer needs it, and the check opens every directory on the way.
+    let outside_profiles = !windows_installer
+        && install_location.as_deref().is_some_and(|location| {
+            profiles.is_some_and(|profiles| profiles.exclude(location))
+                && super::windows_installer::plain_install_location(location)
+                    .is_some_and(|location| now_package_broker::is_unaliased_directory(std::path::Path::new(location)))
+        });
     let owner =
         super::windows_installer::read_entry_owner(trust, registrations, key, windows_installer, outside_profiles);
     return Some(MachineEntry { name, version, owner });

@@ -246,19 +246,21 @@ pub fn path_within(path: &Path, directory: &Path) -> bool {
 
 /// Returns whether the existing directory `path` is reached without any link, junction or mount point and the system resolves it to `path` itself.
 ///
-/// Each component is opened on its own without following a reparse point, so the check never follows a link, not even to a remote share.
+/// Each component is opened on its own without following a reparse point, and held open with read sharing only until the check ends.
+/// A held directory can then be neither renamed, deleted nor made a reparse point, so the next open, which resolves the whole path again, never follows a link, not even to a remote share.
 /// The final path then also rules out a drive letter that `subst` or a mapping points into another directory, and a short name.
 pub fn is_unaliased_directory(path: &Path) -> bool {
     let mut current = PathBuf::new();
-    let mut last = None;
+    let mut held = Vec::new();
     for component in path.components() {
         current.push(component);
         if matches!(component, std::path::Component::Prefix(_)) {
             continue;
         }
+        // A share mode only constrains other opens of a handle with data access, hence the listing access.
         let Ok(handle) = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES.0)
-            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(&current)
         else {
@@ -267,13 +269,13 @@ pub fn is_unaliased_directory(path: &Path) -> bool {
         if is_reparse_point(&handle).unwrap_or(true) {
             return false;
         }
-        last = Some(handle);
+        held.push(handle);
     }
-    let Some(handle) = last else {
+    let Some(handle) = held.last() else {
         return false;
     };
     handle.metadata().is_ok_and(|metadata| metadata.is_dir())
-        && final_path_from_handle(&handle).is_ok_and(|resolved| {
+        && final_path_from_handle(handle).is_ok_and(|resolved| {
             let trimmed = path.as_os_str().to_string_lossy();
             let trimmed = match trimmed.strip_suffix('\\') {
                 Some(rest) if !rest.ends_with(':') => rest.to_owned(),
