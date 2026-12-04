@@ -59,6 +59,8 @@ const DELETE_CHILD: u32 = 0x40;
 const ADD_ENTRIES: u32 = 0x0010_0006;
 /// `CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE`.
 const INHERITED_BY_CHILDREN: u32 = 0x3;
+/// `CONTAINER_INHERIT_ACE`, inherited by directories only.
+const CONTAINER_INHERIT: u32 = 0x2;
 /// `ERROR_SHARING_VIOLATION`.
 const SHARING_VIOLATION: i32 = 32;
 /// `ERROR_INVALID_OWNER`, which setting an owner without the restore privilege fails with.
@@ -410,9 +412,11 @@ fn add_only_access_to_a_file_without_a_fallback_is_unsupported() -> anyhow::Resu
 
 // oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_GENERIC_READ
 #[test]
-fn a_read_grant_to_users_gives_builtin_users_read_without_execute() -> anyhow::Result<()> {
-    // Catches a read grant mapped to a mask with execute, write or delete access, to an account other than BUILTIN\Users,
-    // or to a directory entry that what the directory holds doesn't inherit.
+fn a_read_grant_to_users_gives_builtin_users_read_and_traverse_on_directories_and_read_on_files() -> anyhow::Result<()>
+{
+    // Catches a read grant mapped to a mask with write or delete access, to an account other than BUILTIN\Users, to a
+    // directory without FILE_TRAVERSE, which an account denied the bypass-traverse privilege needs, or to a directory
+    // entry that files inherit, which would give them FILE_EXECUTE, the same bit as FILE_TRAVERSE.
     let test = TestDir::new();
     let rule = user_rule().grant(Account::Users, Access::Read);
     let base = Dir::create_base(test.path(), &rule)?;
@@ -423,7 +427,7 @@ fn a_read_grant_to_users_gives_builtin_users_read_without_execute() -> anyhow::R
             user(),
             sorted(vec![
                 (user(), FULL, INHERITED_BY_CHILDREN),
-                (users(), READ, INHERITED_BY_CHILDREN),
+                (users(), READ | TRAVERSE, CONTAINER_INHERIT),
             ])
         )
     );
