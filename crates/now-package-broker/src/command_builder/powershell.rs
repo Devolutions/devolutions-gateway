@@ -911,8 +911,7 @@ mod tests {
         request
     }
 
-    // oracle: reference PSResourceGet v1.1.1 `RepositorySettings`, whose only repository store is
-    // `LocalApplicationData\PSResourceGet\PSResourceRepository.xml` in the user's profile
+    // oracle: reference PSResourceGet v1.1.1 `RepositorySettings`, whose only repository store is `LocalApplicationData\PSResourceGet\PSResourceRepository.xml` in the user's profile
     #[test]
     fn elevated_powershell7_install_and_update_are_rejected() {
         for operation in [Operation::Install, Operation::Update] {
@@ -930,6 +929,7 @@ mod tests {
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: mutant refusing an elevated Windows PowerShell request only for an unrelated reason, such as an install without a repository
     #[test]
     fn elevated_windows_powershell_requests_are_rejected() {
         for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {

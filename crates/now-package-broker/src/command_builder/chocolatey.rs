@@ -452,9 +452,7 @@ mod tests {
         }
     }
 
-    // oracle: reference chocolatey/choco 2.7.5 `GenericRunner.SetSourceType`, which matches `--source` against
-    // the source types of `SourceTypes.cs` ignoring case, before any configured source name, and choco 1.4.8
-    // `WebPiService`, whose source type is `webpi`
+    // oracle: reference chocolatey/choco 2.7.5 `GenericRunner.SetSourceType`, which matches `--source` against the source types of `SourceTypes.cs` ignoring case, before any configured source name, and choco 1.4.8 `WebPiService`, whose source type is `webpi`
     #[test]
     fn source_type_names_are_rejected() {
         for source in [
@@ -485,9 +483,7 @@ mod tests {
         }
     }
 
-    // oracle: reference chocolatey/choco 1.0.0 `GenericRunner.set_source_type`, which reads `--source` with
-    // `Enum.TryParse(config.Sources, true, out sourceType)`; .NET Framework 4.8 `Enum.TryParse` accepts `1`, `007`,
-    // `+3`, ` 3 ` and `ruby, python`
+    // oracle: reference chocolatey/choco 1.0.0 `GenericRunner.set_source_type`, which reads `--source` with `Enum.TryParse(config.Sources, true, out sourceType)`; .NET Framework 4.8 `Enum.TryParse` accepts `1`, `007`, `+3`, ` 3 ` and `ruby, python`
     #[test]
     fn source_names_that_older_chocolatey_parses_as_a_type_are_rejected() {
         for source in ["1", "6", "007", "7", "99999999999"] {

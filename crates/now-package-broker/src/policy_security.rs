@@ -2980,8 +2980,7 @@ mod tests {
         assert_eq!(os_error, i32::try_from(ERROR_SHARING_VIOLATION.0).ok(), "{error:#}");
     }
 
-    // oracle: mutant checking the target of a link while the package manager opens the configuration by the
-    // original path, whose link a user may retarget
+    // oracle: mutant checking the target of a link while the package manager opens the configuration by the original path, whose link a user may retarget
     #[test]
     fn configuration_path_through_a_link_is_rejected() {
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
