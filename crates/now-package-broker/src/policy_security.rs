@@ -829,8 +829,8 @@ pub(crate) fn verify_elevated_executable_security(
 /// Returns handles to the folders that hold the file, opened without delete sharing, so no one can rename or replace them while the caller keeps the handles.
 /// A handle opened earlier with delete access, for example while the folder's permissions were looser, makes the open fail.
 /// The caller keeps them until the package manager has finished.
-// UNTESTED: The returned handles stop a folder on the path from being renamed or replaced until the run ends.
-// Tests can't create administrator-owned files, so they never reach the folder check; check that the handles stay in the prepared command, and that an open with `FILE_SHARE_DELETE` isn't used here.
+// UNTESTED: The elevated Chocolatey command keeps the returned handles until it exits, so no folder on the path can be renamed or replaced during the run.
+// Tests can't create administrator-owned files, so this function never returns handles to them; check that `PreparedCommand` still holds them when changing how the command is prepared.
 pub(crate) fn verify_elevated_configuration_file(
     opener: &dyn PathOpener,
     path: &Path,
@@ -1474,8 +1474,9 @@ fn retain_ancestor_directories(
 
     while let Some(dir) = current {
         let dir_subject = format!("{subject} ancestor directory '{}'", dir.display());
+        // Windows checks share access only for opens that ask for data, execute (traverse) or delete access, so without `FILE_TRAVERSE` the missing delete sharing would neither fail on an existing delete handle nor block a later one.
         let handle = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+            .access_mode((FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL).0)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(dir)
@@ -3249,6 +3250,38 @@ mod tests {
 
         let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
         assert_eq!(error.to_string(), "failed to open test configuration file", "{error:#}");
+        let os_error = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error);
+        assert_eq!(os_error, i32::try_from(ERROR_SHARING_VIOLATION.0).ok(), "{error:#}");
+    }
+
+    // oracle: reference Windows `IoCheckShareAccess`, which checks sharing for an open that asks for execute access, and `CreateFileW` sharing rules, which refuse an open that doesn't share deleting while another handle has delete access
+    // oracle: mutant opening the folders with only attribute and security access, which Windows exempts from sharing checks
+    #[test]
+    fn retained_folder_with_a_delete_handle_elsewhere_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp_dir.path());
+        let _deleter = OpenOptions::new()
+            .access_mode(DELETE.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&folder)
+            .unwrap();
+
+        let error = retain_ancestor_directories(
+            Some(&folder),
+            TrustedWriters::AdminOrTrustedInstaller,
+            PARENT_DIRECTORY_TAMPER_MASK,
+            "test folder",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("failed to open test folder ancestor directory '{}'", folder.display()),
+            "{error:#}"
+        );
         let os_error = error
             .root_cause()
             .downcast_ref::<std::io::Error>()
