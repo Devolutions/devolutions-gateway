@@ -1275,6 +1275,7 @@ impl MachineDirectory {
         if is_reparse_point(&handle)? {
             bail!("{subject} is a reparse point");
         }
+        ensure_opened_at(&handle, &path, &subject)?;
         if !handle.metadata().context("failed to inspect file")?.is_file() {
             bail!("{subject} is not a file");
         }
@@ -1314,6 +1315,7 @@ fn open_trusted_directory(path: &Path, leaf: bool) -> anyhow::Result<File> {
     if is_reparse_point(&handle)? {
         bail!("{subject} is a reparse point");
     }
+    ensure_opened_at(&handle, path, &subject)?;
     if !handle.metadata().context("failed to inspect directory")?.is_dir() {
         bail!("{subject} is not a directory");
     }
@@ -1327,6 +1329,19 @@ fn open_trusted_directory(path: &Path, leaf: bool) -> anyhow::Result<File> {
     };
     verify_handle_security(&handle, &subject, TrustedWriters::AdminOrTrustedInstaller, mask)?;
     Ok(handle)
+}
+
+/// Fails unless `handle` is the object the volume GUID path `path` names.
+///
+/// Only the last component of an open is kept from following a link, so a directory on the way that became a junction after it was checked would lead the open elsewhere; the object reached then has another final path.
+// UNTESTED: Tests cannot turn a directory that administrators own into a junction between two opens; keep this check after every open below a held directory.
+fn ensure_opened_at(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
+    let opened = final_path_name(HANDLE(handle.as_raw_handle()), VOLUME_GUID_FINAL_PATH_FLAGS)
+        .with_context(|| format!("failed to resolve {subject}"))?;
+    if !windows_paths_equal(&final_path_from_wide(&opened, true), path) {
+        bail!("{subject} resolved to another path");
+    }
+    Ok(())
 }
 
 /// Fails unless `name` names an entry of the directory it is joined to, and nothing else.
