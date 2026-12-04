@@ -22,9 +22,6 @@ use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest, Scope};
 
 use super::{quote_powershell_literal, uses_default_source, validate_package_version, validate_source_name};
 
-/// The repository PowerShellGet registers by default, with a URL built into the module.
-const POWERSHELL_GALLERY: &str = "PSGallery";
-
 /// Version range syntax accepted by PSResourceGet, such as `[1.0, 2.0)` or `1.*`.
 const POWERSHELL7_VERSION_RANGE_CHARACTERS: &[char] = &['[', ']', '(', ')', ',', '*', ' '];
 
@@ -211,6 +208,25 @@ fn validate_powershell_request(
     allow_default_update_source: bool,
     elevation: Elevation,
 ) -> anyhow::Result<()> {
+    // SECURITY: An elevated run reads only configuration that administrators control.
+    // An elevated run uses the user's linked token, so it reads the user's own registry hive.
+    // Windows PowerShell's PackageManagement loads the provider assemblies registered there without checking their signatures, and the user's shell folder settings can redirect the folders it searches, whatever the operation.
+    // PSResourceGet resolves repository names only through registrations in the user's profile, and its store can't be moved.
+    // Uninstall downloads nothing, so it resolves no repository.
+    if elevation == Elevation::Elevated {
+        if request.manager == ManagerName::PowerShell {
+            bail!(
+                "elevated Windows PowerShell requests are not supported by the broker, \
+                 because PackageManagement loads package providers that the user's registry can point anywhere"
+            );
+        }
+        if request.operation != Operation::Uninstall {
+            bail!(
+                "elevated PowerShell 7 installs and updates are not supported by the broker, \
+                 because PSResourceGet resolves repository names only through the user's own registrations"
+            );
+        }
+    }
     if request.source.url.is_some() {
         bail!("PowerShell package sources with URLs are not supported by the broker");
     }
@@ -222,26 +238,6 @@ fn validate_powershell_request(
         && request.operation == Operation::Update
     {
         bail!("PowerShell 7 updates require a named package source");
-    }
-    // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
-    // Both modules resolve repository names only through registrations in the user's profile.
-    // The executor points an elevated Windows PowerShell run at an empty store, where PowerShellGet registers only its built-in PSGallery.
-    // So an elevated update names PSGallery too, rather than the repository each installed version came from.
-    // PSResourceGet's store can't be moved.
-    // Uninstall downloads nothing, so it resolves no repository.
-    if request.operation != Operation::Uninstall && elevation == Elevation::Elevated {
-        if request.manager == ManagerName::PowerShell7 {
-            bail!(
-                "elevated PowerShell 7 installs and updates are not supported by the broker, \
-                 because PSResourceGet resolves repository names only through the user's own registrations"
-            );
-        }
-        if !repository.is_some_and(|repository| repository.eq_ignore_ascii_case(POWERSHELL_GALLERY)) {
-            bail!(
-                "elevated PowerShell installs and updates only support the {POWERSHELL_GALLERY} repository, \
-                 because PowerShellGet has no machine-wide repository registrations"
-            );
-        }
     }
     // `Update-Module -Name` and PSResourceGet accept wildcard patterns.
     if request.package.id.0.contains(['*', '?', '[', ']']) {
@@ -507,9 +503,11 @@ mod tests {
 
     #[test]
     fn powershell5_machine_scope_is_allusers() {
+        // Only a remote grant runs a machine-scope Windows PowerShell request without elevation.
         let mut request = make_request(ManagerName::PowerShell);
         request.options.scope = Some(Scope::Machine);
-        let cmd = build_powershell5_command(&request).expect("build command");
+        request.client.requested_elevation = Elevation::Standard;
+        let cmd = crate::command_builder::build_remote_grant_command(&request).expect("build command");
         let script = script_of(&cmd);
         assert!(script.contains("-Scope AllUsers"));
     }
@@ -892,35 +890,29 @@ mod tests {
             .expect("uninstall resolves no repository");
     }
 
-    // oracle: reference PowerShellGet v2 2.2.5.1 `Set-ModuleSourcesVariable`, which registers only the built-in
-    // PSGallery in an empty store
-    // oracle: contract Devolutions/now-libraries@210344872b03:policies/CONTRACT.policy.md §manager-powershell
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn elevated_powershell5_accepts_only_the_built_in_gallery() {
-        for operation in [Operation::Install, Operation::Update] {
-            for repository in ["PSGallery", "psgallery"] {
+    fn elevated_windows_powershell_requests_are_rejected() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for repository in ["PSGallery", "Internal", ""] {
                 let mut request = elevated_request(ManagerName::PowerShell, operation);
                 request.source.name = repository.to_owned();
-                build_powershell5_command(&request).expect(repository);
+                let error = build_powershell5_command(&request).expect_err("an elevated Windows PowerShell run");
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("elevated Windows PowerShell requests are not supported"),
+                    "{operation:?} {repository:?}: {error:#}"
+                );
+
+                crate::command_builder::build_remote_grant_command(&request)
+                    .expect_err("an elevated Windows PowerShell grant");
             }
 
             let mut request = elevated_request(ManagerName::PowerShell, operation);
-            request.source.name = "Internal".to_owned();
-            let error = build_powershell5_command(&request).expect_err("no machine-wide registration");
-            assert!(error.to_string().contains("PSGallery"), "{operation:?}: {error:#}");
-
             request.options.scope = Some(Scope::User);
             build_powershell5_command(&request).expect("a user-scope run is not elevated");
         }
-
-        let mut request = elevated_request(ManagerName::PowerShell, Operation::Update);
-        request.source.name = String::new();
-        let error = build_powershell5_command(&request).expect_err("an update without a repository");
-        assert!(error.to_string().contains("PSGallery"), "{error:#}");
-
-        let mut request = elevated_request(ManagerName::PowerShell, Operation::Uninstall);
-        request.source.name = "Internal".to_owned();
-        build_powershell5_command(&request).expect("uninstall resolves no repository");
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
