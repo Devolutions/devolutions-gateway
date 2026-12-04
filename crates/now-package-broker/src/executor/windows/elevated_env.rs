@@ -81,19 +81,21 @@ impl ElevatedEnvironment {
 
     /// Refuse to run LocalSystem Chocolatey with this environment if Chocolatey's `Update-SessionEnvironment` would move `TEMP` out of the run's profile.
     ///
-    /// It skips the user variables, which keep `TEMP` in the profile, when `USERNAME` is `SYSTEM` or the computer account; see [`set_account_variables`].
+    /// It skips the user variables, which keep `TEMP` in the profile, when `USERNAME` is `SYSTEM` or the computer account, and after a refresh that found `USERNAME` unset or empty; see [`set_account_variables`].
     pub(super) fn verify_refresh_keeps_profile_temp(&self) -> anyhow::Result<()> {
         // A refresh copies the machine's `USERNAME`, `SYSTEM`, into the process and puts back only a name that was set, so a later refresh would skip the user variables.
-        let user = self.var("USERNAME").filter(|user| !user.is_empty()).context(
-            "the requester's account name is unknown, so Chocolatey's environment refresh would name SYSTEM and move TEMP to the shared machine folder; its elevated Chocolatey operations can't run as LocalSystem",
-        )?;
+        let user = self
+            .var("USERNAME")
+            .filter(|user| !user.is_empty())
+            .context("the requester's account name couldn't be looked up")?;
         let computer_account = format!("{}$", self.var("COMPUTERNAME").unwrap_or_default());
-        // Chocolatey 2 compares case-sensitively, and Chocolatey 1 case-insensitively with PowerShell's `-notcontains`, which folds case as `to_lowercase` does.
-        let lowercase_user = user.to_lowercase();
-        if lowercase_user == "system" || lowercase_user == computer_account.to_lowercase() {
-            bail!(
-                "the requester's account name, '{user}', makes Chocolatey's environment refresh move TEMP to the shared machine folder, so its elevated Chocolatey operations can't run as LocalSystem"
-            );
+        // Chocolatey 2 compares ordinally, and Chocolatey 1 with PowerShell's `-notcontains`, under which every pair of ordinally equal names is equal too.
+        for reserved in ["SYSTEM", computer_account.as_str()] {
+            let equal = equal_as_powershell_compares(user, reserved)
+                .context("failed to compare the requester's account name as Chocolatey's environment refresh does")?;
+            if equal {
+                bail!("Chocolatey's environment refresh treats the requester's account name, '{user}', as SYSTEM");
+            }
         }
 
         Ok(())
@@ -230,8 +232,9 @@ pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> S
 /// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script that grants rights to `%USERNAME%` would then apply to an account the user chose.
 ///
 /// A LocalSystem plan gets the requester's names too, which keeps its `TEMP` in the run's profile.
-/// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` is set and is neither `SYSTEM` nor the computer account.
+/// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` is neither `SYSTEM` nor the computer account.
 /// SYSTEM's own value, `%USERPROFILE%\AppData\Local\Temp`, then expands into the run's profile.
+/// A refresh leaves the machine's `SYSTEM` in an unset or empty `USERNAME`, so later refreshes skip the user value.
 fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
     match user.lookup_account(None) {
         Ok(account) => {
@@ -246,6 +249,38 @@ fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
             vars.retain(|name, _| !(name.eq_ignore_ascii_case("USERNAME") || name.eq_ignore_ascii_case("USERDOMAIN")));
         }
     }
+}
+
+/// Whether PowerShell's `-contains` and `-notcontains` treat `left` and `right` as equal.
+///
+/// Windows PowerShell compares strings in the invariant culture ignoring case, which .NET Framework runs as `CompareStringEx` with these flags.
+/// That comparison ignores characters such as the soft hyphen and folds forms such as `ˢ` and `ﬆ`, which lowercasing leaves apart.
+fn equal_as_powershell_compares(left: &str, right: &str) -> windows::core::Result<bool> {
+    use windows::Win32::Globalization::{
+        CSTR_EQUAL, CompareStringEx, LOCALE_NAME_INVARIANT, NORM_IGNORECASE, NORM_LINGUISTIC_CASING,
+    };
+
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+
+    // SAFETY: Both slices outlive the call, which reads only their elements, and the invariant locale name is a static string.
+    let result = unsafe {
+        CompareStringEx(
+            LOCALE_NAME_INVARIANT,
+            NORM_IGNORECASE | NORM_LINGUISTIC_CASING,
+            &left,
+            &right,
+            None,
+            None,
+            None,
+        )
+    };
+
+    if result.0 == 0 {
+        return Err(windows::core::Error::from_win32());
+    }
+
+    Ok(result == CSTR_EQUAL)
 }
 
 /// Environment variable names are case-insensitive on Windows.
@@ -347,27 +382,43 @@ mod tests {
 
     // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/Chocolatey.PowerShell/Helpers/EnvironmentHelper.cs:220-232 and chocolatey/choco@d310003c28c8c152552dc9fa774f3cd63a5c7819:src/chocolatey.resources/helpers/functions/Update-SessionEnvironment.ps1:69-73 read the user variables unless USERNAME is SYSTEM or COMPUTERNAME followed by $
     // oracle: reference the same files at EnvironmentHelper.cs:258-262 and Update-SessionEnvironment.ps1:93 put back only a USERNAME that was set, after copying the machine's USERNAME, SYSTEM
-    // oracle: reference Windows PowerShell 5.1, where @('HOST-K$') -contains ('host-' + [char]0x212A + '$') is True and @('SYSTEM') -contains ('sy' + [char]0x017F + 'tem') is False
+    // oracle: reference Windows PowerShell 5.1.26100 evaluating the test at Update-SessionEnvironment.ps1:69 with COMPUTERNAME set to HOST-K: it skips the user scope for each name below marked refused, other than the missing and empty ones, and reads it for each marked allowed
     #[test]
     fn requesters_named_like_system_get_no_local_system_chocolatey_run() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
             .expect("build the elevated environment");
+        elevated.set_var("COMPUTERNAME", "HOST-K");
 
-        for (computer, user, refused) in [
-            ("HOST", Some("SYSTEM"), true),
-            ("HOST", Some("system"), true),
-            ("HOST", Some("HOST$"), true),
-            ("HOST", Some("host$"), true),
-            ("HOST", Some(""), true),
-            ("HOST", None, true),
-            ("HOST-K", Some("host-\u{212A}$"), true),
-            ("HOST", Some("alice"), false),
-            ("HOST", Some("SYSTEM2"), false),
-            ("HOST", Some("HOST"), false),
-            ("HOST", Some("sy\u{17F}tem"), false),
+        for (user, refused) in [
+            (Some("SYSTEM"), true),
+            (Some("system"), true),
+            (Some("HOST-K$"), true),
+            (Some("host-k$"), true),
+            (Some(""), true),
+            (None, true),
+            // Kelvin sign.
+            (Some("host-\u{212A}$"), true),
+            // Soft hyphen.
+            (Some("SYS\u{AD}TEM"), true),
+            // Modifier letter small s.
+            (Some("\u{2E2}ystem"), true),
+            // `st` ligature.
+            (Some("SY\u{FB06}EM"), true),
+            // Zero-width joiner and soft hyphen.
+            (Some("HOST-K\u{200D}$"), true),
+            (Some("HOST-K\u{AD}$"), true),
+            (Some("alice"), false),
+            (Some("SYSTEM2"), false),
+            (Some("HOST-K"), false),
+            (Some("SYS-TEM"), false),
+            // Long s.
+            (Some("sy\u{17F}tem"), false),
+            // Zero-width space.
+            (Some("SYS\u{200B}TEM"), false),
+            // Full-width letters.
+            (Some("\u{FF33}\u{FF39}\u{FF33}\u{FF34}\u{FF25}\u{FF2D}"), false),
         ] {
-            elevated.set_var("COMPUTERNAME", computer);
             elevated.vars.retain(|name, _| !name.eq_ignore_ascii_case("USERNAME"));
             if let Some(user) = user {
                 elevated.set_var("USERNAME", user);
@@ -376,7 +427,7 @@ mod tests {
             assert_eq!(
                 elevated.verify_refresh_keeps_profile_temp().is_err(),
                 refused,
-                "{user:?} on {computer}"
+                "{user:?}"
             );
         }
     }

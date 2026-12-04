@@ -867,7 +867,9 @@ mod tests {
             assert_eq!(temp.join(NAME).exists(), pinned, "{case}");
             assert_eq!(store.folders.lock().len(), usize::from(pinned), "{case}");
             drop(store);
-            let _ = std::fs::remove_dir(temp.join(NAME));
+            if pinned {
+                std::fs::remove_dir(temp.join(NAME)).unwrap_or_else(|error| panic!("{case}: {error}"));
+            }
         }
     }
 }
