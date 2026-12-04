@@ -2968,15 +2968,18 @@ mod tests {
         let folder = canonical_dir(temp.path());
         let module = folder.join("Module.psm1");
         std::fs::write(&module, "function Get-Example { 'example' }\r\n".repeat(20_000)).unwrap();
-        let status = std::process::Command::new("compact")
-            .args(["/c", "/exe:xpress4k"])
-            .arg(&module)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("spawn compact");
+        // `compact /exe` skips a file that NTFS already compresses, as one created in a compressed folder is.
+        for args in [&["/u"][..], &["/c", "/exe:xpress4k"]] {
+            let status = std::process::Command::new("compact")
+                .args(args)
+                .arg(&module)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn compact");
+            assert!(status.success(), "failed to run compact {args:?}");
+        }
         // `compact` reports success even when it leaves the file alone, so ask the overlay filter instead.
-        assert!(status.success(), "failed to run compact");
         let module_wide = U16CString::from_os_str(module.as_os_str()).unwrap();
         let mut is_external = windows::core::BOOL::default();
         let mut provider = 0;

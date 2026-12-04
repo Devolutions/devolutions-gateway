@@ -188,10 +188,12 @@ mod tests {
     use windows::Win32::Foundation::{ERROR_INVALID_OWNER, GENERIC_WRITE, HANDLE};
     use windows::Win32::Security::Authorization::SE_FILE_OBJECT;
     use windows::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateRestrictedToken, GetAce, GetSecurityDescriptorDacl, LUA_TOKEN, PSID,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateRestrictedToken, GENERIC_MAPPING, GetAce, GetSecurityDescriptorDacl,
+        LUA_TOKEN, MapGenericMask, PSID,
     };
     use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+        DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
     };
     use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
     use windows::core::BOOL;
@@ -205,7 +207,7 @@ mod tests {
         clippy::print_stdout,
         reason = "the test reports when it skips for lack of elevation"
     )]
-    fn a_file_an_elevated_run_creates_belongs_to_administrators_and_only_they_and_system_can_change_it() {
+    fn a_file_an_elevated_run_creates_gets_the_default_elevated_owner_and_dacl() {
         let process_token = crate::impersonation::tests::current_process_token();
         if !process_token.is_elevated().expect("query elevation") {
             assert!(std::env::var_os("CI").is_none(), "this test requires elevation in CI");
@@ -283,6 +285,31 @@ mod tests {
             entries.iter().all(|(sid, _)| *sid != user),
             "the file names the user: {entries:?}"
         );
+        // Windows gives elevated tokens these grants under its default policy, and services and the user's own processes rely on them to open what elevated runs create.
+        let file_mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ.0,
+            GenericWrite: FILE_GENERIC_WRITE.0,
+            GenericExecute: FILE_GENERIC_EXECUTE.0,
+            GenericAll: FILE_ALL_ACCESS.0,
+        };
+        let rights_of = |trustee: &Sid| {
+            let mut rights = entries
+                .iter()
+                .filter(|(sid, _)| sid == trustee)
+                .fold(0, |rights, (_, mask)| rights | mask);
+            // SAFETY: `rights` is a live, writable `u32` and `file_mapping` a live `GENERIC_MAPPING`.
+            unsafe { MapGenericMask(&mut rights, &file_mapping) };
+            rights
+        };
+        let logon_session = process_token.logon_sid().expect("find the logon session");
+        let read_execute = FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0;
+        assert_eq!(
+            rights_of(&administrators) & FILE_ALL_ACCESS.0,
+            FILE_ALL_ACCESS.0,
+            "{entries:?}"
+        );
+        assert_eq!(rights_of(&system) & FILE_ALL_ACCESS.0, FILE_ALL_ACCESS.0, "{entries:?}");
+        assert_eq!(rights_of(&logon_session) & read_execute, read_execute, "{entries:?}");
     }
 
     /// Returns the trustee and access mask of each entry of the DACL of `descriptor`, which must hold only access-allowed entries.
