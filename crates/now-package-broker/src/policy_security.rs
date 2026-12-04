@@ -825,6 +825,7 @@ pub(crate) fn verify_elevated_executable_security(
 /// The path must not go through a reparse point, because the package manager opens it again by that path.
 /// The file must be writable only by SYSTEM, built-in Administrators, or `NT SERVICE\TrustedInstaller`.
 /// Untrusted principals must not be able to add entries to its folder, nor rename or delete any ancestor.
+/// No other handle may be open for writing or deleting it, because a handle opened before the permissions were tightened keeps its access.
 /// The file is not kept open, so the package manager can still rewrite it.
 pub(crate) fn verify_elevated_configuration_file(
     opener: &dyn PathOpener,
@@ -832,9 +833,7 @@ pub(crate) fn verify_elevated_configuration_file(
     subject: &str,
 ) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+    options.read(true).share_mode(FILE_SHARE_READ.0);
     let file = opener
         .open(&options, path)
         .with_context(|| format!("failed to open {subject}"))?;
@@ -2960,6 +2959,18 @@ mod tests {
         );
         assert!(!message.contains("ancestor directory"), "unexpected error: {error:#}");
         assert!(!message.contains("another location"), "unexpected error: {error:#}");
+    }
+
+    // oracle: reference Windows `CreateFileW` sharing rules, which refuse an open that shares only reading while another handle has write access
+    #[test]
+    fn configuration_file_open_for_writing_elsewhere_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = canonical_dir(temp_dir.path()).join("chocolatey.config");
+        std::fs::write(&config, b"<chocolatey />").unwrap();
+        let _writer = std::fs::OpenOptions::new().write(true).open(&config).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
+        assert_eq!(error.to_string(), "failed to open test configuration file", "{error:#}");
     }
 
     // oracle: mutant checking the target of a link while the package manager opens the configuration by the
