@@ -29,6 +29,16 @@ pub mod session_manager;
 pub mod updater;
 
 #[cfg(windows)]
+pub(crate) fn native_roots_http_client_builder() -> reqwest::ClientBuilder {
+    // UNTESTED: An explicit bundle must stay exclusive even if another crate enables reqwest's bundled roots.
+    // Check that a workspace-built Agent rejects a public certificate whose root is absent from the bundle.
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .tls_built_in_native_certs(true)
+}
+
+#[cfg(windows)]
 pub(crate) fn windows_tls_client_config() -> StdResult<Option<rustls::ClientConfig>, rustls::Error> {
     use rustls_platform_verifier::BuilderVerifierExt as _;
 
