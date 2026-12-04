@@ -324,7 +324,7 @@ A user entry is a key `<key>` under `Software\Microsoft\Windows\CurrentVersion\U
 
 A row names an installation through its `installedEntry`, when the Agent considers it, and a WinGet row also through its package ID when that ID is WinGet's local ID for an installation: `ARP\Machine\<architecture>\<key>` a machine entry, `ARP\User\<architecture>\<key>` a user entry and `MSIX\<package full name>` an MSIX package.
 The components before the key or package full name compare after full Unicode uppercasing.
-In a package ID, the architecture `X64` or `Arm64` selects the 64-bit view and `X86` the 32-bit view; any other architecture, or a key that is empty, longer than 255 characters or contains a backslash or NUL, names nothing, and the key is checked before its case is folded.
+In a package ID, the architecture `X64` or `Arm64` selects the 64-bit view and `X86` the 32-bit view; any other architecture, or a key that is empty, longer than 255 characters or contains a backslash or NUL, names nothing, and the key is checked before its case is folded; an `MSIX\<package full name>` ID whose full name is empty or contains a backslash or NUL names nothing either.
 A machine entry's view is part of its identity.
 The Agent considers the `installedEntry` of WinGet and `installer` rows only.
 A row that names an installation another row of the same manager also names is `UNKNOWN`, and so is a WinGet row whose `installedEntry` names another installation than its package ID does.

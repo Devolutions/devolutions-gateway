@@ -586,6 +586,7 @@ pub(super) fn open_existing_without_links(
     }
     Ok(current)
 }
+
 /// Returns a `REG_SZ` value that is valid UTF-16.
 #[cfg(windows)]
 fn reg_sz(key: &windows_registry::Key, name: &str) -> Option<String> {
