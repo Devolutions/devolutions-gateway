@@ -2961,6 +2961,54 @@ mod tests {
         assert!(message.contains("is a reparse point"), "unexpected error: {message}");
     }
 
+    // oracle: reference `compact.exe /exe`, whose Windows Overlay Filter files CompactOS also produces and which open as plain files
+    #[test]
+    fn cache_folder_entry_compressed_by_the_overlay_filter_is_not_a_reparse_point() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        let module = folder.join("Module.psm1");
+        std::fs::write(&module, "function Get-Example { 'example' }\r\n".repeat(20_000)).unwrap();
+        // `compact /exe` skips a file that NTFS already compresses, as one created in a compressed folder is.
+        for args in [&["/u"][..], &["/c", "/exe:xpress4k"]] {
+            let status = std::process::Command::new("compact")
+                .args(args)
+                .arg(&module)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn compact");
+            assert!(status.success(), "failed to run compact {args:?}");
+        }
+        // `compact` reports success even when it leaves the file alone, so ask the overlay filter instead.
+        let module_wide = U16CString::from_os_str(module.as_os_str()).unwrap();
+        let mut is_external = windows::core::BOOL::default();
+        let mut provider = 0;
+        // SAFETY: `module_wide` is a valid NUL-terminated path, both outputs are writable, and no provider data is requested.
+        unsafe {
+            windows::Win32::Storage::FileSystem::WofIsExternalFile(
+                windows::core::PCWSTR(module_wide.as_ptr()),
+                Some(&mut is_external),
+                Some(&mut provider),
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        assert!(
+            is_external.as_bool() && provider == windows::Win32::Storage::FileSystem::WOF_PROVIDER_FILE,
+            "compact didn't make the file overlay-filter backed (external: {is_external:?}, provider: {provider})"
+        );
+
+        // The folder is the test user's, so the entry is refused, but for its DACL rather than as a reparse point.
+        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("is writable by non-administrators") && !message.contains("reparse point"),
+            "unexpected error: {message}"
+        );
+    }
+
     // oracle: regression DGW-509
     #[test]
     fn module_folder_a_user_can_change_is_refused() {
