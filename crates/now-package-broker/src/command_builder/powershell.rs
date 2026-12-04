@@ -897,16 +897,18 @@ mod tests {
             for repository in ["PSGallery", "Internal", ""] {
                 let mut request = elevated_request(ManagerName::PowerShell, operation);
                 request.source.name = repository.to_owned();
-                let error = build_powershell5_command(&request).expect_err("an elevated Windows PowerShell run");
-                assert!(
-                    error
-                        .to_string()
-                        .starts_with("elevated Windows PowerShell requests are not supported"),
-                    "{operation:?} {repository:?}: {error:#}"
-                );
-
-                crate::command_builder::build_remote_grant_command(&request)
-                    .expect_err("an elevated Windows PowerShell grant");
+                for error in [
+                    build_powershell5_command(&request).expect_err("an elevated Windows PowerShell run"),
+                    crate::command_builder::build_remote_grant_command(&request)
+                        .expect_err("an elevated Windows PowerShell grant"),
+                ] {
+                    assert!(
+                        error
+                            .to_string()
+                            .starts_with("elevated Windows PowerShell requests are not supported"),
+                        "{operation:?} {repository:?}: {error:#}"
+                    );
+                }
             }
 
             let mut request = elevated_request(ManagerName::PowerShell, operation);
