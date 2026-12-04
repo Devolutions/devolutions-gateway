@@ -5,6 +5,8 @@ use ctrlc as _;
 #[macro_use]
 extern crate tracing;
 
+#[cfg(windows)]
+use std::result::Result as StdResult;
 use std::sync::{Arc, LazyLock};
 
 use sysevent::SystemEventSink;
@@ -27,7 +29,7 @@ pub mod session_manager;
 pub mod updater;
 
 #[cfg(windows)]
-pub(crate) fn windows_tls_client_config() -> std::result::Result<rustls::ClientConfig, rustls::Error> {
+pub(crate) fn windows_tls_client_config() -> StdResult<rustls::ClientConfig, rustls::Error> {
     use rustls_platform_verifier::BuilderVerifierExt as _;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
