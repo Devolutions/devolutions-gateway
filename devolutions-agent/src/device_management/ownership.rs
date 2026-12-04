@@ -62,6 +62,8 @@ pub(super) enum DirectoryOwner {
     TargetUser,
     /// The directory is outside every profile, and only trusted principals can change it or its ancestors.
     Machine,
+    /// The directory exists, but the Agent could not establish who owns it.
+    Unverified,
 }
 
 /// An uninstall entry under `HKLM` that only trusted principals can change.
@@ -503,6 +505,7 @@ fn install_location_scope(
     let scope = match owner {
         DirectoryOwner::TargetUser => Some(USER_SCOPE),
         DirectoryOwner::Machine => machine_wide.then_some(MACHINE_SCOPE),
+        DirectoryOwner::Unverified => None,
     };
     Some((scope.filter(|_| belongs), fold_key_case(&identity)))
 }
@@ -510,27 +513,30 @@ fn install_location_scope(
 /// Returns the text of a NuGet manifest's only `version` element, or `None` when the manifest has none, several, or one this reading cannot take at face value.
 ///
 /// Comments and processing instructions are skipped, and character data is skipped outside the `version` element.
-/// A `version` element holding character data or another element, a prefixed `version` element, a document type declaration, or a tag left open makes the result `None`.
+/// A `version` element holding character data or another element, a prefixed `version` element, a document type declaration, a tag left open, or elements that do not nest properly make the result `None`.
 /// The manifest is read in one pass, so its length bounds the work.
 fn nuspec_version(nuspec: &str) -> Option<String> {
     let mut found = None;
     let mut text: Option<String> = None;
+    // The elements open at this point, so that a manifest cut short or closing the wrong element declares nothing.
+    let mut open: Vec<&str> = Vec::new();
     let mut rest = nuspec;
     while let Some(start) = rest.find('<') {
         if let Some(text) = &mut text {
             text.push_str(&rest[..start]);
         }
         let tag = &rest[start..];
-        let past = |close: &str| tag.find(close).map(|end| end + close.len());
+        // A terminator counts only after its whole opener, so `<!-->` does not close itself.
+        let past = |open: &str, close: &str| tag[open.len()..].find(close).map(|end| open.len() + end + close.len());
         let consumed = if tag.starts_with("<!--") {
-            past("-->")?
+            past("<!--", "-->")?
         } else if tag.starts_with("<![CDATA[") {
             if text.is_some() {
                 return None;
             }
-            past("]]>")?
+            past("<![CDATA[", "]]>")?
         } else if tag.starts_with("<?") {
-            past("?>")?
+            past("<?", "?>")?
         } else if tag.starts_with("<!") {
             return None;
         } else {
@@ -543,13 +549,21 @@ fn nuspec_version(nuspec: &str) -> Option<String> {
             let name = body
                 .split(|character: char| character.is_whitespace() || character == '/')
                 .next()?;
+            let self_closing = !closing && body.trim_end().ends_with('/');
+            if closing {
+                if body.trim_end() != name || open.pop()? != name {
+                    return None;
+                }
+            } else if !self_closing {
+                open.push(name);
+            }
             let is_version = name == "version" || name.ends_with(":version");
             if is_version && name != "version" {
                 return None;
             }
             match (is_version, closing, text.take()) {
-                (true, true, Some(version)) if body.trim_end() == "version" => found = Some(version.trim().to_owned()),
-                (true, false, None) if found.is_none() && !body.trim_end().ends_with('/') => text = Some(String::new()),
+                (true, true, Some(version)) => found = Some(version.trim().to_owned()),
+                (true, false, None) if found.is_none() && !self_closing => text = Some(String::new()),
                 (false, _, None) => {}
                 _ => return None,
             }
@@ -557,11 +571,13 @@ fn nuspec_version(nuspec: &str) -> Option<String> {
         };
         rest = &tag[consumed..];
     }
-    text.is_none().then_some(found).flatten()
+    (open.is_empty() && text.is_none()).then_some(found).flatten()
 }
 
 /// Returns whether the directory `relative` below the checked directory holds the metadata of `id` at `version`, as the Python installed-project specification records it.
 fn holds_distribution(installations: &mut dyn Installations, relative: &[&str], id: &str, version: &str) -> bool {
+    // The package ID is normalized once, because a manifest may repeat its header many times.
+    let wanted = distribution_name(id);
     dist_info_names(id, version).iter().any(|name| {
         let path: Vec<&str> = relative.iter().copied().chain([name.as_str(), "METADATA"]).collect();
         installations.read(&path).is_some_and(|metadata| {
@@ -569,7 +585,7 @@ fn holds_distribution(installations: &mut dyn Installations, relative: &[&str], 
             let mut version_matches = false;
             for line in metadata.lines().take_while(|line| !line.is_empty()) {
                 if let Some(value) = line.strip_prefix("Name:") {
-                    name_matches = distribution_name(value.trim()) == distribution_name(id);
+                    name_matches = distribution_name(value.trim()) == wanted;
                 } else if let Some(value) = line.strip_prefix("Version:") {
                     version_matches = value.trim() == version;
                 }
@@ -698,7 +714,6 @@ pub(super) fn classify_device_rows(
         msix,
         session_user,
         deadline,
-        profiles: None,
         directory: None,
     };
     classify_rows_if_unchanged(&mut installations, &user_sid, packages, evidence, |installations| {
@@ -737,15 +752,9 @@ struct DeviceInstallations<'a> {
     session_user: Option<now_package_broker::executor::SessionUser>,
     /// The time after which no folder lookup starts, because the request no longer waits for it.
     deadline: std::time::Instant,
-    /// The SID and profile directories of every profile, read on first use, or `Err` when any could not be read.
-    profiles: Option<Result<Profiles, ()>>,
     /// The directory `contains` and `read` look below.
     directory: Option<CheckedDirectory>,
 }
-
-/// The SID and directory of each profile.
-#[cfg(windows)]
-type Profiles = Vec<(String, std::path::PathBuf)>;
 
 #[cfg(windows)]
 enum CheckedDirectory {
@@ -757,29 +766,6 @@ enum CheckedDirectory {
 
 #[cfg(windows)]
 impl DeviceInstallations<'_> {
-    /// Reads the profile directory of every account from `ProfileList`, failing when any profile key cannot be read or trusted.
-    // UNTESTED: Every profile in `ProfileList` is listed, from keys reached without a link that only trusted principals can change, so a directory inside another account's profile is never classified as machine-wide or as the target's.
-    // A profile whose key has no `ProfileImagePath` has no directory and is skipped; any other failure withholds every directory classification.
-    // Check the key path, the trust check and the expansion of `ProfileImagePath` when changing this function.
-    fn profiles(&mut self) -> Result<&Profiles, ()> {
-        if self.profiles.is_none() {
-            // Profile directories are compared as written: resolving them as SYSTEM could follow a link to a remote share, and as the user could follow a drive letter that user redefined.
-            // A folder in a profile reached through a link is then outside every profile, and only a manager's shared directory can prove it machine-wide.
-            let profiles = read_profiles(self.trust.as_ref().ok_or(())?);
-            if let Err(error) = &profiles {
-                warn!(
-                    error = format!("{error:#}"),
-                    "Cannot read the profile list; no install folder proves a scope"
-                );
-            }
-            self.profiles = Some(profiles.map_err(drop));
-        }
-        match &self.profiles {
-            Some(Ok(profiles)) => Ok(profiles),
-            _ => Err(()),
-        }
-    }
-
     /// Runs `lookup` with the target user's rights, returning `None` when the Agent cannot act as that user or the deadline has passed.
     fn as_user<T>(&self, mut lookup: impl FnMut() -> Option<T>) -> Option<T> {
         if self.deadline <= std::time::Instant::now() {
@@ -795,60 +781,6 @@ impl DeviceInstallations<'_> {
             return None;
         }
         found
-    }
-}
-
-/// Reads the SID and profile directory of every profile in `ProfileList`, as Windows expands it.
-#[cfg(windows)]
-fn read_profiles(trust: &now_package_broker::MachineRegistryTrust) -> anyhow::Result<Profiles> {
-    use anyhow::Context as _;
-    use windows::Win32::System::Registry::{HKEY, KEY_WOW64_64KEY};
-
-    let list = open_without_links(
-        windows_registry::LOCAL_MACHINE,
-        r"Software\Microsoft\Windows NT\CurrentVersion\ProfileList",
-        KEY_WOW64_64KEY.0,
-    )
-    .context("open the profile list")?;
-    // SAFETY: `list` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
-    unsafe { trust.verify_key(HKEY(list.as_raw()), "profile list") }?;
-    let mut profiles = Vec::new();
-    for sid in list.keys().context("enumerate the profile list")? {
-        let key = open_without_links(&list, &sid, KEY_WOW64_64KEY.0).context("open a profile")?;
-        // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
-        unsafe { trust.verify_key(HKEY(key.as_raw()), "profile key") }?;
-        let image = match key.get_hstring("ProfileImagePath") {
-            Ok(image) => image,
-            Err(error) if error.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => continue,
-            Err(error) => return Err(error).context("read a profile directory"),
-        };
-        let image = expand_environment(&image)?;
-        profiles.push((sid, std::path::PathBuf::from(image)));
-    }
-    Ok(profiles)
-}
-
-/// Expands environment references the way Windows expands a `REG_EXPAND_SZ` value, from the Agent's environment.
-#[cfg(windows)]
-fn expand_environment(text: &windows_registry::HSTRING) -> anyhow::Result<String> {
-    use anyhow::Context as _;
-    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
-    use windows::core::PCWSTR;
-
-    let source = PCWSTR(text.as_ptr());
-    let mut buffer = vec![0u16; 512];
-    loop {
-        // SAFETY: `source` is a null-terminated string that outlives the call, and `buffer` is a live mutable slice.
-        let length = unsafe { ExpandEnvironmentStringsW(source, Some(&mut buffer)) };
-        let length = usize::try_from(length).expect("u32 fits in usize on Windows");
-        if length == 0 {
-            return Err(windows::core::Error::from_win32()).context("expand a profile directory");
-        }
-        if length <= buffer.len() {
-            buffer.truncate(length - 1);
-            return String::from_utf16(&buffer).context("decode a profile directory");
-        }
-        buffer.resize(length, 0);
     }
 }
 
@@ -966,15 +898,23 @@ impl Installations for DeviceInstallations<'_> {
         let resolved = self.as_user(|| now_package_broker::resolve_directory(std::path::Path::new(path)).ok())?;
         let final_path = resolved.path.to_str()?.to_owned();
 
-        let user_sid = self.user_sid.to_owned();
+        // Profile directories are compared as written: resolving them as SYSTEM could follow a link to a remote share, and as the user could follow a drive letter that user redefined.
+        // A folder in a profile reached through a link is then outside every profile, and only a manager's shared directory can prove it machine-wide.
+        let profiles = self.entry_profiles.as_ref()?;
         let mut target = false;
-        for (sid, directory) in self.profiles().ok()? {
+        let mut other = false;
+        for (sid, directory) in profiles.accounts() {
             if now_package_broker::path_within(&resolved.path, directory) {
-                if !sid.eq_ignore_ascii_case(&user_sid) {
-                    return None;
+                if sid.eq_ignore_ascii_case(self.user_sid) {
+                    target = true;
+                } else {
+                    other = true;
                 }
-                target = true;
             }
+        }
+        // A folder the Agent cannot verify still names its installation, so that another row naming it proves nothing either.
+        if other {
+            return Some((DirectoryOwner::Unverified, final_path));
         }
         if target {
             self.directory = Some(CheckedDirectory::User(resolved.path));
@@ -982,10 +922,12 @@ impl Installations for DeviceInstallations<'_> {
         }
 
         if self.deadline <= std::time::Instant::now() {
-            return None;
+            return Some((DirectoryOwner::Unverified, final_path));
         }
         // The volume path holds no drive letter a user could redefine, and every directory on it is opened without following a link.
-        let machine = now_package_broker::open_machine_directory(&resolved.volume_path).ok()?;
+        let Ok(machine) = now_package_broker::open_machine_directory(&resolved.volume_path) else {
+            return Some((DirectoryOwner::Unverified, final_path));
+        };
         self.directory = Some(CheckedDirectory::Machine(machine));
         Some((DirectoryOwner::Machine, final_path))
     }
@@ -1060,9 +1002,8 @@ impl Installations for DeviceInstallations<'_> {
         };
         let directory = std::path::Path::new(directory);
         roots.iter().any(|root| {
-            expand_environment(&windows_registry::HSTRING::from(*root)).is_ok_and(|root| {
-                let root = std::path::Path::new(&root);
-                now_package_broker::path_within(directory, root) && now_package_broker::path_within(root, directory)
+            super::windows_installer::expand_environment(&windows_registry::HSTRING::from(*root)).is_some_and(|root| {
+                now_package_broker::path_within(directory, &root) && now_package_broker::path_within(&root, directory)
             })
         })
     }
@@ -2087,6 +2028,14 @@ mod tests {
         );
         assert_eq!(read("<version>1<!-- note -->.8</version>").as_deref(), Some("1.8"));
         assert_eq!(
+            read("<metadata><!--> <version>9.9</version> --><version>1.0</version></metadata>").as_deref(),
+            Some("1.0")
+        );
+        assert_eq!(
+            read("<?xml version=\"1.0\"?><package><metadata><version>1.0</version></metadata></package>").as_deref(),
+            Some("1.0")
+        );
+        assert_eq!(
             read(&format!("{}<version>3.0</version>", "<!---->".repeat(100_000))).as_deref(),
             Some("3.0")
         );
@@ -2102,6 +2051,9 @@ mod tests {
             "<!DOCTYPE package [<!ENTITY v \"1.0\">]><version>&v;</version>",
             "<metadata><id>git</id></metadata>",
             "<version>1.0",
+            "<!--> <version>9.9</version> -->",
+            "<package><metadata><version>1.0</version>",
+            "<package><metadata><version>1.0</version></package></metadata>",
         ] {
             assert_eq!(read(nuspec), None, "{nuspec}");
         }
@@ -2493,6 +2445,33 @@ mod tests {
         ];
 
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 23]);
+    }
+
+    #[test]
+    fn unverified_folder_still_counts_toward_its_installation() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let mut installations = layout(
+            &[(r"C:\ProgramData\chocolatey\lib\git", MACHINE)],
+            &[(
+                r"C:\ProgramData\chocolatey\lib\git\git.nuspec",
+                "<version>2.47.0</version>",
+            )],
+            &[],
+        );
+        installations.directories.push((
+            r"C:\Choco\lib\git",
+            DirectoryOwner::Unverified,
+            r"C:\ProgramData\chocolatey\lib\git",
+        ));
+        let rows = vec![
+            (
+                row("chocolatey", "git", "git", "2.47.0"),
+                at(r"C:\ProgramData\chocolatey\lib\git"),
+            ),
+            (row("chocolatey", "git", "git", "2.47.0"), at(r"C:\Choco\lib\git")),
+        ];
+
+        assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 2]);
     }
 
     #[test]

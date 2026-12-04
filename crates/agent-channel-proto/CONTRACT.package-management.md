@@ -372,11 +372,12 @@ It resolves the folder's final path, after links and junctions, and reports `UNK
 
 For `uv` and `pip`, `<name>` is the package ID lowercased with each run of `-`, `_` and `.` replaced by one `_`, or the package ID with each `-` replaced by `_`.
 A `METADATA` file records the package and version when, among the header lines before its first empty line, a `Name:` value normalizes as `<name>` does to the package ID's normalized name and a `Version:` value, trimmed, equals the row's version.
-A `.nuspec` file declares the row's version when, skipping XML comments and processing instructions, and `CDATA` sections outside that element, it holds exactly one unprefixed `version` element, closed by `</version` with optional whitespace and `>`, holding neither a `CDATA` section nor another element, and that element's trimmed text equals the row's version; a document type declaration declares no version.
+A `.nuspec` file declares the row's version when, skipping XML comments and processing instructions, and `CDATA` sections outside that element, its elements nest properly and are all closed, a comment or processing instruction ends only at a terminator after its whole opener, it holds exactly one unprefixed `version` element, closed by `</version` with optional whitespace and `>`, holding neither a `CDATA` section nor another element, and that element's trimmed text equals the row's version; a document type declaration declares no version.
 Path components compare ignoring ASCII case, and a file read for its content is at most 1 MiB.
 A package ID or version that is empty, `.` or `..`, or contains `\`, `/` (other than the one in a scoped npm or Bun package ID), `:` or NUL is never used, and its row is `UNKNOWN`; the Agent still resolves its folder to tell which installation the row names.
 
 The folder's owner then decides the row's scope, from the profile directories that `ProfileImagePath`, expanded as Windows expands a `REG_EXPAND_SZ` value, names in `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList`.
+The profile directories are those read for trusted machine entries, from the same listing of `ProfileList`, so a change to it during the checks makes every row `UNKNOWN`.
 The Agent compares the folder's final path with each profile directory as written, without resolving the profile directory, because doing so with its own rights could follow a link to a remote share and with the user's rights could follow a drive letter that user redefined; a path is inside a directory when it is that directory or continues it after a `\`, comparing with `CompareStringOrdinal` ignoring case.
 A folder in a profile reached through a link is therefore outside every profile.
 
@@ -390,6 +391,7 @@ A manager's directory for every user is, as the Agent's environment expands it, 
 The other managers have none.
 An application can ship its own copy of any manager's layout without it being a device-wide installation of the package, so a folder outside every profile and outside those directories is `UNKNOWN`.
 
+A row whose folder resolves but is inside another account's profile, or fails the machine checks, is `UNKNOWN` and still names the installation its final path identifies.
 A row whose folder identifies the same installation as another row of its manager, by its final path and, for `pip`, the package's normalized `<name>`, is `UNKNOWN`, whether or not either row's contents check passes.
 When the Agent's checks take longer than 20 seconds, or the checks of four earlier replies are still running, it reports `UNKNOWN` for every row of that reply; it starts no folder lookup for that reply after the 20 seconds, and discards checks that finish after them.
 
