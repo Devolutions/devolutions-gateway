@@ -6,7 +6,9 @@ use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::process::Process;
 use win_api_wrappers::token::{Token, TokenElevationType};
 use win_api_wrappers::wts;
-use windows::Win32::Security::{SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TokenPrimary};
+use windows::Win32::Security::{
+    SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TokenPrimary, WinBuiltinAdministratorsSid,
+};
 
 /// Detect whether the current process is running under the SYSTEM account.
 ///
@@ -111,18 +113,65 @@ pub(super) fn user_session_token(session_id: u32, user_sid: &Sid) -> anyhow::Res
 pub(super) fn get_elevated_token(token: &Token) -> anyhow::Result<Token> {
     let elevation_type = token.elevation_type().context("failed to query elevation type")?;
 
-    match elevation_type {
+    let mut elevated = match elevation_type {
         TokenElevationType::Full => {
             // Already elevated — duplicate as primary.
-            duplicate_as_primary(token).context("failed to duplicate full token")
+            duplicate_as_primary(token).context("failed to duplicate full token")?
         }
         TokenElevationType::Limited => {
             // Obtain the linked (elevated) token and duplicate as primary.
             let linked = token.linked_token().context("failed to get linked token")?;
-            duplicate_as_primary(&linked).context("failed to duplicate linked token")
+            duplicate_as_primary(&linked).context("failed to duplicate linked token")?
         }
         TokenElevationType::Default => {
             bail!("token elevation type is Default; cannot elevate (UAC may be disabled)");
         }
+    };
+    // UNTESTED: Elevated tokens get Administrators as their default owner.
+    // Tests can't obtain an elevated token from a user session; check the owner of a file an elevated install creates on a machine whose "Default owner for objects created by members of the Administrators group" policy is "Object creator".
+    set_administrators_default_owner(&mut elevated)?;
+
+    Ok(elevated)
+}
+
+/// Makes the built-in Administrators group the default owner of what processes started with the elevated `token` create.
+///
+/// SECURITY: The owner of an object can always change its DACL.
+/// When the "Default owner for objects created by members of the Administrators group" policy is "Object creator", the elevated token's default owner is the user, so the user's standard token could make writable every file and folder an elevated run creates, such as installed files or cached feed responses.
+/// Windows lets the Administrators group be the default owner of an elevated token, where the group has the `SE_GROUP_OWNER` attribute, and refuses it otherwise, which refuses the run.
+fn set_administrators_default_owner(token: &mut Token) -> anyhow::Result<()> {
+    let administrators =
+        Sid::from_well_known(WinBuiltinAdministratorsSid, None).context("failed to build the Administrators SID")?;
+    token
+        .set_default_owner(&administrators)
+        .context("failed to make Administrators the default owner of the elevated token")
+}
+
+#[cfg(test)]
+mod tests {
+    use win_api_wrappers::handle::{Handle, HandleWrapper as _};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{CreateRestrictedToken, LUA_TOKEN};
+
+    use super::*;
+
+    // oracle: spec Microsoft SetTokenInformation §TokenOwner, which accepts only the user or a group with the SE_GROUP_OWNER attribute
+    #[test]
+    fn a_token_whose_administrators_group_cannot_own_objects_is_refused() {
+        // A LUA token keeps the Administrators group for deny only, as in a standard user token, whatever the test runs as.
+        let current = crate::impersonation::tests::current_process_token();
+        let mut restricted = HANDLE::default();
+        // SAFETY: `current` is a valid token handle and `restricted` receives a new handle owned below.
+        unsafe { CreateRestrictedToken(current.handle().raw(), LUA_TOKEN, None, None, None, &mut restricted) }
+            .expect("create a LUA token");
+        // SAFETY: CreateRestrictedToken returned a new handle that nothing else owns.
+        let mut token = Token::from(unsafe { Handle::new_owned(restricted) }.expect("own the LUA token"));
+
+        let error = set_administrators_default_owner(&mut token).expect_err("the LUA token must be refused");
+
+        assert!(
+            format!("{error:#}").contains("failed to make Administrators the default owner"),
+            "unexpected error: {error:#}"
+        );
     }
 }

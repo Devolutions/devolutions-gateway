@@ -487,6 +487,32 @@ impl Token {
         Ok(token_user.user)
     }
 
+    /// Returns the owner that objects created with this token get by default.
+    pub fn default_owner(&self) -> anyhow::Result<Sid> {
+        // SAFETY: The TokenOwner info class is associated to a TOKEN_OWNER struct.
+        let token_owner = unsafe {
+            self.get_information_dst_raw::<Security::TOKEN_OWNER>(Security::TokenOwner)
+                .context("get TokenOwner information")?
+        };
+
+        // SAFETY: GetTokenInformation returned a valid TOKEN_OWNER whose SID lives in the same buffer.
+        let owner = unsafe { Sid::from_psid(token_owner.as_ref().Owner)? };
+
+        Ok(owner)
+    }
+
+    /// Sets the owner that objects created with this token get by default.
+    ///
+    /// Windows accepts only the token's user or one of its groups that has the `SE_GROUP_OWNER` attribute.
+    pub fn set_default_owner(&mut self, owner: &Sid) -> anyhow::Result<()> {
+        self.set_information_raw(
+            Security::TokenOwner,
+            &Security::TOKEN_OWNER {
+                Owner: owner.as_psid_const(),
+            },
+        )
+    }
+
     pub fn session_id(&self) -> anyhow::Result<u32> {
         // SAFETY: The TokenSessionId info class is associated to a u32.
         unsafe {
@@ -957,6 +983,22 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn default_owner_reads_back_what_was_set() {
+        let mut token = crate::process::Process::current_process()
+            .token(TOKEN_ALL_ACCESS)
+            .unwrap()
+            .duplicate(TOKEN_ALL_ACCESS, None, SecurityImpersonation, Security::TokenPrimary)
+            .unwrap();
+        // Windows always lets the token's user be its default owner.
+        let user = token.sid_and_attributes().unwrap().sid;
+
+        token.set_default_owner(&user).unwrap();
+
+        assert_eq!(token.default_owner().unwrap(), user);
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)]
