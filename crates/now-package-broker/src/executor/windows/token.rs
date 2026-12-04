@@ -131,9 +131,6 @@ pub(super) fn get_elevated_token(token: &Token) -> anyhow::Result<Token> {
             bail!("token elevation type is Default; cannot elevate (UAC may be disabled)");
         }
     };
-    // UNTESTED: Elevated tokens get Administrators as their default owner and a default DACL that doesn't name the user.
-    // Without them, the user's standard token could make writable what an elevated run creates, as the helper below explains.
-    // Tests can't obtain an elevated token from a user session; check the owner and DACL of a file an elevated install creates in a folder without inheritable ACEs, on a machine whose "Default owner for objects created by members of the Administrators group" policy is "Object creator".
     set_administrators_default_security(&mut elevated)?;
 
     Ok(elevated)
@@ -146,6 +143,9 @@ pub(super) fn get_elevated_token(token: &Token) -> anyhow::Result<Token> {
 /// The default DACL grants full access to Administrators and SYSTEM, and read and execute access to the logon session, so it never names the user either.
 /// Windows lets the Administrators group be the default owner of an elevated token, where the group has the `SE_GROUP_OWNER` attribute, and refuses it otherwise, which refuses the run.
 fn set_administrators_default_security(token: &mut Token) -> anyhow::Result<()> {
+    // UNTESTED: Elevated tokens get Administrators as their default owner and a default DACL that doesn't name the user.
+    // Without them, the user's standard token could make writable what an elevated run creates.
+    // Tests can't obtain an elevated token from a user session; check the owner and DACL of a file an elevated install creates in a folder without inheritable ACEs, on a machine whose "Default owner for objects created by members of the Administrators group" policy is "Object creator".
     let administrators =
         Sid::from_well_known(WinBuiltinAdministratorsSid, None).context("failed to build the Administrators SID")?;
     token
@@ -179,7 +179,7 @@ fn set_administrators_default_security(token: &mut Token) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use win_api_wrappers::handle::{Handle, HandleWrapper as _};
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{ERROR_INVALID_OWNER, HANDLE};
     use windows::Win32::Security::{CreateRestrictedToken, LUA_TOKEN};
 
     use super::*;
@@ -187,7 +187,7 @@ mod tests {
     // oracle: spec Microsoft TOKEN_OWNER structure §Members, which accepts only the user or a group with the SE_GROUP_OWNER attribute
     #[test]
     fn a_token_whose_administrators_group_cannot_own_objects_is_refused() {
-        // A LUA token keeps the Administrators group for deny only, as in a standard user token, whatever the test runs as.
+        // A LUA token has no group that can own objects, whatever account the test runs as.
         let current = crate::impersonation::tests::current_process_token();
         let mut restricted = HANDLE::default();
         // SAFETY: `current` is a valid token handle and `restricted` receives a new handle owned below.
@@ -200,6 +200,12 @@ mod tests {
 
         assert!(
             format!("{error:#}").contains("failed to make Administrators the default owner"),
+            "unexpected error: {error:#}"
+        );
+        let root_cause = error.root_cause().downcast_ref::<windows::core::Error>();
+        assert_eq!(
+            root_cause.map(windows::core::Error::code),
+            Some(ERROR_INVALID_OWNER.to_hresult()),
             "unexpected error: {error:#}"
         );
     }
