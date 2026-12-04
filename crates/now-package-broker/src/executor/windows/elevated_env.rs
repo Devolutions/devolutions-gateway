@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use tracing::warn;
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::utils::{self, WideString};
@@ -139,28 +139,27 @@ fn elevated_variables(
     Ok(vars)
 }
 
-/// Returns the `PSModulePath` of an elevated process: the Windows PowerShell module folders under the system folder, then under Program Files.
+/// Returns the `PSModulePath` of an elevated process: the Windows PowerShell module folders under the system folder and under Program Files, in the order that differs from the machine value.
 ///
 /// SECURITY: Windows PowerShell, including a PowerShell host inside another process such as Chocolatey, puts the user's module folders first when the process `PSModulePath` equals the machine value.
-/// It reads them from `HKCU\Environment` and the user's Documents folder, not from the process environment, so the value must differ from the machine value, which lists Program Files first.
+/// It reads them from `HKCU\Environment` and the user's Documents folder, not from the process environment, so the value must differ from the machine value.
+/// The machine value lists Program Files first by default, so the system folder comes first unless the machine value already lists the two folders that way.
 // UNTESTED: A PowerShell host inside another process applies the same rule as `powershell.exe`, which the tests run.
 // If Chocolatey's host computed the path differently, its package scripts could import the user's modules; check with a package script that prints `$env:PSModulePath` in an elevated run.
 fn windows_powershell_module_path(machine: &HashMap<String, String>) -> anyhow::Result<String> {
     let system_root = var(machine, "SystemRoot").context("the machine environment has no SystemRoot")?;
     let program_files = var(machine, "ProgramFiles").context("the machine environment has no ProgramFiles")?;
-    let module_path =
-        format!(r"{system_root}\System32\WindowsPowerShell\v1.0\Modules;{program_files}\WindowsPowerShell\Modules");
+    let system_folder = format!(r"{system_root}\System32\WindowsPowerShell\v1.0\Modules");
+    let program_files_folder = format!(r"{program_files}\WindowsPowerShell\Modules");
+    let system_first = format!("{system_folder};{program_files_folder}");
 
-    if let Some(machine_value) = var(machine, "PSModulePath")
-        && expand_variables(machine_value, machine).eq_ignore_ascii_case(&module_path)
-    {
-        bail!(
-            "the machine PSModulePath equals the elevated module path, \
-             so Windows PowerShell would add the user's module folders to it"
-        );
+    let machine_lists_system_first = var(machine, "PSModulePath")
+        .is_some_and(|machine_value| expand_variables(machine_value, machine).eq_ignore_ascii_case(&system_first));
+    if machine_lists_system_first {
+        return Ok(format!("{program_files_folder};{system_folder}"));
     }
 
-    Ok(module_path)
+    Ok(system_first)
 }
 
 /// Expands each `%NAME%` reference in `value` that names a variable in `vars`, as the machine block can hold references to variables defined after the one that uses them.
@@ -342,9 +341,9 @@ mod tests {
         }
     }
 
-    // oracle: mutant dropping the check against a machine PSModulePath that Windows PowerShell would extend
+    // oracle: reference Windows PowerShell 5.1, which adds the user's module folders when the process PSModulePath equals the machine value
     #[test]
-    fn a_machine_module_path_equal_to_the_elevated_one_is_refused() {
+    fn a_machine_module_path_listing_the_system_folder_first_gets_the_other_order() {
         let machine = HashMap::from([
             ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
             ("ProgramFiles".to_owned(), r"C:\Program Files".to_owned()),
@@ -355,7 +354,20 @@ mod tests {
             ),
         ]);
 
-        windows_powershell_module_path(&machine).expect_err("Windows PowerShell would extend this path");
+        let module_path = windows_powershell_module_path(&machine).expect("build the module path");
+
+        let machine_value =
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules;C:\Program Files\WindowsPowerShell\Modules";
+        assert!(!module_path.eq_ignore_ascii_case(machine_value), "{module_path}");
+        let mut folders: Vec<&str> = module_path.split(';').collect();
+        folders.sort_unstable();
+        assert_eq!(
+            folders,
+            [
+                r"C:\Program Files\WindowsPowerShell\Modules",
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
+            ]
+        );
     }
 
     // oracle: regression DGW-509

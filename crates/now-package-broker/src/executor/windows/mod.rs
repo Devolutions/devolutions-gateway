@@ -427,12 +427,14 @@ fn run_plan(
     // Tests can't obtain an elevated token; check that an elevated plan whose module folder grants users write access fails without running its kill commands.
     let elevated_command = match &elevated_env {
         Some(elevated) => {
-            let command = prepare_main_command_in(&ctx.command, None, Some(&user_env), true)?;
-            for folder in elevated_module_folders(&ctx.command, &command, elevated)? {
-                policy_security::verify_elevated_module_folder(&folder)
-                    .context("failed to verify the module folders of the elevated run")?;
+            let command = prepare_verified_elevated_command(ctx, &user_env, elevated);
+            // The account lookup and the folder checks can take a second or more, and a cancellation during them takes precedence over their outcome.
+            // UNTESTED: An elevated plan canceled during these checks reports the cancellation, even when a check failed.
+            // Tests can't obtain an elevated token; check that this test stays between the checks and the first process.
+            if ctx.cancel_token.is_cancelled() {
+                return Err(anyhow::Error::new(OperationCanceled));
             }
-            Some(command)
+            Some(command?)
         }
         None => None,
     };
@@ -536,7 +538,20 @@ fn run_plan(
         }
     }
 
-    Ok(output)
+    return Ok(output);
+
+    fn prepare_verified_elevated_command(
+        ctx: &ExecutionContext,
+        user_env: &UserEnv<'_>,
+        elevated: &ElevatedEnvironment,
+    ) -> anyhow::Result<PreparedCommand> {
+        let command = prepare_main_command_in(&ctx.command, None, Some(user_env), true)?;
+        for folder in elevated_module_folders(&ctx.command, &command, elevated)? {
+            policy_security::verify_elevated_module_folder(&folder)
+                .context("failed to verify the module folders of the elevated run")?;
+        }
+        Ok(command)
+    }
 }
 
 /// Verify that the token running the plan has the elevation the request was evaluated for.
