@@ -162,7 +162,12 @@ fn merge_updates(packages: &mut [InstalledPackage], updates: Vec<ParsedPackage>)
 }
 
 fn is_same_package(installed: &InstalledPackage, update: &InstalledPackage) -> bool {
-    let same_source = if installed.source_name.is_empty() || update.source_name.is_empty() {
+    let is_unknown = |package: &InstalledPackage| package.source_name.is_empty() && package.source.is_empty();
+
+    // A source unknown on both sides does not separate them; `merge_updates` still rejects ambiguous matches.
+    let same_source = if is_unknown(installed) && is_unknown(update) {
+        true
+    } else if installed.source_name.is_empty() || update.source_name.is_empty() {
         !installed.source.is_empty() && installed.source == update.source
     } else {
         installed.source_name == update.source_name
@@ -483,10 +488,54 @@ mod tests {
             )],
         );
 
-        for value in [duplicated_installed, conflicting_updates, different_source] {
+        let unknown_update_source = snapshot(
+            json!("2024-01-01T00:00:10Z"),
+            vec![package(json!({}))],
+            vec![package(
+                json!({ "newVersion": "2.0", "sourceName": "", "source": "WinGet: winget" }),
+            )],
+        );
+
+        for value in [
+            duplicated_installed,
+            conflicting_updates,
+            different_source,
+            unknown_update_source,
+        ] {
             let snapshot = parse_snapshot(value).expect("snapshot is valid");
             assert!(snapshot.packages.iter().all(|p| p.available_version.is_empty()));
         }
+    }
+
+    #[test]
+    fn winget_and_scoop_updates_merge_without_a_reportable_source() {
+        // UniGetUI v2026.3.6 labels sources of managers with custom sources as "<manager>: <name>" and sends an empty sourceName.
+        let unreported = |manager: &str, source: &str, new_version: &str| {
+            package(json!({
+                "manager": manager,
+                "id": format!("{manager}.id"),
+                "source": source,
+                "sourceName": "",
+                "newVersion": new_version,
+            }))
+        };
+        let value = snapshot(
+            json!("2024-01-01T00:00:10Z"),
+            vec![
+                unreported("winget", "WinGet: winget", ""),
+                unreported("scoop", "Scoop: main", ""),
+            ],
+            vec![
+                unreported("winget", "WinGet: winget", "2.0"),
+                unreported("scoop", "Scoop: main", "3.0"),
+            ],
+        );
+
+        let packages = parse_snapshot(value).expect("snapshot is valid").packages;
+
+        // oracle: reference Devolutions/UniGetUI@167a6150155206bd8073d2130eb83ab09c833c2b:src/UniGetUI.Interface.IpcApi/AgentRegistration/AgentRequestDispatcher.cs
+        let versions: Vec<_> = packages.iter().map(|p| p.available_version.as_str()).collect();
+        assert_eq!(versions, ["2.0", "3.0"]);
     }
 
     #[test]

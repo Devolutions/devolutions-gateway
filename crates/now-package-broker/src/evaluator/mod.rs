@@ -84,6 +84,7 @@ mod version;
 mod wildcard;
 
 pub(crate) use builtin_rules::{is_acceptable_kill_process_name, normalize_kill_process_name};
+pub(crate) use custom_options::{custom_options, has_non_ascii_option_name};
 pub(crate) use wildcard::has_powershell_wildcard_syntax;
 
 #[cfg(test)]
@@ -122,7 +123,7 @@ struct RequestFlags {
 
 impl RequestFlags {
     fn from_request(request: &PackageRequest) -> Self {
-        let custom = custom_options::custom_options(request.manager, &request.options.custom_parameters);
+        let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
 
         let mut locations = request
             .options
@@ -202,6 +203,28 @@ pub(crate) fn has_unacceptable_kill_process_name(request: &PackageRequest) -> bo
         .kill_before_operation
         .iter()
         .any(|process| !is_acceptable_kill_process_name(&normalize_kill_process_name(&process.0)))
+}
+
+/// Whether the request has a scope that its custom parameters leave unknown, or runs with the standard token
+/// and acts machine-wide without asking for the machine scope in its scope option.
+///
+/// A request that runs with the standard token and acts machine-wide would install, update or uninstall
+/// machine-wide without saying so, as Chocolatey does when the scope is absent or WinGet does with
+/// `--scope machine` in its custom parameters.
+/// Custom parameters leave the scope unknown when they set it although the scope option is present, set it
+/// more than once, or give it an unrecognized value, and also when the reader cannot tell whether an option
+/// is a scope, as in `--verbose-logs --scope=user`.
+/// The request may then act machine-wide with the standard token, or, run as administrator, work for the user
+/// alone in folders that the user's non-elevated processes can change, whatever its elevation.
+/// The server rejects it before policy evaluation so audit mode cannot override the rejection.
+pub(crate) fn has_unannounced_or_unknown_scope(request: &PackageRequest) -> bool {
+    let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
+    if custom_options::resolve(request.options.scope, &custom.scopes) == Some(None) {
+        return true;
+    }
+
+    effective_execution_elevation(request) == Elevation::Standard
+        && matching::effective_scope(request) == Some(Scope::Machine)
 }
 
 /// Whether the request uninstalls a package the broker protects, such as the Devolutions Agent.

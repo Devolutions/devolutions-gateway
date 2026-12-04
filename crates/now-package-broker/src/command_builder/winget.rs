@@ -1,6 +1,7 @@
 //! WinGet command-line builder.
 
-use now_policy_api::{Architecture, Operation, PackageRequest, Scope};
+use anyhow::bail;
+use now_policy_api::{Architecture, ManagerName, Operation, PackageRequest, Scope};
 
 use super::{
     set_if_specified, set_if_true, uses_default_source, validate_batch_arguments, validate_package_version,
@@ -22,6 +23,11 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     {
         validate_package_version("WinGet", version, &[])?;
     }
+    // WinGet could read such an id as an option rather than as the value of `--id`.
+    if request.package.id.0.starts_with('-') {
+        bail!("WinGet package id cannot start with a hyphen");
+    }
+    validate_custom_parameters(request)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -108,6 +114,37 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
     validate_batch_arguments("WinGet", &command)?;
 
     Ok(command)
+}
+
+/// Reject custom parameters whose effect policy evaluation cannot see.
+fn validate_custom_parameters(request: &PackageRequest) -> anyhow::Result<()> {
+    for parameter in &request.options.custom_parameters {
+        if crate::evaluator::has_non_ascii_option_name(&parameter.0) {
+            bail!("WinGet custom option names must be ASCII: {}", parameter.0);
+        }
+        // WinGet strips every leading `-` of a long option, so `---override` is `--override`, which a
+        // `DeniedCustomParameters` pattern written for `--override` does not match.
+        if parameter.0.starts_with("---") {
+            bail!(
+                "WinGet custom options must start with at most two hyphens: {}",
+                parameter.0
+            );
+        }
+    }
+
+    let custom = crate::evaluator::custom_options(
+        ManagerName::Winget,
+        request.operation,
+        &request.options.custom_parameters,
+    );
+    if custom.changes_source {
+        bail!("WinGet custom parameters cannot change the package source");
+    }
+    if request.operation == Operation::Update && custom.selects_all_packages {
+        bail!("WinGet custom parameters cannot upgrade every installed package");
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -304,5 +341,101 @@ mod tests {
             request.source.name = source.to_owned();
             build_winget_command(&request).expect_err("unsupported source must be rejected");
         }
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §reading
+    #[test]
+    fn package_id_starting_with_a_hyphen_is_rejected() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            let mut request = make_request();
+            request.operation = operation;
+            request.package.id = PackageIdentifier::from("-Mozilla.Firefox".to_owned());
+            build_winget_command(&request).expect_err("leading hyphen must be rejected");
+        }
+
+        let mut request = make_request();
+        request.package.id = PackageIdentifier::from("Mozilla-Firefox".to_owned());
+        build_winget_command(&request).expect("inner hyphen is accepted");
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn custom_parameters_that_change_the_source_are_rejected() {
+        for values in [
+            &["--source", "msstore"][..],
+            &["--Source=msstore"],
+            &["-s", "msstore"],
+            &["-es", "msstore"],
+            &["--manifest", r"C:\m.yaml"],
+            &["-m", r"C:\m.yaml"],
+            &["--dependency-source", "other"],
+            // `--log` takes no value in the contract's reading, so `-s` is read as an option.
+            &["--log", "-s"],
+        ] {
+            for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+                let mut request = make_request();
+                request.operation = operation;
+                request.options.custom_parameters = custom_parameters(values);
+                build_winget_command(&request).expect_err("source-changing parameter must be rejected");
+            }
+        }
+
+        for values in [&["--", "--source", "msstore"][..], &["-S"], &["--location", "-s"]] {
+            let mut request = make_request();
+            request.options.custom_parameters = custom_parameters(values);
+            build_winget_command(&request).expect("no source option is named");
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-winget
+    #[test]
+    fn update_custom_parameters_that_select_every_package_are_rejected() {
+        for values in [&["--all"][..], &["--recurse"], &["-r"], &["-er"]] {
+            let mut request = make_request();
+            request.operation = Operation::Update;
+            request.options.custom_parameters = custom_parameters(values);
+            build_winget_command(&request).expect_err("all-packages parameter must be rejected on update");
+        }
+
+        // On install, `-r` is `--rename`.
+        let mut request = make_request();
+        request.options.custom_parameters = custom_parameters(&["-r", "tool.exe"]);
+        build_winget_command(&request).expect("rename is accepted on install");
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §reading
+    #[test]
+    fn non_ascii_custom_option_names_are_rejected() {
+        for value in ["--\u{212A}", "-\u{212A}", "--silent\u{e9}=1"] {
+            let mut request = make_request();
+            request.options.custom_parameters = custom_parameters(&[value]);
+            build_winget_command(&request).expect_err("non-ASCII option name must be rejected");
+        }
+
+        let mut request = make_request();
+        request.options.custom_parameters = custom_parameters(&["--log=C:\\Temp\\\u{e9}.txt"]);
+        build_winget_command(&request).expect("a non-ASCII value is accepted");
+
+        // The contract reads every element that starts with `-` as naming an option, values included.
+        let mut request = make_request();
+        request.options.custom_parameters = custom_parameters(&["--custom", "-\u{e9}"]);
+        build_winget_command(&request).expect_err("an option-like value is checked too");
+    }
+
+    // oracle: reference winget-cli `ParseArgumentsStateMachine::StepInternal`, which strips every leading `-` of a long option
+    #[test]
+    fn long_options_with_surplus_hyphens_are_rejected() {
+        for value in ["---override=/DIR=C:\\Windows", "---source=msstore", "----silent"] {
+            let mut request = make_request();
+            request.options.custom_parameters = custom_parameters(&[value]);
+            build_winget_command(&request).expect_err(value);
+        }
+    }
+
+    fn custom_parameters(values: &[&str]) -> Vec<CustomParameterString> {
+        values
+            .iter()
+            .map(|value| CustomParameterString((*value).to_owned()))
+            .collect()
     }
 }

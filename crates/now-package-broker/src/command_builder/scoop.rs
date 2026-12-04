@@ -15,7 +15,21 @@ use super::{quote_powershell_literal, uses_default_source};
 /// can materialize it in a protected temporary `.ps1` file and replace the
 /// PowerShell host with a trusted system path.
 pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_scoop_request(request)?;
+    build_scoop(request, false)
+}
+
+/// Build a Scoop command for a bypass request.
+///
+/// Unlike [`build_scoop_command`], this accepts an update: a bypass token authorizes updating the installed app
+/// itself, without proof of the bucket it was installed from, so the bucket Scoop records at install is the
+/// one the bypass token expects.
+/// The caller must enforce the bypass token's target-user token and requested elevation.
+pub(super) fn build_scoop_bypass_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+    build_scoop(request, true)
+}
+
+fn build_scoop(request: &PackageRequest, bypass: bool) -> anyhow::Result<Vec<String>> {
+    validate_scoop_request(request, bypass)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -75,7 +89,17 @@ pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
     ])
 }
 
-fn validate_scoop_request(request: &PackageRequest) -> anyhow::Result<()> {
+fn validate_scoop_request(request: &PackageRequest, bypass: bool) -> anyhow::Result<()> {
+    // UNTESTED: refusing every local update keeps Scoop from updating an app from a bucket other than the one
+    // the request names, until the broker reads the bucket recorded at install (`scoop-install.json` or
+    // `install.json` in the app's current version directory).
+    // Scoop resolves that directory from `SCOOP`, its `root_path` setting or its own location, so such a check
+    // must resolve it the way the `scoop.ps1` the broker runs does.
+    if request.operation == Operation::Update && !bypass {
+        bail!(
+            "Scoop updates are not supported by the broker because Scoop updates an app from the bucket recorded at install, not from the requested bucket"
+        );
+    }
     if request.options.scope == Some(Scope::Machine) {
         bail!("Scoop machine/global scope is not supported by the broker");
     }
@@ -126,91 +150,176 @@ fn validate_scoop_request(request: &PackageRequest) -> anyhow::Result<()> {
 }
 
 fn scoop_package_ref(request: &PackageRequest) -> anyhow::Result<String> {
-    let source = request.source.name.trim();
+    let source = request.source.name.as_str();
+    let id = request.package.id.0.as_str();
     validate_script_argument(source)?;
-    validate_package_id(&request.package.id.0)?;
-
-    // Update and uninstall without a bucket act on the installed app by name.
-    if source.is_empty() || source_is_direct_manifest(source) {
-        Ok(request.package.id.0.clone())
-    } else {
-        Ok(format!("{source}/{}", request.package.id.0))
-    }
-}
-
-fn source_is_direct_manifest(source: &str) -> bool {
-    let lower = source.to_ascii_lowercase();
-    source.contains("...") || source.contains(":\\") || lower.starts_with("http://") || lower.starts_with("https://")
-}
-
-/// Accept only package ids that Scoop reads as one package name.
-///
-/// Wildcards select every installed app, and a leading hyphen is read as an option.
-fn validate_package_id(id: &str) -> anyhow::Result<()> {
     validate_script_argument(id)?;
-    if id.trim().is_empty() {
-        bail!("Scoop package id is required");
-    }
+    // PowerShell reads these as wildcards in the paths Scoop builds from the package id or manifest URL.
     if id.contains(['*', '?', '[', ']']) {
         bail!("Scoop package ids cannot contain wildcard characters: {id}");
     }
-    if id.starts_with('-') {
-        bail!("Scoop package ids cannot start with a hyphen: {id}");
+
+    if is_manifest_location(source) || is_manifest_location(id) {
+        // Scoop acts on an installed app it derives from the URL, which the request does not name.
+        if request.operation != Operation::Install {
+            bail!("Scoop updates and uninstalls cannot name a manifest URL or path");
+        }
+        // The broker passes the URL alone, so only an equal source names what Scoop fetches.
+        if id != source {
+            bail!("a Scoop manifest install must name the same URL as its source and its package id");
+        }
+        validate_manifest_url(id)?;
+        return Ok(id.to_owned());
+    }
+
+    // An update or uninstall without a bucket acts on the installed app by name.
+    if !source.is_empty() {
+        validate_scoop_name("bucket name", source)?;
+    }
+    validate_scoop_name("package id", id)?;
+    if id.to_ascii_lowercase().ends_with(".json") {
+        bail!("Scoop package id cannot name a manifest file: {id}");
+    }
+
+    if source.is_empty() {
+        Ok(id.to_owned())
+    } else {
+        Ok(format!("{source}/{id}"))
+    }
+}
+
+/// Whether Scoop reads `value` as a manifest URL or local path rather than as a bucket or app name.
+pub(crate) fn is_manifest_location(value: &str) -> bool {
+    let unprefixed = value.trim_start_matches('/').to_ascii_lowercase();
+    value.contains("...")
+        || value.contains(":\\")
+        || value.contains("\\\\")
+        || ["http://", "https://", "ftp://", "ftps://"]
+            .iter()
+            .any(|scheme| unprefixed.starts_with(scheme))
+}
+
+/// Accept only an HTTP(S) manifest URL that no other spelling of the same URL can stand in for.
+///
+/// A percent-encoded character, a fragment, user information, an explicit port, an empty host, a trailing
+/// `.` on the host or on a path segment, a numeric host, or an absent path, which URL rules read as `/`,
+/// would let another text fetch the same manifest, which a policy naming the URL would not match.
+/// So would an empty path segment, other than the root's, because servers commonly merge repeated slashes
+/// and ignore a trailing one.
+/// Scoop may also split the text after an `@` off the URL as a version.
+/// .NET, which fetches the manifest, also reads `\` as `/` and maps a non-ASCII host to its ASCII
+/// spelling, so only printable ASCII other than `\` is accepted.
+fn validate_manifest_url(url: &str) -> anyhow::Result<()> {
+    let lower = url.to_ascii_lowercase();
+    let Some(rest) = ["http://", "https://"]
+        .iter()
+        .find_map(|scheme| lower.starts_with(scheme).then(|| &url[scheme.len()..]))
+    else {
+        bail!("Scoop manifest locations must be HTTP or HTTPS URLs: {url}");
+    };
+    if !url.chars().all(|c| c.is_ascii_graphic() && c != '\\') {
+        bail!("Scoop manifest URLs must be printable ASCII without backslashes: {url}");
+    }
+    if url.contains(['%', '#', '@']) {
+        bail!("Scoop manifest URLs cannot contain percent signs, fragments or user information: {url}");
+    }
+
+    // URL rules read an absent path as `/`, so `https://host` fetches what `https://host/` names.
+    let Some((host, path)) = rest.split_once('/') else {
+        bail!("Scoop manifest URLs must have a '/' after the host: {url}");
+    };
+    let host_is_ambiguous = host.is_empty()
+        || host.contains(':')
+        || host.ends_with('.')
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.starts_with(|c: char| c.is_ascii_digit()));
+    if host_is_ambiguous {
+        bail!("Scoop manifest URL host must be a domain name without a port or trailing period: {url}");
+    }
+    // .NET Framework drops the trailing `.` of every path segment, so `app.json.` fetches `app.json` and
+    // `...` acts as `..`.
+    if path.split('/').any(|segment| segment.ends_with('.')) {
+        bail!("Scoop manifest URL path segments cannot end with a period: {url}");
+    }
+    // Servers commonly merge repeated slashes and ignore a trailing one, so `//app.json` and `app.json/` may
+    // fetch `app.json`; only the root `https://host/` keeps its empty path.
+    if !path.is_empty() && path.split('/').any(str::is_empty) {
+        bail!("Scoop manifest URL path segments cannot be empty: {url}");
+    }
+
+    Ok(())
+}
+
+/// Accept only a bucket or app name that names exactly one directory.
+///
+/// Wildcards select every installed app, a leading hyphen is read as an option, `@` selects a version, `/`
+/// names a path inside the bucket, and Windows drops a trailing `.` from a path segment.
+fn validate_scoop_name(kind: &str, name: &str) -> anyhow::Result<()> {
+    if name.is_empty() {
+        bail!("Scoop {kind} is required");
+    }
+    if name.starts_with('-') {
+        bail!("Scoop {kind} cannot start with a hyphen: {name}");
+    }
+    if name.ends_with('.') {
+        bail!("Scoop {kind} cannot end with a period: {name}");
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        bail!("Scoop {kind} must contain only ASCII letters, digits, '-', '_' and '.': {name}");
     }
     Ok(())
 }
 
-/// Whether `param` selects all apps (`--all`, `-a` on update) or an architecture (`--arch`, `-a` on install).
+/// Reject a custom parameter that Scoop reads as another app, or as an option the request expresses itself.
 ///
-/// Both are rejected for every operation: the request names exactly one package, and its
-/// architecture comes from the request field evaluated by the policy.
-fn is_all_or_architecture_parameter(param: &str) -> bool {
-    param.split_whitespace().any(|part| {
-        let part = part.to_ascii_lowercase();
-        if let Some(long_option) = part.strip_prefix("--") {
-            let name = long_option.split_once('=').map_or(long_option, |(name, _)| name);
-            return matches!(name, "all" | "arch");
-        }
-
-        part.strip_prefix('-')
-            .is_some_and(|short_options| short_options.contains('a'))
-    })
-}
-
-fn is_global_scope_parameter(param: &str) -> bool {
-    param.split_whitespace().any(|part| {
-        let part = part.to_ascii_lowercase();
-        if part == "--global" || part.starts_with("--global=") {
-            return true;
-        }
-
-        if let Some(short_options) = part.strip_prefix('-')
-            && !short_options.starts_with('-')
-        {
-            return short_options.chars().any(|option| option == 'g');
-        }
-
-        false
-    })
-}
-
+/// Scoop's option parser compares names ignoring case and reads every character of a short cluster as an
+/// option, so a cluster is checked whole, `=` and what follows it included.
 fn validate_custom_parameter(value: &str) -> anyhow::Result<()> {
     validate_script_argument(value)?;
-    if value == "--" {
-        bail!("Scoop custom parameters cannot include the option terminator");
+    // Scoop reads `-` as an app, and every element after `--` or `--%` as an app.
+    if matches!(value, "-" | "--" | "--%") {
+        bail!("Scoop custom parameters cannot include '-' or an option terminator: {value}");
     }
     if !value.starts_with('-') {
         bail!("Scoop custom parameters must be options, not positional arguments: {value}");
     }
-    if is_global_scope_parameter(value) {
-        bail!("Scoop global scope custom parameters are not supported by the broker: {value}");
-    }
-    if is_all_or_architecture_parameter(value) {
-        bail!("Scoop all-apps and architecture custom parameters are not supported by the broker: {value}");
-    }
+    // Scoop splits its arguments at spaces.
     if value.chars().any(char::is_whitespace) {
         bail!("Scoop custom parameters must be a single option: {value}");
     }
+    if crate::evaluator::has_non_ascii_option_name(value) {
+        bail!("Scoop custom option names must be ASCII: {value}");
+    }
+
+    match value.strip_prefix("--") {
+        Some(long) => {
+            let name = long.split('=').next().unwrap_or(long);
+            if name.eq_ignore_ascii_case("global") {
+                bail!("Scoop global scope custom parameters are not supported by the broker: {value}");
+            }
+            if name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case("arch") {
+                bail!("Scoop all-apps and architecture custom parameters are not supported by the broker: {value}");
+            }
+        }
+        None => {
+            let cluster = &value[1..];
+            if !cluster.is_ascii() {
+                bail!("Scoop custom option clusters must be ASCII: {value}");
+            }
+            if cluster.contains(['g', 'G']) {
+                bail!("Scoop global scope custom parameters are not supported by the broker: {value}");
+            }
+            if cluster.contains(['a', 'A']) {
+                bail!("Scoop all-apps and architecture custom parameters are not supported by the broker: {value}");
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -299,26 +408,160 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn empty_source_is_accepted_for_update_and_uninstall_only() {
-        for operation in [Operation::Update, Operation::Uninstall] {
-            let mut request = make_request();
-            request.operation = operation;
-            request.source.name = String::new();
-            request.source.url = None;
-            build_scoop_command(&request).expect("empty source");
-        }
+    fn empty_source_is_accepted_for_uninstall_only() {
+        let mut request = make_request();
+        request.operation = Operation::Uninstall;
+        request.source.name = String::new();
+        request.source.url = None;
+        build_scoop_command(&request).expect("empty source");
 
         let mut request = make_request();
         request.source.name = String::new();
         build_scoop_command(&request).expect_err("install requires a named source");
 
-        for operation in [Operation::Update, Operation::Uninstall] {
+        let mut request = make_request();
+        request.operation = Operation::Uninstall;
+        request.source.name = String::new();
+        request.source.url = Some("https://example.test/".to_owned());
+        build_scoop_command(&request).expect_err("empty source cannot carry a URL");
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
+    #[test]
+    fn update_is_rejected_because_scoop_updates_from_the_recorded_bucket() {
+        for source in ["main", "versions", ""] {
             let mut request = make_request();
-            request.operation = operation;
-            request.source.name = String::new();
-            request.source.url = Some("https://example.test/".to_owned());
-            build_scoop_command(&request).expect_err("empty source cannot carry a URL");
+            request.operation = Operation::Update;
+            request.source.name = source.to_owned();
+            request.source.url = None;
+            build_scoop_command(&request).expect_err("update must be rejected");
         }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn bypass_update_runs_scoop_update() {
+        for (source, package_ref) in [("main", "main/7zip"), ("", "7zip")] {
+            let mut request = make_request();
+            request.operation = Operation::Update;
+            request.source.name = source.to_owned();
+            request.source.url = None;
+            let cmd = crate::command_builder::build_bypass_command(&request).expect("bypass token update");
+            assert!(
+                script_of(&cmd).contains(&format!("& $scoop 'update' '{package_ref}';")),
+                "{source:?}"
+            );
+        }
+    }
+
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §manager-scoop
+    #[test]
+    fn manifest_install_must_name_one_unambiguous_https_url() {
+        for url in [
+            "https://example.test/app.json",
+            "HTTP://Example.Test/apps/app.json",
+            "https://example.test/",
+        ] {
+            let mut request = make_request();
+            request.source.name = url.to_owned();
+            request.package.id = PackageIdentifier::from(url.to_owned());
+            let cmd = build_scoop_command(&request).expect(url);
+            assert!(
+                script_of(&cmd).contains(&format!("& $scoop 'install' '{url}';")),
+                "{url}"
+            );
+        }
+
+        for (source, id) in [
+            // The broker would fetch the URL that `Package.Id` names, not the one in `Source.Name`.
+            ("https://example.test/app.json", "7zip"),
+            ("https://example.test/app.json", "https://example.test/other.json"),
+            ("https://example.test/app.json", "HTTPS://example.test/app.json"),
+            ("main", "https://example.test/app.json"),
+            // Local paths and other schemes.
+            (r"C:\manifests\app.json", r"C:\manifests\app.json"),
+            (r"\\server\share\app.json", r"\\server\share\app.json"),
+            ("ftp://example.test/app.json", "ftp://example.test/app.json"),
+            ("//https://example.test/app.json", "//https://example.test/app.json"),
+            ("main...json", "main...json"),
+        ] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            request.package.id = PackageIdentifier::from(id.to_owned());
+            build_scoop_command(&request).expect_err(id);
+        }
+
+        for url in [
+            "https://example.test/app.json@1.2",
+            "https://user@example.test/app.json",
+            "https://example.test/%61pp.json",
+            "https://example.test/app.json#x",
+            "https://example.test:443/app.json",
+            "https:///app.json",
+            // URL rules read the absent path as `/`.
+            "https://example.test",
+            "https://example.test./app.json",
+            "https://10.0.0.5/app.json",
+            "https://example.123/app.json",
+            "https://example.test/./app.json",
+            "https://example.test/x/../app.json",
+            "https://example.test/[1].json",
+            "https://example.test/app.json?x=1",
+            "https://example.test/*.json",
+            // .NET reads `\` as `/` and resolves the dot segment, so this fetches `https://example.test/app.json`.
+            r"https://example.test/x\..\app.json",
+            // IDNA maps the fullwidth letter to `e`.
+            "https://\u{ff45}xample.test/app.json",
+            "https://example.test/\u{e9}.json",
+            "https://example.test/a pp.json",
+            // .NET Framework drops a trailing `.` from each path segment.
+            "https://example.test/app.json.",
+            "https://example.test/x./app.json",
+            "https://example.test/.../app.json",
+            // Servers commonly merge repeated slashes and ignore a trailing one.
+            // oracle: reference nginx `merge_slashes`, which is on by default
+            "https://example.test//app.json",
+            "https://example.test/apps//app.json",
+            // oracle: reference Express `strict routing`, off by default, under which `/app.json/` routes as `/app.json`
+            "https://example.test/app.json/",
+        ] {
+            let mut request = make_request();
+            request.source.name = url.to_owned();
+            request.package.id = PackageIdentifier::from(url.to_owned());
+            build_scoop_command(&request).expect_err(url);
+        }
+
+        let mut request = make_request();
+        request.operation = Operation::Uninstall;
+        request.source.name = "https://example.test/app.json".to_owned();
+        request.package.id = PackageIdentifier::from("https://example.test/app.json".to_owned());
+        build_scoop_command(&request).expect_err("uninstall cannot name a manifest URL");
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
+    #[test]
+    fn bucket_and_app_names_must_name_one_directory() {
+        for (source, id) in [
+            ("main", "7zip@19.00"),
+            ("main", "bin/7zip"),
+            ("main", "7zip.json"),
+            ("main", "7zip.JSON"),
+            ("main", "7zip."),
+            ("main.", "7zip"),
+            ("main", ".."),
+            ("ma:in", "7zip"),
+            ("main", "7zip$"),
+        ] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            request.package.id = PackageIdentifier::from(id.to_owned());
+            build_scoop_command(&request).expect_err(id);
+        }
+
+        let mut request = make_request();
+        request.source.name = "nerd-fonts".to_owned();
+        request.package.id = PackageIdentifier::from("Cascadia_Code.NF".to_owned());
+        build_scoop_command(&request).expect("plain bucket and app names");
     }
     #[test]
     fn install_uses_bucket_package_ref_and_architecture() {
@@ -335,19 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn update_uses_update_verb_and_custom_parameters() {
-        let mut request = make_request();
-        request.operation = Operation::Update;
-        request.source.name = "versions".to_owned();
-        request.options.custom_parameters = vec![CustomParameterString("--quiet".to_owned())];
-
-        let cmd = build_scoop_command(&request).expect("build command");
-        let script = script_of(&cmd);
-
-        assert!(script.contains("& $scoop 'update' 'versions/7zip' '--quiet'"));
-    }
-
-    #[test]
     fn uninstall_allows_custom_purge_parameter() {
         let mut request = make_request();
         request.operation = Operation::Uninstall;
@@ -358,18 +588,6 @@ mod tests {
 
         assert!(script.contains("& $scoop 'uninstall' 'main/7zip' '--purge'"));
         assert!(!script.contains("--skip-hash-check"));
-    }
-
-    #[test]
-    fn direct_manifest_source_omits_bucket_prefix() {
-        let mut request = make_request();
-        request.source.name = "https://example.test/app.json".to_owned();
-
-        let cmd = build_scoop_command(&request).expect("build command");
-        let script = script_of(&cmd);
-
-        assert!(script.contains("& $scoop 'install' '7zip'"));
-        assert!(!script.contains("https://example.test/app.json/7zip"));
     }
 
     #[test]
@@ -396,20 +614,19 @@ mod tests {
         assert!(error.to_string().contains("machine/global scope"));
     }
 
+    // oracle: spec PowerShell about_Quoting_Rules §Single-quoted strings
     #[test]
-    fn script_arguments_double_every_single_quote_character() {
-        for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
-            let mut request = make_request();
-            request.source.name = format!("main{quote}bucket");
+    fn script_arguments_double_single_quotes() {
+        let mut request = make_request();
+        request.options.custom_parameters = vec![CustomParameterString("--no-cache'x".to_owned())];
 
-            let cmd = build_scoop_command(&request).expect("build command");
-            let script = script_of(&cmd);
+        let cmd = build_scoop_command(&request).expect("build command");
+        let script = script_of(&cmd);
 
-            assert!(
-                script.contains(&format!("& $scoop 'install' 'main{quote}{quote}bucket/7zip'")),
-                "quote {quote:?} must be doubled: {script}"
-            );
-        }
+        assert!(
+            script.contains("& $scoop 'install' 'main/7zip' '--no-cache''x'"),
+            "the quote must be doubled: {script}"
+        );
     }
 
     #[test]
@@ -476,12 +693,39 @@ mod tests {
         }
     }
 
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §manager-scoop
+    #[test]
+    fn custom_parameters_scoop_reads_as_apps_or_hidden_options_are_rejected() {
+        for param in [
+            "-",
+            "--%",
+            "-q=abcg",
+            "-k=a",
+            "--GLOBAL=1",
+            "--ARCH=x",
+            "-\u{212A}",
+            "-k\u{e9}",
+            "-k=\u{e9}",
+            "--s\u{212A}ip-hash-check",
+        ] {
+            for operation in [Operation::Install, Operation::Uninstall] {
+                let mut request = make_request();
+                request.operation = operation;
+                request.options.custom_parameters = vec![CustomParameterString(param.to_owned())];
+                build_scoop_command(&request).expect_err(param);
+            }
+        }
+
+        let mut request = make_request();
+        request.options.custom_parameters = vec![CustomParameterString("--globalx".to_owned())];
+        build_scoop_command(&request).expect("an unknown long option is read as itself");
+    }
+
     #[test]
     fn single_package_forms_are_accepted() {
         for (operation, param) in [
             (Operation::Install, "--no-cache"),
-            (Operation::Update, "--quiet"),
-            (Operation::Update, "-fq"),
+            (Operation::Install, "-ku"),
             (Operation::Uninstall, "--purge"),
         ] {
             let mut request = make_request();
@@ -497,9 +741,7 @@ mod tests {
         let mut request = make_request();
         request.options.custom_parameters = vec![CustomParameterString("--".to_owned())];
 
-        let error = build_scoop_command(&request).expect_err("option terminator should fail");
-
-        assert!(error.to_string().contains("option terminator"));
+        build_scoop_command(&request).expect_err("option terminator should fail");
     }
 
     #[test]
@@ -538,7 +780,7 @@ mod tests {
     #[test]
     fn generated_script_exits_with_scoop_exit_code() {
         let fake_scoop = tempfile::tempdir().expect("create temp dir");
-        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+        for operation in [Operation::Install, Operation::Uninstall] {
             let mut request = make_request();
             request.operation = operation;
             let cmd = build_scoop_command(&request).expect("build command");
