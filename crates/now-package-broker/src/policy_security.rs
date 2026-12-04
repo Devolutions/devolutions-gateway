@@ -824,25 +824,8 @@ pub(crate) fn verify_elevated_executable_security(
 /// Its ancestors may let other principals add entries, as `ProgramData` does, but not rename or delete them.
 /// Every entry it already holds must pass the same owner and DACL check and must not be a reparse point.
 pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow::Result<()> {
-    let handle = install_location_pin_options()
-        .open(path)
-        .with_context(|| format!("failed to open {subject} '{}'", path.display()))?;
     let subject = format!("{subject} '{}'", path.display());
-
-    verify_local_plain_directory(&handle, path, &subject)?;
-    verify_handle_security(
-        &handle,
-        &subject,
-        TrustedWriters::InstallLocation,
-        INSTALL_LOCATION_TAMPER_MASK,
-    )
-    .with_context(|| format!("{subject} is writable by non-administrators"))?;
-    retain_ancestor_directories(
-        path.parent(),
-        TrustedWriters::AdminOrTrustedInstaller,
-        DIRECTORY_TAMPER_MASK,
-        &subject,
-    )?;
+    let _handle = verify_elevated_folder_itself(path, &subject)?;
 
     // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
     // UNTESTED: The entries of the folder are checked.
@@ -883,25 +866,32 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
         existing.display(),
         path.display()
     );
+    verify_elevated_folder_itself(existing, &subject)?;
+
+    Ok(())
+}
+
+/// Verify the folder at `path`, but not its entries, as [`verify_elevated_cache_folder`] describes, and return the handle it was verified through.
+fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<File> {
     let handle = install_location_pin_options()
-        .open(existing)
+        .open(path)
         .with_context(|| format!("failed to open {subject}"))?;
-    verify_local_plain_directory(&handle, existing, &subject)?;
+    verify_local_plain_directory(&handle, path, subject)?;
     verify_handle_security(
         &handle,
-        &subject,
+        subject,
         TrustedWriters::InstallLocation,
         INSTALL_LOCATION_TAMPER_MASK,
     )
     .with_context(|| format!("{subject} is writable by non-administrators"))?;
     retain_ancestor_directories(
-        existing.parent(),
+        path.parent(),
         TrustedWriters::AdminOrTrustedInstaller,
         DIRECTORY_TAMPER_MASK,
-        &subject,
+        subject,
     )?;
 
-    Ok(())
+    Ok(handle)
 }
 
 /// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
