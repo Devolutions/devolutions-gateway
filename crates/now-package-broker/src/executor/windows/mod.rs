@@ -2286,8 +2286,8 @@ mod tests {
     // oracle: regression DGW-515
     #[test]
     fn interactive_chocolatey_plans_never_run_as_local_system() {
-        // `--not-silent` is the other spelling Chocolatey accepts for the option.
-        for option in ["--notsilent", "--not-silent"] {
+        // `--not-silent` is the other spelling Chocolatey accepts for the option, and it matches option names without regard to case.
+        for option in ["--notsilent", "--not-silent", "--NotSilent"] {
             let error = super::run_as_local_system(
                 &plan_context(&["choco.exe", "--version", option], Elevation::Elevated),
                 None,
