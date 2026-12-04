@@ -160,15 +160,20 @@ async fn request_enrollment(gateway_url: &str, enrollment_token: &str, csr_pem: 
     let client = reqwest::Client::builder();
     #[cfg(windows)]
     let client = {
-        // UNTESTED: Enrollment must let Windows fetch missing trusted roots so it works without priming the root store.
+        // UNTESTED: Without explicit trust overrides, enrollment must let Windows fetch missing trusted roots.
         // Check enrollment as SYSTEM on a clean Windows VM against a Gateway chaining to an uncached public root.
-        let mut tls_config = crate::windows_tls_client_config().context("configure Windows TLS for enrollment")?;
-        // UNTESTED: Enrollment must support HTTP/2 and HTTP/1.1 and reject certificates Windows does not trust.
-        // Repeat enrollment against a test Gateway listener offering only one protocol at a time.
-        // With a hostname-matching certificate from a CA Windows does not trust, verify TLS fails before the POST.
-        // Reqwest does not set ALPN when given a preconfigured TLS config.
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        client.use_preconfigured_tls(tls_config)
+        if let Some(mut tls_config) =
+            crate::windows_tls_client_config().context("configure Windows TLS for enrollment")?
+        {
+            // UNTESTED: Enrollment must support HTTP/2 and HTTP/1.1 and reject certificates Windows does not trust.
+            // Repeat enrollment against a test Gateway listener offering only one protocol at a time.
+            // With a hostname-matching certificate from a CA Windows does not trust, verify TLS fails before the POST.
+            // Reqwest does not set ALPN when given a preconfigured TLS config.
+            tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            client.use_preconfigured_tls(tls_config)
+        } else {
+            client
+        }
     };
     let client = client.build().context("build enrollment HTTP client")?;
     let enroll_url = format!("{}/jet/tunnel/enroll", gateway_url.trim_end_matches('/'));

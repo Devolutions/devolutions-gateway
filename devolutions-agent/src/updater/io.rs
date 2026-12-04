@@ -28,13 +28,14 @@ pub(crate) fn parse_file_url(url: &str) -> Option<&Utf8Path> {
     }
 }
 
-/// Creates an HTTP client builder that verifies server certificates with the OS verifier.
+/// Creates an HTTP client builder that uses the OS verifier unless certificate roots are configured explicitly.
 ///
 /// Unlike a static root snapshot, the OS verifier can fetch missing trusted roots and applies
 /// enterprise trust policy, such as TLS inspection CAs deployed by group policy.
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     match crate::windows_tls_client_config() {
-        Ok(tls_config) => reqwest::Client::builder().use_preconfigured_tls(tls_config),
+        Ok(Some(tls_config)) => reqwest::Client::builder().use_preconfigured_tls(tls_config),
+        Ok(None) => reqwest::Client::builder(),
         Err(error) => {
             warn!(%error, "Failed to configure platform certificate verifier; falling back to native root certificates");
             reqwest::Client::builder()

@@ -29,14 +29,22 @@ pub mod session_manager;
 pub mod updater;
 
 #[cfg(windows)]
-pub(crate) fn windows_tls_client_config() -> StdResult<rustls::ClientConfig, rustls::Error> {
+pub(crate) fn windows_tls_client_config() -> StdResult<Option<rustls::ClientConfig>, rustls::Error> {
     use rustls_platform_verifier::BuilderVerifierExt as _;
 
+    // Keep reqwest's exclusive trust overrides, including its treatment of an empty directory list.
+    let has_cert_dir = std::env::var_os("SSL_CERT_DIR")
+        .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| !dir.as_os_str().is_empty()));
+    if std::env::var_os("SSL_CERT_FILE").is_some() || has_cert_dir {
+        return Ok(None);
+    }
+
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Ok(rustls::ClientConfig::builder_with_provider(provider)
+    let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_platform_verifier()?
-        .with_no_client_auth())
+        .with_no_client_auth();
+    Ok(Some(config))
 }
 
 pub enum CustomAgentServiceEvent {}
