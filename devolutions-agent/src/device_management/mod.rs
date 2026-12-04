@@ -46,8 +46,6 @@ struct Snapshot {
     packages: Vec<InstalledPackage>,
     managers: Vec<PackageManager>,
     sources: Vec<PackageSource>,
-    scan_completed_at: prost_types::Timestamp,
-    update_scan_completed_at: Option<prost_types::Timestamp>,
 }
 
 /// Maximum number of concurrent workers for each class of device-management request.
@@ -399,8 +397,6 @@ fn inventory_parts(
         sources: inventory.sources,
         target_user_uuid: target_user_uuid.to_owned(),
         registry_epoch: registry_epoch.to_owned(),
-        scan_completed_at: Some(inventory.scan_completed_at),
-        update_scan_completed_at: inventory.update_scan_completed_at,
         page_index: u32::MAX,
         page_count: u32::MAX,
     };
@@ -424,8 +420,6 @@ fn inventory_parts(
                 sources: Vec::new(),
                 target_user_uuid: target_user_uuid.to_owned(),
                 registry_epoch: registry_epoch.to_owned(),
-                scan_completed_at: current.scan_completed_at,
-                update_scan_completed_at: current.update_scan_completed_at,
                 page_index: u32::MAX,
                 page_count: u32::MAX,
             };
@@ -592,6 +586,8 @@ const SETTLE_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(test)]
 mod tests {
+    use agent_channel_proto::ManagerScanState;
+
     use super::*;
 
     // oracle: mutant package operations reserve a shared non-operation request permit
@@ -683,14 +679,6 @@ mod tests {
             packages,
             managers,
             sources,
-            scan_completed_at: prost_types::Timestamp {
-                seconds: 1_704_067_200,
-                nanos: 0,
-            },
-            update_scan_completed_at: Some(prost_types::Timestamp {
-                seconds: 1_704_067_210,
-                nanos: 0,
-            }),
         }
     }
 
@@ -1115,6 +1103,12 @@ mod tests {
             installed: true,
             enabled: true,
             version: String::new(),
+            installed_scan: ManagerScanState::Completed.into(),
+            installed_scan_completed_at: Some(prost_types::Timestamp {
+                seconds: 1_704_067_200,
+                nanos: 0,
+            }),
+            update_scan_completed_at: None,
         };
         let source = PackageSource {
             manager: "winget".to_owned(),
@@ -1154,8 +1148,6 @@ mod tests {
         for (index, page) in pages.iter().enumerate() {
             assert_eq!(page.target_user_uuid, target_user_uuid);
             assert_eq!(page.registry_epoch, registry_epoch);
-            assert_eq!(page.scan_completed_at, pages[0].scan_completed_at);
-            assert_eq!(page.update_scan_completed_at, pages[0].update_scan_completed_at);
             assert_eq!(page.report_id, pages[0].report_id);
             assert_eq!(usize::try_from(page.page_index).expect("page index fits"), index);
             assert_eq!(usize::try_from(page.page_count).expect("page count fits"), pages.len());
