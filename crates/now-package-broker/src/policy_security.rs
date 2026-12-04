@@ -48,9 +48,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, INHERIT_ONLY_ACE,
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, WinBuiltinAdministratorsSid,
-    WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
+    INHERIT_ONLY_ACE, IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    TOKEN_QUERY, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
@@ -1705,9 +1705,13 @@ unsafe fn verify_owner_and_dacl(
                     continue;
                 }
 
-                // `OWNER RIGHTS` grants the object's current owner, verified trusted above.
+                // `OWNER RIGHTS` on this object alone grants its owner, verified trusted above.
+                // An entry passed on to other objects would grant their owners, which this check doesn't see.
+                let passed_on = u32::from(header.AceFlags)
+                    & (OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0 | INHERIT_ONLY_ACE.0)
+                    != 0;
                 // SAFETY: `SidStart` is the first DWORD of the trustee SID stored inline in the ACE.
-                if !inherit_only && unsafe { IsWellKnownSid(trustee, WinCreatorOwnerRightsSid) }.as_bool() {
+                if !passed_on && unsafe { IsWellKnownSid(trustee, WinCreatorOwnerRightsSid) }.as_bool() {
                     continue;
                 }
 
@@ -2204,9 +2208,11 @@ mod tests {
             .expect("OWNER RIGHTS grants the trusted owner");
         let untrusted_owner = SddlDescriptor::parse("O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)");
         assert!(untrusted_owner.verify_as_install_location().is_err());
-        // An inherit-only entry grants the owners of the objects created later, which the folder's owner doesn't decide.
-        let inherited = SddlDescriptor::parse("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;OW)");
-        assert!(inherited.verify_as_install_location().is_err());
+        // An entry passed on to the objects created in the folder grants their owners, whom the folder's owner doesn't choose.
+        for passed_on in ["(A;OICI;FA;;;OW)", "(A;OICIIO;FA;;;OW)"] {
+            let descriptor = SddlDescriptor::parse(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){passed_on}"));
+            assert!(descriptor.verify_as_install_location().is_err(), "{passed_on}");
+        }
     }
 
     #[test]

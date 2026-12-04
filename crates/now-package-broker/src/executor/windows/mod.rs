@@ -379,7 +379,7 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
-    // UNTESTED: The plan holds the lock until `run_plan` returns, so no other LocalSystem Chocolatey plan of the broker runs, or ends and deletes `NuGetScratch`, meanwhile.
+    // UNTESTED: The plan holds the lock until `run_plan` returns and closes its cleanup folders, so another LocalSystem Chocolatey plan of the broker never finds them open and fails.
     // Only the ignored end-to-end test reaches this line, and it runs one plan; check that the guard stays bound to a named variable until the end of the function.
     let _one_at_a_time = machine_temp::wait_for_other_plans(&ctx.cancel_token)?;
 

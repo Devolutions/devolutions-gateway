@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::os::windows::io::AsRawHandle as _;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,19 +20,53 @@ use anyhow::{Context as _, bail};
 use parking_lot::{Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE};
+use win_api_wrappers::undoc::OBJECT_ATTRIBUTES;
+use windows::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING,
+};
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfoEx, READ_CONTROL,
-    SetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfoEx, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
 };
 
 use super::elevated_env::{self, ADMIN_ONLY_DIRECTORY_DACL};
-use super::{OperationCanceled, OwnedSecurityDescriptor};
+use super::{OperationCanceled, OwnedSecurityDescriptor, RegistryString};
 use crate::policy_security;
 use crate::policy_store::windows::rename_file_handle;
+
+/// `NtCreateFile` values, from the Windows Driver Kit's `wdm.h` and `ntifs.h`.
+const FILE_OPEN: u32 = 0x0000_0001;
+const FILE_CREATE: u32 = 0x0000_0002;
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x0000_4000;
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: usize,
+    information: usize,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        file_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *const OBJECT_ATTRIBUTES,
+        io_status_block: *mut IoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *const core::ffi::c_void,
+        ea_length: u32,
+    ) -> NTSTATUS;
+}
 
 /// The folders of the machine `TEMP` that Chocolatey deletes, or whose child it deletes, as LocalSystem.
 const CLEANUP_FOLDERS: [&str; 2] = ["NuGetScratch", "x"];
@@ -63,15 +97,14 @@ pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::
 /// Open handles to the secured cleanup folders.
 ///
 /// While they are open, nobody else can delete or rename the folders or their ancestors, so a Chocolatey process that outlived an earlier plan, or one that runs outside the broker, can't free a folder's name during the plan.
-/// Chocolatey's own cleanup at the end of the run then fails to delete `NuGetScratch`, which stays for the next run, and logs that at debug level.
+/// Chocolatey's own cleanup at the end of the run then fails to delete `NuGetScratch`, which stays for the next run.
+/// Chocolatey retries the deletion for under a second, records the failure in its log file only, and skips the rest of that cleanup, whose other folders are below `x`, which stays too, or in the run's profile, which the broker removes.
 #[must_use]
 pub(super) struct CleanupFolders {
     _handles: Vec<File>,
 }
 
 /// Leave each folder Chocolatey deletes from the machine `TEMP` as a folder only administrators can change, and keep it open.
-///
-/// Chocolatey reads `TEMP` from the machine environment through .NET, which expands a `REG_EXPAND_SZ` value against its process environment, `vars`, then expands the result again.
 pub(super) fn secure_cleanup_folders(vars: &HashMap<String, String>) -> anyhow::Result<CleanupFolders> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
@@ -81,14 +114,21 @@ pub(super) fn secure_cleanup_folders(vars: &HashMap<String, String>) -> anyhow::
         "TEMP",
     )?
     .context("the machine environment has no TEMP variable")?;
+
+    secure_cleanup_folders_in(Path::new(&chocolatey_temp_folder(temp, vars)), &CLEANUP_FOLDERS)
+}
+
+/// The machine `TEMP` value `temp` as Chocolatey resolves it in a process whose environment is `vars`.
+///
+/// .NET expands a `REG_EXPAND_SZ` value as it reads it, and Chocolatey expands the result again.
+fn chocolatey_temp_folder(temp: RegistryString, vars: &HashMap<String, String>) -> String {
     let temp = if temp.expandable {
         elevated_env::expand_variables(&temp.value, vars)
     } else {
         temp.value
     };
-    let temp = elevated_env::expand_variables(&temp, vars);
 
-    secure_cleanup_folders_in(Path::new(&temp), &CLEANUP_FOLDERS)
+    elevated_env::expand_variables(&temp, vars)
 }
 
 /// Leave each of `names` in the folder `temp` as a folder only administrators can change, and keep it open.
@@ -122,28 +162,37 @@ fn secure_cleanup_folder(temp_folder: &File, temp: &Path, name: &str) -> anyhow:
     // UNTESTED: An entry another process creates after the folder was cleared is cleared in turn, and the run is refused only once every attempt lost that race.
     // Tests can't create the entry between the clearing and the creation; check that a failed creation goes back to opening the entry.
     for _ in 0..CREATE_ATTEMPTS {
-        match open_entry(&path) {
+        match open_entry(temp_folder, name) {
             Ok(entry) => {
                 if clear_unless_admin_only(&entry, temp_folder, &path, name)? == Existing::Kept {
                     return Ok(entry.file);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Nothing can delete or rename an entry another process keeps open without delete sharing.
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0.cast_signed()) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "another process keeps '{}' open, so the broker can't clear it before LocalSystem Chocolatey deletes it; close that process",
+                        path.display()
+                    )
+                });
+            }
             Err(error) => return Err(error).with_context(|| format!("failed to open '{}'", path.display())),
         }
 
-        match elevated_env::create_directory_with_security_descriptor(&path, &descriptor) {
-            // Only administrators can delete or rename the folder just created, so the handle opens that folder.
-            Ok(()) => {
-                return open_entry(&path)
-                    .map(|entry| entry.file)
-                    .with_context(|| format!("failed to open '{}'", path.display()));
-            }
-            Err(error)
-                if error
-                    .downcast_ref::<windows::core::Error>()
-                    .is_some_and(|error| error.code() == ERROR_ALREADY_EXISTS.to_hresult()) => {}
-            Err(error) => return Err(error.context(format!("failed to create '{}'", path.display()))),
+        // The handle comes from the call that creates the folder, so it is that folder whatever happens to its name meanwhile.
+        match nt_create_file(
+            temp_folder,
+            name,
+            (DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE).0,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            Some(&descriptor),
+        ) {
+            Ok(folder) => return Ok(folder),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).with_context(|| format!("failed to create '{}'", path.display())),
         }
     }
 
@@ -167,24 +216,16 @@ struct Entry {
     inspectable: bool,
 }
 
-/// Open the entry at `path` itself, even if it is a reparse point.
-///
-/// Without `FILE_SHARE_DELETE`, nobody else can rename or delete the entry while the handle is open, so the entry the checks see stays at `path`.
-fn open_entry(path: &Path) -> std::io::Result<Entry> {
-    let open = |access: u32| {
-        OpenOptions::new()
-            .access_mode(access)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-            .open(path)
-    };
+/// Open the entry `name` of `temp_folder` itself, even if it is a reparse point.
+fn open_entry(temp_folder: &File, name: &str) -> std::io::Result<Entry> {
+    let open = |access: u32| nt_create_file(temp_folder, name, access, FILE_OPEN, 0, None);
 
-    match open((DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL).0) {
+    match open((DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE).0) {
         Ok(file) => Ok(Entry {
             file,
             inspectable: true,
         }),
-        // The owner of an entry can deny SYSTEM `READ_CONTROL`, while the parent still grants `DELETE` and `FILE_READ_ATTRIBUTES`, which suffice to clear it.
+        // The owner of an entry can deny SYSTEM every access, while the parent still grants `DELETE` and `FILE_READ_ATTRIBUTES`, which suffice to clear it.
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => open((DELETE | FILE_READ_ATTRIBUTES).0)
             .map(|file| Entry {
                 file,
@@ -192,6 +233,71 @@ fn open_entry(path: &Path) -> std::io::Result<Entry> {
             }),
         Err(error) => Err(error),
     }
+}
+
+/// Open or create the entry `name` of `folder` itself, even if it is a reparse point, with no access beyond `access`, and with `descriptor` if it creates the entry.
+///
+/// Unlike `CreateFileW`, which always adds `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES`, `NtCreateFile` asks only for `access`, so it opens an entry whose own DACL grants nothing when the parent grants `access`.
+/// A handle without `SYNCHRONIZE` doesn't support synchronous I/O, only the attribute, rename and deletion requests made here.
+/// Without `FILE_SHARE_DELETE`, nobody else can rename or delete the entry while the handle is open.
+fn nt_create_file(
+    folder: &File,
+    name: &str,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    descriptor: Option<&OwnedSecurityDescriptor>,
+) -> std::io::Result<File> {
+    let mut name: Vec<u16> = name.encode_utf16().collect();
+    let name_byte_len = u16::try_from(name.len() * size_of::<u16>()).expect("a cleanup folder name is short");
+    let object_name = UNICODE_STRING {
+        Length: name_byte_len,
+        MaximumLength: name_byte_len,
+        Buffer: windows::core::PWSTR(name.as_mut_ptr()),
+    };
+    let object_attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("OBJECT_ATTRIBUTES size fits u32"),
+        RootDirectory: HANDLE(folder.as_raw_handle()),
+        ObjectName: &raw const object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: descriptor.map_or(std::ptr::null(), |descriptor| descriptor.0.0.cast_const()),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let synchronous = if access & SYNCHRONIZE.0 != 0 {
+        FILE_SYNCHRONOUS_IO_NONALERT
+    } else {
+        0
+    };
+    let mut handle = HANDLE::default();
+    let mut io_status = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+
+    // SAFETY: The folder handle, the object attributes with the name and descriptor they point to, the output handle and the I/O status block all outlive the call.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &object_attributes,
+            &mut io_status,
+            std::ptr::null(),
+            0,
+            (FILE_SHARE_READ | FILE_SHARE_WRITE).0,
+            disposition,
+            options | synchronous | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status.is_err() {
+        // SAFETY: `RtlNtStatusToDosError` accepts any status.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(std::io::Error::from_raw_os_error(code.cast_signed()));
+    }
+
+    // SAFETY: A successful `NtCreateFile` returns a new handle that nothing else owns.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
 }
 
 /// Clear `entry`, opened from `path` in `temp_folder`, unless it is a folder only administrators can change, with no entry below it that others can change.
@@ -238,25 +344,29 @@ fn clear_unless_admin_only(entry: &Entry, temp_folder: &File, path: &Path, name:
 
 /// Delete `file` through its handle, with POSIX semantics so that its name is free at once, even while other handles keep it open, and whatever its ReadOnly attribute.
 fn delete_by_handle(file: &File) -> anyhow::Result<()> {
-    let information = FILE_DISPOSITION_INFO_EX {
-        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
-            FILE_DISPOSITION_FLAG_DELETE.0
-                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
-                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
-        ),
+    let delete = |flags: u32| {
+        let information = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(flags),
+        };
+        // SAFETY: `file` is an open handle with `DELETE` access, and `information` is a valid structure of the size passed.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfoEx,
+                std::ptr::from_ref(&information).cast(),
+                u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()).expect("disposition structure size fits u32"),
+            )
+        }
     };
-    // SAFETY: `file` is an open handle with `DELETE` access, and `information` is a valid structure of the size passed.
-    unsafe {
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileDispositionInfoEx,
-            std::ptr::from_ref(&information).cast(),
-            u32::try_from(size_of::<FILE_DISPOSITION_INFO_EX>()).expect("disposition structure size fits u32"),
-        )
-    }
-    .context("SetFileInformationByHandle failed")?;
 
-    Ok(())
+    let posix_delete = FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0;
+    match delete(posix_delete | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0) {
+        // UNTESTED: Windows versions that predate the flag ignoring the ReadOnly attribute reject it as an invalid parameter, and the deletion is retried without it.
+        // The test runners all support the flag; check this on Windows Server 2016 when changing the flags.
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => delete(posix_delete),
+        result => result,
+    }
+    .context("SetFileInformationByHandle failed")
 }
 
 #[cfg(test)]
@@ -269,26 +379,29 @@ mod tests {
     use crate::executor::is_canceled_error;
 
     const NAME: &str = "NuGetScratch";
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-    /// The folder's DACL as .NET reads it: whether it is protected from inheritance, and the SIDs it grants access to.
+    /// The folder's DACL as Windows writes it in SDDL: whether it is protected from inheritance, and the trustee of each entry, by its SDDL name.
     fn access(path: &Path) -> (bool, BTreeSet<String>) {
-        let script = format!(
-            "$acl = Get-Acl -LiteralPath '{}'; \
-             $lines = @([string]$acl.AreAccessRulesProtected) + @($acl.Access | ForEach-Object {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }}); \
-             $bytes = [Text.Encoding]::UTF8.GetBytes($lines -join \"`n\"); [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)",
-            path.display()
-        );
-        let output = std::process::Command::new(super::super::trusted_windows_powershell_executable())
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run Windows PowerShell");
-        assert!(output.status.success(), "{output:?}");
-        let output = String::from_utf8(output.stdout).expect("UTF-8 output");
-        let mut lines = output.lines();
-        let protected = lines.next().expect("the protection flag") == "True";
-        (protected, lines.map(str::to_owned).collect())
+        let sddl = super::super::tests::read_file_dacl_sddl(path);
+        let dacl = sddl
+            .strip_prefix("D:")
+            .unwrap_or_else(|| panic!("{} has no DACL: {sddl}", path.display()));
+        let (flags, entries) = dacl.split_at(dacl.find('(').unwrap_or(dacl.len()));
+        let trustees = entries
+            .split('(')
+            .skip(1)
+            .map(|entry| {
+                entry
+                    .trim_end_matches(')')
+                    .rsplit(';')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        (flags.contains('P'), trustees)
     }
 
     /// Assert that `path` is a plain folder that only SYSTEM, Administrators and the folder's owner can access.
@@ -303,7 +416,8 @@ mod tests {
         );
         let (protected, sids) = access(path);
         assert!(protected, "{} inherits access from its parent", path.display());
-        let admin_only = BTreeSet::from(["S-1-5-18", "S-1-5-32-544", "S-1-3-4"].map(str::to_owned));
+        // SYSTEM, Administrators and OWNER RIGHTS.
+        let admin_only = BTreeSet::from(["SY", "BA", "OW"].map(str::to_owned));
         assert!(
             sids.is_subset(&admin_only),
             "{} grants access to {sids:?}",
@@ -392,7 +506,21 @@ mod tests {
         let mut permissions = std::fs::metadata(&file).expect("inspect the target file").permissions();
         permissions.set_readonly(true);
         std::fs::set_permissions(&file, permissions).expect("make the target file read-only");
-        create_directory_junction(&temp.path().join(NAME), target.path());
+        let junction = temp.path().join(NAME);
+        create_directory_junction(&junction, target.path());
+        // A ReadOnly attribute on the junction itself would make a plain deletion fail.
+        let status = std::process::Command::new("attrib")
+            .arg("+R")
+            .arg("/L")
+            .arg(&junction)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("spawn attrib");
+        assert!(status.success(), "failed to make the junction read-only");
+        let attributes = std::fs::symlink_metadata(&junction)
+            .expect("inspect the junction")
+            .file_attributes();
+        assert_ne!(attributes & FILE_ATTRIBUTE_READONLY, 0, "the junction is not read-only");
 
         let _folders = secure_cleanup_folders_in(temp.path(), &[NAME]).expect("secure the cleanup folder");
 
@@ -424,20 +552,13 @@ mod tests {
         let writable_by_users = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
 
         for (case, sddl) in [
-            ("owned by the requester", Some(owned_by_the_user.as_str())),
-            ("writable by users", Some(writable_by_users)),
-            ("a file", None),
+            ("owned by the requester", owned_by_the_user.as_str()),
+            ("writable by users", writable_by_users),
         ] {
             let temp = tempfile::tempdir().expect("create the temporary folder");
             let path = temp.path().join(NAME);
-            let marker = match sddl {
-                Some(sddl) => {
-                    create_folder(&path, sddl).unwrap_or_else(|error| panic!("{case}: {error:#}"));
-                    path.join("planted.txt")
-                }
-                None => path.clone(),
-            };
-            std::fs::write(&marker, "planted").unwrap_or_else(|error| panic!("{case}: {error}"));
+            create_folder(&path, sddl).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+            std::fs::write(path.join("planted.txt"), "planted").unwrap_or_else(|error| panic!("{case}: {error}"));
 
             let folders =
                 secure_cleanup_folders_in(temp.path(), &[NAME]).unwrap_or_else(|error| panic!("{case}: {error:#}"));
@@ -449,13 +570,9 @@ mod tests {
             );
             let aside = renamed_aside(temp.path(), &path, case);
             // The planted file inherits only the SYSTEM and Administrators entries, so a test token outside Administrators can't read it, only see it.
-            let renamed_marker = match marker.strip_prefix(&path).expect("marker at or below the folder") {
-                rest if rest.as_os_str().is_empty() => aside,
-                rest => aside.join(rest),
-            };
             assert!(
-                std::fs::symlink_metadata(&renamed_marker).is_ok_and(|metadata| metadata.is_file()),
-                "{case}: the planted entry is not in the renamed entry"
+                std::fs::symlink_metadata(aside.join("planted.txt")).is_ok_and(|metadata| metadata.is_file()),
+                "{case}: the planted entry is not in the renamed folder"
             );
             drop(folders);
         }
@@ -463,19 +580,88 @@ mod tests {
 
     // oracle: regression DGW-515
     #[test]
-    fn a_cleanup_folder_whose_security_the_broker_cant_read_is_renamed_aside() {
+    fn a_file_at_a_cleanup_folder_path_is_renamed_aside() {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let path = temp.path().join(NAME);
-        // An `OWNER RIGHTS` entry replaces the owner's implicit `READ_CONTROL`, so nobody can read this folder's security.
-        let unreadable = format!("O:{}D:P(A;;0x100000;;;OW)", token_user());
-        create_folder(&path, &unreadable).expect("create the folder");
+        std::fs::write(&path, "planted").expect("plant the file");
 
-        let folders = secure_cleanup_folders_in(temp.path(), &[NAME]).expect("secure the cleanup folder");
+        let _folders = secure_cleanup_folders_in(temp.path(), &[NAME]).expect("secure the cleanup folder");
 
         assert_admin_only_folder(&path);
-        let aside = renamed_aside(temp.path(), &path, "unreadable");
-        drop(folders);
-        std::fs::remove_dir(&aside).expect("delete the renamed folder");
+        let aside = renamed_aside(temp.path(), &path, "a file");
+        assert_eq!(
+            std::fs::read_to_string(aside).expect("read the renamed file"),
+            "planted"
+        );
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_cleanup_folder_whose_security_the_broker_cant_read_is_renamed_aside() {
+        // An `OWNER RIGHTS` entry replaces the owner's implicit `READ_CONTROL` and `WRITE_DAC`, and neither folder grants `READ_CONTROL` or `SYNCHRONIZE`.
+        // The test token, which owns them, then gets from them what SYSTEM gets from a folder a user created with no entry for SYSTEM, or with one denying it everything.
+        let user = token_user();
+        let grants_listing_only = format!("O:{user}D:P(A;;0x1;;;OW)");
+        let denies_everyone = format!("O:{user}D:P(D;;FA;;;WD)");
+
+        for (case, sddl) in [
+            ("grants listing only", grants_listing_only),
+            ("denies everyone", denies_everyone),
+        ] {
+            let temp = tempfile::tempdir().expect("create the temporary folder");
+            let path = temp.path().join(NAME);
+            create_folder(&path, &sddl).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+
+            let folders =
+                secure_cleanup_folders_in(temp.path(), &[NAME]).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+
+            assert_admin_only_folder(&path);
+            let aside = renamed_aside(temp.path(), &path, case);
+            drop(folders);
+            let temp_folder = OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY.0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(temp.path())
+                .expect("open the temporary folder");
+            let aside_name = aside
+                .file_name()
+                .and_then(OsStr::to_str)
+                .expect("the renamed folder name");
+            let renamed = nt_create_file(
+                &temp_folder,
+                aside_name,
+                (DELETE | FILE_READ_ATTRIBUTES).0,
+                FILE_OPEN,
+                0,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            delete_by_handle(&renamed).unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        }
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn a_cleanup_folder_another_process_keeps_open_refuses_the_plan() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        std::fs::create_dir(&path).expect("create the folder");
+        // Only a handle with data access, such as listing the folder, takes part in sharing checks.
+        let _held = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&path)
+            .expect("keep the folder open without delete sharing");
+
+        let error = secure_cleanup_folders_in(temp.path(), &[NAME])
+            .map(drop)
+            .expect_err("a folder nobody can clear must refuse the plan");
+
+        assert!(
+            format!("{error:#}").contains(&format!("another process keeps '{}' open", path.display())),
+            "{error:#}"
+        );
     }
 
     // oracle: regression DGW-515
@@ -491,7 +677,7 @@ mod tests {
         create_folder(&path, &admin_owned).expect("create the folder");
         create_folder(&path.join("entry"), &admin_owned).expect("create an entry");
 
-        let _folders = secure_cleanup_folders_in(temp.path(), &[NAME]).expect("secure the cleanup folder");
+        let folders = secure_cleanup_folders_in(temp.path(), &[NAME]).expect("secure the cleanup folder");
 
         assert_eq!(
             entries(temp.path()),
@@ -499,6 +685,12 @@ mod tests {
             "the folder was renamed aside"
         );
         assert_eq!(entries(&path), [path.join("entry")], "the folder was replaced");
+        std::fs::remove_dir(path.join("entry")).expect("delete the entry");
+        assert!(
+            std::fs::remove_dir(&path).is_err(),
+            "the kept folder was deleted while the broker kept it open"
+        );
+        drop(folders);
     }
 
     // oracle: regression DGW-515
@@ -522,6 +714,32 @@ mod tests {
         assert!(entries(&path).is_empty(), "the cleanup folder holds the planted entry");
         let aside = renamed_aside(temp.path(), &path, "planted entry");
         assert_eq!(entries(&aside), [aside.join("planted")]);
+    }
+
+    // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/chocolatey/infrastructure/filesystem/DotNetFileSystem.cs:126-136 GetTempPath, as SYSTEM, calls Environment.ExpandEnvironmentVariables on Environment.GetEnvironmentVariable("TEMP", EnvironmentVariableTarget.Machine), whose registry read expands a REG_EXPAND_SZ value, per Microsoft's RegistryKey.GetValue documentation
+    #[test]
+    fn the_machine_temp_is_expanded_as_chocolatey_expands_it() {
+        let vars = HashMap::from([
+            ("OUTER".to_owned(), "%INNER%".to_owned()),
+            ("INNER".to_owned(), r"C:\Inner".to_owned()),
+        ]);
+
+        for (value, expandable, expected) in [
+            (r"%OUTER%\Temp", false, r"%INNER%\Temp"),
+            (r"%OUTER%\Temp", true, r"C:\Inner\Temp"),
+            (r"C:\Temp", true, r"C:\Temp"),
+        ] {
+            let temp = RegistryString {
+                value: value.to_owned(),
+                expandable,
+            };
+
+            assert_eq!(
+                chocolatey_temp_folder(temp, &vars),
+                expected,
+                "{value}, expandable: {expandable}"
+            );
+        }
     }
 
     // oracle: regression DGW-515
