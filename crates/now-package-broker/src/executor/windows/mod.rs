@@ -522,7 +522,7 @@ fn run_plan(
         && ctx.elevated_account == ElevatedAccount::LocalSystem
     {
         // SECURITY: Package scripts of a LocalSystem run keep `TEMP` in the run's profile only if Chocolatey's environment refresh reads the user variables; see `set_account_variables`.
-        // UNTESTED: A LocalSystem plan whose requester's account name is unknown, or names `SYSTEM` or the computer account, is refused before any process starts.
+        // UNTESTED: A LocalSystem plan whose requester's account name is unknown, can't be compared, or equals `SYSTEM` or the computer account as Chocolatey compares names, is refused before any process starts.
         // No test has an elevated requester with such a name; check that this call stays before the first process.
         elevated
             .verify_refresh_keeps_profile_temp()

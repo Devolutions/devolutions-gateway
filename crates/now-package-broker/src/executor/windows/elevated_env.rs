@@ -94,7 +94,8 @@ impl ElevatedEnvironment {
             let equal = equal_as_powershell_compares(user, reserved)
                 .context("failed to compare the requester's account name as Chocolatey's environment refresh does")?;
             if equal {
-                bail!("Chocolatey's environment refresh treats the requester's account name, '{user}', as SYSTEM");
+                // Debug formatting shows the invisible characters that the comparison ignores.
+                bail!("Chocolatey's environment refresh treats the requester's account name, {user:?}, as SYSTEM");
             }
         }
 
@@ -103,7 +104,7 @@ impl ElevatedEnvironment {
 
     #[cfg(test)]
     pub(super) fn set_var(&mut self, name: &str, value: &str) {
-        self.vars.insert(name.to_owned(), value.to_owned());
+        set_var(&mut self.vars, name, value);
     }
 }
 
@@ -382,7 +383,7 @@ mod tests {
 
     // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/Chocolatey.PowerShell/Helpers/EnvironmentHelper.cs:220-232 and chocolatey/choco@d310003c28c8c152552dc9fa774f3cd63a5c7819:src/chocolatey.resources/helpers/functions/Update-SessionEnvironment.ps1:69-73 read the user variables unless USERNAME is SYSTEM or COMPUTERNAME followed by $
     // oracle: reference the same files at EnvironmentHelper.cs:258-262 and Update-SessionEnvironment.ps1:93 put back only a USERNAME that was set, after copying the machine's USERNAME, SYSTEM
-    // oracle: reference Windows PowerShell 5.1.26100 evaluating the test at Update-SessionEnvironment.ps1:69 with COMPUTERNAME set to HOST-K: it skips the user scope for each name below marked refused, other than the missing and empty ones, and reads it for each marked allowed
+    // oracle: reference Windows PowerShell 5.1.26100 evaluating the test at Update-SessionEnvironment.ps1:70 with COMPUTERNAME set to HOST-K: it skips the user scope for each name below marked refused, other than the missing and empty ones, and reads it for each marked allowed
     #[test]
     fn requesters_named_like_system_get_no_local_system_chocolatey_run() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
