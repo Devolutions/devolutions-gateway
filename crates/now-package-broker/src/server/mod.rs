@@ -1033,8 +1033,7 @@ impl BrokerState {
             )));
         }
 
-        // A scope that custom parameters leave unknown may be machine-wide, or, run as administrator, for the user
-        // alone.
+        // A scope that custom parameters leave unknown may be machine-wide, or, run elevated, for the user alone.
         // Like the gates above, this is not bypassable by audit mode.
         if evaluator::has_unknown_custom_scope(request) {
             warn!(
