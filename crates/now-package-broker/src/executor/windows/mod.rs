@@ -2402,7 +2402,7 @@ mod tests {
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let program_data = std::env::var("ProgramData").expect("ProgramData is set");
         let victim_folder = Path::new(&program_data).join(format!("broker-e2e-victim-{}", uuid::Uuid::new_v4()));
-        let descriptor = super::OwnedSecurityDescriptor::from_sddl(super::elevated_env::ADMIN_ONLY_DIRECTORY_DACL)
+        let descriptor = super::OwnedSecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
             .expect("build the folder security descriptor");
         super::elevated_env::create_directory_with_security_descriptor(&victim_folder, &descriptor)
             .expect("create the victim folder");
