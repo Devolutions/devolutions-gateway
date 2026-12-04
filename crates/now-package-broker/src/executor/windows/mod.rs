@@ -10,6 +10,7 @@ use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use devolutions_agent_shared::temp_file::{BATCH_UTF8_PREAMBLE, POWERSHELL_UTF8_ENCODING_PREAMBLE, TmpFileGuard};
 use now_policy_api::ManagerName;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::process::Process;
@@ -19,11 +20,11 @@ use win_api_wrappers::utils::WideString;
 use windows::Win32::Security::TOKEN_ALL_ACCESS;
 
 use super::{
-    BROKER_SUPPORTED_MANAGERS, CommandExecutor, ExecutionContext, ExecutionOutput, OperationCanceled,
-    ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
+    BROKER_SUPPORTED_MANAGERS, CommandExecutor, ExecutionContext, ExecutionOutput, MachineInstallation,
+    OperationCanceled, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
 };
 use crate::command_builder::BATCH_METACHARACTERS;
-use crate::policy_security;
+use crate::{machine_install, policy_security};
 
 mod privileges;
 mod process;
@@ -32,7 +33,8 @@ mod user_env;
 
 use privileges::SharedPrivileges;
 use process::{OutputCapture, create_process};
-use token::{detect_running_as_system, find_user_session, get_elevated_token, user_session_token};
+pub(crate) use token::detect_running_as_system;
+use token::{find_user_session, get_elevated_token, user_session_token};
 use user_env::UserEnv;
 
 pub(crate) fn ensure_session_user(session_id: u32, user_sid: &Sid) -> anyhow::Result<()> {
@@ -396,6 +398,11 @@ fn run_plan(
         .context("failed to load user environment block")?;
     let user_env = UserEnv::for_user(&vars, token)?;
 
+    // SECURITY: An update rule must neither install a package nor elevate one that its user installed without UAC.
+    if let Some(installation) = &ctx.machine_installation {
+        require_machine_installation(&ctx.cancel_token, &user_env, installation)?;
+    }
+
     // SECURITY: An elevated install into a folder that non-administrators can write lets them
     // replace what the administrator token installed. The guard keeps the ancestors of the
     // verified folder from being renamed until the plan completes.
@@ -501,6 +508,38 @@ fn run_plan(
     }
 
     Ok(output)
+}
+
+/// Refuses an elevated WinGet update unless an administrator installed the package machine-wide.
+///
+/// App Installer's in-process WinGet API, beside the `winget.exe` that performs the update, names the installed package that the update would act on.
+/// That installation must be a machine-wide uninstall entry that only administrators could have written.
+// UNTESTED: The DLL is the one beside the verified `winget.exe`, stays pinned until the child exits, and must be signed by Microsoft.
+// Another DLL would run its code as SYSTEM; tests cannot run WinGet as SYSTEM.
+fn require_machine_installation(
+    cancel: &CancellationToken,
+    user_env: &UserEnv<'_>,
+    installation: &MachineInstallation,
+) -> anyhow::Result<()> {
+    let package_id = &installation.package_id;
+    let (winget, _winget_guard) = resolve_winget_executable(user_env, true)?;
+    let dll = winget
+        .parent()
+        .context("winget.exe has no folder")?
+        .join("WindowsPackageManager.dll");
+    let dll = policy_security::verify_elevated_executable_security(user_env, &dll, true)?
+        .context("WinGet's in-process API was not verified")?;
+    machine_install::winget::verify_microsoft_signature(dll.path(), dll.file())?;
+
+    let local_id =
+        machine_install::winget::installed_package_in_child(cancel, dll.path(), &installation.source, package_id)
+            .with_context(|| format!("cannot tell which installation of '{package_id}' an update would act on"))?;
+    machine_install::prove_machine_entry(&local_id).with_context(|| {
+        format!("'{package_id}' ({local_id}) is not a machine-wide installation that only administrators could make")
+    })?;
+
+    info!(%package_id, %local_id, "Proved a machine-wide installation before an elevated update");
+    Ok(())
 }
 
 /// Verify that the token running the plan has the elevation the request was evaluated for.
@@ -2603,6 +2642,7 @@ mod tests {
             scope: None,
             token_elevation_check: TokenElevationCheck::Unchecked,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -2670,6 +2710,7 @@ mod tests {
             scope: None,
             token_elevation_check: TokenElevationCheck::Unchecked,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -2703,6 +2744,7 @@ mod tests {
             scope: Some(Scope::User),
             token_elevation_check: TokenElevationCheck::Unchecked,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -2737,6 +2779,7 @@ mod tests {
             scope: Some(Scope::Machine),
             token_elevation_check: TokenElevationCheck::Exact,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -2781,6 +2824,7 @@ mod tests {
             scope: Some(Scope::User),
             token_elevation_check: TokenElevationCheck::Exact,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -2812,6 +2856,7 @@ mod tests {
             scope: Some(Scope::User),
             token_elevation_check: TokenElevationCheck::Unchecked,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -2839,6 +2884,7 @@ mod tests {
             scope: None,
             token_elevation_check: TokenElevationCheck::Unchecked,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,

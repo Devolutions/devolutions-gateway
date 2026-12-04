@@ -33,7 +33,7 @@ use win_api_wrappers::identity::sid::Sid;
 use crate::auth::PipeClient;
 use crate::command_builder::build_command;
 use crate::evaluator;
-use crate::executor::{CommandExecutor, ExecutionContext, TokenElevationCheck};
+use crate::executor::{CommandExecutor, ExecutionContext, MachineInstallation, TokenElevationCheck};
 use crate::operation_tracker::OperationTracker;
 use crate::policy_store::PolicyStore;
 use crate::remote_grant::RemoteGrantStore;
@@ -817,6 +817,7 @@ impl BrokerState {
                 scope: request.options.scope,
                 token_elevation_check: TokenElevationCheck::Unchecked,
                 custom_install_location: evaluator::custom_install_location(&request).map(PathBuf::from),
+                machine_installation: MachineInstallation::required_by(&request),
                 capture_output: request.capture_output,
                 cancel_token: tokio_util::sync::CancellationToken::new(),
                 event_sink: None,
@@ -2262,6 +2263,89 @@ mod tests {
             context.custom_install_location.as_deref(),
             Some(std::path::Path::new(r"C:\Tools\Contoso"))
         );
+    }
+
+    /// Runs `request` through the local-policy route and returns the context the executor received.
+    async fn executed_context(request: &PackageRequest) -> ExecutionContext {
+        let executor = Arc::new(CapturingExecutor::default());
+        let state = state_with_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+        let operation = submit_operation(&state, request).await;
+        wait_for_status(&state, request, &operation.operation_id).await;
+
+        let mut contexts = executor.contexts.lock().expect("contexts lock");
+        assert_eq!(contexts.len(), 1, "expected one execution");
+        contexts.remove(0)
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
+    async fn elevated_winget_update_proves_a_machine_installation_with_machine_scope() {
+        let mut request = request();
+        request.operation = api::Operation::Update;
+
+        let context = executed_context(&request).await;
+
+        assert_eq!(
+            context.machine_installation,
+            Some(MachineInstallation {
+                source: "winget".to_owned(),
+                package_id: "Contoso.Tools".to_owned(),
+            })
+        );
+        assert!(
+            context.command.windows(2).any(|pair| pair == ["--scope", "machine"]),
+            "{:?}",
+            context.command
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
+    async fn requests_other_than_elevated_winget_updates_prove_nothing() {
+        let update = || {
+            let mut request = request();
+            request.operation = api::Operation::Update;
+            request
+        };
+        let standard = PackageRequest {
+            request_id: api::ResourceId::from("standard"),
+            client: api::ClientContext {
+                requested_elevation: Elevation::Standard,
+                ..update().client
+            },
+            ..update()
+        };
+        let user_scope = PackageRequest {
+            request_id: api::ResourceId::from("user-scope"),
+            options: api::RequestOptions {
+                scope: Some(Scope::User),
+                ..update().options
+            },
+            ..update()
+        };
+        let install = PackageRequest {
+            request_id: api::ResourceId::from("install"),
+            operation: api::Operation::Install,
+            ..update()
+        };
+        let chocolatey = PackageRequest {
+            request_id: api::ResourceId::from("chocolatey"),
+            manager: ManagerName::Chocolatey,
+            package: api::RequestPackage {
+                id: api::PackageIdentifier("contoso".to_owned()),
+                ..update().package
+            },
+            ..update()
+        };
+
+        for (name, request) in [
+            ("standard", standard),
+            ("user scope", user_scope),
+            ("install", install),
+            ("chocolatey", chocolatey),
+        ] {
+            assert_eq!(executed_context(&request).await.machine_installation, None, "{name}");
+        }
     }
 
     fn state_with_executor(executor: Arc<dyn CommandExecutor>) -> BrokerState {

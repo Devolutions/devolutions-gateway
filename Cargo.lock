@@ -5229,6 +5229,10 @@ dependencies = [
  "widestring 1.2.1",
  "win-api-wrappers",
  "windows 0.61.3",
+ "windows-collections 0.2.0",
+ "windows-core 0.61.2",
+ "windows-future 0.2.1",
+ "windows-registry 0.5.3",
 ]
 
 [[package]]

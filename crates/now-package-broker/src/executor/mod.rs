@@ -22,7 +22,7 @@ pub use output::{ExecutionOutput, MAX_CAPTURED_OUTPUT_BYTES, describe_exit_code,
 #[cfg(windows)]
 pub use windows::WindowsExecutor;
 #[cfg(windows)]
-pub(crate) use windows::ensure_session_user;
+pub(crate) use windows::{detect_running_as_system, ensure_session_user};
 #[cfg(all(test, windows))]
 pub(crate) use windows::{output_of_prepared_for_test, run_prepared_for_test};
 
@@ -86,6 +86,10 @@ pub struct ExecutionContext {
     ///
     /// Elevated execution requires it to be writable by administrators only.
     pub custom_install_location: Option<PathBuf>,
+    /// The WinGet package that an administrator must have installed machine-wide before the plan runs.
+    ///
+    /// The local-policy route sets it for an elevated WinGet update, so that an update rule neither installs a package nor elevates one that a user installed.
+    pub machine_installation: Option<MachineInstallation>,
     /// When true, capture the main command's combined stdout+stderr.
     ///
     /// Since API v0.3 this only controls whether output frames are pushed on the
@@ -117,6 +121,30 @@ impl ExecutionContext {
                 crate::evaluator::effective_elevation(self.elevation, self.scope) == Elevation::Elevated
             }
         }
+    }
+}
+
+/// A WinGet catalog package whose installation the executor proves before an elevated update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineInstallation {
+    /// The source the update names, or empty for every configured source.
+    pub source: String,
+    /// The catalog package ID, matched exactly as `winget upgrade --exact` matches it.
+    pub package_id: String,
+}
+
+impl MachineInstallation {
+    /// The installation that `request` must prove before it runs on the local-policy route, if any.
+    ///
+    /// An elevated WinGet update must prove it; every other request runs as it is.
+    pub fn required_by(request: &now_policy_api::PackageRequest) -> Option<Self> {
+        let required = request.manager == ManagerName::Winget
+            && request.operation == now_policy_api::Operation::Update
+            && crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated;
+        required.then(|| Self {
+            source: request.source.name.clone(),
+            package_id: request.package.id.0.clone(),
+        })
     }
 }
 

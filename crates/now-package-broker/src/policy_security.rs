@@ -709,6 +709,11 @@ impl VerifiedExecutable {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The pinned handle, for checks that must read the verified object itself.
+    pub(crate) fn file(&self) -> &File {
+        &self._file
+    }
 }
 
 /// Security guard for an executable file already retained by its caller.

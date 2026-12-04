@@ -12,8 +12,7 @@
 use std::collections::HashMap;
 
 use agent_channel_proto::InstalledPackage;
-
-use super::windows_installer::EntryOwner;
+use now_package_broker::machine_install::{self, EntryOwner, View, machine_arp_key, uninstall_entry_key};
 
 /// The ownership scope of a row that matches a proven machine-wide installation.
 const MACHINE_SCOPE: &str = "MACHINE";
@@ -24,15 +23,6 @@ pub(super) struct MachineEntry {
     pub(super) name: String,
     pub(super) version: String,
     pub(super) owner: EntryOwner,
-}
-
-/// The registry view of a machine-wide uninstall entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum View {
-    /// The 64-bit view, which WinGet names `X64` or `Arm64`.
-    Wide,
-    /// The 32-bit view, which WinGet names `X86`.
-    Narrow,
 }
 
 /// Sets the scope of each WinGet row that a machine-wide uninstall entry proves to `MACHINE`, leaving every other row as is.
@@ -97,17 +87,6 @@ fn fold_key_case(key: &str) -> String {
     key.to_uppercase()
 }
 
-/// Parses WinGet's package ID for a machine-wide uninstall entry, `ARP\Machine\<architecture>\<key>`.
-fn machine_arp_key(id: &str) -> Option<(View, &str)> {
-    let (architecture, key) = id.strip_prefix(r"ARP\Machine\")?.split_once('\\')?;
-    let view = match architecture {
-        "X64" | "Arm64" => View::Wide,
-        "X86" => View::Narrow,
-        _ => return None,
-    };
-    entry_key(key).map(|key| (view, key))
-}
-
 /// Parses a package ID that `fold_key_case` folded, for the uninstall entry it would name in any case.
 fn folded_machine_arp_key(id: &str) -> Option<(View, &str)> {
     let (architecture, key) = id.strip_prefix(r"ARP\MACHINE\")?.split_once('\\')?;
@@ -116,18 +95,11 @@ fn folded_machine_arp_key(id: &str) -> Option<(View, &str)> {
         "X86" => View::Narrow,
         _ => return None,
     };
-    entry_key(key).map(|key| (view, key))
-}
-
-/// Returns `key` when it can name an uninstall entry directly below the uninstall key.
-fn entry_key(key: &str) -> Option<&str> {
-    // A separator would name a key below the uninstall entry, and a NUL would end the key name early.
-    (!key.is_empty() && !key.contains(['\\', '\0'])).then_some(key)
+    uninstall_entry_key(key).map(|key| (view, key))
 }
 
 /// Marks the WinGet rows of `packages` that a machine-wide uninstall entry proves, leaving every row unknown when the registry cannot be trusted.
 // UNTESTED: When `MachineRegistryTrust::establish` fails, or the Windows Installer registrations change before every row is checked, no row is marked; tests can neither turn on legacy application compatibility mode nor change `UserData`.
-#[cfg(windows)]
 pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
     let trust = match now_package_broker::MachineRegistryTrust::establish() {
         Ok(trust) => trust,
@@ -139,7 +111,7 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
             return;
         }
     };
-    let registrations = super::windows_installer::Registrations::read();
+    let registrations = machine_install::Registrations::read();
     mark_machine_rows_if_unchanged(
         packages,
         |view, key| machine_entry(&trust, registrations.as_ref(), view, key),
@@ -160,27 +132,22 @@ pub(super) fn prove_machine_rows(packages: &mut [InstalledPackage]) {
 }
 
 /// Returns a machine uninstall entry that only trusted principals can change.
-// UNTESTED: The entry is read from `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>` in the requested view, without following a registry link, requires `REG_SZ` values, and passes the trusted-writer check on the same handle it reads.
+// UNTESTED: The entry is read from the uninstall key in the requested view, without following a registry link, requires `REG_SZ` values, and passes the trusted-writer check on the same handle it reads.
 // A different path or view, a followed link, or a check on another handle could let a row match an entry its user can write.
 // Check the path and view against WinGet's `ARPHelper::GetARPKey` when changing this function.
-#[cfg(windows)]
 fn machine_entry(
     trust: &now_package_broker::MachineRegistryTrust,
-    registrations: Option<&super::windows_installer::Registrations>,
+    registrations: Option<&machine_install::Registrations>,
     view: View,
     key: &str,
 ) -> Option<MachineEntry> {
-    use windows::Win32::System::Registry::{HKEY, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    use windows::Win32::System::Registry::HKEY;
     use windows_registry::{LOCAL_MACHINE, Type};
 
-    let access = match view {
-        View::Wide => KEY_WOW64_64KEY.0,
-        View::Narrow => KEY_WOW64_32KEY.0,
-    };
-    let entry = open_without_links(
+    let entry = machine_install::open_without_links(
         LOCAL_MACHINE,
-        &format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{key}"),
-        access,
+        &format!(r"{}\{key}", machine_install::UNINSTALL_KEY),
+        view.access(),
     )?;
 
     let name = string(&entry, "DisplayName")?;
@@ -188,7 +155,7 @@ fn machine_entry(
 
     // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
     unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.ok()?;
-    let owner = super::windows_installer::read_entry_owner(trust, registrations, &entry, key);
+    let owner = machine_install::read_entry_owner(trust, registrations, &entry, key);
     return Some(MachineEntry { name, version, owner });
 
     fn string(key: &windows_registry::Key, name: &str) -> Option<String> {
@@ -197,67 +164,6 @@ fn machine_entry(
         }
         String::from_utf16(&key.get_hstring(name).ok()?).ok()
     }
-}
-
-/// Opens `path` below `root` one key at a time, failing when any key on the way is a registry link.
-///
-/// A link would make the checks that follow apply to the key it points to rather than to the key named.
-#[cfg(windows)]
-pub(super) fn open_without_links(
-    root: &windows_registry::Key,
-    path: &str,
-    access: u32,
-) -> Option<windows_registry::Key> {
-    open_existing_without_links(root, path, access).ok().flatten()
-}
-
-/// Opens `path` below `root` like [`open_without_links`], returning `Ok(None)` only when a key on the way does not exist.
-///
-/// A link fails rather than counting as missing, even when its target does not exist.
-#[cfg(windows)]
-pub(super) fn open_existing_without_links(
-    root: &windows_registry::Key,
-    path: &str,
-    access: u32,
-) -> Result<Option<windows_registry::Key>, ()> {
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows::Win32::System::Registry::{
-        HKEY, KEY_READ, REG_LINK, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegOpenKeyExW,
-    };
-    use windows::core::HSTRING;
-
-    let mut current: Option<windows_registry::Key> = None;
-    for name in path.split('\\') {
-        let parent = current.as_ref().unwrap_or(root);
-        let mut handle = HKEY::default();
-        // SAFETY: `parent` is an open registry key, `name` is a null-terminated string that outlives the call, and `handle` is a live out variable.
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY(parent.as_raw()),
-                &HSTRING::from(name),
-                Some(REG_OPTION_OPEN_LINK.0),
-                REG_SAM_FLAGS(KEY_READ.0 | access),
-                &mut handle,
-            )
-        };
-        if status == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        if status != ERROR_SUCCESS {
-            return Err(());
-        }
-        // SAFETY: `handle` is an open registry key that nothing else owns.
-        let key = unsafe { windows_registry::Key::from_raw(handle.0) };
-        // A key opened with `REG_OPTION_OPEN_LINK` is a link when it holds its target as a `REG_LINK` value; a failed query cannot rule that out.
-        match key.get_type("SymbolicLinkValue") {
-            Ok(windows_registry::Type::Other(kind)) if kind == REG_LINK.0 => return Err(()),
-            Ok(_) => {}
-            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {}
-            Err(_) => return Err(()),
-        }
-        current = Some(key);
-    }
-    Ok(current)
 }
 
 #[cfg(test)]
@@ -319,100 +225,6 @@ mod tests {
             );
             assert_eq!(packages[0].scope, expected);
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn registry_links_are_never_followed_and_never_count_as_missing() {
-        // oracle: reference a key created with `REG_OPTION_CREATE_LINK` holds its target in a `REG_LINK` value named `SymbolicLinkValue`, and `REG_OPTION_OPEN_LINK` opens the link itself, https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regcreatekeyexw
-        use windows::Win32::Foundation::ERROR_SUCCESS;
-        use windows::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_CREATE_KEY_DISPOSITION, REG_LINK, REG_OPTION_CREATE_LINK,
-            REG_OPTION_OPEN_LINK, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW,
-            RegOpenKeyExW, RegSetValueExW,
-        };
-        use windows::core::{HSTRING, w};
-
-        #[link(name = "ntdll")]
-        unsafe extern "system" {
-            fn NtDeleteKey(key: HKEY) -> i32;
-        }
-
-        let root = format!(r"Software\DevolutionsAgentRegistryLinkTest-{}", std::process::id());
-        let create = |parent: HKEY, name: &str, options| {
-            let mut key = HKEY::default();
-            // SAFETY: `parent` is an open key, `name` outlives the call, and `key` is a live out variable.
-            let status = unsafe {
-                RegCreateKeyExW(
-                    parent,
-                    &HSTRING::from(name),
-                    None,
-                    None,
-                    options,
-                    KEY_ALL_ACCESS,
-                    None,
-                    &mut key,
-                    None::<*mut REG_CREATE_KEY_DISPOSITION>,
-                )
-            };
-            assert_eq!(status, ERROR_SUCCESS, "create {name}");
-            key
-        };
-        let root_key = create(HKEY_CURRENT_USER, &root, REG_OPTION_VOLATILE);
-        let plain = create(root_key, "plain", REG_OPTION_VOLATILE);
-        let child = create(plain, "child", REG_OPTION_VOLATILE);
-        let link = create(root_key, "link", REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE);
-        let target: Vec<u8> = format!(
-            r"\REGISTRY\MACHINE\SOFTWARE\DevolutionsAgentMissing-{}",
-            std::process::id()
-        )
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-        // SAFETY: `link` is an open key, and the name and data outlive the call.
-        let status = unsafe { RegSetValueExW(link, w!("SymbolicLinkValue"), None, REG_LINK, Some(&target)) };
-        assert_eq!(status, ERROR_SUCCESS);
-
-        let open =
-            |path: &str| open_existing_without_links(windows_registry::CURRENT_USER, &format!(r"{root}\{path}"), 0);
-        let plain_found = open(r"plain\child").is_ok_and(|key| key.is_some());
-        let missing = matches!(open(r"plain\missing"), Ok(None));
-        let link_rejected = open("link").is_err();
-        let below_link_rejected = open(r"link\child").is_err();
-
-        let close = |key: HKEY| {
-            // SAFETY: `key` was opened above and is closed once.
-            let _ = unsafe { RegCloseKey(key) };
-        };
-        close(child);
-        close(plain);
-        close(link);
-        let mut opened_link = HKEY::default();
-        // SAFETY: `root_key` is open, the name is a literal, and `opened_link` is a live out variable.
-        let status = unsafe {
-            RegOpenKeyExW(
-                root_key,
-                w!("link"),
-                Some(REG_OPTION_OPEN_LINK.0),
-                KEY_ALL_ACCESS,
-                &mut opened_link,
-            )
-        };
-        if status == ERROR_SUCCESS {
-            // SAFETY: `opened_link` is an open handle with `DELETE` access to the link itself, which only `NtDeleteKey` can remove.
-            let _ = unsafe { NtDeleteKey(opened_link) };
-            close(opened_link);
-        }
-        // SAFETY: `root_key` is open.
-        let _ = unsafe { RegDeleteTreeW(root_key, None) };
-        close(root_key);
-        // SAFETY: The name outlives the call.
-        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(root.as_str())) };
-
-        assert!(plain_found);
-        assert!(missing);
-        assert!(link_rejected);
-        assert!(below_link_rejected);
     }
 
     #[test]

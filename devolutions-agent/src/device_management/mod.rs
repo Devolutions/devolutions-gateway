@@ -1,7 +1,7 @@
 //! Handles device-management requests for UniGetUI discovery, package inventory and software catalogs.
 
 mod context;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 mod machine_scope;
 #[cfg(windows)]
 mod operation;
@@ -13,8 +13,6 @@ mod rescan;
 mod unigetui;
 #[cfg(any(windows, test))]
 mod user_registry;
-#[cfg(any(windows, test))]
-mod windows_installer;
 
 #[cfg(windows)]
 use std::sync::Arc;
