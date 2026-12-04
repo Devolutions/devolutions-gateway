@@ -1,7 +1,7 @@
 //! Environment of the processes the broker runs with an elevated token.
 //!
-//! The elevated token is the requesting user's linked token.
-//! The environment block Windows builds for it holds the variables the user sets under `HKCU\Environment` and `HKCU\Volatile Environment`, and several of those make a process load code the user chose: `COR_PROFILER` for .NET Framework, `DOTNET_STARTUP_HOOKS` for .NET, `PSModulePath` for PowerShell, `NUGET_PLUGIN_PATHS` for NuGet credential providers, and the proxy variables, which route downloads through a server the user picks.
+//! The elevated token is the requesting user's linked token, or a LocalSystem token for an elevated Chocolatey plan.
+//! The environment block Windows builds for the linked token holds the variables the user sets under `HKCU\Environment` and `HKCU\Volatile Environment`, and several of those make a process load code the user chose: `COR_PROFILER` for .NET Framework, `DOTNET_STARTUP_HOOKS` for .NET, `PSModulePath` for PowerShell, `NUGET_PLUGIN_PATHS` for NuGet credential providers, and the proxy variables, which route downloads through a server the user picks.
 //! An elevated process therefore gets the machine environment and a few variables the broker sets, with its profile folders in a folder that only administrators can write.
 
 use std::collections::HashMap;
@@ -173,7 +173,7 @@ fn windows_powershell_module_path(machine: &HashMap<String, String>) -> anyhow::
 }
 
 /// Expands each `%NAME%` reference in `value` that names a variable in `vars`, as the machine block can hold references to variables defined after the one that uses them.
-fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
+pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
     let mut expanded = String::with_capacity(value.len());
     let mut rest = value;
 
@@ -204,6 +204,10 @@ fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
 /// Sets `USERNAME` and `USERDOMAIN` to the account of `user`.
 ///
 /// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script that grants rights to `%USERNAME%` would then apply to an account the user chose.
+///
+/// A LocalSystem plan gets the requester's names too, which keeps its `TEMP` in the run's profile.
+/// Chocolatey's environment refresh resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` does not name SYSTEM.
+/// SYSTEM's own value, `%USERPROFILE%\AppData\Local\Temp`, then expands into the run's profile.
 fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
     match user.lookup_account(None) {
         Ok(account) => {

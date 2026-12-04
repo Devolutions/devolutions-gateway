@@ -39,6 +39,17 @@ pub enum TokenElevationCheck {
     Exact,
 }
 
+/// Account that runs a plan authorized to run elevated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedAccount {
+    /// The requester's linked administrator token, in the requester's session.
+    RequesterLinkedToken,
+    /// LocalSystem in session 0, once the requester's linked administrator token has been obtained.
+    ///
+    /// The executor accepts it only for an elevated Chocolatey plan.
+    LocalSystem,
+}
+
 /// Execution context passed from the server to the executor.
 ///
 /// Describes the full ordered plan the broker runs on the user's behalf:
@@ -82,6 +93,10 @@ pub struct ExecutionContext {
     pub scope: Option<Scope>,
     /// Whether the actual launching token's elevation must match the requirement exactly.
     pub token_elevation_check: TokenElevationCheck,
+    /// Account that runs the plan when it requires elevation; a standard plan always runs with the requester's token.
+    ///
+    /// Either way the requester must hold a linked administrator token, so the account changes who runs an authorized elevated plan, never who gets one.
+    pub elevated_account: ElevatedAccount,
     /// Normalized custom install location, when the request selects a known one.
     ///
     /// Elevated execution requires it to be writable by administrators only.
