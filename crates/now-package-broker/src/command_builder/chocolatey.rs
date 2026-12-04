@@ -298,15 +298,27 @@ mod tests {
 
     // oracle: reference chocolatey/choco@b5ba507cb747db3683f960a75fd6888c855ed90f:src/chocolatey/infrastructure.app/runners/GenericRunner.cs:119-130 SetSourceType selects a source runner whose type equals `--source`, or `--source` plus `s`, ignoring case, among the types of domain/SourceTypes.cs
     // oracle: reference chocolatey/choco@b5ba507cb747db3683f960a75fd6888c855ed90f:src/chocolatey/infrastructure.app/services/PythonService.cs:446 PythonService.Upgrade runs `pip install --upgrade` without checking that the package is installed
+    // oracle: reference chocolatey/choco@5c9117ae4dbc87784285cc3918a60bb00d44c3f8:src/chocolatey/infrastructure.app/runners/GenericRunner.cs:118 Chocolatey 1.0.0 reads `--source` with `Enum.TryParse(config.Sources, true, ...)`, which accepts a decimal value, and domain/SourceType.cs:22-31 declares `normal`, `webpi`, `ruby`, `python`, ..., so `3` selects `python`
     #[test]
-    fn update_from_a_source_type_is_refused_on_every_route() {
-        for source in ["python", "Ruby", "cygwin", "windowsfeature", "WINDOWSFEATURES"] {
-            let mut request = make_request();
-            request.operation = Operation::Update;
-            request.source.name = source.to_owned();
+    fn source_types_are_refused_on_every_route() {
+        for operation in [Operation::Install, Operation::Update] {
+            for source in [
+                "python",
+                "Ruby",
+                "cygwin",
+                "windowsfeature",
+                "WINDOWSFEATURES",
+                "WebPI",
+                "3",
+                "007",
+            ] {
+                let mut request = make_request();
+                request.operation = operation;
+                request.source.name = source.to_owned();
 
-            crate::command_builder::build_command(&request).expect_err(source);
-            crate::command_builder::build_remote_grant_command(&request).expect_err(source);
+                crate::command_builder::build_command(&request).expect_err(source);
+                crate::command_builder::build_remote_grant_command(&request).expect_err(source);
+            }
         }
     }
 
