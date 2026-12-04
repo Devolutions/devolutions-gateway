@@ -379,9 +379,16 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
         .inspect_err(|error| warn!(%error, "Cannot query MSIX packages; no MSIX package reports a user scope"))
         .ok();
     let trust_profiles = trust.as_ref().and_then(super::windows_installer::Profiles::read);
+    if trust.is_some() && trust_profiles.is_none() {
+        warn!("Cannot read the profile list; no entry outside Windows Installer reports a scope");
+    }
+    let registrations = super::windows_installer::Registrations::read();
+    if registrations.is_none() {
+        warn!("Cannot read Windows Installer registrations; no Windows Installer product reports a scope");
+    }
     let mut installations = DeviceInstallations {
         trust,
-        registrations: super::windows_installer::Registrations::read(),
+        registrations,
         profiles: trust_profiles,
         user_sid,
         msix,
