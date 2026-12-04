@@ -2398,8 +2398,10 @@ mod tests {
             .sid;
 
         // A process the requester runs in their session, and one of the same name in session 0.
+        // The executable sits under ProgramData, because only SYSTEM can open the broker's temporary folder.
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
-        let victim_folder = tempfile::tempdir().expect("create the victim folder");
+        let program_data = std::env::var("ProgramData").expect("ProgramData is set");
+        let victim_folder = tempfile::tempdir_in(program_data).expect("create the victim folder");
         let victim_name = "broker-e2e-victim.exe";
         let victim = victim_folder.path().join(victim_name);
         std::fs::copy(format!(r"{system_root}\System32\PING.EXE"), &victim).expect("copy ping");
@@ -2520,7 +2522,8 @@ mod tests {
         for key in ["temp=", "refreshed-temp="] {
             let temp = reported(key);
             assert!(
-                temp.to_lowercase().starts_with(&profile_prefix) && temp.contains(r"\AppData\Local\Temp"),
+                temp.to_lowercase().starts_with(&profile_prefix)
+                    && temp.to_lowercase().contains(r"\appdata\local\temp"),
                 "{key}{temp} is not in the run's profile"
             );
         }
