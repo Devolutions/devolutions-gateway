@@ -166,8 +166,7 @@ const CHOCOLATEY_SOURCE_TYPES: [&str; 6] = ["cygwin", "python", "ruby", "webpi",
 /// Report whether Chocolatey may read `source` as a source type rather than a configured source name.
 ///
 /// Chocolatey 1.0 and 1.1 parse `--source` with `Enum.TryParse`, which also accepts the decimal value of a type.
-/// It accepts a sign, surrounding spaces and comma lists too, which [`validate_source_name`] and trimming already
-/// rule out.
+/// It accepts a sign, surrounding spaces and comma lists too, which [`validate_source_name`] and trimming already rule out.
 fn selects_chocolatey_source_type(source: &str) -> bool {
     CHOCOLATEY_SOURCE_TYPES
         .iter()

@@ -406,10 +406,8 @@ fn run_plan(
         _ => None,
     };
 
-    // A refusal of the main command, such as an elevated run whose configuration non-administrators can change,
-    // must come before any requested process is killed.
-    // Without a pre-operation command, nothing changes the user's environment before the main command, so it is
-    // prepared now and its guards are held through execution.
+    // A refusal of the main command, such as an elevated run whose configuration non-administrators can change, must come before any requested process is killed.
+    // Without a pre-operation command, nothing changes the user's environment before the main command, so it is prepared now and its guards are held through execution.
     // UNTESTED: Tests can't run a plan with a real token, so none checks that preparation precedes the kills.
     // Preparing after the kills would terminate the user's processes for a request that is then refused.
     // Check with an elevated Chocolatey request that names a process to kill and a configuration file users can write.
@@ -473,8 +471,8 @@ fn run_plan(
         }
     }
 
-    // 3. Main package-manager command. After a pre-operation command, the environment is reloaded
-    //    because that command may have updated persisted variables such as `PATH`.
+    // 3. Main package-manager command.
+    // After a pre-operation command, the environment is reloaded because that command may have updated persisted variables such as `PATH`.
     let command = match early_command {
         Some(command) => command,
         None => {
@@ -684,10 +682,8 @@ fn prepare_powershell_script(
     // PowerShellGet reads repository registrations from `$env:LOCALAPPDATA`, which the user can edit.
     // It has no machine-wide registrations.
     // Pointed at an empty administrator-only folder, it registers only its built-in PSGallery there.
-    // UNTESTED: PowerShellGet 1.0.0.1 and 2.x read `$env:LOCALAPPDATA` when the module is imported, and create the
-    // built-in PSGallery in an empty store.
-    // If a PowerShellGet version reads the store from elsewhere, an elevated install could use the user's
-    // repositories again.
+    // UNTESTED: PowerShellGet 1.0.0.1 and 2.x read `$env:LOCALAPPDATA` when the module is imported, and create the built-in PSGallery in an empty store.
+    // If a PowerShellGet version reads the store from elsewhere, an elevated install could use the user's repositories again.
     // Check with an edited PSGallery `SourceLocation` in the user's `PSRepositories.xml`.
     let (script, store) = if is_windows_powershell && requires_elevation {
         let store = AdminOnlyTempDir::create(temp_dir)?;
@@ -824,15 +820,12 @@ fn prepare_chocolatey_script_in_with_default_install_root(
     script.push_str("\r\n");
     // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
     // Chocolatey reads its sources from `config\chocolatey.config` under the install root.
-    // It reads a name that no configured source has as a folder relative to its current directory, such as the
-    // user-writable `System32\Tasks`.
+    // It reads a name that no configured source has as a folder relative to its current directory, such as the user-writable `System32\Tasks`.
     // So that file must be administrator-only, and the run starts in an empty folder only administrators can write.
     // A process the install leaves running keeps that folder as its current directory, so it may outlive the run.
-    // UNTESTED: Chocolatey reads sources only from that file, and resolves an unconfigured name against its current
-    // directory.
+    // UNTESTED: Chocolatey reads sources only from that file, and resolves an unconfigured name against its current directory.
     // Tests can't create administrator-owned files, so they don't build the elevated script.
-    // A script without the change of folder, or a Chocolatey with another source input, would let a user redirect
-    // elevated installs.
+    // A script without the change of folder, or a Chocolatey with another source input, would let a user redirect elevated installs.
     // Check with a source name that no configured source has and a matching folder under `System32\Tasks`.
     let working_dir = if requires_elevation {
         let opener: &dyn policy_security::PathOpener = match user_env {
@@ -1176,10 +1169,8 @@ const ADMIN_ONLY_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;
 /// A folder created for one command with [`ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
 ///
 /// The broker runs elevated commands as SYSTEM, so the owner is SYSTEM or built-in Administrators.
-// UNTESTED: Non-administrators can't replace the folder, because they can't delete or rename entries of the
-// broker's temporary folder.
-// For SYSTEM, `std::env::temp_dir` calls `GetTempPath2W`, which returns `C:\Windows\SystemTemp`, a folder that
-// processes not running as SYSTEM can't open.
+// UNTESTED: Non-administrators can't replace the folder, because they can't delete or rename entries of the broker's temporary folder.
+// For SYSTEM, `std::env::temp_dir` calls `GetTempPath2W`, which returns `C:\Windows\SystemTemp`, a folder that processes not running as SYSTEM can't open.
 // Without `GetTempPath2W`, it returns `C:\Windows\Temp`, where users can create entries but not delete them.
 // A temporary folder that let users delete entries would let them swap in a folder of their own.
 // Check the rights on the broker's temporary folder whenever the broker changes how it picks that folder.
@@ -1190,8 +1181,7 @@ struct AdminOnlyTempDir {
 impl AdminOnlyTempDir {
     /// Creates the folder in `parent`, or in the broker's temporary folder.
     ///
-    /// The security descriptor is supplied at creation time, so the folder never exists with
-    /// permissions inherited from its parent.
+    /// The security descriptor is supplied at creation time, so the folder never exists with permissions inherited from its parent.
     fn create(parent: Option<&Path>) -> anyhow::Result<Self> {
         let descriptor = OwnedSecurityDescriptor::from_sddl(ADMIN_ONLY_DIRECTORY_DACL)
             .context("failed to build broker folder security descriptor")?;
@@ -1229,8 +1219,7 @@ fn create_directory_with_security_descriptor(path: &Path, descriptor: &OwnedSecu
     };
     let path = WideString::from(path);
 
-    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to
-    // a valid structure that outlives the call; the kernel copies the descriptor at creation.
+    // SAFETY: `path` is a valid null-terminated UTF-16 path and `security_attributes` points to a valid structure that outlives the call; the kernel copies the descriptor at creation.
     unsafe {
         CreateDirectoryW(
             path.as_pcwstr(),
