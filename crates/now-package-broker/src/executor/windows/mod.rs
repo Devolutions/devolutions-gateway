@@ -400,8 +400,8 @@ fn run_plan(
     let user_env = UserEnv::for_user(&vars, token)?;
 
     // SECURITY: An update rule must neither install a package nor elevate one that its user installed without UAC.
-    // The proof holds for the `winget.exe` it was made with, which stays pinned until the plan completes.
-    let proven_winget = match &ctx.machine_installation {
+    // The proof holds for the `winget.exe` and DLL it was made with, which stay pinned until the plan completes.
+    let proven = match &ctx.machine_installation {
         Some(installation) => Some(require_machine_installation(
             &ctx.cancel_token,
             &user_env,
@@ -475,7 +475,7 @@ fn run_plan(
         .context("failed to load user environment block")?;
     let main_env = UserEnv::for_user(&main_vars, token)?;
     let command = prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?;
-    if let Some(proven_winget) = &proven_winget
+    if let Some((proven_winget, _proven_dll)) = &proven
         && command.executable() != Some(proven_winget.path())
     {
         bail!("the update would run another winget.exe than the one the machine-wide installation was proven with");
@@ -526,14 +526,14 @@ fn run_plan(
 ///
 /// App Installer's in-process WinGet API, beside the `winget.exe` that performs the update, names the installed package that the update would act on.
 /// That installation must be a machine-wide uninstall entry that only administrators could have written.
-/// Returns the pinned `winget.exe` the proof was made with, which the update must run.
+/// Returns the pinned `winget.exe` the proof was made with, which the update must run, and the pinned DLL the query loaded.
 // UNTESTED: The DLL is the one beside the verified `winget.exe`, stays pinned until the child exits, and must be signed by Microsoft.
 // Another DLL would run its code as SYSTEM; tests cannot run WinGet as SYSTEM.
 fn require_machine_installation(
     cancel: &CancellationToken,
     user_env: &UserEnv<'_>,
     installation: &MachineInstallation,
-) -> anyhow::Result<policy_security::VerifiedExecutable> {
+) -> anyhow::Result<(policy_security::VerifiedExecutable, policy_security::VerifiedExecutable)> {
     let package_id = &installation.package_id;
     let (_, winget) = resolve_winget_executable(user_env, true)?;
     let winget = winget.context("winget.exe was not verified")?;
@@ -554,7 +554,7 @@ fn require_machine_installation(
     })?;
 
     info!(%package_id, %local_id, "Proved a machine-wide installation before an elevated update");
-    Ok(winget)
+    Ok((winget, dll))
 }
 
 /// Verify that the token running the plan has the elevation the request was evaluated for.
