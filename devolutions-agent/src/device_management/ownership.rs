@@ -380,11 +380,13 @@ pub(super) fn classify_device_rows(user_sid: &str, packages: &mut [InstalledPack
         .ok();
     let trust_profiles = trust.as_ref().and_then(super::windows_installer::Profiles::read);
     if trust.is_some() && trust_profiles.is_none() {
-        warn!("Cannot read the profile list; no entry outside Windows Installer reports a scope");
+        warn!("Cannot read the profile list; no machine uninstall entry outside Windows Installer reports a scope");
     }
     let registrations = super::windows_installer::Registrations::read();
     if registrations.is_none() {
-        warn!("Cannot read Windows Installer registrations; no Windows Installer product reports a scope");
+        warn!(
+            "Cannot read Windows Installer registrations; no machine uninstall entry of a Windows Installer product reports a scope"
+        );
     }
     let mut installations = DeviceInstallations {
         trust,
