@@ -593,13 +593,38 @@ pub(super) fn open_existing_without_links(
     Ok(current)
 }
 
-/// Returns a `REG_SZ` value that is valid UTF-16.
+/// Returns a `REG_SZ` value that is valid UTF-16 and at most `MAX_VALUE_UNITS` UTF-16 units long, without its trailing NULs.
+///
+/// The value is read into a buffer of that size, because the target user can write values of any size in their own hive.
 #[cfg(windows)]
 fn reg_sz(key: &windows_registry::Key, name: &str) -> Option<String> {
-    if key.get_type(name).ok()? != windows_registry::Type::String {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY, REG_SZ, REG_VALUE_TYPE, RegQueryValueExW};
+    use windows::core::HSTRING;
+
+    const MAX_VALUE_UNITS: usize = 2048;
+
+    let mut buffer = [0u16; MAX_VALUE_UNITS];
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut size = u32::try_from(size_of_val(&buffer)).expect("the buffer size fits in u32");
+    // SAFETY: `key` is an open registry key, the name outlives the call, `buffer` holds `size` writable bytes, and `kind` and `size` are live out variables.
+    let status = unsafe {
+        RegQueryValueExW(
+            HKEY(key.as_raw()),
+            &HSTRING::from(name),
+            None,
+            Some(&mut kind),
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    // A larger value fails with `ERROR_MORE_DATA` without being read.
+    if status != ERROR_SUCCESS || kind != REG_SZ {
         return None;
     }
-    String::from_utf16(&key.get_hstring(name).ok()?).ok()
+    let units = buffer.get(..usize::try_from(size).ok()? / 2)?;
+    let end = units.iter().rposition(|unit| *unit != 0).map_or(0, |last| last + 1);
+    String::from_utf16(&units[..end]).ok()
 }
 
 #[cfg(test)]
@@ -767,6 +792,27 @@ mod tests {
         ];
 
         assert_eq!(classify(&mut installations, rows), ["MACHINE", "UNKNOWN"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_strings_longer_than_the_read_buffer_are_refused() {
+        // oracle: reference RegQueryValueExW fails with ERROR_MORE_DATA without filling a buffer too small for the value, https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regqueryvalueexw
+        let path = format!(r"Software\DevolutionsAgentRegSzTest-{}", std::process::id());
+        let key = windows_registry::CURRENT_USER.create(&path).expect("create key");
+        key.set_string("Short", "1.2.3").expect("set value");
+        key.set_string("Long", "9".repeat(100_000)).expect("set value");
+        key.set_u32("Number", 1).expect("set value");
+
+        let short = reg_sz(&key, "Short");
+        let long = reg_sz(&key, "Long");
+        let number = reg_sz(&key, "Number");
+        drop(key);
+        let _ = windows_registry::CURRENT_USER.remove_tree(&path);
+
+        assert_eq!(short.as_deref(), Some("1.2.3"));
+        assert_eq!(long, None);
+        assert_eq!(number, None);
     }
 
     #[cfg(windows)]
