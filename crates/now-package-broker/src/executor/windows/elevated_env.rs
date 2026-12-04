@@ -441,6 +441,21 @@ mod tests {
         }
     }
 
+    // oracle: mutant formatting the requester's name with `Display`, which prints the soft hyphen invisibly so that the name reads as `SYSTEM`
+    #[test]
+    fn the_refusal_shows_the_characters_the_comparison_ignores() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+            .expect("build the elevated environment");
+        elevated.set_var("USERNAME", "SYS\u{AD}TEM");
+
+        let error = elevated
+            .verify_refresh_keeps_profile_temp()
+            .expect_err("Chocolatey's comparison ignores the soft hyphen");
+
+        assert!(format!("{error:#}").contains(r"SYS\u{ad}TEM"), "{error:#}");
+    }
+
     // oracle: reference powershell.exe (Windows PowerShell 5.1), run live with the elevated environment
     #[test]
     fn windows_powershell_keeps_the_elevated_module_path() {
