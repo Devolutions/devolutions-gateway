@@ -541,7 +541,11 @@ impl OutputTimeline {
             (SegmentAnchor::Replaying(anchor), _) => anchor.output_of(timestamp),
             (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
             (SegmentAnchor::AwaitingFirstLiveFrame { preview, .. }, Some(last_output)) => {
-                let base = last_output.after_recorded(timestamp.since(preview).min(MAX_FIRST_LIVE_FRAME_GAP));
+                // A frame recorded no later than the joined picture still goes out after it, and the frames
+                // that follow keep their gaps from where it really went out.
+                let base = last_output
+                    .after_recorded(timestamp.since(preview).min(MAX_FIRST_LIVE_FRAME_GAP))
+                    .max(last_output.next());
                 self.anchor = SegmentAnchor::Live {
                     anchor: Anchor { cut: timestamp, base },
                     clock: LiveClock {

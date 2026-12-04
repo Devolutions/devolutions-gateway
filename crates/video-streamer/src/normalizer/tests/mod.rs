@@ -528,6 +528,43 @@ fn any_step_back_in_recorded_time_cuts_the_timeline_again() {
     assert_eq!(timeline.place(AbsoluteTime(100), wall.at(300)), RelativeTime(201));
 }
 
+// oracle: mutant a step back to zero during the replay not cutting the timeline again
+#[test]
+fn recorded_times_that_start_over_during_the_replay_keep_their_gaps() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::replaying_from(AbsoluteTime(1_000));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(1_100), wall.at(100)), RelativeTime(100));
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(101)), RelativeTime(101));
+    timeline.go_live(wall.at(101));
+    assert_eq!(timeline.place(AbsoluteTime(100), wall.at(201)), RelativeTime(201));
+}
+
+// oracle: mutant the first live frame anchored on the joined picture's place when it had to go out 1 ms after it
+#[test]
+fn a_first_live_frame_recorded_before_the_joined_picture_does_not_shorten_the_next_gap() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(1_000), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(900), wall.at(100)), RelativeTime(1));
+    assert_eq!(timeline.place(AbsoluteTime(1_000), wall.at(200)), RelativeTime(101));
+}
+
+// oracle: mutant the clock restarting when a frame is held to real time, losing the part of a millisecond
+#[test]
+fn a_frame_held_to_real_time_does_not_lose_parts_of_a_millisecond() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    let held_at = wall.at(0) + Duration::from_micros(200_900);
+    assert_eq!(timeline.place(AbsoluteTime(500), held_at), RelativeTime(200));
+    let asked_at = wall.at(0) + Duration::from_micros(300_200);
+    assert_eq!(key_frame(&mut timeline, asked_at), RelativeTime(300));
+}
+
 // oracle: mutant the joined picture not telling the clock where the viewer is when it goes out late
 #[test]
 fn key_frames_follow_the_moment_the_joined_picture_went_out() {
