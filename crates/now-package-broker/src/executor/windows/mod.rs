@@ -1136,7 +1136,8 @@ const ADMIN_ONLY_DIRECTORY_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;
 
 /// A folder created for one command with [`ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
 ///
-/// The broker runs elevated commands as SYSTEM, so the owner is SYSTEM or built-in Administrators.
+/// The SYSTEM broker creates the folder before it launches the command, so the owner is SYSTEM or built-in Administrators.
+/// The command itself runs with the requesting user's linked administrator token, which reaches the folder through the built-in Administrators entry.
 // UNTESTED: Non-administrators can't replace the folder, because they can't delete or rename entries of the broker's temporary folder.
 // For SYSTEM, `std::env::temp_dir` calls `GetTempPath2W`, which returns `C:\Windows\SystemTemp`, a folder that processes not running as SYSTEM can't open.
 // Without `GetTempPath2W`, it returns `C:\Windows\Temp`, where users can create entries but not delete them.
