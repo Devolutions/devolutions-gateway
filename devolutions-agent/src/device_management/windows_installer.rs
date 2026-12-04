@@ -199,8 +199,9 @@ impl Profiles {
         )?;
         // SAFETY: `list` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
         unsafe { trust.verify_key(HKEY(list.as_raw()), "profile list") }.ok()?;
-        let mut directories = vec![expand_environment(&list.get_hstring("ProfilesDirectory").ok()?)?];
+        // `ProfilesDirectory` is read after the listing captures the list key's state, so that the final recheck also covers a change to it.
         let listing = Listing::read(list, None)?;
+        let mut directories = vec![expand_environment(&listing.key.get_hstring("ProfilesDirectory").ok()?)?];
         for sid in &listing.names {
             let key = super::machine_scope::open_without_links(&listing.key, sid, KEY_WOW64_64KEY.0)?;
             // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
