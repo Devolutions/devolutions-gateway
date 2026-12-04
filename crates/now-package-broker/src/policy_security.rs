@@ -2975,7 +2975,21 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status()
             .expect("spawn compact");
-        assert!(status.success(), "failed to compress the file");
+        // `compact` reports success even when it leaves the file uncompressed, so check the size on disk instead.
+        assert!(status.success(), "failed to run compact");
+        let module_wide = U16CString::from_os_str(module.as_os_str()).unwrap();
+        // SAFETY: `module_wide` is a valid NUL-terminated path, and no high-order size is requested.
+        let compressed_size = unsafe {
+            windows::Win32::Storage::FileSystem::GetCompressedFileSizeW(
+                windows::core::PCWSTR(module_wide.as_ptr()),
+                None,
+            )
+        };
+        let file_size = std::fs::metadata(&module).unwrap().len();
+        assert!(
+            u64::from(compressed_size) < file_size,
+            "compact left the file uncompressed ({compressed_size} of {file_size} bytes on disk)"
+        );
 
         // The folder is the test user's, so the entry is refused, but for its DACL rather than as a reparse point.
         let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();

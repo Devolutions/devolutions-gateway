@@ -660,6 +660,16 @@ impl Token {
         Ok(dacl.default_dacl)
     }
 
+    /// Sets the DACL that objects created with this token get when no inheritable ACE or explicit security descriptor applies.
+    pub fn set_default_dacl(&mut self, dacl: &Acl) -> anyhow::Result<()> {
+        self.set_information_raw(
+            Security::TokenDefaultDacl,
+            &Security::TOKEN_DEFAULT_DACL {
+                DefaultDacl: dacl.as_ptr().cast_mut(),
+            },
+        )
+    }
+
     pub fn primary_group(&self) -> anyhow::Result<Sid> {
         // SAFETY: The TokenPrimaryGroup info class is associated to a TOKEN_PRIMARY_GROUP struct.
         let primary_group = unsafe {
@@ -998,6 +1008,31 @@ mod tests {
         token.set_default_owner(&user).unwrap();
 
         assert_eq!(token.default_owner().unwrap(), user);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn default_dacl_reads_back_what_was_set() {
+        let mut token = crate::process::Process::current_process()
+            .token(TOKEN_ALL_ACCESS)
+            .unwrap()
+            .duplicate(TOKEN_ALL_ACCESS, None, SecurityImpersonation, Security::TokenPrimary)
+            .unwrap();
+        let user = token.sid_and_attributes().unwrap().sid;
+        let dacl = Acl::new()
+            .unwrap()
+            .set_entries(&[crate::security::acl::ExplicitAccess {
+                access_permissions: windows::Win32::Foundation::GENERIC_ALL.0,
+                access_mode: Security::Authorization::GRANT_ACCESS,
+                inheritance: Security::NO_INHERITANCE,
+                trustee: crate::security::acl::Trustee::Sid(user),
+            }])
+            .unwrap();
+
+        token.set_default_dacl(&dacl).unwrap();
+
+        let read_back = token.default_dacl().unwrap().expect("a default DACL");
+        assert_eq!(read_back.as_ref().AceCount, 1);
     }
 
     #[test]

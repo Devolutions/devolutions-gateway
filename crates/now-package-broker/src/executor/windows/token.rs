@@ -4,10 +4,14 @@ use anyhow::{Context as _, bail};
 use tracing::debug;
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::process::Process;
+use win_api_wrappers::security::acl::{Acl, ExplicitAccess, Trustee};
 use win_api_wrappers::token::{Token, TokenElevationType};
 use win_api_wrappers::wts;
+use windows::Win32::Foundation::{GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ};
+use windows::Win32::Security::Authorization::GRANT_ACCESS;
 use windows::Win32::Security::{
-    SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TokenPrimary, WinBuiltinAdministratorsSid,
+    NO_INHERITANCE, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TokenPrimary, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 
 /// Detect whether the current process is running under the SYSTEM account.
@@ -22,7 +26,7 @@ pub(super) fn detect_running_as_system() -> bool {
         return false;
     };
 
-    let Ok(system_sid) = Sid::from_well_known(windows::Win32::Security::WinLocalSystemSid, None) else {
+    let Ok(system_sid) = Sid::from_well_known(WinLocalSystemSid, None) else {
         return false;
     };
 
@@ -127,24 +131,49 @@ pub(super) fn get_elevated_token(token: &Token) -> anyhow::Result<Token> {
             bail!("token elevation type is Default; cannot elevate (UAC may be disabled)");
         }
     };
-    // UNTESTED: Elevated tokens get Administrators as their default owner.
-    // Tests can't obtain an elevated token from a user session; check the owner of a file an elevated install creates on a machine whose "Default owner for objects created by members of the Administrators group" policy is "Object creator".
-    set_administrators_default_owner(&mut elevated)?;
+    // UNTESTED: Elevated tokens get Administrators as their default owner and a default DACL that doesn't name the user.
+    // Without them, the user's standard token could make writable what an elevated run creates, as the helper below explains.
+    // Tests can't obtain an elevated token from a user session; check the owner and DACL of a file an elevated install creates in a folder without inheritable ACEs, on a machine whose "Default owner for objects created by members of the Administrators group" policy is "Object creator".
+    set_administrators_default_security(&mut elevated)?;
 
     Ok(elevated)
 }
 
-/// Makes the built-in Administrators group the default owner of what processes started with the elevated `token` create.
+/// Makes the built-in Administrators group the default owner of what processes started with the elevated `token` create, and gives the token the default DACL Windows gives elevated tokens under its default policy.
 ///
-/// SECURITY: The owner of an object can always change its DACL.
-/// When the "Default owner for objects created by members of the Administrators group" policy is "Object creator", the elevated token's default owner is the user, so the user's standard token could make writable every file and folder an elevated run creates, such as installed files or cached feed responses.
+/// SECURITY: The owner of an object can always change its DACL, and an object that inherits no ACE gets the token's default DACL.
+/// When the "Default owner for objects created by members of the Administrators group" policy is "Object creator", the elevated token's default owner is the user, so the user's standard token could make writable every file and folder an elevated run creates, such as installed files.
+/// The default DACL grants full access to Administrators and SYSTEM, and read and execute access to the logon session, so it never names the user either.
 /// Windows lets the Administrators group be the default owner of an elevated token, where the group has the `SE_GROUP_OWNER` attribute, and refuses it otherwise, which refuses the run.
-fn set_administrators_default_owner(token: &mut Token) -> anyhow::Result<()> {
+fn set_administrators_default_security(token: &mut Token) -> anyhow::Result<()> {
     let administrators =
         Sid::from_well_known(WinBuiltinAdministratorsSid, None).context("failed to build the Administrators SID")?;
     token
         .set_default_owner(&administrators)
-        .context("failed to make Administrators the default owner of the elevated token")
+        .context("failed to make Administrators the default owner of the elevated token")?;
+
+    let system = Sid::from_well_known(WinLocalSystemSid, None).context("failed to build the SYSTEM SID")?;
+    let logon_session = token
+        .logon_sid()
+        .context("failed to find the logon session of the elevated token")?;
+    let grant = |access_permissions: u32, sid: Sid| ExplicitAccess {
+        access_permissions,
+        access_mode: GRANT_ACCESS,
+        inheritance: NO_INHERITANCE,
+        trustee: Trustee::Sid(sid),
+    };
+    let dacl = Acl::new()
+        .and_then(|empty| {
+            empty.set_entries(&[
+                grant(GENERIC_ALL.0, administrators),
+                grant(GENERIC_ALL.0, system),
+                grant(GENERIC_READ.0 | GENERIC_EXECUTE.0, logon_session),
+            ])
+        })
+        .context("failed to build the default DACL of the elevated token")?;
+    token
+        .set_default_dacl(&dacl)
+        .context("failed to set the default DACL of the elevated token")
 }
 
 #[cfg(test)]
@@ -155,7 +184,7 @@ mod tests {
 
     use super::*;
 
-    // oracle: spec Microsoft SetTokenInformation §TokenOwner, which accepts only the user or a group with the SE_GROUP_OWNER attribute
+    // oracle: spec Microsoft TOKEN_OWNER structure §Members, which accepts only the user or a group with the SE_GROUP_OWNER attribute
     #[test]
     fn a_token_whose_administrators_group_cannot_own_objects_is_refused() {
         // A LUA token keeps the Administrators group for deny only, as in a standard user token, whatever the test runs as.
@@ -167,7 +196,7 @@ mod tests {
         // SAFETY: CreateRestrictedToken returned a new handle that nothing else owns.
         let mut token = Token::from(unsafe { Handle::new_owned(restricted) }.expect("own the LUA token"));
 
-        let error = set_administrators_default_owner(&mut token).expect_err("the LUA token must be refused");
+        let error = set_administrators_default_security(&mut token).expect_err("the LUA token must be refused");
 
         assert!(
             format!("{error:#}").contains("failed to make Administrators the default owner"),
