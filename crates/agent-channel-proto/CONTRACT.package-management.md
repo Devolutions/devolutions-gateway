@@ -383,6 +383,7 @@ An install may replace an existing installation when the manager cannot prevent 
 The Authority-to-Agent request contains an operation ID, operation type, manager, source, package ID, requested version when applicable, scope, target user UUID, registry epoch and selected row's reported scope when applicable, but no bypass token.
 An install requires a nonempty canonical Broker source name, not the inventory display label.
 An update may name its current execution feed or leave the source empty to use the manager's normal default feed.
+A Chocolatey update fails without installing the package when it is not installed, but may still install the dependencies its new version declares.
 Uninstall uses no feed and carries an empty source.
 For WinGet update and uninstall, the administrator selects the package by manager and package ID and chooses its execution scope independently of the row's reported scope.
 For other managers, update and uninstall identify the installed package by manager, package ID and the selected inventory row's raw `reported_scope` without proving its original source.
