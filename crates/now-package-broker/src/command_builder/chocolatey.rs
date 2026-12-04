@@ -310,7 +310,7 @@ mod tests {
                 "WINDOWSFEATURES",
                 "WebPI",
                 "3",
-                "007",
+                "003",
             ] {
                 let mut request = make_request();
                 request.operation = operation;
