@@ -33,16 +33,8 @@ pub(crate) fn parse_file_url(url: &str) -> Option<&Utf8Path> {
 /// Unlike a static root snapshot, the OS verifier can fetch missing trusted roots and applies
 /// enterprise trust policy, such as TLS inspection CAs deployed by group policy.
 pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
-    use rustls_platform_verifier::BuilderVerifierExt as _;
-
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .and_then(|builder| builder.with_platform_verifier());
-
-    match tls_config {
-        Ok(builder) => reqwest::Client::builder().use_preconfigured_tls(builder.with_no_client_auth()),
+    match crate::windows_tls_client_config() {
+        Ok(tls_config) => reqwest::Client::builder().use_preconfigured_tls(tls_config),
         Err(error) => {
             warn!(%error, "Failed to configure platform certificate verifier; falling back to native root certificates");
             reqwest::Client::builder()
