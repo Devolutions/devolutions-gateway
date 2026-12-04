@@ -27,7 +27,7 @@ pub mod session_manager;
 pub mod updater;
 
 #[cfg(windows)]
-pub(crate) fn windows_tls_client_config() -> Result<rustls::ClientConfig, rustls::Error> {
+pub(crate) fn windows_tls_client_config() -> std::result::Result<rustls::ClientConfig, rustls::Error> {
     use rustls_platform_verifier::BuilderVerifierExt as _;
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
