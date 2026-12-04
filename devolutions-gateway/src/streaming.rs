@@ -405,10 +405,13 @@ impl RecordingEventSource {
 
                 let index = current_clip.index;
 
-                // Any change either appended data to this clip or ended it.
-                self.wait_for_change().await?;
-                if self.stream_state.borrow_and_update().is_active(index) {
-                    return Ok(Some(RecordingEvent::DataAvailable));
+                // The clip may have ended before the viewer opened it, and the change that ended it was already seen.
+                if self.stream_state.borrow().is_active(index) {
+                    // Any change either appended data to this clip or ended it.
+                    self.wait_for_change().await?;
+                    if self.stream_state.borrow_and_update().is_active(index) {
+                        return Ok(Some(RecordingEvent::DataAvailable));
+                    }
                 }
 
                 self.current_clip = None;
@@ -918,6 +921,54 @@ mod tests {
             Some(RecordingEvent::SessionEnded)
         ));
         assert!(reconnect_deadline <= tokio::time::Instant::now());
+    }
+
+    #[tokio::test]
+    async fn a_clip_that_ended_before_the_viewer_opened_it_ends_without_new_data() {
+        let scratch = scratch_directory();
+        let paths: Vec<_> = (0..3)
+            .map(|index| scratch.0.join(format!("recording-{index}.webm")))
+            .collect();
+        for path in &paths {
+            fs::write(path, b"clip").expect("write clip");
+        }
+
+        let state = RecordingStreamState::for_test(vec![paths[0].clone()], StreamLifecycle::Recording);
+        let (sender, receiver) = watch::channel(state);
+        let mut source = RecordingEventSource::new(receiver);
+
+        let first = source.next_event().await.expect("read first start");
+        assert_eq!(clip_started(first), (0, StartAt::LiveEdge));
+        assert!(matches!(
+            source.next_event().await.expect("catch up first clip"),
+            Some(RecordingEvent::CaughtUp)
+        ));
+
+        // The producer reconnects twice before the viewer reads the next event.
+        for path in &paths[1..] {
+            disconnect(&sender);
+            reconnect(&sender, path.clone());
+            sender.send_modify(|state| state.lifecycle = StreamLifecycle::Recording);
+        }
+
+        assert!(matches!(
+            source.next_event().await.expect("end first clip"),
+            Some(RecordingEvent::ClipEnded)
+        ));
+        let second = source.next_event().await.expect("read second start");
+        assert_eq!(clip_started(second), (1, StartAt::Beginning));
+        assert!(matches!(
+            source.next_event().await.expect("catch up second clip"),
+            Some(RecordingEvent::CaughtUp)
+        ));
+
+        let after_second = tokio::time::timeout(Duration::from_secs(5), source.next_event())
+            .await
+            .expect("the second clip must end without waiting for new data")
+            .expect("end second clip");
+        assert!(matches!(after_second, Some(RecordingEvent::ClipEnded)));
+        let third = source.next_event().await.expect("read third start");
+        assert_eq!(clip_started(third), (2, StartAt::Beginning));
     }
 
     #[tokio::test]
