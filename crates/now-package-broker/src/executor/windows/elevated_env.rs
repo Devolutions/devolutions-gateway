@@ -5,6 +5,7 @@
 //! An elevated process therefore gets the machine environment and a few variables the broker sets, with its profile folders in a folder that only administrators can write.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
@@ -13,6 +14,7 @@ use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::utils::{self, WideString};
 
 use super::OwnedSecurityDescriptor;
+use crate::policy_security;
 
 /// DACL of the profile folders of an elevated process.
 ///
@@ -247,7 +249,7 @@ fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
                 error = format!("{error:#}"),
                 "Failed to look up the elevated user's account name"
             );
-            vars.retain(|name, _| !(name.eq_ignore_ascii_case("USERNAME") || name.eq_ignore_ascii_case("USERDOMAIN")));
+            vars.retain(|name, _| !(same_var_name(name, "USERNAME") || same_var_name(name, "USERDOMAIN")));
         }
     }
 }
@@ -284,16 +286,22 @@ fn equal_as_powershell_compares(left: &str, right: &str) -> windows::core::Resul
     Ok(result == CSTR_EQUAL)
 }
 
-/// Environment variable names are case-insensitive on Windows.
+/// Whether Windows treats `left` and `right` as the name of one environment variable.
+///
+/// Windows compares the names ignoring case with its uppercase table, which covers more than ASCII letters, so `%ÉTAPE%` expands to the value of `étape`.
+fn same_var_name(left: &str, right: &str) -> bool {
+    policy_security::os_strings_match_case_insensitive(OsStr::new(left), OsStr::new(right))
+}
+
 fn var<'a>(vars: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     vars.iter()
-        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+        .find(|(candidate, _)| same_var_name(candidate, name))
         .map(|(_, value)| value.as_str())
 }
 
 /// Sets `name` to `value`, replacing the variable under any casing of its name.
 fn set_var(vars: &mut HashMap<String, String>, name: &str, value: &str) {
-    vars.retain(|candidate, _| !candidate.eq_ignore_ascii_case(name));
+    vars.retain(|candidate, _| !same_var_name(candidate, name));
     vars.insert(name.to_owned(), value.to_owned());
 }
 

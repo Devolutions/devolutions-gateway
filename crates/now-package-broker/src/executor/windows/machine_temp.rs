@@ -782,17 +782,20 @@ mod tests {
     }
 
     // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/chocolatey/infrastructure/filesystem/DotNetFileSystem.cs:126-136 GetTempPath, as SYSTEM, calls Environment.ExpandEnvironmentVariables on Environment.GetEnvironmentVariable("TEMP", EnvironmentVariableTarget.Machine), whose registry read expands a REG_EXPAND_SZ value, per Microsoft's RegistryKey.GetValue documentation
+    // oracle: reference Windows PowerShell 5.1.26100, where [Environment]::ExpandEnvironmentVariables expands %\u{C9}TAPE%\Temp to C:\Data\Temp once the process variable \u{E9}tape is C:\Data
     #[test]
     fn the_machine_temp_is_expanded_as_chocolatey_expands_it() {
         let vars = HashMap::from([
             ("OUTER".to_owned(), "%INNER%".to_owned()),
             ("INNER".to_owned(), r"C:\Inner".to_owned()),
+            ("\u{E9}tape".to_owned(), r"C:\Data".to_owned()),
         ]);
 
         for (value, expandable, expected) in [
             (r"%OUTER%\Temp", false, r"%INNER%\Temp"),
             (r"%OUTER%\Temp", true, r"C:\Inner\Temp"),
             (r"C:\Temp", true, r"C:\Temp"),
+            ("%\u{C9}TAPE%\\Temp", true, r"C:\Data\Temp"),
         ] {
             let temp = RegistryString {
                 value: value.to_owned(),
