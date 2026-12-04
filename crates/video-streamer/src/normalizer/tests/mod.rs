@@ -302,7 +302,52 @@ fn key_frames_made_at_the_same_moment_stay_in_order() {
     assert_eq!(key_frame(&mut timeline, wall.at(100)), RelativeTime(100));
     assert_eq!(key_frame(&mut timeline, wall.at(100)), RelativeTime(101));
     assert_eq!(key_frame(&mut timeline, wall.at(100)), RelativeTime(102));
-    assert_eq!(key_frame(&mut timeline, wall.at(200)), RelativeTime(202));
+    assert_eq!(key_frame(&mut timeline, wall.at(200)), RelativeTime(200));
+}
+
+// oracle: mutant frames that reach us a little early being held back each time, so the stream runs slow
+#[test]
+fn frames_that_arrive_unevenly_keep_their_recorded_places() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    // Recorded 134 and 116 ms apart in turn, as an 8 fps source does, but read every 125 ms.
+    let mut recorded = 0;
+    for frame in 1..=96u64 {
+        recorded += if frame % 2 == 1 { 134 } else { 116 };
+        assert_eq!(
+            timeline.place(AbsoluteTime(recorded), wall.at(frame * 125)),
+            RelativeTime(recorded)
+        );
+    }
+    assert_eq!(recorded, 12_000);
+}
+
+// oracle: mutant a frame further ahead of the viewer than the allowed lead keeping its recorded place
+#[test]
+fn a_frame_keeps_its_recorded_place_only_up_to_the_allowed_lead() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(100), wall.at(0)), RelativeTime(100));
+
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(101), wall.at(0)), RelativeTime(1));
+}
+
+// oracle: mutant a frame placed ahead of the viewer moving the clock, so a burst runs ahead without limit
+#[test]
+fn a_frame_ahead_of_the_viewer_does_not_move_the_clock() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::live_from(AbsoluteTime(0), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(100), wall.at(0)), RelativeTime(100));
+    assert_eq!(timeline.place(AbsoluteTime(200), wall.at(0)), RelativeTime(101));
+    assert_eq!(key_frame(&mut timeline, wall.at(50)), RelativeTime(102));
+    assert_eq!(key_frame(&mut timeline, wall.at(150)), RelativeTime(150));
 }
 
 // oracle: mutant a segment that is still replaying handing out key frames on a clock it does not have
@@ -592,9 +637,11 @@ fn a_viewer_that_caught_up_does_not_wait_through_a_still_screen_again() {
     assert_eq!(timeline.place(AbsoluteTime(21_633), wall.at(633)), RelativeTime(1_633));
 }
 
-// oracle: mutant any placement rule that lets output times repeat, go back, or move further than real time did
+// oracle: mutant any placement rule that lets output times repeat, go back, or run ahead of the viewer
 #[test]
-fn a_live_segment_never_goes_back_and_never_moves_further_than_real_time_did() {
+fn a_live_segment_never_goes_back_and_never_runs_ahead_of_the_viewer() {
+    // One first live frame gap on top of the allowed lead.
+    let max_lead = u64::try_from(MAX_LIVE_LEAD.as_millis()).expect("small") + MAX_FIRST_LIVE_FRAME_GAP.as_millis();
     let wall = Wall::start();
     let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
     let mut random = |below: u64| {
@@ -609,30 +656,30 @@ fn a_live_segment_never_goes_back_and_never_moves_further_than_real_time_did() {
         let mut now = 0;
         let mut recorded = 50_000;
         let mut previous = timeline.place(AbsoluteTime(recorded), wall.at(now));
-        let mut awaiting_first_live_frame = true;
+        // The viewer plays `played` at `played_at`, and on from there in real time until a late frame shows.
+        let (mut played_at, mut played) = (now, previous.as_u64());
 
         for _ in 0..300 {
-            let elapsed = [0, 0, 1, 33, 100, 1_000, 30_000][usize::try_from(random(7)).expect("small")];
-            now += elapsed;
-            // One millisecond is what a frame takes to step past another.
-            let mut allowed = elapsed.max(1);
+            now += [0, 0, 1, 33, 100, 1_000, 30_000][usize::try_from(random(7)).expect("small")];
             let output = if random(2) == 0 {
                 key_frame(&mut timeline, wall.at(now))
             } else {
                 // Recorded times jump ahead, repeat and even go back, as a held or reordered frame would.
-                recorded = recorded + [0, 1, 33, 500, 60_000][usize::try_from(random(5)).expect("small")]
+                recorded = recorded + [0, 1, 33, 90, 500, 60_000][usize::try_from(random(6)).expect("small")]
                     - [0, 0, 0, 20][usize::try_from(random(4)).expect("small")];
-                if std::mem::take(&mut awaiting_first_live_frame) {
-                    allowed += MAX_FIRST_LIVE_FRAME_GAP.as_millis();
-                }
                 timeline.place(AbsoluteTime(recorded), wall.at(now))
             };
 
             assert!(previous < output, "{output:?} does not come after {previous:?}");
+            let viewer = played + (now - played_at);
+            // One millisecond is what a frame takes to step past another.
             assert!(
-                output.as_u64() - previous.as_u64() <= allowed,
-                "{previous:?} to {output:?} in {elapsed} ms"
+                output.as_u64() <= viewer + max_lead || output == previous.next(),
+                "{output:?} is ahead of the viewer at {viewer}"
             );
+            if output.as_u64() < viewer {
+                (played_at, played) = (now, output.as_u64());
+            }
             previous = output;
         }
     }

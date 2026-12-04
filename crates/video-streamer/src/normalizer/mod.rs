@@ -33,6 +33,12 @@ const FIRST_FRAME_DURATION_MS: u64 = 30;
 const MAX_FRAME_DURATION_MS: u64 = 1_000;
 // One frame at 30 fps: the first live frame shows right after the picture the viewer joined on.
 const MAX_FIRST_LIVE_FRAME_GAP: RecordedSpan = RecordedSpan(30);
+
+/// How far ahead of the viewer a live frame may keep its recorded place.
+///
+/// Frames reach Gateway a little early or a little late. Holding each early one back to the viewer's time, and
+/// never giving that time back, made the stream run slower than the recording.
+const MAX_LIVE_LEAD: Duration = Duration::from_millis(100);
 // Media Foundation waits for 256 KiB per read, so at this rate a still screen fills one read in about a second.
 const SYNTHETIC_KEY_FRAME_BYTES_PER_SECOND: u64 = 300_000;
 
@@ -406,10 +412,11 @@ impl Anchor {
     }
 }
 
-/// How far the viewer can have played: the last output time plus the real time passed since.
+/// Where the viewer is in the stream: the last frame it showed on arrival, plus the real time passed since.
 ///
-/// A live viewer plays a frame when the stream says so, and runs dry between frames. A frame placed later than this
-/// clock makes the viewer wait for a moment that has already passed here, and it stays that far behind for good.
+/// A live viewer plays a frame when the stream says so, and runs dry between frames. A frame placed after this clock
+/// makes the viewer wait. A short wait is given back when a later frame comes late; a long one keeps the viewer
+/// behind for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LiveClock {
     started_at: Instant,
@@ -444,8 +451,8 @@ enum SegmentAnchor {
 
 /// Places the frames of one output segment on the viewer's timeline.
 ///
-/// Output times only go up. Once the segment is live, the stream never moves further between two frames than real
-/// time did, apart from the one frame time the first live frame gets.
+/// Output times only go up. Once the segment is live, no frame is placed further ahead of the viewer than
+/// [`MAX_LIVE_LEAD`], apart from the one frame time the first live frame gets.
 #[derive(Debug)]
 struct OutputTimeline {
     anchor: SegmentAnchor,
@@ -551,9 +558,9 @@ impl OutputTimeline {
             (SegmentAnchor::Live { anchor, clock }, _) => {
                 let wanted = anchor.output_of(timestamp);
                 let live = clock.output_at(now);
-                if live < wanted {
+                if live.after_elapsed(MAX_LIVE_LEAD) < wanted {
                     // The frames before this one reached us later than it did, so its recorded place is ahead
-                    // of real time by the difference.
+                    // of the viewer by the difference, and the viewer would wait that long and stay behind.
                     self.anchor = SegmentAnchor::Live {
                         anchor: Anchor {
                             cut: timestamp,
@@ -592,8 +599,9 @@ impl OutputTimeline {
         else {
             return output;
         };
-        // Restarting the clock on every frame would drop a fraction of a millisecond each time.
-        if clock.output_at(now) != output {
+        // A late frame plays at once, so the viewer is at that frame now. A frame ahead of the viewer plays when
+        // the viewer reaches it, and restarting the clock there would count its wait as time the viewer played.
+        if output < clock.output_at(now) {
             *clock = LiveClock {
                 started_at: now,
                 started_output: output,

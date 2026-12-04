@@ -443,8 +443,8 @@ async fn synthetic_key_frames_wait_for_the_byte_budget_and_source_frames_do_not(
 
 /// Streams a clip through a still screen, then hands over the rest of the recording in one late batch.
 ///
-/// The viewer plays a frame when the stream says so. So from the moment it is live, the stream may not move further
-/// than real time did: every millisecond more is a millisecond the viewer waits and then stays behind.
+/// The viewer plays a frame when the stream says so. So from the moment it is live, the stream may not run ahead of
+/// real time by more than the small lead a frame may keep: the viewer waits that long and then stays behind.
 async fn assert_never_ahead_of_real_time(start_at: StartAt) {
     init_xmf();
     let clip = record_clip(WIDTH, HEIGHT, flat_picture);
@@ -470,7 +470,7 @@ async fn assert_never_ahead_of_real_time(start_at: StartAt) {
         let stream_moved = Duration::from_millis(timestamps[index] - timestamps[live]);
         let time_passed = streamed.arrivals[index] - streamed.arrivals[live];
         assert!(
-            stream_moved <= time_passed + Duration::from_millis(100),
+            stream_moved <= time_passed + Duration::from_millis(200),
             "frame {index} of {timestamps:?}: the stream moved {stream_moved:?} in {time_passed:?}"
         );
     }
