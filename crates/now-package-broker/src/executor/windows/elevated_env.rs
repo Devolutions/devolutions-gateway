@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use tracing::warn;
+use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::utils::{self, WideString};
 
 use super::OwnedSecurityDescriptor;
@@ -33,7 +34,8 @@ pub(super) struct ElevatedEnvironment {
 }
 
 impl ElevatedEnvironment {
-    /// Builds the environment with a new profile folder inside `parent`, or inside the broker's temporary folder.
+    /// Builds the environment of a process elevated for `user`, with a new profile folder inside `parent`, or inside
+    /// the broker's temporary folder.
     ///
     /// The folder has a random name and gets its DACL at creation, so other users can't predict, enter or rename it,
     /// even when the parent folder lets them add entries, as SYSTEM's `Windows\Temp` does on older Windows versions.
@@ -41,7 +43,7 @@ impl ElevatedEnvironment {
     // PowerShell installs succeed with this profile. Tests can't obtain an elevated token or create SYSTEM-owned
     // folders, so a profile the elevated token can't write would break elevated runs; check an elevated install
     // with each manager when changing the folders or their DACL.
-    pub(super) fn create(parent: Option<&Path>) -> anyhow::Result<Self> {
+    pub(super) fn create(parent: Option<&Path>, user: &Sid) -> anyhow::Result<Self> {
         // SECURITY: Without a token, `CreateEnvironmentBlock` reads only the machine variables, so nothing from the
         // user's registry hive or the broker's own environment reaches the elevated process.
         let machine = utils::environment_block(None, false).context("failed to load the machine environment block")?;
@@ -70,6 +72,7 @@ impl ElevatedEnvironment {
                 .with_context(|| format!("failed to create elevated profile folder {}", folder.display()))?;
         }
         environment.vars = elevated_variables(machine, &folders)?;
+        set_account_variables(&mut environment.vars, user);
 
         Ok(environment)
     }
@@ -202,6 +205,26 @@ fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
     expanded
 }
 
+/// Sets `USERNAME` and `USERDOMAIN` to the account of `user`.
+///
+/// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script
+/// that grants rights to `%USERNAME%` would then apply to an account the user chose.
+fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
+    match user.lookup_account(None) {
+        Ok(account) => {
+            set_var(vars, "USERNAME", &account.name.to_string_lossy());
+            set_var(vars, "USERDOMAIN", &account.domain_name.to_string_lossy());
+        }
+        Err(error) => {
+            warn!(
+                error = format!("{error:#}"),
+                "Failed to look up the elevated user's account name"
+            );
+            vars.retain(|name, _| !(name.eq_ignore_ascii_case("USERNAME") || name.eq_ignore_ascii_case("USERDOMAIN")));
+        }
+    }
+}
+
 /// Environment variable names are case-insensitive on Windows.
 fn var<'a>(vars: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     vars.iter()
@@ -249,14 +272,24 @@ mod tests {
     use super::*;
 
     /// Variables the broker sets in an elevated process instead of taking them from the machine.
-    const BROKER_SET: [&str; 6] = ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PSModulePath"];
+    const BROKER_SET: [&str; 8] = [
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "PSModulePath",
+        "USERNAME",
+        "USERDOMAIN",
+    ];
 
     // oracle: regression DGW-509
     #[test]
     fn elevated_environment_is_the_machine_environment_with_an_admin_only_profile() {
         let machine = utils::environment_block(None, false).expect("load the machine environment block");
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path())).expect("build the elevated environment");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+            .expect("build the elevated environment");
         let vars = elevated.vars();
 
         for (name, value) in &machine {
@@ -295,7 +328,8 @@ mod tests {
     #[test]
     fn windows_powershell_keeps_the_elevated_module_path() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path())).expect("build the elevated environment");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+            .expect("build the elevated environment");
         let machine_folders = ["SystemRoot", "ProgramFiles"].map(|name| {
             PathBuf::from(
                 var(elevated.vars(), name)
@@ -338,5 +372,30 @@ mod tests {
         ]);
 
         windows_powershell_module_path(&machine).expect_err("Windows PowerShell would extend this path");
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_environment_names_the_requesting_user() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+            .expect("build the elevated environment");
+
+        // Windows sets these at logon for the account running the tests.
+        for name in ["USERNAME", "USERDOMAIN"] {
+            let expected = std::env::var(name).unwrap_or_else(|_| panic!("{name} is set for the test's own user"));
+            let actual = var(elevated.vars(), name).unwrap_or_else(|| panic!("{name} is set"));
+            assert!(
+                actual.eq_ignore_ascii_case(&expected),
+                "{name} is {actual}, expected {expected}"
+            );
+        }
+    }
+
+    fn current_user() -> Sid {
+        crate::impersonation::tests::current_process_token()
+            .sid_and_attributes()
+            .expect("query the token user")
+            .sid
     }
 }

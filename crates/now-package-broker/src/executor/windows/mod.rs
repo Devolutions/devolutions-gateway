@@ -415,7 +415,7 @@ fn run_plan(
     // token, and a call that passed `ChildEnvironment::User` would run an elevated process with the user's
     // environment, or fail in `create_process`; check that each `create_process` call below passes `child_env`.
     let elevated_env = if requires_elevation {
-        Some(ElevatedEnvironment::create(None)?)
+        Some(ElevatedEnvironment::create(None, &ctx.user_sid)?)
     } else {
         None
     };
