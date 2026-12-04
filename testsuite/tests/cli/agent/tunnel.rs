@@ -623,6 +623,78 @@ async fn assert_agent_stays_rejected(
     }
 }
 
+// oracle: reference rustls-native-certs 0.8.4 load_native_certs environment overrides
+#[rstest::rstest]
+#[case::file("SSL_CERT_FILE")]
+#[case::directory("SSL_CERT_DIR")]
+#[tokio::test]
+async fn enrollment_honors_explicit_trust(#[case] variable: &str) -> anyhow::Result<()> {
+    let config = DgwConfig::builder()
+        .hostname("127.0.0.1".to_owned())
+        .disable_token_validation(true)
+        .agent_tunnel(AgentTunnelConfig::builder().build())
+        .build()
+        .init()?;
+    let ca_dir = tempfile::tempdir()?;
+    let ca_file = ca_dir.path().join("root.pem");
+    let ca_key = rcgen::KeyPair::generate()?;
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Enrollment test CA");
+    let ca = ca_params.self_signed(&ca_key)?;
+    std::fs::write(&ca_file, ca.pem())?;
+
+    let key = rcgen::KeyPair::generate()?;
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])?;
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    let cert = params.signed_by(&key, &ca, &ca_key)?;
+    std::fs::write(config.config_dir().join("tls.pem"), cert.pem())?;
+    std::fs::write(config.config_dir().join("tls-key.pem"), key.serialize_pem())?;
+
+    let config_file = config.config_dir().join("gateway.json");
+    let mut dto: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_file)?)?;
+    let gateway_url = format!("https://127.0.0.1:{}", config.http_port());
+    dto["Listeners"][1]["InternalUrl"] = serde_json::json!(&gateway_url);
+    dto["Listeners"][1]["ExternalUrl"] = serde_json::json!(&gateway_url);
+    dto["TlsCertificateFile"] = serde_json::json!(config.config_dir().join("tls.pem"));
+    dto["TlsPrivateKeyFile"] = serde_json::json!(config.config_dir().join("tls-key.pem"));
+    std::fs::write(config_file, serde_json::to_vec(&dto)?)?;
+    let _gateway = testsuite::cli::start_dgw(&config).await?;
+
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = b64.encode(br#"{"alg":"RS256","cty":"ENROLLMENT"}"#);
+    let payload = b64.encode(serde_json::to_vec(&EnrollmentTokenClaims {
+        exp: unix_timestamp() + 60,
+        jti: Uuid::new_v4(),
+        jet_gw_url: gateway_url,
+        jet_agent_name: "explicit-trust".to_owned(),
+    })?);
+    let token = format!("{header}.{payload}.AAAA");
+    let agent_config = tempfile::tempdir()?;
+    agent_assert_cmd()
+        .env("DAGENT_CONFIG_PATH", agent_config.path())
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
+        .env(
+            variable,
+            if variable == "SSL_CERT_FILE" {
+                &ca_file
+            } else {
+                ca_dir.path()
+            },
+        )
+        .args(["up", "--enrollment-string", &token])
+        .assert()
+        .success();
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn enrolled_agent_forwards_domain_only_route_and_reconnects() {
     let provisioner_key = PrivateKey::generate_rsa(2048).expect("generate provisioner key");
