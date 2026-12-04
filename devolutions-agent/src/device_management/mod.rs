@@ -247,6 +247,12 @@ async fn sync_catalog(
     .await
     .context("software catalog synchronization task failed")
     .and_then(|applied| applied);
+    catalog_report(revision, applied)
+}
+
+/// Reports `applied`, the outcome of synchronizing `revision`, as the result that tells the authority whether to retry.
+#[cfg(any(windows, test))]
+fn catalog_report(revision: i64, applied: anyhow::Result<()>) -> DeviceManagementReport {
     let (ok, error) = match applied {
         Ok(()) => {
             debug!(revision, "Applied software catalog");
@@ -802,6 +808,26 @@ mod tests {
         assert!(sent.is_empty());
     }
 
+    // An authority retries a revision until the Agent reports it applied, so a failure reported as success stops retries.
+    // oracle: reference Devolutions/RDM@90dbb49ba1ba:DVLS/Server/server/Common/V2/Infractructure/Persistence/DeviceManagementCatalogDeploymentDataStore.cs
+    #[test]
+    fn a_failed_catalog_synchronization_is_reported_as_failed_for_its_revision() {
+        let Some(Report::CatalogSyncResult(result)) =
+            catalog_report(42, Err(anyhow::anyhow!("catalog directory is locked"))).report
+        else {
+            panic!("expected a catalog synchronization result");
+        };
+        assert_eq!(result.revision, 42);
+        assert!(!result.ok);
+        assert!(result.error.contains("catalog directory is locked"));
+
+        let Some(Report::CatalogSyncResult(result)) = catalog_report(43, Ok(())).report else {
+            panic!("expected a catalog synchronization result");
+        };
+        assert_eq!(result.revision, 43);
+        assert!(result.ok);
+        assert!(result.error.is_empty());
+    }
     // oracle: mutant unavailable catalog synchronization is reported as successful
     #[cfg(not(windows))]
     #[test]
