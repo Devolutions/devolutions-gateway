@@ -604,9 +604,10 @@ The local ID must be `ARP\Machine\<architecture>\<key>`, and the key must meet t
 Otherwise the operation fails before anything runs, including when WinGet finds no installed package, or the installation is MSIX, in a user profile or unproven.
 The proof rests on the installed entry itself, so WinGet may correlate it with the catalog package by product code or by name and publisher.
 
-The proof has three limits.
+The proof has four limits.
 When several installations correlate with one catalog package, WinGet reports only the highest installed version, so the Broker proves only that one.
 SYSTEM sees machine-wide installations and its own profile, not the requesting user's, so the `winget.exe` running as that user may correlate the package differently; `--scope machine` keeps the update away from installations in the user's profile.
+A session that logged on while `TSUserEnabled` was nonzero keeps `TERMINAL SERVER USER` in its token until it logs off, so until then it can still write machine uninstall entries that pass the proof; only an administrator can turn that legacy mode on.
 SYSTEM keeps its own WinGet sources, and opening them for the first time needs the network and can take several minutes.
 The Broker therefore opens them as SYSTEM in the same kind of child process 30 seconds after it starts and every hour after that, letting WinGet update those that are out of date, with a 15-minute limit.
 An update that arrives before the sources exist fails after the 60-second limit, with a message to try again shortly.
