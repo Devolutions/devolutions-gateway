@@ -894,8 +894,8 @@ fn elevated_main_command<'a>(
 ///
 /// Chocolatey builds its module path from the Documents module folder of the account it runs as, the Program Files module folder, the process value, and the `PSModulePath` values of `HKCU\Environment` and of the machine environment, which it reads from the registry.
 /// As LocalSystem, the Documents folder and the `HKCU` value are SYSTEM's own, and the machine value lists any folder an administrator or an installer added, which can be one users can write.
-// UNTESTED: The folders include SYSTEM's own Documents module folder and those of SYSTEM's `HKCU\Environment` value.
-// Only a LocalSystem process resolves them, and the ignored LocalSystem test runs on a runner where neither names a folder; check with a `PSModulePath` value under `HKEY_USERS\S-1-5-18\Environment` that names a folder users can write.
+// UNTESTED: The folders include those of SYSTEM's `HKCU\Environment` value.
+// No runner sets a `PSModulePath` value under `HKEY_USERS\S-1-5-18\Environment`; check with one that names a folder users can write.
 fn local_system_chocolatey_module_folders(elevated: &ElevatedEnvironment) -> anyhow::Result<Vec<PathBuf>> {
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, HKEY_USERS};
     use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DONT_VERIFY};
@@ -2641,6 +2641,12 @@ mod tests {
         assert_eq!(reported("user-variable="), "");
         assert_eq!(reported("user-module="), "False");
         assert_eq!(reported("refreshed-user-variable="), "");
+        // The requester would get `WRITE_DAC` on what the run creates if the run's token made them the default owner.
+        let owner = reported("created-owner=");
+        assert!(
+            ["S-1-5-18", "S-1-5-32-544"].contains(&owner.as_str()),
+            "a file the plan created is owned by {owner}, not SYSTEM or Administrators"
+        );
         let profile_prefix = std::env::temp_dir()
             .join("devolutions-broker-profile-")
             .display()
