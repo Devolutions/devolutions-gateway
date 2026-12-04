@@ -407,9 +407,10 @@ impl OutputTimeline {
             (SegmentAnchor::Anchored { cut, base }, last_output) => {
                 let output = base.after(timestamp.relative_to(cut).as_u64());
                 match last_output {
-                    // Key frames of a still picture moved the timeline past this frame's place: it goes after them.
+                    // Key frames of a still picture took this frame's place. Only this frame moves: moving the
+                    // anchor would push every later frame too, and the viewer would fall behind for good.
                     Some(last_output) if self.last_recorded.output < last_output && output <= last_output => {
-                        self.anchor_after(last_output, timestamp)
+                        last_output.after(1)
                     }
                     _ => output,
                 }
@@ -420,13 +421,25 @@ impl OutputTimeline {
         output
     }
 
-    /// Places a key frame of the picture already on screen: the last recorded frame, as long after it as time passed.
+    /// Places a key frame of the picture already on screen.
+    ///
+    /// Once the segment is anchored the timeline belongs to the recorded frames, so the key frame goes right after
+    /// the last output and takes no time. No new frame here does not mean a still screen: frames can reach us
+    /// seconds late, and time handed to key frames meanwhile would push those frames back and never be returned.
+    ///
+    /// Before the anchor there is no recorded frame to push, so the key frame follows the clock and the first
+    /// live frame lands at the moment it arrives.
     fn place_current_picture(&mut self, since_last_recorded_frame: Duration) -> RelativeTime {
-        let elapsed_ms = u64::try_from(since_last_recorded_frame.as_millis()).unwrap_or(u64::MAX);
-        let output = self.last_recorded.output.after(elapsed_ms);
-        let output = match self.last_output {
-            Some(last_output) if output <= last_output => last_output.after(1),
-            _ => output,
+        let output = match (self.anchor, self.last_output) {
+            (SegmentAnchor::Anchored { .. }, Some(last_output)) => last_output.after(1),
+            (_, last_output) => {
+                let elapsed_ms = u64::try_from(since_last_recorded_frame.as_millis()).unwrap_or(u64::MAX);
+                let output = self.last_recorded.output.after(elapsed_ms);
+                match last_output {
+                    Some(last_output) if output <= last_output => last_output.after(1),
+                    _ => output,
+                }
+            }
         };
         self.last_output = Some(output);
         output

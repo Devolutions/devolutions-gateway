@@ -165,9 +165,9 @@ fn output_frames(segment: &[u8]) -> Vec<OutputFrame> {
 
 /// Streams a recording to one V3 viewer that only sends `PullOrKeyFrame`, and returns the WebM bytes it got.
 ///
-/// The source goes still after `FRAMES_BEFORE_STILL` frames. Once the viewer got `SYNTHETIC_KEY_FRAMES` more frames,
-/// the rest of the clip is appended and the session ends.
-async fn stream_through_a_still_screen(clip: Vec<u8>) -> Vec<u8> {
+/// No new frame arrives after the first `FRAMES_BEFORE_STILL`. The viewer then waits `wait` before it asks for the
+/// last of `SYNTHETIC_KEY_FRAMES` more frames; once it has them, the rest of the clip is appended and the session ends.
+async fn stream_through_a_still_screen(clip: Vec<u8>, wait: Duration) -> Vec<u8> {
     let data = Arc::new(clip);
     let visible = Arc::new(AtomicUsize::new(block_offset(&data, FRAMES_BEFORE_STILL)));
     let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
@@ -209,6 +209,7 @@ async fn stream_through_a_still_screen(clip: Vec<u8>) -> Vec<u8> {
 
     let mut segment = Vec::new();
     let mut resumed = false;
+    let mut waited = false;
     loop {
         let message = tokio::time::timeout(Duration::from_secs(30), server_receiver.recv())
             .await
@@ -221,7 +222,12 @@ async fn stream_through_a_still_screen(clip: Vec<u8>) -> Vec<u8> {
             STREAM_ENDED => break,
             other => panic!("unexpected server message {other}"),
         }
-        if !resumed && output_frames(&segment).len() >= FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES {
+        let frames = output_frames(&segment).len();
+        if !waited && frames >= FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES - 1 {
+            waited = true;
+            tokio::time::sleep(wait).await;
+        }
+        if !resumed && frames >= FRAMES_BEFORE_STILL + SYNTHETIC_KEY_FRAMES {
             resumed = true;
             visible.store(data.len(), Ordering::Release);
             for event in [
@@ -248,7 +254,7 @@ async fn a_still_screen_answers_pull_or_key_frame_with_playable_key_frames() {
     init_xmf();
     let clip = record_clip();
 
-    let segment = stream_through_a_still_screen(clip).await;
+    let segment = stream_through_a_still_screen(clip, Duration::ZERO).await;
 
     let frames = output_frames(&segment);
     assert!(
@@ -284,6 +290,30 @@ async fn a_still_screen_answers_pull_or_key_frame_with_playable_key_frames() {
                 u32::try_from(WIDTH).expect("small"),
                 u32::try_from(HEIGHT).expect("small")
             )
+        );
+    }
+}
+
+// oracle: mutant synthetic key frames taking time on the output timeline while recorded frames are late
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs XMF; run by the XMF step of the CI tests job"]
+async fn source_frames_that_arrive_late_keep_their_recorded_times() {
+    init_xmf();
+    let clip = record_clip();
+
+    let recorded: Vec<u64> = output_frames(&clip).iter().map(|frame| frame.timestamp).collect();
+    assert_eq!(recorded.len(), SOURCE_FRAMES);
+
+    // The frame recorded one second after the last one shown reaches the viewer 1.5 seconds late.
+    let segment = stream_through_a_still_screen(clip, Duration::from_millis(1_500)).await;
+
+    let timestamps: Vec<u64> = output_frames(&segment).iter().map(|frame| frame.timestamp).collect();
+    assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
+    for time in &recorded {
+        let since_first_frame = time - recorded[0];
+        assert!(
+            timestamps.contains(&since_first_frame),
+            "no frame at {since_first_frame} ms: {timestamps:?}"
         );
     }
 }
