@@ -76,7 +76,7 @@ pub struct ExecutionContext {
     /// Execution elevation.
     ///
     /// On the local-policy route, as decided by `evaluator::effective_execution_elevation`.
-    /// On the remote-grant route, the requested elevation, which the grant binds.
+    /// On the bypass route, the requested elevation, which the bypass token binds.
     pub elevation: Elevation,
     /// Installation scope passed to the manager.
     pub scope: Option<Scope>,
@@ -109,7 +109,7 @@ impl ExecutionContext {
     /// Whether the plan runs with the elevated (linked) token.
     ///
     /// An exact check follows the requested elevation regardless of the manager scope, so a
-    /// remote grant can use a machine selector under a standard token.
+    /// bypass request can use a machine selector under a standard token.
     pub fn requires_elevation(&self) -> bool {
         match self.token_elevation_check {
             TokenElevationCheck::Exact => self.elevation == Elevation::Elevated,

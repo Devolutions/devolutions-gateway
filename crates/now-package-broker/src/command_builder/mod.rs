@@ -51,13 +51,13 @@ fn build_manager_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
     }
 }
 
-/// Build a command line for a remote grant.
+/// Build a command line for a bypass request.
 ///
 /// Unlike [`build_command`], this allows a PowerShell 7 update with an empty source and scopes its uninstalls.
-pub(crate) fn build_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+pub(crate) fn build_bypass_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     match request.manager {
-        ManagerName::PowerShell7 => powershell::build_powershell7_remote_grant_command(request),
-        ManagerName::Scoop => scoop::build_scoop_remote_grant_command(request),
+        ManagerName::PowerShell7 => powershell::build_powershell7_bypass_command(request),
+        ManagerName::Scoop => scoop::build_scoop_bypass_command(request),
         _ => build_manager_command(request),
     }
 }
