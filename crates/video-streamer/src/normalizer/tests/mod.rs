@@ -284,11 +284,11 @@ fn key_frames_of_a_still_screen_follow_real_time() {
         timeline.place(AbsoluteTime(58_600), wall.at(3_300)),
         RelativeTime(3_330)
     );
-    assert_eq!(key_frame(&mut timeline, wall.at(3_400)), RelativeTime(3_430));
-    assert_eq!(key_frame(&mut timeline, wall.at(63_400)), RelativeTime(63_430));
+    assert_eq!(key_frame(&mut timeline, wall.at(3_400)), RelativeTime(3_400));
+    assert_eq!(key_frame(&mut timeline, wall.at(63_400)), RelativeTime(63_400));
     assert_eq!(
         timeline.place(AbsoluteTime(118_700), wall.at(63_400)),
-        RelativeTime(63_431)
+        RelativeTime(63_430)
     );
 }
 
@@ -588,6 +588,19 @@ fn a_frame_held_to_real_time_does_not_lose_parts_of_a_millisecond() {
     assert_eq!(key_frame(&mut timeline, asked_at), RelativeTime(300));
 }
 
+// oracle: mutant the first live frame moving the viewer's clock ahead by its own 30 ms
+#[test]
+fn the_first_live_frame_does_not_move_the_viewer_ahead() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(0), wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)), RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(30), wall.at(0)), RelativeTime(30));
+    // 130 ms ahead of a viewer that is still at 0: over the allowed lead, so it is held to the viewer.
+    assert_eq!(timeline.place(AbsoluteTime(130), wall.at(0)), RelativeTime(31));
+    assert_eq!(key_frame(&mut timeline, wall.at(200)), RelativeTime(200));
+}
+
 // oracle: mutant the joined picture not telling the clock where the viewer is when it goes out late
 #[test]
 fn key_frames_follow_the_moment_the_joined_picture_went_out() {
@@ -705,9 +718,9 @@ fn a_late_batch_after_a_still_screen_does_not_replay_the_wait() {
     );
     assert_eq!(
         timeline.place(AbsoluteTime(39_375), wall.at(22_933)),
-        RelativeTime(22_963)
+        RelativeTime(22_933)
     );
-    assert_eq!(key_frame(&mut timeline, wall.at(23_933)), RelativeTime(23_963));
+    assert_eq!(key_frame(&mut timeline, wall.at(23_933)), RelativeTime(23_933));
 }
 
 // oracle: mutant catching up cutting the timeline again, so frames lose the places the replay gave them
@@ -741,8 +754,7 @@ fn a_viewer_that_caught_up_does_not_wait_through_a_still_screen_again() {
 // oracle: mutant any placement rule that lets output times repeat, go back, or run ahead of the viewer
 #[test]
 fn a_live_segment_never_goes_back_and_never_runs_ahead_of_the_viewer() {
-    // One first live frame gap on top of the allowed lead.
-    let max_lead = u64::try_from(MAX_LIVE_LEAD.as_millis()).expect("small") + MAX_FIRST_LIVE_FRAME_GAP.as_millis();
+    let max_lead = u64::try_from(MAX_LIVE_LEAD.as_millis()).expect("small");
     let wall = Wall::start();
     let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
     let mut random = |below: u64| {

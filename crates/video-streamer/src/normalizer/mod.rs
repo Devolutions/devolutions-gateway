@@ -452,7 +452,7 @@ enum SegmentAnchor {
 /// Places the frames of one output segment on the viewer's timeline.
 ///
 /// Output times only go up. Once the segment is live, no frame is placed further ahead of the viewer than
-/// [`MAX_LIVE_LEAD`], apart from the one frame time the first live frame gets.
+/// [`MAX_LIVE_LEAD`].
 #[derive(Debug)]
 struct OutputTimeline {
     anchor: SegmentAnchor,
@@ -540,7 +540,7 @@ impl OutputTimeline {
             }
             (SegmentAnchor::Replaying(anchor), _) => anchor.output_of(timestamp),
             (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
-            (SegmentAnchor::AwaitingFirstLiveFrame { preview, .. }, Some(last_output)) => {
+            (SegmentAnchor::AwaitingFirstLiveFrame { preview, clock }, Some(last_output)) => {
                 // A frame recorded no later than the joined picture still goes out after it, and the frames
                 // that follow keep their gaps from where it really went out.
                 let base = last_output
@@ -548,10 +548,7 @@ impl OutputTimeline {
                     .max(last_output.next());
                 self.anchor = SegmentAnchor::Live {
                     anchor: Anchor { cut: timestamp, base },
-                    clock: LiveClock {
-                        started_at: now,
-                        started_output: base,
-                    },
+                    clock,
                 };
                 base
             }
