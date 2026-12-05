@@ -1,5 +1,6 @@
 use std::io::{self, SeekFrom, Write};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,15 @@ const MAX_CONSECUTIVE_FRAME_SKIPS: u32 = 1;
 const FIRST_FRAME_DURATION_MS: u64 = 30;
 const MAX_FRAME_DURATION_MS: u64 = 1_000;
 // One frame at 30 fps: the first live frame shows right after the picture the viewer joined on.
-const MAX_FIRST_LIVE_FRAME_GAP_MS: u64 = 30;
+const MAX_FIRST_LIVE_FRAME_GAP: RecordedSpan = RecordedSpan(30);
+
+/// How far ahead of the viewer a live frame may keep its recorded place.
+///
+/// Frames reach Gateway a little early or a little late. Holding each early one back to the viewer's time, and
+/// never giving that time back, made the stream run slower than the recording.
+const MAX_LIVE_LEAD: Duration = Duration::from_millis(100);
+// Media Foundation waits for 256 KiB per read, so at this rate a still screen fills one read in about a second.
+const SYNTHETIC_KEY_FRAME_BYTES_PER_SECOND: u64 = 300_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SegmentInfo {
@@ -47,8 +56,30 @@ pub(crate) enum SegmentEvent {
     End,
 }
 
+/// What the viewer's side and the normalizer worker both know about the viewer's key-frame request.
+///
+/// One lock guards it together with the two steps that must not interleave: the viewer taking output, and the
+/// worker deciding to make a key frame because no output is waiting.
+#[derive(Default)]
+struct KeyFrameRequest {
+    wanted: bool,
+    next_allowed_at: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+struct SharedKeyFrameRequest(Arc<Mutex<KeyFrameRequest>>);
+
+impl SharedKeyFrameRequest {
+    fn lock(&self) -> MutexGuard<'_, KeyFrameRequest> {
+        // The state is two plain values, so it stays usable after a panic elsewhere.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub(crate) struct NormalizedSession {
     receiver: mpsc::Receiver<anyhow::Result<SegmentEvent>>,
+    key_frame_requests: mpsc::Sender<()>,
+    key_frame_request: SharedKeyFrameRequest,
     supervisor: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -56,11 +87,46 @@ impl Stream for NormalizedSession {
     type Item = anyhow::Result<SegmentEvent>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        self.receiver.poll_recv(cx)
+        let this = &mut *self;
+        // Output the viewer takes answers its request. Withdrawing it under the lock keeps the worker from seeing
+        // the freed slot while the request still looks open, and making a key frame nobody waits for.
+        let mut request = this.key_frame_request.lock();
+        let poll = this.receiver.poll_recv(cx);
+        if matches!(poll, Poll::Ready(Some(_))) {
+            request.wanted = false;
+        }
+        poll
     }
 }
 
 impl NormalizedSession {
+    /// Asks for a key frame of the current picture when no new source frame has arrived.
+    ///
+    /// The channel wakes the normalizer; the flag says whether the caller still waits, so a request that is
+    /// still in flight after [`Self::key_frame_answered`] makes no key frame.
+    ///
+    /// The request is dropped when one is already waiting, when there is no picture yet, or when the byte budget
+    /// for synthetic key frames does not allow one yet; the caller asks again while it still waits.
+    pub(crate) fn request_key_frame(&self) {
+        self.key_frame_request.lock().wanted = true;
+        let _ = self.key_frame_requests.try_send(());
+    }
+
+    /// Withdraws the request once the caller got its answer, so a request still in flight makes no key frame.
+    pub(crate) fn key_frame_answered(&self) {
+        self.key_frame_request.lock().wanted = false;
+    }
+
+    /// When the byte budget allows the next synthetic key frame; a request sent earlier is dropped.
+    pub(crate) fn next_key_frame_allowed_at(&self) -> Option<Instant> {
+        self.key_frame_request.lock().next_allowed_at
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_key_frame_allowed_at(&self, at: Instant) {
+        self.key_frame_request.lock().next_allowed_at = Some(at);
+    }
+
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {
         self.receiver.close();
         let supervisor = self.supervisor.take().context("normalizer supervisor is missing")?;
@@ -81,7 +147,16 @@ pub(crate) fn test_session<S>(stream: S) -> NormalizedSession
 where
     S: Stream<Item = anyhow::Result<SegmentEvent>> + Send + 'static,
 {
+    test_session_with_requests(stream).0
+}
+
+#[cfg(test)]
+pub(crate) fn test_session_with_requests<S>(stream: S) -> (NormalizedSession, mpsc::Receiver<()>)
+where
+    S: Stream<Item = anyhow::Result<SegmentEvent>> + Send + 'static,
+{
     let (sender, receiver) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
+    let (key_frame_requests, request_receiver) = mpsc::channel(1);
     let supervisor = tokio::spawn(async move {
         tokio::pin!(stream);
         loop {
@@ -96,10 +171,20 @@ where
             }
         }
     });
-    NormalizedSession {
-        receiver,
-        supervisor: Some(supervisor),
-    }
+    (
+        NormalizedSession {
+            receiver,
+            key_frame_requests,
+            key_frame_request: SharedKeyFrameRequest::default(),
+            supervisor: Some(supervisor),
+        },
+        request_receiver,
+    )
+}
+
+enum InputEvent {
+    Recording(anyhow::Result<RecordingEvent>),
+    KeyFrameRequested,
 }
 
 pub(crate) fn normalize<S>(source: S, config: SessionConfig) -> NormalizedSession
@@ -108,13 +193,28 @@ where
 {
     let (output_sender, output_receiver) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
     let (input_sender, input_receiver) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
+    let (key_frame_requests, mut request_receiver) = mpsc::channel(1);
+    let key_frame_request = SharedKeyFrameRequest::default();
+    let worker_key_frame_request = key_frame_request.clone();
 
     let supervisor = tokio::spawn(async move {
         let worker_sender = output_sender.clone();
-        let mut worker = tokio::task::spawn_blocking(move || normalize_events(input_receiver, worker_sender, config));
+        let mut worker = tokio::task::spawn_blocking(move || {
+            normalize_events(input_receiver, worker_sender, config, &worker_key_frame_request)
+        });
         let mut forward = Box::pin(async move {
             tokio::pin!(source);
-            while let Some(event) = source.next().await {
+            loop {
+                let event = tokio::select! {
+                    // A recording event goes first: a key frame made before a waiting clip change would show
+                    // the picture of the clip that just ended.
+                    biased;
+                    event = source.next() => match event {
+                        Some(event) => InputEvent::Recording(event),
+                        None => break,
+                    },
+                    Some(()) = request_receiver.recv() => InputEvent::KeyFrameRequested,
+                };
                 if input_sender.send(event).await.is_err() {
                     break;
                 }
@@ -136,6 +236,8 @@ where
 
     NormalizedSession {
         receiver: output_receiver,
+        key_frame_requests,
+        key_frame_request,
         supervisor: Some(supervisor),
     }
 }
@@ -153,14 +255,25 @@ async fn publish_worker_result(
 }
 
 fn normalize_events(
-    mut receiver: mpsc::Receiver<anyhow::Result<RecordingEvent>>,
+    mut receiver: mpsc::Receiver<InputEvent>,
     sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
     config: SessionConfig,
+    key_frame_request: &SharedKeyFrameRequest,
 ) -> anyhow::Result<()> {
     let mut phase = SessionPhase::AwaitClip;
     let mut next_segment_sequence = 0;
+    let mut last_synthetic_key_frame = None;
 
     while let Some(event) = receiver.blocking_recv() {
+        let event = match event {
+            InputEvent::Recording(event) => event,
+            InputEvent::KeyFrameRequested => {
+                if let SessionPhase::InClip(clip) = &mut phase {
+                    clip.provide_key_frame(key_frame_request, &mut last_synthetic_key_frame)?;
+                }
+                continue;
+            }
+        };
         match event.context("recording source failed")? {
             RecordingEvent::ClipStarted {
                 sequence,
@@ -231,34 +344,46 @@ struct TrackEntryState {
     codec_id: Option<String>,
 }
 
+/// When a frame was recorded, on the recording's own timeline.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct AbsoluteTime(u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CutFrameTimestamp(u64);
+/// How far apart two frames were recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RecordedSpan(u64);
 
+/// When a frame plays, on the viewer's timeline of one output segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RelativeTime(u64);
 
 impl AbsoluteTime {
-    fn into_cut_frame_timestamp(self) -> CutFrameTimestamp {
-        CutFrameTimestamp(self.0)
+    fn since(self, earlier: Self) -> RecordedSpan {
+        RecordedSpan(self.0.saturating_sub(earlier.0))
     }
+}
 
-    fn relative_to(self, cut: CutFrameTimestamp) -> RelativeTime {
-        RelativeTime(self.0.saturating_sub(cut.0))
-    }
-
-    fn ms_since(self, earlier: Self) -> u64 {
-        self.0.saturating_sub(earlier.0)
+impl RecordedSpan {
+    fn as_millis(self) -> u64 {
+        self.0
     }
 }
 
 impl RelativeTime {
     const ZERO: Self = Self(0);
 
-    fn after(self, ms: u64) -> Self {
-        Self(self.0.saturating_add(ms))
+    fn after_recorded(self, span: RecordedSpan) -> Self {
+        Self(self.0.saturating_add(span.0))
+    }
+
+    fn after_elapsed(self, elapsed: Duration) -> Self {
+        Self(
+            self.0
+                .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+
+    fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
     }
 
     fn ms_since(self, earlier: Self) -> u64 {
@@ -274,62 +399,221 @@ impl RelativeTime {
     }
 }
 
+/// Ties the recording's timeline to the viewer's: the frame recorded at `cut` plays at `base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Anchor {
+    cut: AbsoluteTime,
+    base: RelativeTime,
+}
+
+impl Anchor {
+    fn output_of(self, timestamp: AbsoluteTime) -> RelativeTime {
+        self.base.after_recorded(timestamp.since(self.cut))
+    }
+}
+
+/// Where the viewer is in the stream: the last frame it showed on arrival, plus the real time passed since.
+///
+/// A live viewer plays a frame when the stream says so, and runs dry between frames. A frame placed after this clock
+/// makes the viewer wait. A short wait is given back when a later frame comes late; a long one keeps the viewer
+/// behind for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveClock {
+    started_at: Instant,
+    started_output: RelativeTime,
+}
+
+impl LiveClock {
+    fn output_at(self, now: Instant) -> RelativeTime {
+        self.started_output
+            .after_elapsed(now.saturating_duration_since(self.started_at))
+    }
+}
+
 /// How a segment's output times follow from the recording's times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentAnchor {
+    /// The viewer is still catching up with what was recorded before it joined, faster than real time.
+    Replaying(Anchor),
     /// A live-edge viewer got the picture that was already on screen when it joined.
     ///
     /// That picture can be much older than the join: on a still screen its time says when it was drawn, not when
     /// the viewer arrived. So the cut waits for the first frame recorded after it.
     AwaitingFirstLiveFrame {
         preview: AbsoluteTime,
+        clock: LiveClock,
     },
-    Anchored {
-        cut: CutFrameTimestamp,
-        base: RelativeTime,
+    Live {
+        anchor: Anchor,
+        clock: LiveClock,
     },
 }
 
 /// Places the frames of one output segment on the viewer's timeline.
+///
+/// Output times only go up. Once the segment is live, no frame is placed further ahead of the viewer than
+/// [`MAX_LIVE_LEAD`].
 #[derive(Debug)]
 struct OutputTimeline {
     anchor: SegmentAnchor,
     last_output: Option<RelativeTime>,
+    last_recorded: Option<AbsoluteTime>,
 }
 
 impl OutputTimeline {
-    fn starting_at(first_frame: AbsoluteTime) -> Self {
+    /// The timeline of a segment that opens with `first_frame`.
+    fn opening_with(first_frame: AbsoluteTime, origin: FrameOrigin, phase: &ClipPhase, now: Instant) -> Self {
+        match (origin, phase) {
+            (FrameOrigin::LiveEdgePicture, _) => Self::previewing(first_frame, now),
+            (FrameOrigin::Recorded, ClipPhase::History(_)) => Self::replaying_from(first_frame),
+            (FrameOrigin::Recorded, ClipPhase::Live) => Self::live_from(first_frame, now),
+        }
+    }
+
+    fn replaying_from(first_frame: AbsoluteTime) -> Self {
         Self {
-            anchor: SegmentAnchor::Anchored {
-                cut: first_frame.into_cut_frame_timestamp(),
+            anchor: SegmentAnchor::Replaying(Anchor {
+                cut: first_frame,
                 base: RelativeTime::ZERO,
+            }),
+            last_output: None,
+            last_recorded: None,
+        }
+    }
+
+    fn live_from(first_frame: AbsoluteTime, now: Instant) -> Self {
+        Self {
+            anchor: SegmentAnchor::Live {
+                anchor: Anchor {
+                    cut: first_frame,
+                    base: RelativeTime::ZERO,
+                },
+                clock: LiveClock {
+                    started_at: now,
+                    started_output: RelativeTime::ZERO,
+                },
             },
             last_output: None,
+            last_recorded: None,
         }
     }
 
-    fn previewing(picture: AbsoluteTime) -> Self {
+    fn previewing(picture: AbsoluteTime, now: Instant) -> Self {
         Self {
-            anchor: SegmentAnchor::AwaitingFirstLiveFrame { preview: picture },
+            anchor: SegmentAnchor::AwaitingFirstLiveFrame {
+                preview: picture,
+                clock: LiveClock {
+                    started_at: now,
+                    started_output: RelativeTime::ZERO,
+                },
+            },
             last_output: None,
+            last_recorded: None,
         }
     }
 
-    fn place(&mut self, timestamp: AbsoluteTime) -> RelativeTime {
-        let output = match (self.anchor, self.last_output) {
-            (SegmentAnchor::Anchored { cut, base }, _) => base.after(timestamp.relative_to(cut).as_u64()),
+    /// The viewer has caught up with the recording: from now on frames arrive as they are recorded.
+    fn go_live(&mut self, now: Instant) {
+        if let SegmentAnchor::Replaying(anchor) = self.anchor {
+            self.anchor = SegmentAnchor::Live {
+                anchor,
+                clock: LiveClock {
+                    started_at: now,
+                    started_output: self.last_output.unwrap_or(RelativeTime::ZERO),
+                },
+            };
+        }
+    }
+
+    fn place(&mut self, timestamp: AbsoluteTime, now: Instant) -> RelativeTime {
+        let went_back = self
+            .last_recorded
+            .is_some_and(|last_recorded| timestamp < last_recorded);
+        self.last_recorded = Some(timestamp);
+
+        let wanted = match (self.anchor, self.last_output) {
+            (SegmentAnchor::Replaying(_), Some(last_output)) if went_back => {
+                // The same holds while replaying: without a new cut, the frames after it would go out 1 ms apart.
+                let base = last_output.next();
+                self.anchor = SegmentAnchor::Replaying(Anchor { cut: timestamp, base });
+                base
+            }
+            (SegmentAnchor::Replaying(anchor), _) => anchor.output_of(timestamp),
             (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
-            (SegmentAnchor::AwaitingFirstLiveFrame { preview }, Some(last_output)) => {
-                let gap = timestamp.ms_since(preview).clamp(1, MAX_FIRST_LIVE_FRAME_GAP_MS);
-                let base = last_output.after(gap);
-                self.anchor = SegmentAnchor::Anchored {
-                    cut: timestamp.into_cut_frame_timestamp(),
-                    base,
+            (SegmentAnchor::AwaitingFirstLiveFrame { preview, clock }, Some(last_output)) => {
+                // A frame recorded no later than the joined picture still goes out after it, and the frames
+                // that follow keep their gaps from where it really went out.
+                let base = last_output
+                    .after_recorded(timestamp.since(preview).min(MAX_FIRST_LIVE_FRAME_GAP))
+                    .max(last_output.next());
+                self.anchor = SegmentAnchor::Live {
+                    anchor: Anchor { cut: timestamp, base },
+                    clock,
                 };
                 base
             }
+            (SegmentAnchor::Live { clock, .. }, Some(last_output)) if went_back => {
+                // A recorded time that went back no longer says where its frame belongs. Without a new cut,
+                // the frames after it would go out 1 ms apart until the recording passed the old place again.
+                let base = last_output.next();
+                self.anchor = SegmentAnchor::Live {
+                    anchor: Anchor { cut: timestamp, base },
+                    clock,
+                };
+                base
+            }
+            (SegmentAnchor::Live { anchor, clock }, _) => {
+                let wanted = anchor.output_of(timestamp);
+                let live = clock.output_at(now);
+                if live.after_elapsed(MAX_LIVE_LEAD) < wanted {
+                    // The frames before this one reached us later than it did, so its recorded place is ahead
+                    // of the viewer by the difference, and the viewer would wait that long and stay behind.
+                    self.anchor = SegmentAnchor::Live {
+                        anchor: Anchor {
+                            cut: timestamp,
+                            base: live,
+                        },
+                        clock,
+                    };
+                    live
+                } else {
+                    wanted
+                }
+            }
+        };
+        self.take(wanted, now)
+    }
+
+    /// Places a key frame of the picture already on screen: it plays now.
+    fn place_current_picture(&mut self, now: Instant) -> anyhow::Result<RelativeTime> {
+        let clock = match self.anchor {
+            SegmentAnchor::Replaying(_) => anyhow::bail!("a segment that is still replaying has no current picture"),
+            SegmentAnchor::AwaitingFirstLiveFrame { clock, .. } | SegmentAnchor::Live { clock, .. } => clock,
+        };
+        Ok(self.take(clock.output_at(now), now))
+    }
+
+    fn take(&mut self, wanted: RelativeTime, now: Instant) -> RelativeTime {
+        let output = match self.last_output {
+            // Moving the anchor for a late frame would also delay every frame that follows it.
+            Some(last_output) if wanted <= last_output => last_output.next(),
+            _ => wanted,
         };
         self.last_output = Some(output);
+
+        let (SegmentAnchor::AwaitingFirstLiveFrame { clock, .. } | SegmentAnchor::Live { clock, .. }) =
+            &mut self.anchor
+        else {
+            return output;
+        };
+        // A late frame plays at once, so the viewer is at that frame now. A frame ahead of the viewer plays when
+        // the viewer reaches it, and restarting the clock there would count its wait as time the viewer played.
+        if output < clock.output_at(now) {
+            *clock = LiveClock {
+                started_at: now,
+                started_output: output,
+            };
+        }
         output
     }
 }
@@ -390,8 +674,26 @@ struct ClipNormalizer {
     processing_time: Duration,
     first_frame_timestamp: Option<AbsoluteTime>,
     frames_since_last_encode: u32,
+    source_frames_processed: u64,
     sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
     config: SessionConfig,
+}
+
+#[derive(Clone, Copy)]
+struct SyntheticKeyFrame {
+    sent_at: Instant,
+    bytes: u64,
+}
+
+impl SyntheticKeyFrame {
+    fn next_allowed_at(self) -> Instant {
+        // Rounding down would let small key frames through faster than the budget allows.
+        let spacing_ms = self
+            .bytes
+            .saturating_mul(1000)
+            .div_ceil(SYNTHETIC_KEY_FRAME_BYTES_PER_SECOND);
+        self.sent_at + Duration::from_millis(spacing_ms)
+    }
 }
 
 impl ClipNormalizer {
@@ -429,9 +731,59 @@ impl ClipNormalizer {
             processing_time: Duration::ZERO,
             first_frame_timestamp: None,
             frames_since_last_encode: 0,
+            source_frames_processed: 0,
             sender,
             config,
         })
+    }
+
+    /// Answers a key-frame request: new source frames first, otherwise a key frame of the current picture.
+    ///
+    /// Synthetic key frames share a byte budget, so each one waits until the previous one has had time to drain.
+    fn provide_key_frame(
+        &mut self,
+        key_frame_request: &SharedKeyFrameRequest,
+        last_synthetic_key_frame: &mut Option<SyntheticKeyFrame>,
+    ) -> anyhow::Result<()> {
+        if !matches!(self.phase, ClipPhase::Live) || self.sender.is_closed() {
+            return Ok(());
+        }
+
+        let processed_before = self.source_frames_processed;
+        self.scan_available()?;
+        if self.source_frames_processed != processed_before {
+            return Ok(());
+        }
+        if last_synthetic_key_frame.is_some_and(|previous| Instant::now() < previous.next_allowed_at()) {
+            return Ok(());
+        }
+        let (Some(segment), Some(picture)) = (
+            self.output_segment.as_mut(),
+            self.input_decoder.as_ref().and_then(InputDecoder::picture),
+        ) else {
+            return Ok(());
+        };
+        {
+            // UNTESTED: output the viewer has not taken yet answers its request, so no key frame is made on top of
+            // it. The viewer takes output under the same lock, so it cannot take the last of it between these two
+            // checks. When changing this, check that a request handled while output is queued, or just after the
+            // viewer took it, makes no key frame.
+            let mut request = key_frame_request.lock();
+            if !request.wanted || self.sender.capacity() < self.sender.max_capacity() {
+                return Ok(());
+            }
+            request.wanted = false;
+        }
+
+        let (timestamp, bytes) = segment.encode_current_picture(picture)?;
+        trace!(timestamp = timestamp.as_u64(), bytes, "Sent a synthetic key frame");
+        let key_frame = SyntheticKeyFrame {
+            sent_at: Instant::now(),
+            bytes,
+        };
+        key_frame_request.lock().next_allowed_at = Some(key_frame.next_allowed_at());
+        *last_synthetic_key_frame = Some(key_frame);
+        Ok(())
     }
 
     fn scan_available(&mut self) -> anyhow::Result<()> {
@@ -497,6 +849,9 @@ impl ClipNormalizer {
             ClipPhase::History(history) => history,
             ClipPhase::Live => anyhow::bail!("clip {} sent caught-up twice", self.clip_sequence),
         };
+        if let Some(segment) = self.output_segment.as_mut() {
+            segment.timeline.go_live(Instant::now());
+        }
         if matches!(history, HistoryPolicy::KeepLatestGop)
             && let Some(replay_point) = self.replay_point
         {
@@ -735,9 +1090,8 @@ impl ClipNormalizer {
         let input_decoder = self
             .input_decoder
             .get_or_insert_with(|| InputDecoder::new(frame.codec, self.config.encoder_threads));
-
-        let decoded = input_decoder.decode(&frame.data)?;
-        let dimensions = decoded.dimensions;
+        let dimensions = input_decoder.decode(&frame.data)?;
+        self.source_frames_processed = self.source_frames_processed.saturating_add(1);
         let new_segment = next_segment_info(
             self.output_segment.as_ref().map(|segment| segment.dimensions),
             dimensions,
@@ -758,27 +1112,28 @@ impl ClipNormalizer {
         }
 
         if let Some(info) = new_segment {
-            let timeline = match origin {
-                FrameOrigin::Recorded => OutputTimeline::starting_at(frame.timestamp),
-                FrameOrigin::LiveEdgePicture => OutputTimeline::previewing(frame.timestamp),
-            };
+            let timeline = OutputTimeline::opening_with(frame.timestamp, origin, &self.phase, Instant::now());
             self.output_segment = Some(OutputSegment::new(self.sender.clone(), info, self.config, timeline)?);
             self.next_segment_sequence = self
                 .next_segment_sequence
                 .checked_add(1)
                 .context("segment sequence overflow")?;
         }
+        let picture = self
+            .input_decoder
+            .as_ref()
+            .and_then(InputDecoder::picture)
+            .context("decoded picture is missing")?;
         self.output_segment
             .as_mut()
             .context("output segment is missing")?
-            .encode(&decoded.image, frame.timestamp)?;
-
+            .encode(picture, frame.timestamp)?;
         Ok(())
     }
 
     fn should_skip_encode(&mut self, timestamp: AbsoluteTime) -> bool {
         let first_timestamp = *self.first_frame_timestamp.get_or_insert(timestamp);
-        let media_advanced_ms = timestamp.ms_since(first_timestamp);
+        let media_advanced_ms = timestamp.since(first_timestamp).as_millis();
         let processing_ms = u64::try_from(self.processing_time.as_millis()).unwrap_or(u64::MAX);
 
         self.config.adaptive_frame_skip
@@ -1034,7 +1389,28 @@ impl OutputSegment {
 
     fn encode(&mut self, image: &VpxImage<'_>, timestamp: AbsoluteTime) -> anyhow::Result<()> {
         let previous_output = self.timeline.last_output;
-        let relative_timestamp = self.timeline.place(timestamp);
+        let relative_timestamp = self.timeline.place(timestamp, Instant::now());
+        self.encode_at(image, relative_timestamp, previous_output, false)?;
+        Ok(())
+    }
+
+    /// Encodes a key frame of the picture already on screen.
+    ///
+    /// Returns where it went on the output timeline and how many frame bytes it wrote.
+    fn encode_current_picture(&mut self, image: &VpxImage<'_>) -> anyhow::Result<(RelativeTime, u64)> {
+        let previous_output = self.timeline.last_output;
+        let relative_timestamp = self.timeline.place_current_picture(Instant::now())?;
+        let bytes = self.encode_at(image, relative_timestamp, previous_output, true)?;
+        Ok((relative_timestamp, bytes))
+    }
+
+    fn encode_at(
+        &mut self,
+        image: &VpxImage<'_>,
+        relative_timestamp: RelativeTime,
+        previous_output: Option<RelativeTime>,
+        force_key_frame: bool,
+    ) -> anyhow::Result<u64> {
         // The encoder budgets bits by duration, so the idle time before a frame must not count as that frame's length.
         let duration = previous_output.map_or(FIRST_FRAME_DURATION_MS, |previous| {
             relative_timestamp.ms_since(previous).clamp(1, MAX_FRAME_DURATION_MS)
@@ -1044,7 +1420,7 @@ impl OutputSegment {
             .cluster_timestamp
             .is_some_and(|cluster_timestamp| MAX_WEBM_BLOCK_TIMESTAMP < relative_timestamp.ms_since(cluster_timestamp));
 
-        let flags = if self.cluster_timestamp.is_none() || cluster_timestamp_expired {
+        let flags = if force_key_frame || self.cluster_timestamp.is_none() || cluster_timestamp_expired {
             VPX_EFLAG_FORCE_KF
         } else {
             0
@@ -1058,7 +1434,7 @@ impl OutputSegment {
         self.write_encoded_frames()
     }
 
-    fn write_encoded_frames(&mut self) -> anyhow::Result<()> {
+    fn write_encoded_frames(&mut self) -> anyhow::Result<u64> {
         let frames = self
             .encoder
             .packet_iterator()
@@ -1071,7 +1447,9 @@ impl OutputSegment {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        let mut bytes = 0u64;
         for (timestamp, data) in frames {
+            bytes = bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
             let is_key_frame = is_vpx_key_frame(&data, VpxCodec::VP8);
             anyhow::ensure!(
                 self.cluster_timestamp.is_some() || is_key_frame,
@@ -1099,7 +1477,7 @@ impl OutputSegment {
             self.writer.write(&MatroskaSpec::from(block))?;
         }
 
-        Ok(())
+        Ok(bytes)
     }
 
     fn finish(mut self) -> anyhow::Result<()> {

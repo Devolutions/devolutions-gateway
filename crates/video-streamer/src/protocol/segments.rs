@@ -1,11 +1,16 @@
 use std::pin::Pin;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use futures_util::{Stream, StreamExt as _};
 
 use super::message::ServerMessage;
-use crate::normalizer::SegmentEvent;
+use crate::normalizer::{NormalizedSession, SegmentEvent};
 use crate::session::ShadowProtocolVersion;
+
+// The normalizer drops a request without telling us, for example while output is still queued, so we ask again
+// while we wait.
+const KEY_FRAME_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SegmentState {
@@ -39,6 +44,13 @@ where
         *Pin::into_inner(self.inner)
     }
 
+    pub(super) fn version(&self) -> ShadowProtocolVersion {
+        self.version
+    }
+
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: it only awaits the next event, and updates its state right after receiving one.
     pub(super) async fn next(&mut self) -> anyhow::Result<ServerMessage> {
         anyhow::ensure!(self.state != SegmentState::Ended, "segment stream already ended");
 
@@ -96,5 +108,29 @@ where
                 }
             }
         }
+    }
+}
+
+impl SessionSegments<NormalizedSession> {
+    /// Answers with new data when it is ready, and otherwise asks the normalizer for a synthetic key frame.
+    pub(super) async fn next_or_key_frame(&mut self) -> anyhow::Result<ServerMessage> {
+        // A request sent before the byte budget allows a key frame is dropped. Waiting for the budget itself,
+        // not for the next retry, lets small key frames come as fast as the budget allows.
+        let mut request_at = tokio::time::Instant::now();
+        if let Some(allowed_at) = self.inner.next_key_frame_allowed_at() {
+            request_at = request_at.max(allowed_at.into());
+        }
+        let response = loop {
+            tokio::select! {
+                biased;
+                response = self.next() => break response,
+                () = tokio::time::sleep_until(request_at) => {
+                    self.inner.request_key_frame();
+                    request_at = tokio::time::Instant::now() + KEY_FRAME_RETRY_INTERVAL;
+                }
+            }
+        };
+        self.inner.key_frame_answered();
+        response
     }
 }

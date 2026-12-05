@@ -273,21 +273,21 @@ async fn live_edge_viewer_starts_at_the_live_picture() {
     assert_eq!(source_timestamps.len(), usize::try_from(SECONDS).expect("small"));
     let join_offset = block_offset(&clip, FRAMES_BEFORE_JOIN);
 
+    let joined_at = std::time::Instant::now();
     let segment = stream_clip(clip, join_offset, StartAt::LiveEdge).await;
+    let streamed_for = i64::try_from(joined_at.elapsed().as_millis()).expect("short test");
 
     // The viewer starts at the last frame recorded before it joined, not at the group of pictures behind it.
     // The first frame recorded after that follows it by one frame time, however old the joined picture was.
     let frames = output_frames(&segment);
     let timestamps: Vec<i64> = frames.iter().map(|frame| frame.timestamp).collect();
-    let first_live = source_timestamps[FRAMES_BEFORE_JOIN];
-    let expected: Vec<i64> = std::iter::once(0)
-        .chain(
-            source_timestamps[FRAMES_BEFORE_JOIN..]
-                .iter()
-                .map(|timestamp| 30 + timestamp - first_live),
-        )
-        .collect();
-    assert_eq!(timestamps, expected);
+    assert_eq!(timestamps.len(), 1 + source_timestamps.len() - FRAMES_BEFORE_JOIN);
+    assert_eq!(timestamps[..2], [0, 30]);
+    assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
+    // The frames were recorded a second apart but reach the viewer in one batch. Keeping that second between them
+    // would make the viewer wait for moments that have already passed.
+    let last = timestamps.last().expect("frames");
+    assert!(*last <= 30 + streamed_for, "{timestamps:?} after {streamed_for} ms");
     assert!(frames[0].key_frame, "the first output frame must be a key frame");
     assert!(
         frames[1..].iter().all(|frame| !frame.key_frame),
