@@ -453,7 +453,8 @@ fn a_read_entry_that_passes_traverse_on_to_files_fails_a_read_rule() -> anyhow::
     // with FILE_TRAVERSE that files inherit as FILE_EXECUTE.
     let test = TestDir::new();
     let base = Dir::create_base(test.path(), &user_rule())?;
-    std::fs::create_dir(test.path().join("dir"))?;
+    // Created through private-fs so that the current user owns it even when elevated, and the check reaches the entry.
+    drop(base.create_dir("dir", &user_rule(), Existing::Check)?);
     set_dacl(
         &test.path().join("dir"),
         &[
