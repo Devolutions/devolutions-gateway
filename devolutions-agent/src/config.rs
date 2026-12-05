@@ -693,7 +693,9 @@ pub mod dto {
         /// Allow remote inventory requests.
         #[serde(default = "default_true")]
         pub remote_inventory_enabled: bool,
-        /// Allow remote package writes.
+        /// Allow remote package writes: install, update and uninstall operations.
+        ///
+        /// Software catalog synchronization is not a package write, so this switch doesn't govern it.
         #[serde(default = "default_true")]
         pub remote_writes_enabled: bool,
     }

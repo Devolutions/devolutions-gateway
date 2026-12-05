@@ -22,8 +22,8 @@ use windows::Win32::Security::{
     SetSecurityDescriptorOwner,
 };
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_TRAVERSE, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
@@ -45,6 +45,7 @@ pub(super) struct Accounts {
     pub(super) user: Sid,
     system: Sid,
     administrators: Sid,
+    users: Sid,
     owner_rights: Sid,
     trusted_installer: Sid,
 }
@@ -65,6 +66,7 @@ impl Accounts {
                 .sid,
             system: well_known(Security::WinLocalSystemSid)?,
             administrators: well_known(Security::WinBuiltinAdministratorsSid)?,
+            users: well_known(Security::WinBuiltinUsersSid)?,
             owner_rights: well_known(Security::WinCreatorOwnerRightsSid)?,
             trusted_installer,
         })
@@ -75,6 +77,7 @@ impl Accounts {
             Account::CurrentUser => &self.user,
             Account::System => &self.system,
             Account::Administrators => &self.administrators,
+            Account::Users => &self.users,
         }
     }
 }
@@ -98,7 +101,8 @@ pub(super) struct Policy {
     owners: Vec<Sid>,
     /// Whether an owner that is a member of BUILTIN\Administrators is allowed.
     administrator_members_own: bool,
-    /// The SIDs of every account the rule names, which the ancestor check allows besides the system accounts.
+    /// The SIDs of the accounts the rule allows to own, or grants full or read-write access, which the ancestor check
+    /// allows besides the system accounts.
     rule_sids: Vec<Sid>,
 }
 
@@ -106,15 +110,24 @@ impl Policy {
     /// Maps `rule` for an item of `kind`, applying the fallback of each grant this platform cannot enforce.
     pub(super) fn new(rule: &Rule, kind: Kind, path: &Utf8Path) -> Result<Self> {
         let accounts = Accounts::current().map_err(|error| Error::io(path, "read accounts", error))?;
-        let mut grants: Vec<(Sid, Access)> = Vec::new();
+        // Every grant to a SID is collected before any is merged, so that the result doesn't depend on grant order.
+        let mut granted: Vec<(Sid, Account, Vec<Access>)> = Vec::new();
         for grant in &rule.grants {
             let Some(access) = effective_access(grant, kind, path)? else {
                 continue;
             };
             let sid = accounts.sid(grant.account);
-            match grants.iter_mut().find(|(existing, _)| existing == sid) {
-                Some((_, merged)) => *merged = union(*merged, access),
-                None => grants.push((sid.clone(), access)),
+            match granted.iter_mut().find(|(existing, ..)| existing == sid) {
+                Some((.., accesses)) => accesses.push(access),
+                None => granted.push((sid.clone(), grant.account, vec![access])),
+            }
+        }
+        let mut grants: Vec<(Sid, Access)> = Vec::new();
+        for (sid, account, accesses) in granted {
+            match Access::union(accesses) {
+                Ok(Some(access)) => grants.push((sid, access)),
+                Ok(None) => {}
+                Err(access) => return Err(Error::unsupported(path, account, access)),
             }
         }
         let mut owners: Vec<Sid> = Vec::new();
@@ -154,12 +167,21 @@ impl Policy {
             .map(|(_, access)| *access)
     }
 
-    /// Returns the canonical entries of the rule: one per SID, with its mask and inheritance.
+    /// Returns the canonical entries of the rule: one per SID with its mask and inheritance, and for read access to a
+    /// directory, a second one that only files inherit.
     fn entries(&self) -> Vec<Entry> {
-        self.grants
-            .iter()
-            .map(|(sid, access)| (sid.clone(), mask(*access, self.kind), inheritance(*access, self.kind)))
-            .collect()
+        let mut entries = Vec::new();
+        for (sid, access) in &self.grants {
+            entries.push((sid.clone(), mask(*access, self.kind), inheritance(*access, self.kind)));
+            if (*access, self.kind) == (Access::Read, Kind::Directory) {
+                // The directory's own entry has FILE_TRAVERSE, which on a file is FILE_EXECUTE, so files that others
+                // create in it, such as the catalog UniGetUI's editor saves, inherit read access from this one instead.
+                let files_only =
+                    u8::try_from((OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE).0).expect("ACE flags are one byte");
+                entries.push((sid.clone(), mask(Access::Read, Kind::File), files_only));
+            }
+        }
+        entries
     }
 
     /// Returns the mask of the OWNER RIGHTS entry for `owner`: exactly the access the rule gives the owner, so that the
@@ -238,16 +260,21 @@ impl Policy {
             if u32::from(ace.flags) & !allowed_flags != 0 {
                 return Err(refused(Refusal::Access));
             }
-            let granted = if *sid == self.accounts.owner_rights {
+            let access = if *sid == self.accounts.owner_rights {
                 owner_rights.push((ace.mask, ace.flags));
-                owner_rights_mask
+                owner_access
             } else {
                 others.push((sid.clone(), ace.mask, ace.flags));
-                self.access_of(sid)
-                    .map(|access| mask(access, self.kind))
-                    .ok_or_else(|| refused(Refusal::Access))?
+                Some(self.access_of(sid).ok_or_else(|| refused(Refusal::Access))?)
             };
+            let granted = access.map_or(0, |access| mask(access, self.kind));
             if ace.mask & !granted != 0 {
+                return Err(refused(Refusal::Access));
+            }
+            // A directory entry that files inherit gives them its mask, in which FILE_TRAVERSE is FILE_EXECUTE.
+            let files_inherit = self.kind == Kind::Directory && u32::from(ace.flags) & OBJECT_INHERIT_ACE.0 != 0;
+            let files_may_execute = access.is_some_and(|access| mask(access, Kind::File) & FILE_EXECUTE.0 != 0);
+            if files_inherit && ace.mask & FILE_EXECUTE.0 != 0 && !files_may_execute {
                 return Err(refused(Refusal::Access));
             }
         }
@@ -387,16 +414,6 @@ fn supported(access: Access, kind: Kind) -> bool {
     !(access == Access::AddOnly && kind == Kind::File)
 }
 
-/// Returns the union of two kinds of access, whose masks nest: add-only within read and write within full.
-fn union(left: Access, right: Access) -> Access {
-    let rank = |access| match access {
-        Access::AddOnly => 0,
-        Access::ReadWrite => 1,
-        Access::Full => 2,
-    };
-    if rank(left) < rank(right) { right } else { left }
-}
-
 pub(super) fn mask(access: Access, kind: Kind) -> u32 {
     match (access, kind) {
         (Access::Full, _) => FILE_ALL_ACCESS.0,
@@ -405,15 +422,23 @@ pub(super) fn mask(access: Access, kind: Kind) -> u32 {
             (FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD).0
         }
         (Access::AddOnly, _) => (FILE_ADD_FILE | SYNCHRONIZE).0,
+        // Without FILE_GENERIC_EXECUTE, so that a read grant never lets a file run.
+        (Access::Read, Kind::File) => FILE_GENERIC_READ.0,
+        // FILE_TRAVERSE, for an account that policy denies the bypass-traverse privilege, which Windows otherwise gives
+        // everyone; on a file the same bit is FILE_EXECUTE, so the directory entry is never inherited by files.
+        (Access::Read, Kind::Directory) => (FILE_GENERIC_READ | FILE_TRAVERSE).0,
     }
 }
 
-/// Returns the ACE flags of a grant: full and read-write entries of a directory are inherited by what it holds.
+/// Returns the ACE flags of a grant's main entry: full and read-write entries of a directory are inherited by what it
+/// holds, and read entries only by the directories it holds, since their mask includes FILE_TRAVERSE, which on a file is
+/// FILE_EXECUTE; [`Policy::entries`] adds the entry files inherit.
 fn inheritance(access: Access, kind: Kind) -> u8 {
     match (access, kind) {
         (Access::Full | Access::ReadWrite, Kind::Directory) => {
             u8::try_from((CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE).0).expect("ACE flags are one byte")
         }
+        (Access::Read, Kind::Directory) => u8::try_from(CONTAINER_INHERIT_ACE.0).expect("ACE flags are one byte"),
         (Access::AddOnly, _) | (_, Kind::File) => 0,
     }
 }
