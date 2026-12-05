@@ -227,9 +227,50 @@ struct TrackEntryState {
     codec_id: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct AbsoluteTime(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CutFrameTimestamp(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RelativeTime(u64);
+
+impl AbsoluteTime {
+    fn into_cut_frame_timestamp(self) -> CutFrameTimestamp {
+        CutFrameTimestamp(self.0)
+    }
+
+    fn relative_to(self, cut: CutFrameTimestamp) -> RelativeTime {
+        RelativeTime(self.0.saturating_sub(cut.0))
+    }
+
+    fn ms_since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+impl RelativeTime {
+    fn is_zero(self) -> bool {
+        self.0 == 0
+    }
+
+    fn ms_since(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+
+    fn checked_ms_since(self, earlier: Self) -> Option<u64> {
+        self.0.checked_sub(earlier.0)
+    }
+
+    fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 struct PendingFrame {
     data: Vec<u8>,
-    timestamp: u64,
+    timestamp: AbsoluteTime,
     codec: VpxCodec,
     key_frame: bool,
 }
@@ -273,7 +314,7 @@ struct ClipNormalizer {
     output_segment: Option<OutputSegment>,
     next_segment_sequence: u64,
     processing_time: Duration,
-    first_frame_timestamp: Option<u64>,
+    first_frame_timestamp: Option<AbsoluteTime>,
     frames_since_last_encode: u32,
     sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
     config: SessionConfig,
@@ -607,6 +648,7 @@ impl ClipNormalizer {
         let input_decoder = self
             .input_decoder
             .get_or_insert_with(|| InputDecoder::new(frame.codec, self.config.encoder_threads));
+
         let decoded = input_decoder.decode(&frame.data)?;
         let dimensions = decoded.dimensions;
         let new_segment = next_segment_info(
@@ -629,7 +671,12 @@ impl ClipNormalizer {
         }
 
         if let Some(info) = new_segment {
-            self.output_segment = Some(OutputSegment::new(self.sender.clone(), info, self.config)?);
+            self.output_segment = Some(OutputSegment::new(
+                self.sender.clone(),
+                info,
+                self.config,
+                frame.timestamp.into_cut_frame_timestamp(),
+            )?);
             self.next_segment_sequence = self
                 .next_segment_sequence
                 .checked_add(1)
@@ -639,16 +686,17 @@ impl ClipNormalizer {
             .as_mut()
             .context("output segment is missing")?
             .encode(&decoded.image, frame.timestamp)?;
+
         Ok(())
     }
 
-    fn should_skip_encode(&mut self, timestamp: u64) -> bool {
+    fn should_skip_encode(&mut self, timestamp: AbsoluteTime) -> bool {
         let first_timestamp = *self.first_frame_timestamp.get_or_insert(timestamp);
-        let media_advanced_ms = timestamp.saturating_sub(first_timestamp);
+        let media_advanced_ms = timestamp.ms_since(first_timestamp);
         let processing_ms = u64::try_from(self.processing_time.as_millis()).unwrap_or(u64::MAX);
 
         self.config.adaptive_frame_skip
-            && processing_ms > media_advanced_ms
+            && media_advanced_ms < processing_ms
             && self.frames_since_last_encode < MAX_CONSECUTIVE_FRAME_SKIPS
     }
 
@@ -845,19 +893,21 @@ fn next_segment_info(
     })
 }
 
-fn scale_timestamp(value: u64, timestamp_scale_ns: u64) -> anyhow::Result<u64> {
+fn scale_timestamp(value: u64, timestamp_scale_ns: u64) -> anyhow::Result<AbsoluteTime> {
     let nanoseconds = u128::from(value)
         .checked_mul(u128::from(timestamp_scale_ns))
         .context("video timestamp overflow")?;
-    u64::try_from(nanoseconds / u128::from(WEBM_TIMESTAMP_SCALE_NS)).context("video timestamp is too large")
+    let ms =
+        u64::try_from(nanoseconds / u128::from(WEBM_TIMESTAMP_SCALE_NS)).context("video timestamp is too large")?;
+    Ok(AbsoluteTime(ms))
 }
 
 struct OutputSegment {
     info: SegmentInfo,
     dimensions: Dimensions,
-    origin_timestamp: Option<u64>,
-    previous_timestamp: Option<u64>,
-    cluster_timestamp: Option<u64>,
+    cut_frame_timestamp: CutFrameTimestamp,
+    previous_timestamp: Option<AbsoluteTime>,
+    cluster_timestamp: Option<RelativeTime>,
     encoder: VpxEncoder,
     writer: WebmWriter<EventWriter>,
 }
@@ -867,6 +917,7 @@ impl OutputSegment {
         sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
         info: SegmentInfo,
         config: SessionConfig,
+        cut_frame_timestamp: CutFrameTimestamp,
     ) -> anyhow::Result<Self> {
         send_event(&sender, SegmentEvent::Begin(info))?;
 
@@ -889,7 +940,7 @@ impl OutputSegment {
                 width: info.width,
                 height: info.height,
             },
-            origin_timestamp: None,
+            cut_frame_timestamp,
             previous_timestamp: None,
             cluster_timestamp: None,
             encoder,
@@ -897,25 +948,25 @@ impl OutputSegment {
         })
     }
 
-    fn encode(&mut self, image: &VpxImage<'_>, timestamp: u64) -> anyhow::Result<()> {
-        let origin = *self.origin_timestamp.get_or_insert(timestamp);
-        let relative_timestamp = timestamp.saturating_sub(origin);
+    fn encode(&mut self, image: &VpxImage<'_>, timestamp: AbsoluteTime) -> anyhow::Result<()> {
+        let relative_timestamp = timestamp.relative_to(self.cut_frame_timestamp);
         let duration = self
             .previous_timestamp
-            .map_or(30, |previous| timestamp.saturating_sub(previous).max(1));
+            .map_or(30, |previous| timestamp.ms_since(previous).max(1));
         self.previous_timestamp = Some(timestamp);
 
-        let cluster_timestamp_expired = self.cluster_timestamp.is_some_and(|cluster_timestamp| {
-            relative_timestamp.saturating_sub(cluster_timestamp) > MAX_WEBM_BLOCK_TIMESTAMP
-        });
-        let flags = if relative_timestamp == 0 || cluster_timestamp_expired {
+        let cluster_timestamp_expired = self
+            .cluster_timestamp
+            .is_some_and(|cluster_timestamp| MAX_WEBM_BLOCK_TIMESTAMP < relative_timestamp.ms_since(cluster_timestamp));
+
+        let flags = if relative_timestamp.is_zero() || cluster_timestamp_expired {
             VPX_EFLAG_FORCE_KF
         } else {
             0
         };
         self.encoder.encode_frame(
             image,
-            i64::try_from(relative_timestamp).context("relative timestamp is too large")?,
+            i64::try_from(relative_timestamp.as_u64()).context("relative timestamp is too large")?,
             usize::try_from(duration).unwrap_or(usize::MAX),
             flags,
         )?;
@@ -928,7 +979,8 @@ impl OutputSegment {
             .packet_iterator()
             .filter_map(|packet| packet.frame())
             .map(|frame| {
-                let timestamp = u64::try_from(frame.pts()).context("encoder returned a negative timestamp")?;
+                let timestamp =
+                    RelativeTime(u64::try_from(frame.pts()).context("encoder returned a negative timestamp")?);
                 let data = frame.buffer().context("encoder returned a frame without data")?;
                 Ok((timestamp, data))
             })
@@ -948,13 +1000,13 @@ impl OutputSegment {
                     &MatroskaSpec::Cluster(Master::Start),
                     WriteOptions::is_unknown_sized_element(),
                 )?;
-                self.writer.write(&MatroskaSpec::Timestamp(timestamp))?;
+                self.writer.write(&MatroskaSpec::Timestamp(timestamp.as_u64()))?;
                 self.cluster_timestamp = Some(timestamp);
             }
 
             let cluster_timestamp = self.cluster_timestamp.context("output cluster timestamp is missing")?;
             let block_timestamp = timestamp
-                .checked_sub(cluster_timestamp)
+                .checked_ms_since(cluster_timestamp)
                 .context("output frame timestamp precedes its cluster")?;
             let block_timestamp =
                 i16::try_from(block_timestamp).context("output cluster exceeds block timestamp range")?;
