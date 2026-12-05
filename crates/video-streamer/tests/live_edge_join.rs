@@ -276,12 +276,16 @@ async fn live_edge_viewer_starts_at_the_live_picture() {
     let segment = stream_clip(clip, join_offset, StartAt::LiveEdge).await;
 
     // The viewer starts at the last frame recorded before it joined, not at the group of pictures behind it.
+    // The first frame recorded after that follows it by one frame time, however old the joined picture was.
     let frames = output_frames(&segment);
     let timestamps: Vec<i64> = frames.iter().map(|frame| frame.timestamp).collect();
-    let live_picture = source_timestamps[FRAMES_BEFORE_JOIN - 1];
-    let expected: Vec<i64> = source_timestamps[FRAMES_BEFORE_JOIN - 1..]
-        .iter()
-        .map(|timestamp| timestamp - live_picture)
+    let first_live = source_timestamps[FRAMES_BEFORE_JOIN];
+    let expected: Vec<i64> = std::iter::once(0)
+        .chain(
+            source_timestamps[FRAMES_BEFORE_JOIN..]
+                .iter()
+                .map(|timestamp| 30 + timestamp - first_live),
+        )
         .collect();
     assert_eq!(timestamps, expected);
     assert!(frames[0].key_frame, "the first output frame must be a key frame");
