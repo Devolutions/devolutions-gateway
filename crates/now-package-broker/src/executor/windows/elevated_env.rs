@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use tracing::warn;
-use win_api_wrappers::identity::sid::Sid;
+use win_api_wrappers::identity::account::AccountWithType;
 use win_api_wrappers::utils::{self, WideString};
 
 use super::OwnedSecurityDescriptor;
@@ -31,12 +31,12 @@ pub(super) struct ElevatedEnvironment {
 }
 
 impl ElevatedEnvironment {
-    /// Builds the environment of a process elevated for `user`, with a new profile folder inside `parent`, or inside the broker's temporary folder.
+    /// Builds the environment of a process elevated for the user whose account is `account`, with a new profile folder inside `parent`, or inside the broker's temporary folder.
     ///
     /// The folder has a random name and gets its DACL at creation, so other users can't predict, enter or rename it, even when the parent folder lets them add entries, as SYSTEM's `Windows\Temp` does on older Windows versions.
     // UNTESTED: An elevated process can create files in these folders, and WinGet, Chocolatey and Windows PowerShell installs succeed with this profile.
     // Tests can't obtain an elevated token or create SYSTEM-owned folders, so a profile the elevated token can't write would break elevated runs; check an elevated install with each manager when changing the folders or their DACL.
-    pub(super) fn create(parent: Option<&Path>, user: &Sid) -> anyhow::Result<Self> {
+    pub(super) fn create(parent: Option<&Path>, account: &anyhow::Result<AccountWithType>) -> anyhow::Result<Self> {
         // SECURITY: Without a token, `CreateEnvironmentBlock` reads only the machine variables, so nothing from the user's registry hive or the broker's own environment reaches the elevated process.
         let machine = utils::environment_block(None, false).context("failed to load the machine environment block")?;
 
@@ -64,7 +64,7 @@ impl ElevatedEnvironment {
                 .with_context(|| format!("failed to create elevated profile folder {}", folder.display()))?;
         }
         environment.vars = elevated_variables(machine, &folders)?;
-        set_account_variables(&mut environment.vars, user);
+        set_account_variables(&mut environment.vars, account);
 
         Ok(environment)
     }
@@ -230,7 +230,7 @@ pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> S
     expanded
 }
 
-/// Sets `USERNAME` and `USERDOMAIN` to the account of `user`.
+/// Sets `USERNAME` and `USERDOMAIN` to the names of `account`, the user's account.
 ///
 /// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script that grants rights to `%USERNAME%` would then apply to an account the user chose.
 ///
@@ -238,8 +238,8 @@ pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> S
 /// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` is neither `SYSTEM` nor the computer account.
 /// SYSTEM's own value, `%USERPROFILE%\AppData\Local\Temp`, then expands into the run's profile.
 /// A refresh leaves the machine's `SYSTEM` in an unset or empty `USERNAME`, so later refreshes skip the user value.
-fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
-    match user.lookup_account(None) {
+fn set_account_variables(vars: &mut HashMap<String, String>, account: &anyhow::Result<AccountWithType>) {
+    match account {
         Ok(account) => {
             set_var(vars, "USERNAME", &account.name.to_string_lossy());
             set_var(vars, "USERDOMAIN", &account.domain_name.to_string_lossy());
@@ -335,6 +335,8 @@ pub(super) fn create_directory_with_security_descriptor(
 
 #[cfg(test)]
 mod tests {
+    use win_api_wrappers::identity::sid::Sid;
+
     use super::*;
 
     /// Variables the broker sets in an elevated process instead of taking them from the machine.
@@ -354,7 +356,7 @@ mod tests {
     fn elevated_environment_is_the_machine_environment_with_an_admin_only_profile() {
         let machine = utils::environment_block(None, false).expect("load the machine environment block");
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
         let vars = elevated.vars();
 
@@ -395,7 +397,7 @@ mod tests {
     #[test]
     fn requesters_named_like_system_get_no_local_system_chocolatey_run() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
         elevated.set_var("COMPUTERNAME", "HOST-K");
 
@@ -445,7 +447,7 @@ mod tests {
     #[test]
     fn the_refusal_shows_the_characters_the_comparison_ignores() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
         elevated.set_var("USERNAME", "SYS\u{AD}TEM");
 
@@ -460,7 +462,7 @@ mod tests {
     #[test]
     fn windows_powershell_keeps_the_elevated_module_path() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
         let machine_folders = ["SystemRoot", "ProgramFiles"].map(|name| {
             PathBuf::from(
@@ -525,7 +527,7 @@ mod tests {
     #[test]
     fn elevated_environment_names_the_requesting_user() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
 
         // Windows sets these at logon for the account running the tests.
@@ -548,7 +550,7 @@ mod tests {
         .expect("parse the SID");
         let mut vars = HashMap::from([("USERNAME".to_owned(), "SYSTEM".to_owned())]);
 
-        set_account_variables(&mut vars, &unknown);
+        set_account_variables(&mut vars, &unknown.lookup_account(None));
 
         assert_eq!(
             var(&vars, "USERNAME"),

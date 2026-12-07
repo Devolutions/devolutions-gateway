@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use devolutions_agent_shared::temp_file::{BATCH_UTF8_PREAMBLE, POWERSHELL_UTF8_ENCODING_PREAMBLE, TmpFileGuard};
 use now_policy_api::ManagerName;
 use tracing::{debug, info, warn};
+use win_api_wrappers::identity::account::AccountWithType;
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::process::Process;
 use win_api_wrappers::security::privilege;
@@ -301,7 +302,13 @@ fn execute_as_system(
 
     info!(session_id, "Running execution plan");
 
-    let output = run_plan(&execution_token, ctx, session_id, process_started)?;
+    let output = run_plan(
+        &execution_token,
+        ctx,
+        session_id,
+        &RequesterAccount::new(&ctx.user_sid),
+        process_started,
+    )?;
 
     info!(
         effective_user = %ctx.effective_user,
@@ -361,7 +368,13 @@ fn execute_as_current_user(
         );
     }
 
-    let output = run_plan(&token, ctx, session_id, process_started)?;
+    let output = run_plan(
+        &token,
+        ctx,
+        session_id,
+        &RequesterAccount::new(&ctx.user_sid),
+        process_started,
+    )?;
 
     info!(exit_code = output.exit_code, "Plan completed under current user token");
 
@@ -390,6 +403,11 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
+    // The account lookup may wait on a domain controller that nothing can interrupt, so it runs before the plan takes its turn, which later plans wait for.
+    // UNTESTED: A LocalSystem plan looks up its requester's account before it takes its turn, and `run_plan` reuses that lookup.
+    // Tests can't obtain the elevated token a LocalSystem plan needs; check that `lookup` is called before `wait_for_other_plans`, and that `run_plan` gets this `requester`.
+    let requester = RequesterAccount::new(&ctx.user_sid);
+    let _ = requester.lookup();
     // The plan takes its turn before `run_plan` reads the machine environment and checks the module folders, since the plan before it can change both, for example with an installer that adds a folder to the machine `PSModulePath`, which Chocolatey reads from the registry when it starts.
     // UNTESTED: The plan holds the lock from before `run_plan` reads the machine environment until `run_plan` returns and closes its cleanup folders, so its checks see what the plan before it left, and another LocalSystem Chocolatey plan of the broker never finds the folders open and fails.
     // Only the ignored end-to-end test reaches this line, and it runs one plan at a time; check that the guard is taken before `run_plan` and stays bound to a named variable until the end of the function.
@@ -407,7 +425,7 @@ fn run_as_local_system(
         effective_user = %ctx.effective_user,
         "Running the elevated plan as LocalSystem in session 0"
     );
-    let output = run_plan(&token, ctx, LOCAL_SYSTEM_SESSION_ID, process_started)?;
+    let output = run_plan(&token, ctx, LOCAL_SYSTEM_SESSION_ID, &requester, process_started)?;
     info!(
         effective_user = %ctx.effective_user,
         exit_code = output.exit_code,
@@ -463,6 +481,7 @@ fn run_plan(
     token: &Token,
     ctx: &ExecutionContext,
     spawn_session_id: u32,
+    requester: &RequesterAccount<'_>,
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     if ctx.cancel_token.is_cancelled() {
@@ -506,7 +525,7 @@ fn run_plan(
     // UNTESTED: Elevated plans pass this environment to every process they create.
     // Tests can't obtain an elevated token, and a call that passed `ChildEnvironment::User` would run an elevated process with the user's environment, or fail in `create_process`; check that each `create_process` call below passes `child_env`.
     let elevated_env = if requires_elevation {
-        Some(ElevatedEnvironment::create(None, &ctx.user_sid)?)
+        Some(ElevatedEnvironment::create(None, requester.lookup())?)
     } else {
         None
     };
@@ -567,7 +586,7 @@ fn run_plan(
 
     // Elevated kills are limited to the requester's processes in the requester's session, also when the plan itself runs as LocalSystem in session 0.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
-        Some(account_display_name(&ctx.user_sid)?)
+        Some(account_display_name(requester)?)
     } else {
         None
     };
@@ -824,11 +843,33 @@ fn kill_command(process_name: &str, session_id: u32, user: Option<&str>) -> Vec<
     command
 }
 
-/// `DOMAIN\name` of the account identified by `sid`, as `taskkill` reports process owners.
-fn account_display_name(sid: &Sid) -> anyhow::Result<String> {
-    let account = sid
-        .lookup_account(None)
-        .with_context(|| format!("failed to look up the account name of '{sid}'"))?;
+/// The account of a plan's requester, looked up at most once.
+///
+/// A lookup may wait on a domain controller that nothing can interrupt, so a plan can look it up before it takes its turn.
+struct RequesterAccount<'a> {
+    sid: &'a Sid,
+    lookup: std::cell::OnceCell<anyhow::Result<AccountWithType>>,
+}
+
+impl<'a> RequesterAccount<'a> {
+    fn new(sid: &'a Sid) -> Self {
+        Self {
+            sid,
+            lookup: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The requester's account, looked up on the first call.
+    fn lookup(&self) -> &anyhow::Result<AccountWithType> {
+        self.lookup.get_or_init(|| self.sid.lookup_account(None))
+    }
+}
+
+/// `DOMAIN\name` of the requester's account, as `taskkill` reports process owners.
+fn account_display_name(requester: &RequesterAccount<'_>) -> anyhow::Result<String> {
+    let account = requester.lookup().as_ref().map_err(|error| {
+        anyhow::anyhow!("{error:#}").context(format!("failed to look up the account name of '{}'", requester.sid))
+    })?;
     Ok(format!(
         "{}\\{}",
         account.domain_name.to_string_lossy(),
@@ -2391,7 +2432,7 @@ mod tests {
             .sid_and_attributes()
             .expect("query the token user")
             .sid;
-        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user.lookup_account(None))
             .expect("build the elevated environment");
 
         for host in powershell_hosts() {
@@ -2434,7 +2475,7 @@ mod tests {
             .sid_and_attributes()
             .expect("query the token user")
             .sid;
-        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user.lookup_account(None))
             .expect("build the elevated environment");
         let output = std::process::Command::new(super::trusted_windows_powershell_executable())
             .args(["-NoProfile", "-NonInteractive", "-Command", "$env:PSModulePath"])
@@ -2606,7 +2647,7 @@ mod tests {
             .sid_and_attributes()
             .expect("query the token user")
             .sid;
-        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user.lookup_account(None))
             .expect("build the elevated environment");
         let chocolatey = ["choco.exe", "install", "example", "-y"].map(str::to_owned);
 
@@ -2671,7 +2712,7 @@ mod tests {
             .sid_and_attributes()
             .expect("query the token user")
             .sid;
-        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+        let elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user.lookup_account(None))
             .expect("build the elevated environment");
         let mut ctx = plan_context(&["choco.exe", "install", "example", "-y"], Elevation::Elevated);
         let prepared = super::PreparedCommand::raw(&ctx.command);
@@ -2736,7 +2777,7 @@ mod tests {
             .sid_and_attributes()
             .expect("query the token user")
             .sid;
-        let mut elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user)
+        let mut elevated = super::ElevatedEnvironment::create(Some(profile_parent.path()), &user.lookup_account(None))
             .expect("build the elevated environment");
         let command = vec!["choco.exe".to_owned(), "install".to_owned(), "example".to_owned()];
         let prepared = super::PreparedCommand::raw(&command);
@@ -2879,10 +2920,10 @@ mod tests {
                 let session_token = user_session_token(session_id, &user_sid).expect("session token");
                 let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
                 token.set_session_id(session_id).expect("set token session");
-                let elevated = token
-                    .is_elevated()
-                    .expect("query token elevation")
-                    .then(|| super::ElevatedEnvironment::create(None, &user_sid).expect("elevated environment"));
+                let elevated = token.is_elevated().expect("query token elevation").then(|| {
+                    super::ElevatedEnvironment::create(None, &user_sid.lookup_account(None))
+                        .expect("elevated environment")
+                });
                 let started: crate::executor::ProcessStartedCallback = std::sync::Arc::new(move |_| {
                     let _ = started_tx.send(());
                 });
@@ -4055,7 +4096,7 @@ mod tests {
     fn account_display_name_uses_domain_and_name() {
         // oracle: mutant Omitting the domain separator from the taskkill account filter.
         let system = Sid::from_well_known(windows::Win32::Security::WinLocalSystemSid, None).expect("SYSTEM SID");
-        let name = account_display_name(&system).expect("look up SYSTEM");
+        let name = account_display_name(&super::RequesterAccount::new(&system)).expect("look up SYSTEM");
         assert!(name.ends_with(r"\SYSTEM"), "{name}");
     }
 
@@ -4194,7 +4235,14 @@ mod tests {
             event_sink: None,
         };
 
-        let error = run_plan(&token, &ctx, session_id, None).expect_err("mismatched token must be rejected");
+        let error = run_plan(
+            &token,
+            &ctx,
+            session_id,
+            &super::RequesterAccount::new(&ctx.user_sid),
+            None,
+        )
+        .expect_err("mismatched token must be rejected");
         assert!(error.to_string().contains("does not match the authorized requirement"));
     }
 

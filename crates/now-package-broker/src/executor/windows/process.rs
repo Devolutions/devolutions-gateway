@@ -1181,10 +1181,10 @@ pub(in crate::executor::windows) mod tests {
 
     /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the test's token is elevated, as for an administrator without UAC.
     pub(in crate::executor::windows) fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
-        token
-            .is_elevated()
-            .expect("query token elevation")
-            .then(|| ElevatedEnvironment::create(None, &token_user(token)).expect("build the elevated environment"))
+        token.is_elevated().expect("query token elevation").then(|| {
+            ElevatedEnvironment::create(None, &token_user(token).lookup_account(None))
+                .expect("build the elevated environment")
+        })
     }
 
     pub(in crate::executor::windows) fn child_environment(
@@ -1609,8 +1609,11 @@ pub(in crate::executor::windows) mod tests {
             utils::environment_block(Some(&current_process_token()), false).expect("load the user environment block");
         user_vars.extend(USER_SET_VARIABLES.map(|(name, value)| (name.to_owned(), value.to_owned())));
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &token_user(&current_process_token()))
-            .expect("build the elevated environment");
+        let elevated = ElevatedEnvironment::create(
+            Some(temp_dir.path()),
+            &token_user(&current_process_token()).lookup_account(None),
+        )
+        .expect("build the elevated environment");
 
         let block = environment_block(ChildEnvironment::Elevated(&elevated), &user_vars);
 
@@ -1629,8 +1632,11 @@ pub(in crate::executor::windows) mod tests {
         let token = current_process_token();
         let session_id = token.session_id().expect("query the token session");
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &token_user(&current_process_token()))
-            .expect("build the elevated environment");
+        let elevated = ElevatedEnvironment::create(
+            Some(temp_dir.path()),
+            &token_user(&current_process_token()).lookup_account(None),
+        )
+        .expect("build the elevated environment");
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let cmd = format!(r"{system_root}\System32\cmd.exe");
         // The output is decoded as UTF-8, so cmd switches to that code page first, as the broker's batch scripts do.
