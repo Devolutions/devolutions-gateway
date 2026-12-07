@@ -79,49 +79,17 @@ impl Process {
     }
 
     pub fn exe_path(&self) -> Result<PathBuf> {
-        // The longest path `QueryFullProcessImageNameW` can return, including the terminating nul.
-        const MAX_IMAGE_PATH_UNITS: usize = 32_768;
-
-        let mut path = vec![0u16; MAX_PATH as usize];
-
-        loop {
-            let mut length = u32::try_from(path.len())?;
-
-            // SAFETY: `path` is a writable buffer of exactly `length` UTF-16 units.
-            let status = unsafe {
+        query_image_path(|buffer, length| {
+            // SAFETY: `query_image_path` passes a writable buffer of exactly `*length` UTF-16 units.
+            unsafe {
                 QueryFullProcessImageNameW(
                     self.handle.raw(),
                     PROCESS_NAME_WIN32,
-                    windows::core::PWSTR(path.as_mut_ptr()),
-                    &mut length,
+                    windows::core::PWSTR(buffer.as_mut_ptr()),
+                    length,
                 )
-            };
-
-            match status {
-                Ok(()) => {
-                    // On success `length` is the character count without the nul and never exceeds the buffer.
-                    let image = path
-                        .get(..length as usize)
-                        .context("image path length exceeds buffer")?;
-                    return Ok(OsString::from_wide(image).into());
-                }
-                Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
-                    // UNTESTED: The loop ends once the buffer reaches `MAX_IMAGE_PATH_UNITS`.
-                    // A buffer that stops growing would retry forever, and no test reaches the cap.
-                    // When changing the growth or this check, confirm every pass either grows the buffer or returns.
-                    if !(path.len() < MAX_IMAGE_PATH_UNITS) {
-                        return Err(error).context("process image path exceeds the longest possible path");
-                    }
-
-                    path.resize((path.len() * 2).min(MAX_IMAGE_PATH_UNITS), 0);
-                }
-                // UNTESTED: Any error other than `ERROR_INSUFFICIENT_BUFFER` returns at once, without growing the buffer.
-                // Growing on such an error would repeat a call that can't succeed and blame the failure on the cap.
-                // The tests still pass if the guard on the arm above is dropped.
-                // When changing the match, confirm that only `ERROR_INSUFFICIENT_BUFFER` reaches the growth arm.
-                Err(error) => return Err(error).context("query process image path"),
             }
-        }
+        })
     }
 
     /// Returns the main image's transfer address and a candidate native path for it.
@@ -1087,6 +1055,40 @@ fn termination_failure_is_complete(wait: WAIT_EVENT) -> Result<bool> {
     }
 }
 
+/// Runs a `QueryFullProcessImageNameW`-shaped `query` with a larger buffer each time it fails with `ERROR_INSUFFICIENT_BUFFER`.
+///
+/// `query` receives a buffer and `length`, set to the buffer's length in UTF-16 units.
+/// On success it sets `length` to the number of units written, without the terminating nul.
+/// Any other error, or a buffer that reached the longest possible path, ends the lookup with an error.
+fn query_image_path(mut query: impl FnMut(&mut [u16], &mut u32) -> windows::core::Result<()>) -> Result<PathBuf> {
+    // The longest path `QueryFullProcessImageNameW` can return, including the terminating nul.
+    const MAX_IMAGE_PATH_UNITS: usize = 32_768;
+
+    let mut path = vec![0u16; MAX_PATH as usize];
+
+    loop {
+        let mut length = u32::try_from(path.len())?;
+
+        match query(&mut path, &mut length) {
+            Ok(()) => {
+                // On success `length` is the character count without the nul and never exceeds the buffer.
+                let image = path
+                    .get(..length as usize)
+                    .context("image path length exceeds buffer")?;
+                return Ok(OsString::from_wide(image).into());
+            }
+            Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                if !(path.len() < MAX_IMAGE_PATH_UNITS) {
+                    return Err(error).context("process image path exceeds the longest possible path");
+                }
+
+                path.resize((path.len() * 2).min(MAX_IMAGE_PATH_UNITS), 0);
+            }
+            Err(error) => return Err(error).context("query process image path"),
+        }
+    }
+}
+
 /// Get the Windows session ID for a given process ID.
 pub fn process_id_to_session(pid: u32) -> Result<u32> {
     let mut session_id = 0;
@@ -1174,10 +1176,12 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
 
-    use super::{Process, termination_failure_is_complete};
+    use super::{Process, query_image_path, termination_failure_is_complete};
 
     const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -1209,6 +1213,44 @@ mod tests {
         child.wait().expect("wait for the process to exit");
 
         exe_path_within_timeout(process).expect_err("the process image path of an exited process is unavailable");
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    fn an_image_path_that_never_fits_ends_the_lookup_with_an_error() {
+        let mut lengths = Vec::new();
+
+        let result = query_image_path(|buffer, length| {
+            assert_eq!(buffer.len(), *length as usize, "the length passed is the buffer's");
+            assert!(lengths.len() < 64, "the lookup kept retrying: {lengths:?}");
+            lengths.push(buffer.len());
+            Err(ERROR_INSUFFICIENT_BUFFER.into())
+        });
+
+        result.expect_err("a path that never fits is an error");
+        assert!(
+            lengths.windows(2).all(|pair| pair[0] < pair[1]),
+            "each retry offers a larger buffer: {lengths:?}"
+        );
+        // A path can be 32,767 UTF-16 units long, so the last buffer must also hold the terminating nul.
+        assert!(
+            lengths.last().is_some_and(|&last| 32_768 <= last),
+            "the last buffer holds the longest path: {lengths:?}"
+        );
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    fn a_failure_other_than_a_short_buffer_ends_the_lookup_at_once() {
+        let mut calls = 0;
+
+        let result = query_image_path(|_, _| {
+            calls += 1;
+            Err(ERROR_ACCESS_DENIED.into())
+        });
+
+        result.expect_err("a failed query is an error");
+        assert_eq!(calls, 1);
     }
 
     // oracle: regression DGW-534
