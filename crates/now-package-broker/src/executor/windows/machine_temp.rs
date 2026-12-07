@@ -145,7 +145,8 @@ pub(super) fn secure_cleanup_folders(
 /// A user can hold an oplock on such an entry, and the broker's open then waits until the holder acknowledges the break, which an uncooperative holder never does.
 /// Ending the wait takes `CancelSynchronousIo`, which only cancels the synchronous I/O a thread waits on, so securing runs on a thread whose I/O can be canceled while this one watches.
 /// The canceled open fails, and securing returns and closes what it opened.
-/// Securing is told to stop before its I/O is canceled, so it renames and deletes nothing after: a canceled check would otherwise read as an entry that others can change.
+/// Securing is told to stop before its I/O is canceled, so no canceled check is read as an entry that others can change and acted on.
+/// A rename or deletion whose check passed just before the stop still runs, on a genuine finding.
 ///
 /// UNTESTED: The securing thread is joined on every path after it is spawned.
 /// A thread left running would keep securing, renaming entries and holding folder handles after the plan returned and released the plan lock, so the next plan would fail with a sharing violation.
@@ -233,12 +234,9 @@ pub(super) struct CleanupFolders {
 ///
 /// UNTESTED: Securing waits on other processes only in synchronous file I/O, which `CancelSynchronousIo` interrupts.
 /// A wait on anything else, such as an event or a lock, would not end at the deadline and would keep the plan, and the lock on LocalSystem Chocolatey plans, held.
-/// Check the waits of this function and of what it calls when changing any of them, including `policy_security::verify_admin_only_folder_tree`, which reaches `verify_folder_contents`, `delete_by_handle` and `rename_file_handle`.
+/// Check the waits of this function and of what it calls when changing any of them, including `policy_security::verify_admin_only_folder_tree`, which reaches `verify_admin_only_folder` and `verify_folder_contents`.
 /// An entry whose security SYSTEM can't read is opened without `SYNCHRONIZE`, and a read-handle oplock on it is broken by the rename aside.
 /// Whether `CancelSynchronousIo` reaches that rename is untested, since the tests hold oplocks only on entries SYSTEM can read; check that a rename held up this way ends at the deadline.
-///
-/// UNTESTED: Nothing is renamed or deleted once `stop` is set.
-/// Tests can't make an I/O fail as canceled at a chosen point without racing the thread; check that each rename aside and deletion follows a check of `stop`.
 fn secure_cleanup_folders_in(
     temp: &Path,
     names: &[&str],
@@ -448,6 +446,10 @@ fn ensure_not_stopped(stop: &AtomicBool) -> anyhow::Result<()> {
 /// Clear `entry`, opened from `path` in `temp_folder`, unless it is a folder only administrators can change, with no entry below it that others can change.
 ///
 /// Fails without renaming or deleting anything once `stop` is set.
+///
+/// UNTESTED: Nothing is renamed or deleted once `stop` is set, and a check canceled by the stop is not read as a finding about the entry.
+/// Tests set `stop` before securing starts, but can't make an I/O fail as canceled at a chosen point without racing the thread.
+/// Check that each call of `delete_by_handle` and `rename_file_handle` follows a check of `stop` that comes after the checks it acts on.
 fn clear_unless_admin_only(
     entry: &Entry,
     temp_folder: &File,
@@ -477,6 +479,7 @@ fn clear_unless_admin_only(
             }
         }
     } else if !entry.inspectable {
+        ensure_not_stopped(stop)?;
         warn!(
             path = %path.display(),
             "Found a folder LocalSystem Chocolatey deletes whose security SYSTEM can't read; renaming it aside"
@@ -763,6 +766,48 @@ mod tests {
             std::fs::read_to_string(aside).expect("read the renamed file"),
             "planted"
         );
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn securing_that_was_told_to_stop_leaves_every_entry_in_place() {
+        let writable_by_users = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
+        let target = tempfile::tempdir().expect("create the junction target");
+
+        for case in ["a junction", "a file", "a folder others can change"] {
+            let temp = tempfile::tempdir().expect("create the temporary folder");
+            let path = temp.path().join(NAME);
+            match case {
+                "a junction" => create_directory_junction(&path, target.path()),
+                "a file" => std::fs::write(&path, "planted").expect("plant the file"),
+                _ => {
+                    create_folder(&path, writable_by_users).expect("plant the folder");
+                    std::fs::write(path.join("planted.txt"), "planted").expect("plant the entry");
+                }
+            }
+
+            let result = secure_cleanup_folders_in(temp.path(), &[NAME], None, &AtomicBool::new(true));
+
+            assert!(result.is_err(), "{case}: securing that was told to stop succeeded");
+            assert_eq!(
+                entries(temp.path()),
+                vec![path.clone()],
+                "{case}: an entry was renamed or deleted"
+            );
+            let metadata = std::fs::symlink_metadata(&path).expect("inspect the planted entry");
+            match case {
+                "a junction" => assert_ne!(
+                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+                    0,
+                    "{case}: the junction is gone"
+                ),
+                "a file" => assert!(metadata.is_file(), "{case}: the file is gone"),
+                _ => assert!(
+                    std::fs::symlink_metadata(path.join("planted.txt")).is_ok(),
+                    "{case}: the planted entry is gone"
+                ),
+            }
+        }
     }
 
     // oracle: regression DGW-515
@@ -1127,6 +1172,8 @@ mod tests {
         assert!(!is_canceled_error(&error), "{error:#}");
         let message = format!("{error:#}");
         assert!(message.contains(&temp.display().to_string()), "{message}");
+        // The securing thread's own failure stays as the cause of the deadline message.
+        assert!(error.chain().count() > 1, "{message}");
     }
 
     // oracle: regression DGW-515

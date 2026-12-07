@@ -36,7 +36,7 @@ use crate::policy_security;
 
 /// How long a canceled process is given to exit after the graceful console
 /// ctrl event before it is forcefully terminated.
-const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(60);
+pub(super) const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(60);
 
 /// Granularity of the wait loop used to observe cancellation requests.
 const WAIT_SLICE_MS: u32 = 500;
@@ -196,6 +196,11 @@ pub(super) fn create_process(
     // `CREATE_NEW_PROCESS_GROUP` makes the child's PID a process group ID so a
     // console ctrl event can later target the whole group for graceful cancellation.
     // A process that goes into a job starts suspended, so that it enters the job before it runs any code.
+    //
+    // UNTESTED: The process enters the job before it runs any code.
+    // A process that ran first could start a child that outlives the plan outside the job, and the plan would neither wait for it nor end it.
+    // A test can't tell: the assignment wins the race against the startup of the processes the tests use even without `CREATE_SUSPENDED`.
+    // When changing this, check that the flag is set whenever a job is given and that the thread is resumed only after the assignment.
     let creation_flags = CREATE_NEW_CONSOLE
         | CREATE_NEW_PROCESS_GROUP
         | NORMAL_PRIORITY_CLASS
@@ -826,8 +831,10 @@ fn start_in_job(job: &PlanJob, process_info: &process::ProcessInformation) -> an
                 .context("failed to resume the process in the plan's job")
         });
     if let Err(error) = started {
-        let _ = process_info.process.terminate(1);
-        let _ = process_info.process.wait(None);
+        // A suspended process that was not ended never exits, so waiting for it would hang.
+        if process_info.process.terminate(1).is_ok() {
+            let _ = process_info.process.wait(None);
+        }
         return Err(error);
     }
     Ok(())

@@ -5,14 +5,23 @@
 //! A process the plan started that outlives it, such as a nested `choco` run started by a package script, would delete the folders after the plan released them.
 //! The job lets the plan find such processes and end them, and ends the whole tree if the broker dies.
 //!
-//! The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and without either breakaway flag, so no descendant can leave it.
+//! The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and without either breakaway flag, so a descendant has no flag that lets it leave the job.
 //!
 //! A canceled or timed-out plan ends the whole job.
 //! A plan that ends otherwise waits for the Chocolatey runs left in the job and ends them at the plan's deadline, then clears the kill-on-close limit before it closes the job.
 //! Other leftovers keep running, because a package may start an application on purpose, and such an application is not the plan's to end.
+//! A leftover that is not a Chocolatey run, such as a script that starts `choco` later, can still run Chocolatey after the plan released the cleanup folders.
 //! A package's MSI runs in the Windows Installer service, outside the job, so neither ending the job nor waiting for its processes covers it.
+//!
+//! UNTESTED: No descendant of a plan process leaves the job.
+//! A process that holds `SeTcbPrivilege`, as the processes of LocalSystem do, may be able to break away whatever the job's limits are; this is unverified.
+//! A process outside the job is neither waited for nor ended, so a Chocolatey run among them can delete the cleanup folders after the plan released them.
+//! Check, from a LocalSystem process in the job, whether a descendant can leave it, for example through `CREATE_BREAKAWAY_FROM_JOB` or by assigning itself to another job.
 
+use std::ffi::OsString;
 use std::mem::{offset_of, size_of};
+use std::os::windows::ffi::OsStringExt as _;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -26,7 +35,11 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW,
+};
+use windows::core::PWSTR;
 
 use crate::operation_tracker::OperationTracker;
 
@@ -35,6 +48,12 @@ const TERMINATED_EXIT_CODE: u32 = 1;
 
 /// How long waiting for a Chocolatey run lasts before the job is listed again and the plan's cancellation is checked.
 const WAIT_SLICE_MS: u32 = 100;
+
+/// How long the plan waits for the Chocolatey runs it terminated at its deadline to exit, before it lists the job again.
+const TERMINATE_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest path `QueryFullProcessImageNameW` returns, in UTF-16 units.
+const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 
 /// A job object that holds every process of one plan.
 ///
@@ -88,10 +107,13 @@ impl PlanJob {
             let members = match self.members() {
                 Ok(members) => members,
                 Err(error) => {
+                    // Without the listing, the plan can't tell whether a Chocolatey run is left, and the caller releases the cleanup folders next, which a leftover run could then delete.
+                    // Ending the whole job is the one step that needs no listing, so it ends any such run.
                     warn!(
                         error = format!("{error:#}"),
-                        "Failed to list the processes left in the plan's job; not waiting for them"
+                        "Failed to list the processes left in the plan's job; ending the job"
                     );
+                    self.terminate()?;
                     break;
                 }
             };
@@ -115,12 +137,26 @@ impl PlanJob {
                     count = running.len(),
                     "A leftover Chocolatey run is still going at the plan's deadline; terminating it"
                 );
-                for process in running {
+                let mut failed = false;
+                for process in &running {
                     if let Err(error) = process.terminate(TERMINATED_EXIT_CODE) {
                         warn!(%error, "Failed to terminate a leftover Chocolatey run");
+                        failed = true;
                     }
                 }
-                break;
+                if failed {
+                    // A run that stays alive would be found again at every listing, so end the job and stop.
+                    self.terminate()?;
+                    break;
+                }
+
+                // A run that just ended may have started another, which the next listing finds.
+                let until = Instant::now() + TERMINATE_WAIT;
+                for process in running {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    let _ = process.wait(Some(u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX)));
+                }
+                continue;
             }
 
             // The wait ends as soon as this run exits, and a nested run it started is found by the next listing.
@@ -144,10 +180,19 @@ impl PlanJob {
                 continue;
             };
             // The listing names a process by its ID, which Windows can give to another process once the first exits; the handle names the process itself.
-            if !self.contains(&process)? {
-                continue;
+            match self.contains(&process) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    debug!(
+                        pid,
+                        error = format!("{error:#}"),
+                        "Failed to query whether a process is in the plan's job; skipping it"
+                    );
+                    continue;
+                }
             }
-            let is_chocolatey = match process.exe_path() {
+            let is_chocolatey = match image_path(&process) {
                 Ok(path) => path
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("choco.exe")),
@@ -200,7 +245,7 @@ impl PlanJob {
                 }
                 Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => {
                     // Processes can join the job between the query and the retry, so leave room.
-                    capacity = header.NumberOfAssignedProcesses as usize + 16;
+                    capacity = capacity.max(header.NumberOfAssignedProcesses as usize + 16);
                 }
                 Err(error) => return Err(error).context("QueryInformationJobObject failed"),
             }
@@ -243,6 +288,30 @@ impl PlanJob {
     }
 }
 
+/// The path of the image file of `process`.
+///
+/// Fails for any reason `QueryFullProcessImageNameW` does, such as a process that has exited while its handle is still open.
+fn image_path(process: &Process) -> anyhow::Result<PathBuf> {
+    let mut buffer = vec![0u16; MAX_IMAGE_PATH_UNITS];
+    let mut length = u32::try_from(buffer.len()).expect("the buffer length fits into u32");
+
+    // SAFETY: The process handle is open, and `buffer` holds `length` UTF-16 units.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process.handle.raw(),
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    }
+    .context("QueryFullProcessImageNameW failed")?;
+
+    let path = buffer
+        .get(..length as usize)
+        .context("QueryFullProcessImageNameW returned a length beyond its buffer")?;
+    Ok(PathBuf::from(OsString::from_wide(path)))
+}
+
 /// A process in the job.
 struct Member {
     process: Process,
@@ -260,7 +329,7 @@ mod tests {
 
     use super::*;
     use crate::executor::windows::process::tests::{child_environment, elevated_environment_for};
-    use crate::executor::windows::process::{OutputCapture, create_process};
+    use crate::executor::windows::process::{CANCEL_GRACE_PERIOD, OutputCapture, create_process};
     use crate::impersonation::tests::current_process_token;
 
     /// How long a process that a test leaves running sleeps, if nothing ends it first.
@@ -391,13 +460,13 @@ mod tests {
 
     // oracle: regression DGW-515
     #[test]
-    fn a_process_that_the_plan_starts_is_in_the_job_before_it_runs() {
+    fn a_child_of_a_plan_process_belongs_to_the_job() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let pid_file = dir.path().join("pid");
         let job = PlanJob::create().expect("create the job");
         let mut reaper = Reaper(Vec::new());
 
-        // The root starts its child at once, as its first act; the child belongs to the job only if the root was in it from its first instruction.
+        // The child belongs to the job because it inherited the job from the root, which was in it when it started the child.
         run_in_job(&job, &start_sleeper(&ping(), SLEEP_SECONDS, &pid_file), None).expect("run the root");
 
         let child = reaper.adopt(read_pid(&pid_file));
@@ -513,11 +582,32 @@ mod tests {
     }
 
     fn image_name(process: &Process) -> Option<String> {
-        process
-            .exe_path()
+        image_path(process)
             .ok()?
             .file_name()
             .map(|name| name.to_string_lossy().to_ascii_lowercase())
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn the_image_path_of_a_process_that_has_exited_is_an_error_not_a_hang() {
+        let mut child = std::process::Command::new(system_path(r"System32\cmd.exe"))
+            .args(["/d", "/c", "exit"])
+            .spawn()
+            .expect("start a process that ends at once");
+        let process = open(child.id());
+        child.wait().expect("wait for the process to end");
+
+        // The call runs on a thread, so that a regression to a loop fails the test instead of hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(image_path(&process).map(drop));
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("reading the image path of an exited process did not return");
+
+        result.expect_err("an exited process has no image path to read");
     }
 
     // oracle: regression DGW-515
@@ -574,7 +664,7 @@ mod tests {
             "unexpected error: {error:#}"
         );
         assert!(
-            elapsed < Duration::from_secs(50),
+            elapsed < CANCEL_GRACE_PERIOD.saturating_sub(Duration::from_secs(10)),
             "the root did not exit on the ctrl event, so this run did not reach the job through the root's exit"
         );
         for member in &members {
