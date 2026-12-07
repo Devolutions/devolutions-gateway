@@ -462,13 +462,12 @@ jobs:
         run: sccache --show-stats
 
   check-dependencies:
-    name: Check no ${{ matrix.banned }} in ${{ matrix.package }} [${{ matrix.target }}]
+    name: Check Rustls provider in ${{ matrix.package }} [${{ matrix.target }}]
     needs: [preflight]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        banned: [aws-lc-rs]
         target: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
         package: [devolutions-gateway, jetsocat]
 
@@ -479,7 +478,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Check
-        run: ./ci/check-crate-is-not-in-the-tree.ps1 -Package '${{ matrix.package }}' -UnwantedDependency '${{ matrix.banned }}' -Target '${{ matrix.target }}'
+        run: ./ci/check-rustls-provider.ps1 -Package '${{ matrix.package }}' -Target '${{ matrix.target }}'
         shell: pwsh
 
   jetsocat:
