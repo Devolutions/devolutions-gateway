@@ -232,6 +232,10 @@ fn secure_cleanup_folders_in(
 /// The machine `TEMP` value `temp` as Chocolatey resolves it in a process whose environment is `vars`.
 ///
 /// .NET expands a `REG_EXPAND_SZ` value as it reads it, and Chocolatey expands the result again.
+///
+/// Chocolatey resolves the value again for its cleanup at the end of the run, after `Update-SessionEnvironment` may have added the variables of SYSTEM's own `HKCU\Environment`.
+/// Both resolve to the same folder unless the machine `TEMP` value names a variable that SYSTEM's `HKCU\Environment` defines differently.
+/// Only administrators and SYSTEM can set either value, and Windows' default, `%SystemRoot%\TEMP`, resolves to the same folder after a refresh.
 fn chocolatey_temp_folder(temp: RegistryString, vars: &HashMap<String, String>) -> String {
     let temp = if temp.expandable {
         elevated_env::expand_variables(&temp.value, vars)
