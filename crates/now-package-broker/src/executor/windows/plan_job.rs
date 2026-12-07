@@ -36,8 +36,9 @@ use win_api_wrappers::process::Process;
 use windows::Win32::Foundation::{ERROR_MORE_DATA, WAIT_TIMEOUT};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -118,17 +119,12 @@ impl PlanJob {
         // UNTESTED: A terminated run that is slow to exit is not terminated again, so its second termination can't fail and end the whole job, with the leftovers that should keep running.
         // The tests' runs exit as soon as they are terminated; when changing this, check that `pending` leaves out every run in `terminated` whose process ID can be read, and that each terminated run is added to it.
         let mut terminated: Vec<Process> = Vec::new();
-        // The runs a listing named that had exited by the time the release checked them.
-        // Such a run may have started another run after the listing, which only a new listing finds, so the release lists the job again before it ends.
-        // Each handle keeps its process ID from being reused, so a run found here doesn't make a later listing count as having found another.
-        // UNTESTED: A Chocolatey run that exits right after a listing, having started another run, doesn't let the release end while that other run still goes.
-        // The other run would delete the cleanup folders after the plan released them, and tests can't make a run exit between the listing and the check.
-        // When changing this, check that the loop ends only after a listing in which every run named is going, terminated, or already in `exited`.
-        let mut exited: Vec<Process> = Vec::new();
 
         loop {
-            let members = match self.members() {
-                Ok(members) => members,
+            // Counted before the listing, so that a process that joins the job after it changes the count.
+            let listed = self.processes_joined().and_then(|joined| Ok((joined, self.members()?)));
+            let (joined, members) = match listed {
+                Ok(listed) => listed,
                 Err(error) => {
                     // Without the listing, the plan can't tell whether a Chocolatey run is left, and the caller releases the cleanup folders next, which a leftover run could then delete.
                     // Ending the whole job is the one step that needs no listing, so it ends any such run.
@@ -144,34 +140,37 @@ impl PlanJob {
                 }
             };
             let mut pending: Vec<Process> = Vec::new();
-            let mut found_exited = false;
             for process in members
                 .into_iter()
                 .filter(|member| member.is_chocolatey)
                 .map(|member| member.process)
             {
                 let pid = process.process_id().ok();
-                if pid.is_some()
-                    && terminated
-                        .iter()
-                        .chain(&exited)
-                        .any(|seen| seen.process_id().ok() == pid)
-                {
+                if pid.is_some() && terminated.iter().any(|seen| seen.process_id().ok() == pid) {
                     continue;
                 }
                 if process.wait(Some(0)).is_ok_and(|status| status == WAIT_TIMEOUT) {
                     pending.push(process);
-                } else if pid.is_some() {
-                    // Only a run whose process ID can be read is recognized in a later listing, so only such a run makes the release list again, which could otherwise go on forever.
-                    found_exited = true;
-                    exited.push(process);
                 }
             }
             let Some(first) = pending.first() else {
-                if found_exited {
-                    continue;
+                // A run the listing named may have exited before the release checked it, and may have started another run first, which joined the job after the listing.
+                // UNTESTED: The release ends only after a listing during which no process joined the job, so a Chocolatey run started by a run that exited right after the listing is found.
+                // The other run would delete the cleanup folders after the plan released them, and tests can't make a run exit between the listing and the check.
+                // When changing this, check that the count is taken before the listing and compared once the listed runs are checked.
+                match self.processes_joined() {
+                    Ok(now) if now == joined => break,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        // Without the count, the plan can't tell whether a run joined the job, and ending the whole job ends any such run.
+                        warn!(
+                            error = format!("{error:#}"),
+                            "Failed to count the processes of the plan's job; ending the job"
+                        );
+                        self.terminate()?;
+                        break;
+                    }
                 }
-                break;
             };
 
             if cancel.is_cancelled() {
@@ -285,6 +284,26 @@ impl PlanJob {
         unsafe { IsProcessInJob(process.handle.raw(), Some(self.job.raw()), &mut result) }
             .context("IsProcessInJob failed")?;
         Ok(result.as_bool())
+    }
+
+    /// How many processes have joined the job since it was created, those that exited included.
+    fn processes_joined(&self) -> anyhow::Result<u32> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let length =
+            u32::try_from(size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>()).expect("the structure is small");
+
+        // SAFETY: The job handle is open, and `accounting` is `length` bytes long.
+        unsafe {
+            QueryInformationJobObject(
+                Some(self.job.raw()),
+                JobObjectBasicAccountingInformation,
+                (&raw mut accounting).cast(),
+                length,
+                None,
+            )
+        }
+        .context("QueryInformationJobObject failed")?;
+        Ok(accounting.TotalProcesses)
     }
 
     fn process_ids(&self) -> anyhow::Result<Vec<u32>> {
