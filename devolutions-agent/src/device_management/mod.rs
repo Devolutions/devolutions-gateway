@@ -1,6 +1,8 @@
 //! Handles device-management requests for UniGetUI discovery, package inventory and software catalogs.
 
 mod context;
+#[cfg(any(windows, test))]
+mod machine_scope;
 #[cfg(windows)]
 mod operation;
 #[cfg(any(windows, test))]
@@ -11,6 +13,8 @@ mod rescan;
 mod unigetui;
 #[cfg(any(windows, test))]
 mod user_registry;
+#[cfg(any(windows, test))]
+mod windows_installer;
 
 #[cfg(windows)]
 use std::sync::Arc;
@@ -518,7 +522,17 @@ async fn collect_inventory(
         .request("GetInventorySnapshot", serde_json::json!({}))
         .await
         .context("safe UniGetUI inventory snapshot is unavailable")?;
-    unigetui::parse_snapshot(snapshot)
+    let snapshot = unigetui::parse_snapshot(snapshot)?;
+
+    // UNTESTED: Every inventory reply passes through the machine-scope proof, and a row keeps the unknown scope `parse_snapshot` gave it unless the proof replaces it.
+    // Tests reach neither UniGetUI nor the registry here; check that no other path builds an inventory reply when changing this function.
+    tokio::task::spawn_blocking(move || {
+        let mut snapshot = snapshot;
+        machine_scope::prove_machine_rows(&mut snapshot.packages);
+        snapshot
+    })
+    .await
+    .context("machine-scope worker failed")
 }
 
 #[cfg(not(windows))]
