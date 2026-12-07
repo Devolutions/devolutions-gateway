@@ -26,7 +26,7 @@ pub mod session_manager;
 #[cfg(windows)]
 pub mod updater;
 
-pub(crate) fn http_client_builder() -> anyhow::Result<reqwest::ClientBuilder> {
+pub(crate) fn http_client_builder() -> reqwest::Result<reqwest::ClientBuilder> {
     let builder = reqwest::Client::builder().tls_backend_rustls();
     let has_cert_dir = std::env::var_os("SSL_CERT_DIR")
         .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| !dir.as_os_str().is_empty()));
