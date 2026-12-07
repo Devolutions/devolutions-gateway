@@ -798,7 +798,7 @@ async fn execute_with(
     pending: Pending,
     agent_product_code: AgentProductCodeLookup,
 ) -> Settled {
-    // Nothing is delivered before the bypass request below, so earlier failures are definite.
+    // Nothing reaches UniGetUI before the `ExecutePackageOperation` request below, so earlier failures are definite.
     if !context.remote_writes_enabled() {
         return pending
             .finish(failure("remote package writes are disabled"), false)

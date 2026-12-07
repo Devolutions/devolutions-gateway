@@ -364,9 +364,9 @@ impl BypassTokenStore {
         secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
 
         let mut state = self.state.lock();
-        state.bypass_tokens.retain(|_, entry| entry.expires_at > now);
+        state.bypass_tokens.retain(|_, entry| now < entry.expires_at);
 
-        if state.bypass_tokens.len() >= MAX_PENDING_BYPASS_TOKENS {
+        if MAX_PENDING_BYPASS_TOKENS <= state.bypass_tokens.len() {
             return Err(IssueError::Full);
         }
 
@@ -414,7 +414,7 @@ impl BypassTokenStore {
         // The bypass token is removed and its record created under one lock, so concurrent duplicates cannot both win.
         let mut state = self.state.lock();
         let now = now();
-        state.bypass_tokens.retain(|_, entry| entry.expires_at > now);
+        state.bypass_tokens.retain(|_, entry| now < entry.expires_at);
 
         match state.bypass_tokens.get(&key) {
             Some(entry) if entry.sid == caller.sid && entry.request == request => {

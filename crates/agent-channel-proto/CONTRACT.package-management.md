@@ -405,6 +405,7 @@ The request uses `Content-Type: application/json`, `Accept: application/json` an
 The 1.x wire names keep the spelling they shipped with: the `execute-grant` route, the `X-Devolutions-Package-Grant` header, the `GrantExecutionResponse` and `RemoteGrant` values, and the `grant` argument of `ExecutePackageOperation`.
 The 2.0 bypass route, `POST /v2/package-requests/execute-bypass`, and its request, response and errors are specified in [`policies/CONTRACT.wire.md` §bypass][Broker wire contract bypass] of now-libraries, not here.
 For the 2.0 route, this contract specifies only how the Agent issues a bypass token, what the token binds, and the Agent's side of the operation.
+Unless a rule names the 2.0 route, the rules of this section apply to the 1.x route.
 The 1.x route's request, response and errors remain specified in this contract.
 Before sending the bypass token, UniGetUI authenticates the pipe server as the live Broker service.
 It uses the server authentication in `CONTRACT.package-management.md §registration`.
@@ -463,9 +464,9 @@ Otherwise, it refuses an uninstall that names the Devolutions Agent with the kno
 The Agent decides both refusals before it mints a bypass token, and each is the reported failure even when the Broker, the target user or every UniGetUI instance is unavailable.
 An uninstall that the Agent does not admit, that arrives while remote writes are disabled, or that the Agent rejects as invalid gets the result of that check instead, and nothing is started for it either.
 Unlike the capacity failures, the Agent records both refusals, so a repeated delivery of the operation ID returns the recorded failure.
-The Broker applies the same rule on the bypass route without consulting local policy, before it consumes a bypass token.
-When the Broker cannot read the installed product code, it rejects every `Uninstall` bypass request with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
-Otherwise, it rejects an `Uninstall` bypass request that names the Devolutions Agent with the same status and code and the `Message` `the package broker does not uninstall the Devolutions Agent`.
+The Broker applies the same rule on the 1.x bypass route without consulting local policy, before it consumes a bypass token.
+When the Broker cannot read the installed product code, it rejects every `Uninstall` 1.x bypass request with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
+Otherwise, it rejects an `Uninstall` 1.x bypass request that names the Devolutions Agent with the same status and code and the `Message` `the package broker does not uninstall the Devolutions Agent`.
 A remote install or update of the Devolutions Agent is not refused by this rule.
 
 The Broker requires `RequestKind` to be `PackageRequest` and `RequestVersion` to be `1.0`.
@@ -600,9 +601,9 @@ Local broker policy is bypassed only for a valid DVLS-authorized operation; loca
 The exact requested-version semantics for each operation are provisional as described in `CONTRACT.package-management.md §provisional-decisions`.
 
 <a id="broker-grant-response"></a>
-## Broker bypass response
+## Broker 1.x bypass response
 
-A successful bypass execution returns HTTP 200, `Content-Type: application/json` and a JSON object with the following fields.
+A successful 1.x bypass execution returns HTTP 200, `Content-Type: application/json` and a JSON object with the following fields.
 All fields are required and non-null unless marked optional.
 Unknown or duplicate members are rejected at every object level.
 
@@ -628,9 +629,9 @@ It does not rely on response headers, which the named-pipe transport may not exp
 If required output is unavailable, truncated, overflowed, stolen or unparseable, the result is `UNKNOWN` unless another trusted source establishes the outcome.
 
 <a id="broker-grant-errors"></a>
-## Broker bypass errors
+## Broker 1.x bypass errors
 
-Except for an older Broker's 404, a rejected request returns an `ErrorResponse` JSON object with required `ResponseKind`, `ResponseVersion`, `Server`, `Code` and `Message` fields.
+Except for an older Broker's 404, a rejected 1.x bypass request returns an `ErrorResponse` JSON object with required `ResponseKind`, `ResponseVersion`, `Server`, `Code` and `Message` fields.
 `ResponseKind` is `ErrorResponse`, `ResponseVersion` is `1.0`, and `Server` has the same shape as in `CONTRACT.package-management.md §broker-grant-response`.
 `Message` is a nonempty string of at most 2,048 characters.
 An optional non-null `Details` array contains objects with optional nullable `Code` and `Path` strings of at most 128 and 512 characters, respectively, and a required nonempty `Message` of at most 2,048 characters.
