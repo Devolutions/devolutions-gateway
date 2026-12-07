@@ -388,7 +388,7 @@ const PUSH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many viewer counts a producer may fall behind before it misses the oldest ones.
 const VIEWER_COUNTS_KEPT: usize = 64;
 
-/// Counts the viewers that stream a recording session live.
+/// Counts the announced viewers that stream a recording session live.
 #[derive(Clone, Debug)]
 pub(crate) struct ShadowViewers(Arc<Mutex<ViewerCount>>);
 
@@ -399,7 +399,7 @@ struct ViewerCount {
     changes: broadcast::Sender<usize>,
 }
 
-/// The number of live viewers when a producer connected, and every number after that.
+/// The number of announced live viewers when a producer connected, and every number after that.
 struct ViewerCounts {
     current: usize,
     changes: broadcast::Receiver<usize>,
@@ -413,13 +413,20 @@ impl ShadowViewers {
         })))
     }
 
-    /// Counts one more viewer until the returned [`ShadowViewer`] is dropped.
-    pub(crate) fn join(&self) -> ShadowViewer {
+    /// Counts one more announced viewer until the returned [`ShadowViewer`] is dropped.
+    ///
+    /// A silent viewer is never counted.
+    pub(crate) fn join(&self, presence: ViewerPresence) -> Option<ShadowViewer> {
+        match presence {
+            ViewerPresence::Announced => {}
+            ViewerPresence::Silent => return None,
+        }
+
         let mut viewers = self.0.lock();
         viewers.count += 1;
         // No producer is connected when nobody listens.
         let _ = viewers.changes.send(viewers.count);
-        ShadowViewer(self.clone())
+        Some(ShadowViewer(self.clone()))
     }
 
     fn subscribe(&self) -> ViewerCounts {
@@ -432,7 +439,14 @@ impl ShadowViewers {
     }
 }
 
-/// One viewer that streams a recording session live.
+/// Whether a shadow viewer asked to be counted in the `viewers` push events of the recording it streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewerPresence {
+    Announced,
+    Silent,
+}
+
+/// One announced viewer that streams a recording session live.
 pub(crate) struct ShadowViewer(ShadowViewers);
 
 impl Drop for ShadowViewer {
@@ -2100,13 +2114,35 @@ mod tests {
         push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
 
         let viewers = viewers(&harness, id).await;
-        let first = viewers.join();
+        let first = viewers.join(ViewerPresence::Announced);
         push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
-        let second = viewers.join();
+        let second = viewers.join(ViewerPresence::Announced);
         push.expect_event(r#"{"kind":"viewers","count":2}"#).await;
         drop(first);
         push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
         drop(second);
+        push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
+    }
+
+    // oracle: intent devolutions-gateway/src/recording.intent.md §push-events
+    #[tokio::test]
+    async fn a_viewer_that_does_not_ask_to_be_announced_is_not_counted() {
+        use tokio::io::AsyncReadExt as _;
+
+        let harness = Harness::start();
+        let id = Uuid::new_v4();
+        let mut push = Push::start(&harness, id, PushProtocolVersion::V2);
+
+        push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
+
+        let viewers = viewers(&harness, id).await;
+        let _silent = viewers.join(ViewerPresence::Silent);
+        let read = tokio::time::timeout(Duration::from_millis(200), push.producer.read_u8()).await;
+        assert!(read.is_err(), "Gateway told the producer of a silent viewer: {read:?}");
+
+        let announced = viewers.join(ViewerPresence::Announced);
+        push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
+        drop(announced);
         push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
     }
 
@@ -2118,7 +2154,7 @@ mod tests {
         let mut push = Push::start(&harness, id, PushProtocolVersion::V2);
         push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
 
-        drop(viewers(&harness, id).await.join());
+        drop(viewers(&harness, id).await.join(ViewerPresence::Announced));
 
         push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
         push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
@@ -2134,7 +2170,7 @@ mod tests {
             .connect(id, WEBM, Duration::ZERO)
             .await
             .expect("first connection");
-        let viewer_of_the_ended_stream = viewers(&harness, id).await.join();
+        let viewer_of_the_ended_stream = viewers(&harness, id).await.join(ViewerPresence::Announced);
         harness.disconnect(id).await;
 
         let mut push = Push::start(&harness, id, PushProtocolVersion::V2);
@@ -2142,7 +2178,7 @@ mod tests {
         push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
         let new_viewers = viewers(&harness, id).await;
         drop(viewer_of_the_ended_stream);
-        let _viewer = new_viewers.join();
+        let _viewer = new_viewers.join(ViewerPresence::Announced);
         push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
     }
 
@@ -2162,7 +2198,7 @@ mod tests {
             }
         };
 
-        let _viewer = viewers.join();
+        let _viewer = viewers.join(ViewerPresence::Announced);
 
         let read = tokio::time::timeout(Duration::from_millis(200), push.producer.read_u8()).await;
         assert!(read.is_err(), "Gateway sent a V1 producer {read:?}");
@@ -2175,7 +2211,7 @@ mod tests {
         let id = Uuid::new_v4();
         let mut push = Push::start(&harness, id, PushProtocolVersion::V2);
         push.expect_event(r#"{"kind":"viewers","count":0}"#).await;
-        let _viewer = viewers(&harness, id).await.join();
+        let _viewer = viewers(&harness, id).await.join(ViewerPresence::Announced);
         push.expect_event(r#"{"kind":"viewers","count":1}"#).await;
 
         push.disconnect().await;

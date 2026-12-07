@@ -33,7 +33,9 @@ use crate::api::heartbeat::recording_storage_health;
 use crate::artifacts::JrecArtifacts;
 use crate::extract::{JrecToken, RecordingDeleteScope, RecordingsReadScope};
 use crate::http::{HttpError, HttpErrorBuilder};
-use crate::recording::{PUSH_PROTOCOL_V2, PushEnd, PushOutcome, PushProtocolVersion, RecordingMessageSender};
+use crate::recording::{
+    PUSH_PROTOCOL_V2, PushEnd, PushOutcome, PushProtocolVersion, RecordingMessageSender, ViewerPresence,
+};
 use crate::token::{JrecTokenClaims, RecordingFileType, RecordingOperation};
 
 /// Read chunk size when streaming a finished session ZIP from the temp file.
@@ -69,6 +71,26 @@ pub fn make_router<S>(state: DgwState) -> Router<S> {
 #[serde(rename_all = "camelCase")]
 struct JrecPushQueryParam {
     file_type: RecordingFileType,
+}
+
+#[derive(Deserialize)]
+struct ShadowQueryParam {
+    /// Whether the viewer asks to be counted in the `viewers` push events of the recording.
+    ///
+    /// Only `true` and `false` are accepted, and once.
+    /// A request whose `announce` Gateway cannot read is refused rather than taken as silent.
+    #[serde(default)]
+    announce: bool,
+}
+
+impl ShadowQueryParam {
+    fn presence(&self) -> ViewerPresence {
+        if self.announce {
+            ViewerPresence::Announced
+        } else {
+            ViewerPresence::Silent
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -999,6 +1021,7 @@ async fn shadow_recording(
         ..
     }): State<DgwState>,
     extract::Path(id): extract::Path<Uuid>,
+    Query(query): Query<ShadowQueryParam>,
     JrecToken(claims): JrecToken,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -1023,7 +1046,11 @@ async fn shadow_recording(
         return reject_shadow(ws, ShadowCloseCode::InternalError);
     }
 
-    crate::streaming::stream_recording(ws, shutdown_signal, stream_state, viewers, id).await
+    // UNTESTED: the viewer's choice reaches the viewer count only through this call.
+    // A viewer counted without asking tells the recorded user of a watcher who chose to stay silent.
+    // No test opens `/shadow`, which needs the XMF library.
+    // When changing this, keep passing the presence that the request itself carries.
+    crate::streaming::stream_recording(ws, shutdown_signal, stream_state, viewers, query.presence(), id).await
 }
 
 #[cfg(test)]
@@ -1034,6 +1061,30 @@ mod tests {
     use zip::ZipArchive;
 
     use super::*;
+
+    // oracle: intent devolutions-gateway/src/recording.intent.md §push-events
+    #[rstest::rstest]
+    #[case::asks_to_be_announced("/jet/jrec/shadow/id?announce=true", ViewerPresence::Announced)]
+    #[case::does_not_ask("/jet/jrec/shadow/id", ViewerPresence::Silent)]
+    #[case::asks_not_to_be_announced("/jet/jrec/shadow/id?announce=false", ViewerPresence::Silent)]
+    fn a_shadow_request_says_whether_its_viewer_is_announced(#[case] uri: &str, #[case] expected: ViewerPresence) {
+        let uri = uri.parse().expect("valid URI");
+        let Query(query) = Query::<ShadowQueryParam>::try_from_uri(&uri).expect("valid query");
+
+        assert_eq!(query.presence(), expected);
+    }
+
+    // oracle: the doc comment of `ShadowQueryParam::announce`
+    #[rstest::rstest]
+    #[case::a_number("/jet/jrec/shadow/id?announce=1")]
+    #[case::another_casing("/jet/jrec/shadow/id?announce=TRUE")]
+    #[case::no_value("/jet/jrec/shadow/id?announce=")]
+    #[case::asked_twice("/jet/jrec/shadow/id?announce=true&announce=true")]
+    fn a_shadow_request_with_an_unclear_announce_is_refused(#[case] uri: &str) {
+        let uri = uri.parse().expect("valid URI");
+
+        assert!(Query::<ShadowQueryParam>::try_from_uri(&uri).is_err());
+    }
 
     #[test]
     fn rejects_unsafe_recording_file_names() {

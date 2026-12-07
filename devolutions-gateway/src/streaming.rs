@@ -17,7 +17,7 @@ use video_streamer::{
     RecordingClip, RecordingEvent, SHADOW_PROTOCOL_V2, SessionConfig, ShadowProtocolVersion, StartAt, stream_session,
 };
 
-use crate::recording::ShadowViewers;
+use crate::recording::{ShadowViewers, ViewerPresence};
 use crate::token::RecordingFileType;
 
 /// What viewers know about one recording session.
@@ -119,6 +119,7 @@ pub(crate) async fn stream_recording(
     shutdown_signal: ShutdownSignal,
     stream_state: watch::Receiver<RecordingStreamState>,
     viewers: ShadowViewers,
+    presence: ViewerPresence,
     recording_id: Uuid,
 ) -> Response {
     // One read decides everything below, so a concurrent reconnection can’t mix two states.
@@ -169,7 +170,7 @@ pub(crate) async fn stream_recording(
                     () = opening_shutdown.wait() => return,
                 }
 
-                let _viewer = viewers.join();
+                let _viewer = viewers.join(presence);
                 let shutdown_notify = Arc::new(Notify::new());
                 let notify = Arc::clone(&shutdown_notify);
                 let data_appended = stream_state.clone();
@@ -201,7 +202,8 @@ pub(crate) async fn stream_recording(
             let (ws, version) = negotiate_shadow_protocol(ws);
             debug!(%recording_id, ?version, "Negotiated shadow protocol");
             ws.on_upgrade(move |socket| async move {
-                if let Err(error) = setup_webm_streaming(stream_state, socket, shutdown_signal, version, viewers).await
+                if let Err(error) =
+                    setup_webm_streaming(stream_state, socket, shutdown_signal, version, viewers, presence).await
                 {
                     error!(error = format!("{error:#}"), "WebM streaming failed");
                 }
@@ -340,6 +342,7 @@ async fn setup_webm_streaming(
     shutdown_signal: ShutdownSignal,
     version: ShadowProtocolVersion,
     viewers: ShadowViewers,
+    presence: ViewerPresence,
 ) -> anyhow::Result<()> {
     let mut session_shutdown = shutdown_signal.clone();
     let (websocket_stream, close_handle) = crate::ws::handle_messages(
@@ -366,7 +369,7 @@ async fn setup_webm_streaming(
     let mut viewer = None;
     let counted_viewer = &mut viewer;
     let start_source = move || async move {
-        *counted_viewer = Some(viewers.join());
+        *counted_viewer = viewers.join(presence);
         Ok(recording_event_stream(stream_state))
     };
     let transport = ViewerTransport { requests, responses };
