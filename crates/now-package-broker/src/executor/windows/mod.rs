@@ -533,8 +533,8 @@ fn run_plan(
         // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan secures the folders again.
         // UNTESTED: The plan passes its profile, so a machine `TEMP` named after a profile variable keeps no folder open in it and the profile can be removed after the run.
         // No runner has such a machine `TEMP`; check that this argument stays the plan's own profile.
-        let secured = machine_temp::secure_cleanup_folders(elevated.vars(), elevated.profile());
-        // Securing the folders checks every entry below a folder found there, and a cancellation meanwhile takes precedence over the outcome.
+        let secured = machine_temp::secure_cleanup_folders(elevated.vars(), elevated.profile(), &ctx.cancel_token);
+        // Securing the folders checks every entry below a folder found there, and a cancellation meanwhile ends it and takes precedence over the outcome.
         // UNTESTED: A LocalSystem plan canceled while the folders were being secured reports the cancellation, even when securing them failed.
         // Tests can't obtain an elevated token; check that this test stays between securing the folders and the first process.
         if ctx.cancel_token.is_cancelled() {

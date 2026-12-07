@@ -14,8 +14,8 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use parking_lot::{Mutex, MutexGuard};
@@ -95,9 +95,19 @@ pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::
     }
 }
 
+/// How long securing the cleanup folders may take before the plan is refused.
+///
+/// Securing touches only a few local folders and normally takes milliseconds.
+/// Taking longer means another process is holding up an open, for example with an oplock it doesn't release, and users can create such entries in the machine `TEMP`.
+const SECURE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How often securing is checked for having finished, and, once it is canceled or past its deadline, interrupted again.
+const SECURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Leave each folder Chocolatey deletes from the machine `TEMP` as a folder only administrators can change, and keep it open until the returned guard is dropped.
 ///
 /// Nothing is secured when the machine `TEMP` resolves into `run_profile`, the profile folder of the plan whose environment `vars` is.
+/// Securing ends within [`SECURE_DEADLINE`], and as soon as `cancel_token` fires, with every handle it opened closed again.
 //
 // FIXME: The broker protects these folders only because Chocolatey, as LocalSystem, deletes `NuGetScratch` and `x\nuget` from the machine `TEMP`, where users can create entries, at the end of every run.
 // Its temporary-path lookup reads the machine `TEMP` from the registry for SYSTEM, whatever the run's own `TEMP` is, and no setting moves these folders.
@@ -105,6 +115,7 @@ pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::
 pub(super) fn secure_cleanup_folders(
     vars: &HashMap<String, String>,
     run_profile: &Path,
+    cancel_token: &CancellationToken,
 ) -> anyhow::Result<CleanupFolders> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
@@ -115,11 +126,77 @@ pub(super) fn secure_cleanup_folders(
     )?
     .context("the machine environment has no TEMP variable")?;
 
-    secure_cleanup_folders_in(
+    secure_cleanup_folders_bounded(
         Path::new(&chocolatey_temp_folder(temp, vars)),
         &CLEANUP_FOLDERS,
         Some(run_profile),
+        cancel_token,
+        SECURE_DEADLINE,
     )
+}
+
+/// Run [`secure_cleanup_folders_in`] on a thread of its own, and end it when `cancel_token` fires or `deadline` passes.
+///
+/// Securing opens, inspects, renames and deletes entries any user can create in `temp`.
+/// A user can hold an oplock on such an entry, and the broker's open then waits until the holder acknowledges the break, which an uncooperative holder never does.
+/// Ending the wait takes `CancelSynchronousIo`, which only cancels the synchronous I/O a thread waits on, so securing runs on a thread whose I/O can be cancelled while this one watches.
+/// The cancelled open fails, and securing returns and closes what it opened.
+/// The thread is always joined before returning, so nothing keeps a folder open once the plan ends or releases its lock.
+///
+/// UNTESTED: Securing waits on other processes only in synchronous file I/O, which `CancelSynchronousIo` interrupts.
+/// A wait on anything else, such as an event or a lock, would not end at the deadline and would keep the plan, and the lock on LocalSystem Chocolatey plans, held.
+/// Check the waits of `secure_cleanup_folders_in` when changing it.
+fn secure_cleanup_folders_bounded(
+    temp: &Path,
+    names: &[&str],
+    run_profile: Option<&Path>,
+    cancel_token: &CancellationToken,
+    deadline: Duration,
+) -> anyhow::Result<CleanupFolders> {
+    use windows::Win32::System::IO::CancelSynchronousIo;
+
+    let limit = deadline;
+    let deadline = Instant::now() + limit;
+    let securing = {
+        let temp = temp.to_owned();
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let run_profile: Option<PathBuf> = run_profile.map(Path::to_owned);
+        std::thread::Builder::new()
+            .name("secure-chocolatey-cleanup-folders".to_owned())
+            .spawn(move || {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                secure_cleanup_folders_in(&temp, &names, run_profile.as_deref())
+            })
+            .context("failed to start securing the cleanup folders")?
+    };
+
+    let mut canceled = false;
+    let mut timed_out = false;
+    while !securing.is_finished() {
+        canceled |= cancel_token.is_cancelled();
+        timed_out |= Instant::now() >= deadline;
+        if canceled || timed_out {
+            // Fails with `ERROR_NOT_FOUND` while the thread is between I/O calls, which the next round retries.
+            // SAFETY: `std` creates its threads with full access, which includes `THREAD_TERMINATE`, the access `CancelSynchronousIo` requires, and the handle stays open until `securing` is joined.
+            let _ = unsafe { CancelSynchronousIo(HANDLE(securing.as_raw_handle())) };
+        }
+        std::thread::sleep(SECURE_POLL_INTERVAL);
+    }
+    let secured = match securing.join() {
+        Ok(secured) => secured,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+
+    if canceled {
+        return Err(anyhow::Error::new(OperationCanceled));
+    }
+    if timed_out {
+        bail!(
+            "securing the cleanup folders in the machine TEMP folder '{}' took longer than {limit:?}; another process may be holding up access to an entry there",
+            temp.display()
+        );
+    }
+    secured
 }
 
 /// Open the folder at `path` to resolve it and open entries relative to it.
@@ -413,6 +490,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::os::windows::fs::MetadataExt as _;
     use std::path::PathBuf;
+
+    use windows::Win32::System::IO::OVERLAPPED;
 
     use super::*;
     use crate::executor::is_canceled_error;
@@ -809,8 +888,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(!waiting.is_finished(), "a plan started while another was running");
         cancel.cancel();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !waiting.is_finished() && std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !waiting.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         let stopped = waiting.is_finished();
@@ -851,5 +930,139 @@ mod tests {
                 std::fs::remove_dir(temp.join(NAME)).unwrap_or_else(|error| panic!("{case}: {error}"));
             }
         }
+    }
+
+    /// `FSCTL_REQUEST_BATCH_OPLOCK`, from the Windows SDK's `winioctl.h`.
+    const FSCTL_REQUEST_BATCH_OPLOCK: u32 = 0x0009_0008;
+
+    /// A file held with a batch oplock, which every other open breaks, and whose break its holder never acknowledges.
+    ///
+    /// Any other open of the file breaks the oplock and waits for the acknowledgement.
+    struct HeldFile {
+        file: File,
+        event: OwnedHandle,
+        // The pending request writes to it until it completes, so it stays in place until the drop ends the request.
+        overlapped: Box<OVERLAPPED>,
+    }
+
+    impl HeldFile {
+        fn new(path: &Path) -> Self {
+            use windows::Win32::Foundation::ERROR_IO_PENDING;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+            use windows::Win32::System::IO::DeviceIoControl;
+            use windows::Win32::System::Threading::CreateEventW;
+
+            // An oplock request that waits needs an overlapped handle, and the file shares everything, so that other opens wait only on the oplock.
+            let file = OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(FILE_FLAG_OVERLAPPED.0)
+                .open(path)
+                .expect("open the file to hold");
+            // SAFETY: The arguments describe a manual-reset, unsignaled, unnamed event.
+            let event =
+                unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()) }.expect("create the event");
+            // SAFETY: `CreateEventW` returned a new handle that nothing else owns.
+            let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+            let mut overlapped = Box::new(OVERLAPPED {
+                hEvent: HANDLE(event.as_raw_handle()),
+                ..OVERLAPPED::default()
+            });
+            // SAFETY: The handle and the boxed overlapped structure that the pending request writes to outlive it, since `drop` ends the request before freeing them.
+            let requested = unsafe {
+                DeviceIoControl(
+                    HANDLE(file.as_raw_handle()),
+                    FSCTL_REQUEST_BATCH_OPLOCK,
+                    None,
+                    0,
+                    None,
+                    0,
+                    None,
+                    Some(&raw mut *overlapped),
+                )
+            };
+            // A request that stays pending is a granted oplock.
+            let error = requested.expect_err("a granted oplock keeps its request pending");
+            assert_eq!(error.code(), ERROR_IO_PENDING.to_hresult(), "{error}");
+
+            Self {
+                file,
+                event,
+                overlapped,
+            }
+        }
+    }
+
+    impl Drop for HeldFile {
+        fn drop(&mut self) {
+            use windows::Win32::System::IO::CancelIoEx;
+            use windows::Win32::System::Threading::WaitForSingleObject;
+
+            // Fails when the request completed already, with the break.
+            // SAFETY: The handle is open and the overlapped structure is the one of the pending request.
+            let _ = unsafe { CancelIoEx(HANDLE(self.file.as_raw_handle()), Some(&raw const *self.overlapped)) };
+            // SAFETY: The event handle is open.
+            unsafe { WaitForSingleObject(HANDLE(self.event.as_raw_handle()), 10_000) };
+        }
+    }
+
+    /// Run the bounded securing of a temporary folder whose `NAME` is a file held with an oplock, canceling after `cancel_after` if given, and return its outcome.
+    ///
+    /// The oplock is released before the securing thread is joined, so a securing that ignores its bounds fails the test instead of hanging it.
+    fn secure_held_file(deadline: Duration, cancel_after: Option<Duration>, within: Duration) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        std::fs::write(&path, "planted").expect("plant the file");
+        let held = HeldFile::new(&path);
+        let cancel = CancellationToken::new();
+        let securing = std::thread::spawn({
+            let temp = temp.path().to_owned();
+            let cancel = cancel.clone();
+            move || secure_cleanup_folders_bounded(&temp, &[NAME], None, &cancel, deadline).map(drop)
+        });
+
+        if let Some(cancel_after) = cancel_after {
+            std::thread::sleep(cancel_after);
+            cancel.cancel();
+        }
+        let limit = Instant::now() + within;
+        while !securing.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = securing.is_finished();
+        drop(held);
+        let outcome = securing.join().expect("the securing thread");
+        assert!(
+            finished,
+            "securing a file held with an oplock did not end within {within:?}"
+        );
+        outcome
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn securing_a_file_held_with_an_oplock_ends_at_the_deadline() {
+        let error = secure_held_file(Duration::from_secs(1), None, Duration::from_secs(10))
+            .expect_err("securing held up by another process must refuse the plan");
+
+        assert!(!is_canceled_error(&error), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("machine TEMP folder") && message.contains("another process may be holding up access"),
+            "{message}"
+        );
+    }
+
+    // oracle: regression DGW-515
+    #[test]
+    fn securing_a_file_held_with_an_oplock_returns_when_canceled() {
+        let error = secure_held_file(
+            Duration::from_secs(600),
+            Some(Duration::from_millis(300)),
+            Duration::from_secs(10),
+        )
+        .expect_err("canceled securing must not succeed");
+
+        assert!(is_canceled_error(&error), "{error:#}");
     }
 }
