@@ -2549,10 +2549,9 @@ mod tests {
             .expect("pending grant")
             .expires_at();
         // The store reads the system clock, on which the grant has its whole lifetime left.
-        // The admission reads the time as 500 milliseconds before the grant expires, so the request is classified and its capture started in the grant's last moments, and no delay before either step can expire the grant.
-        PRESENTED_AT
-            .set(expires_at - Duration::from_millis(500))
-            .expect("the clock is set once");
+        // The admission reads the time as 1 millisecond before the grant expires.
+        // Only the claim step, which drops other expired claims, and the capture start check see that time, so a capture deadline earlier than the expiry by 1 millisecond or more fails the test.
+        PRESENTED_AT.get_or_init(|| expires_at - Duration::from_millis(1));
         let grants = Arc::new(GrantAdmission {
             now: || *PRESENTED_AT.get().expect("the clock is set"),
             ..GrantAdmission::new(
@@ -2575,6 +2574,27 @@ mod tests {
         serving.await.expect("serving task");
     }
 
+    // oracle: mutant starting a capture whose thread begins at its deadline, which runs identity work after the grant expired
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_starting_at_its_deadline_is_refused_without_running() {
+        static DEADLINE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let deadline = *DEADLINE.get_or_init(|| Instant::now() + Duration::from_secs(60));
+        let ran = Arc::new(AtomicBool::new(false));
+
+        let result = spawn_interruptible_capture(deadline, || *DEADLINE.get().expect("the deadline is set"), {
+            let ran = Arc::clone(&ran);
+            move || {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await
+        .expect("the capture does not panic");
+
+        assert!(result.is_err(), "a capture starting at its deadline fails: {result:?}");
+        assert!(!ran.load(Ordering::SeqCst), "the capture never ran");
+    }
+
     // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps a blocking thread after its grant expired
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
@@ -2591,7 +2611,7 @@ mod tests {
         // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
         let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
         // The start check reads this frozen time, which is before the deadline, so a late thread start cannot skip the read.
-        // Subtracting from `Instant::now` instead could panic below the clock's origin on a recently booted machine.
+        // The time is a `static` because a plain `fn` cannot capture a value, so the frozen time is stored where the `fn` can read it.
         static SPAWNED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let deadline = *SPAWNED_AT.get_or_init(Instant::now) + Duration::from_millis(200);
         let (started_tx, started) = tokio::sync::oneshot::channel();

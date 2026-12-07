@@ -1235,8 +1235,8 @@ mod tests {
 
         // Nothing below may panic before the release file exists, so a failure cannot leave the child waiting.
         // The wait ends when the child reports its PID, exits, or 5 minutes pass.
-        // PowerShell reported its PID within about 25 seconds at normal load, and a child under a 0.1% CPU cap reported it and exited within about 140 seconds.
-        // So 5 minutes leaves a wide margin while still failing inside the CI job's time limit.
+        // PowerShell reported its PID within about 25 seconds in full-suite runs, so 5 minutes is about 12 times that, while still failing inside the CI job's time limit.
+        // With the whole machine starved to a 0.1% CPU cap, the whole test took between about 140 and 274 seconds over three runs, which 5 minutes only just covers.
         let wait_deadline = Instant::now() + Duration::from_secs(5 * 60);
         let mut timed_out = false;
         let child_pid = loop {
@@ -1252,7 +1252,10 @@ mod tests {
                 break None;
             }
             if wait_deadline <= Instant::now() {
-                // Ends the child, so that `create_process` returns once the release file exists.
+                // Canceling sends the child a console break, and `create_process` terminates it after `CANCEL_GRACE_PERIOD` if it still runs, whether or not the release file exists.
+                // A hung child therefore costs up to the bound plus the grace period.
+                // Sending the break detaches this process from its console (`FreeConsole`) without reattaching it, so a local run from a console may lose its output after a timeout.
+                // That is a known cost of failing through cancellation.
                 cancel.cancel();
                 timed_out = true;
                 break None;
