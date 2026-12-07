@@ -38,7 +38,8 @@ We use WebSocket subprotocols to negotiate this, as the shadow endpoint does: a 
 The recording bytes a producer sends are the same with and without the subprotocol.
 Each push event is one WebSocket message holding one JSON object, and its `kind` names the event.
 A producer ignores a `kind` it does not know, so a new kind of push event needs no new subprotocol.
-The `viewers` push event gives the number of shadow viewers that stream the recording live; Gateway sends it when the push connects and whenever that number changes.
+The `viewers` push event gives the number of announced shadow viewers that stream the recording live; Gateway sends it when the push connects and whenever that number changes.
+A shadow viewer is announced only when its `/shadow` request carries `announce=true`; a viewer that does not ask is never counted, because telling the recorded user is opt-in and the watching side decides it.
 Shadow viewers that keep streaming while the producer reconnects stay in that number.
-Gateway sends push events to every producer that negotiated them; whether the recorded user is told is the producer's choice, so Gateway has no setting for it.
+Gateway sends push events to every producer that negotiated them; whether a viewer is announced is that viewer's choice, and whether the recorded user is shown it is the producer's choice, so Gateway has no setting for it.
 When Gateway cannot send a push event, the recording continues.
