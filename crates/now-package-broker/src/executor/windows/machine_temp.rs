@@ -392,9 +392,12 @@ fn nt_create_file(
 }
 
 /// Fail once securing was told to stop, so that the canceled I/O that follows is not acted on.
+/// The error of securing that was told to stop.
+const STOPPED: &str = "securing the cleanup folders was stopped";
+
 fn ensure_not_stopped(stop: &AtomicBool) -> anyhow::Result<()> {
     if stop.load(Ordering::SeqCst) {
-        bail!("securing the cleanup folders was stopped");
+        bail!(STOPPED);
     }
     Ok(())
 }
@@ -444,8 +447,10 @@ fn clear_unless_admin_only(
         match policy_security::verify_admin_only_folder_tree(&entry.file, path, &subject) {
             Ok(()) => return Ok(Existing::Kept),
             Err(error) => {
-                // A canceled check fails the same way as a finding about the folder.
-                ensure_not_stopped(stop)?;
+                // A canceled check fails the same way as a finding about the folder, so once securing is stopped its error is no finding, but it names the entry that held the check up.
+                if stop.load(Ordering::SeqCst) {
+                    return Err(error.context(STOPPED));
+                }
                 warn!(
                     path = %path.display(),
                     error = format!("{error:#}"),
@@ -770,6 +775,21 @@ pub(super) mod tests {
                     .is_file()
             },
         );
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn securing_that_was_stopped_during_a_folder_check_keeps_the_checks_error() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        create_folder(&path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)").expect("plant the folder");
+
+        let Err(error) = secure_cleanup_folders_in(temp.path(), &[NAME], None, &AtomicBool::new(true)) else {
+            panic!("securing that was told to stop succeeded");
+        };
+
+        // The check's error names the entry it was checking, which a stall below the folder would leave as the only clue.
+        assert!(format!("{error:#}").contains(&path.display().to_string()), "{error:#}");
     }
 
     // oracle: regression DGW-535
