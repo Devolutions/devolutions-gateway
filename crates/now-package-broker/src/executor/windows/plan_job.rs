@@ -5,9 +5,11 @@
 //! A process the plan started that outlives it, such as a nested `choco` run started by a package script, would delete the folders after the plan released them.
 //! The job lets the plan find such processes and end them, and ends the whole tree if the broker dies.
 //!
-//! The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and without either breakaway flag, so a descendant has no flag that lets it leave the job.
+//! The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and without either breakaway flag.
+//! A descendant that asks to leave, through `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB`, so fails with access denied, unless `SeTcbPrivilege` lets it leave, which is unverified.
+//! Before the job, that flag had no effect.
 //!
-//! A canceled or timed-out plan ends the whole job.
+//! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation while the plan waits for a leftover Chocolatey run.
 //! A plan that ends otherwise waits for the Chocolatey runs left in the job and ends them at the plan's deadline, then clears the kill-on-close limit before it closes the job.
 //! Other leftovers keep running, because a package may start an application on purpose, and such an application is not the plan's to end.
 //! A leftover that is not a Chocolatey run, such as a script that starts `choco` later, can still run Chocolatey after the plan released the cleanup folders.
@@ -96,19 +98,26 @@ impl PlanJob {
     /// Finish the plan's use of the job: wait for the Chocolatey runs left in it until the plan's deadline, then close the job and leave the other processes running.
     ///
     /// A Chocolatey run left in the job can still delete the cleanup folders at its end, so the plan, which holds them open, waits for it.
-    /// A run still going at the deadline is ended, and the whole job is ended if `cancel` fires meanwhile.
-    pub(super) fn release(self, cancel: &CancellationToken) -> anyhow::Result<()> {
+    /// A run still going at the deadline is ended, and the whole job is ended if `cancel` fires meanwhile, which the result reports.
+    pub(super) fn release(self, cancel: &CancellationToken) -> anyhow::Result<Released> {
         let deadline = self.deadline;
         self.release_by(deadline, cancel)
     }
 
-    fn release_by(self, deadline: Instant, cancel: &CancellationToken) -> anyhow::Result<()> {
+    fn release_by(self, deadline: Instant, cancel: &CancellationToken) -> anyhow::Result<Released> {
+        // The runs this release terminated.
+        // A terminated run executes no more Chocolatey code, so it is not waited for or terminated again, and its handle keeps its process ID from being reused meanwhile.
+        let mut terminated: Vec<Process> = Vec::new();
+
         loop {
             let members = match self.members() {
                 Ok(members) => members,
                 Err(error) => {
                     // Without the listing, the plan can't tell whether a Chocolatey run is left, and the caller releases the cleanup folders next, which a leftover run could then delete.
                     // Ending the whole job is the one step that needs no listing, so it ends any such run.
+                    // UNTESTED: A failed listing ends the whole job.
+                    // A leftover Chocolatey run would otherwise delete the cleanup folders after the plan released them, and tests can't make the listing fail.
+                    // When changing this, check that the job is ended on this path and that no path leaves the loop without a listing.
                     warn!(
                         error = format!("{error:#}"),
                         "Failed to list the processes left in the plan's job; ending the job"
@@ -117,45 +126,57 @@ impl PlanJob {
                     break;
                 }
             };
-            let running: Vec<&Process> = members
-                .iter()
+            let pending: Vec<Process> = members
+                .into_iter()
                 .filter(|member| member.is_chocolatey)
-                .map(|member| &member.process)
+                .map(|member| member.process)
                 .filter(|process| process.wait(Some(0)).is_ok_and(|status| status == WAIT_TIMEOUT))
+                .filter(|process| {
+                    let pid = process.process_id().ok();
+                    pid.is_none() || !terminated.iter().any(|done| done.process_id().ok() == pid)
+                })
                 .collect();
-            let Some(first) = running.first() else {
+            let Some(first) = pending.first() else {
                 break;
             };
 
             if cancel.is_cancelled() {
                 info!("Plan canceled while waiting for a leftover Chocolatey run; ending the plan's job");
                 self.terminate()?;
-                break;
+                // The job is ended and the caller reports the cancellation, so the limit stays.
+                return Ok(Released::Canceled);
             }
             if deadline <= Instant::now() {
                 warn!(
-                    count = running.len(),
+                    count = pending.len(),
                     "A leftover Chocolatey run is still going at the plan's deadline; terminating it"
                 );
                 let mut failed = false;
-                for process in &running {
+                for process in &pending {
                     if let Err(error) = process.terminate(TERMINATED_EXIT_CODE) {
+                        // A run that exited since the check can't be terminated any more, which is no failure.
+                        if process.wait(Some(0)).is_ok_and(|status| status != WAIT_TIMEOUT) {
+                            continue;
+                        }
                         warn!(%error, "Failed to terminate a leftover Chocolatey run");
                         failed = true;
                     }
                 }
                 if failed {
-                    // A run that stays alive would be found again at every listing, so end the job and stop.
+                    // UNTESTED: A failed termination of a run that is still going at the deadline ends the whole job.
+                    // A run that stays alive would be found again at every listing, and would delete the cleanup folders after the plan released them.
+                    // Tests can't make a termination fail; when changing this, check that the job is ended and the loop stops.
                     self.terminate()?;
                     break;
                 }
 
                 // A run that just ended may have started another, which the next listing finds.
                 let until = Instant::now() + TERMINATE_WAIT;
-                for process in running {
+                for process in &pending {
                     let remaining = until.saturating_duration_since(Instant::now());
                     let _ = process.wait(Some(u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX)));
                 }
+                terminated.extend(pending);
                 continue;
             }
 
@@ -165,7 +186,8 @@ impl PlanJob {
 
         // Closing the job would end whatever is left in it, so the limit goes first.
         self.set_kill_on_close(false)
-            .context("failed to let the plan's remaining processes outlive its job")
+            .context("failed to let the plan's remaining processes outlive its job")?;
+        Ok(Released::Finished)
     }
 
     /// The processes in the job, each opened through a handle that also proves it is in the job.
@@ -180,6 +202,9 @@ impl PlanJob {
                 continue;
             };
             // The listing names a process by its ID, which Windows can give to another process once the first exits; the handle names the process itself.
+            // UNTESTED: This check keeps a process that took a recycled process ID from being treated as a member, and a process whose membership query fails is skipped.
+            // A process outside the job would otherwise be waited for or terminated, and tests can't recycle an ID or make the query fail.
+            // When changing this, check that only a process the job reports as its member reaches the list.
             match self.contains(&process) {
                 Ok(true) => {}
                 Ok(false) => continue,
@@ -197,7 +222,11 @@ impl PlanJob {
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("choco.exe")),
                 Err(error) => {
-                    debug!(pid, %error, "Failed to read the image path of a process in the plan's job");
+                    debug!(
+                        pid,
+                        error = format!("{error:#}"),
+                        "Failed to read the image path of a process in the plan's job"
+                    );
                     false
                 }
             };
@@ -244,6 +273,9 @@ impl PlanJob {
                         .collect());
                 }
                 Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => {
+                    // UNTESTED: The retry after `ERROR_MORE_DATA` lists every process of a job that holds more than the first buffer.
+                    // Only a job with more processes than the first buffer holds reaches it, and a listing that stopped at the first buffer would miss leftover Chocolatey runs.
+                    // When changing this, check that a job with more than 64 processes is listed in full.
                     // Processes can join the job between the query and the retry, so leave room.
                     capacity = capacity.max(header.NumberOfAssignedProcesses as usize + 16);
                 }
@@ -312,6 +344,16 @@ fn image_path(process: &Process) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(path)))
 }
 
+/// How [`PlanJob::release`] left the plan.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub(super) enum Released {
+    /// The plan's leftovers were waited for or left running, as the plan's deadline allows.
+    Finished,
+    /// The plan was canceled while it waited for a leftover Chocolatey run, so the whole job was ended.
+    Canceled,
+}
+
 /// A process in the job.
 struct Member {
     process: Process,
@@ -356,6 +398,10 @@ mod tests {
         fn drop(&mut self) {
             for process in &self.0 {
                 let _ = process.terminate(TERMINATED_EXIT_CODE);
+            }
+            // A process still mapped keeps its image file, and so the temporary folder's removal, from succeeding.
+            for process in &self.0 {
+                let _ = process.wait(Some(30_000));
             }
         }
     }
@@ -453,8 +499,10 @@ mod tests {
 
     fn release_by_in(job: PlanJob, seconds: u64) -> Instant {
         let started = Instant::now();
-        job.release_by(started + Duration::from_secs(seconds), &CancellationToken::new())
+        let released = job
+            .release_by(started + Duration::from_secs(seconds), &CancellationToken::new())
             .expect("release the job");
+        assert_eq!(released, Released::Finished);
         started
     }
 
@@ -531,7 +579,7 @@ mod tests {
         let started = release_by_in(job, 3);
 
         assert!(
-            started.elapsed() >= Duration::from_secs(3),
+            Duration::from_secs(3) <= started.elapsed(),
             "the plan did not wait for the Chocolatey run until its deadline"
         );
         assert!(
@@ -592,9 +640,11 @@ mod tests {
         cancel.cancel();
 
         let started = Instant::now();
-        job.release_by(started + Duration::from_secs(60), &cancel)
+        let released = job
+            .release_by(started + Duration::from_secs(60), &cancel)
             .expect("release the job");
 
+        assert_eq!(released, Released::Canceled);
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the canceled plan waited for the Chocolatey run"

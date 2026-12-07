@@ -228,6 +228,13 @@ pub(super) struct CleanupFolders {
     _handles: Vec<File>,
 }
 
+impl CleanupFolders {
+    /// Whether the plan holds at least one cleanup folder open.
+    pub(super) fn holds_any(&self) -> bool {
+        !self._handles.is_empty()
+    }
+}
+
 /// Leave each of `names` in the folder `temp` as a folder only administrators can change, and keep it open, unless `temp` is inside the folder `run_profile`.
 ///
 /// Once `stop` is set, nothing is renamed or deleted, and securing fails instead.
@@ -768,46 +775,65 @@ mod tests {
         );
     }
 
+    /// Secures the folder after `plant` put an entry named `NAME` in a temporary folder, with the order to stop already given, and checks that the entry is still the only one there and `intact` finds it unchanged.
+    fn assert_securing_that_was_told_to_stop_leaves_the_entry_in_place(
+        plant: impl FnOnce(&Path),
+        intact: impl FnOnce(&Path) -> bool,
+    ) {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let path = temp.path().join(NAME);
+        plant(&path);
+
+        let result = secure_cleanup_folders_in(temp.path(), &[NAME], None, &AtomicBool::new(true));
+
+        assert!(result.is_err(), "securing that was told to stop succeeded");
+        assert_eq!(
+            entries(temp.path()),
+            vec![path.clone()],
+            "an entry was renamed or deleted"
+        );
+        assert!(intact(&path), "the planted entry changed");
+    }
+
     // oracle: regression DGW-515
     #[test]
-    fn securing_that_was_told_to_stop_leaves_every_entry_in_place() {
-        let writable_by_users = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
+    fn securing_that_was_told_to_stop_leaves_a_junction_in_place() {
         let target = tempfile::tempdir().expect("create the junction target");
 
-        for case in ["a junction", "a file", "a folder others can change"] {
-            let temp = tempfile::tempdir().expect("create the temporary folder");
-            let path = temp.path().join(NAME);
-            match case {
-                "a junction" => create_directory_junction(&path, target.path()),
-                "a file" => std::fs::write(&path, "planted").expect("plant the file"),
-                _ => {
-                    create_folder(&path, writable_by_users).expect("plant the folder");
-                    std::fs::write(path.join("planted.txt"), "planted").expect("plant the entry");
-                }
-            }
+        assert_securing_that_was_told_to_stop_leaves_the_entry_in_place(
+            |path| create_directory_junction(path, target.path()),
+            |path| {
+                let metadata = std::fs::symlink_metadata(path).expect("inspect the planted entry");
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            },
+        );
+    }
 
-            let result = secure_cleanup_folders_in(temp.path(), &[NAME], None, &AtomicBool::new(true));
+    // oracle: regression DGW-515
+    #[test]
+    fn securing_that_was_told_to_stop_leaves_a_file_in_place() {
+        assert_securing_that_was_told_to_stop_leaves_the_entry_in_place(
+            |path| std::fs::write(path, "planted").expect("plant the file"),
+            |path| {
+                std::fs::symlink_metadata(path)
+                    .expect("inspect the planted entry")
+                    .is_file()
+            },
+        );
+    }
 
-            assert!(result.is_err(), "{case}: securing that was told to stop succeeded");
-            assert_eq!(
-                entries(temp.path()),
-                vec![path.clone()],
-                "{case}: an entry was renamed or deleted"
-            );
-            let metadata = std::fs::symlink_metadata(&path).expect("inspect the planted entry");
-            match case {
-                "a junction" => assert_ne!(
-                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
-                    0,
-                    "{case}: the junction is gone"
-                ),
-                "a file" => assert!(metadata.is_file(), "{case}: the file is gone"),
-                _ => assert!(
-                    std::fs::symlink_metadata(path.join("planted.txt")).is_ok(),
-                    "{case}: the planted entry is gone"
-                ),
-            }
-        }
+    // oracle: regression DGW-515
+    #[test]
+    fn securing_that_was_told_to_stop_leaves_a_folder_others_can_change_in_place() {
+        let writable_by_users = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
+
+        assert_securing_that_was_told_to_stop_leaves_the_entry_in_place(
+            |path| {
+                create_folder(path, writable_by_users).expect("plant the folder");
+                std::fs::write(path.join("planted.txt"), "planted").expect("plant the entry");
+            },
+            |path| std::fs::symlink_metadata(path.join("planted.txt")).is_ok(),
+        );
     }
 
     // oracle: regression DGW-515
@@ -1173,7 +1199,7 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains(&temp.display().to_string()), "{message}");
         // The securing thread's own failure stays as the cause of the deadline message.
-        assert!(error.chain().count() > 1, "{message}");
+        assert!(1 < error.chain().count(), "{message}");
     }
 
     // oracle: regression DGW-515

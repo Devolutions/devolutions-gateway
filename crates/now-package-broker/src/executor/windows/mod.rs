@@ -35,7 +35,7 @@ mod token;
 mod user_env;
 
 use elevated_env::ElevatedEnvironment;
-use plan_job::PlanJob;
+use plan_job::{PlanJob, Released};
 use privileges::SharedPrivileges;
 use process::{ChildEnvironment, OutputCapture, create_process};
 use token::{detect_running_as_system, find_user_session, get_elevated_token, user_session_token};
@@ -556,9 +556,15 @@ fn run_plan(
 
     // SECURITY: A plan that holds the cleanup folders runs every process it starts in one job object, so that nothing the plan started outlives it unnoticed.
     // The folders are why only these plans get a job: a Chocolatey run that outlives the plan deletes them after the plan released them.
-    // UNTESTED: Exactly the plans that hold cleanup folders run their processes in the job, and the job ends, or waits for, what is left before `run_plan` returns and releases the folders.
-    // Tests can't obtain an elevated or LocalSystem token, so no test reaches this wiring; check with an elevated Chocolatey plan through the service that a nested `choco.exe` is waited for, that canceling the plan ends its whole tree, and that every `create_process` call below passes `job`.
-    let job = cleanup_folders.as_ref().map(|_| PlanJob::create()).transpose()?;
+    // UNTESTED: Exactly the plans that hold at least one cleanup folder run their processes in the job, and the job ends, or waits for, what is left before `run_plan` returns and releases the folders.
+    // Tests can't obtain an elevated or LocalSystem token, so no test checks that exactly these plans have a job, that the job is released before the folders, or that every `create_process` call passes it.
+    // The ignored end-to-end test `local_system_runs_an_elevated_chocolatey_plan_in_session_0` runs commands through the job, but not those checks.
+    // Check with an elevated Chocolatey plan through the service that a nested `choco.exe` is waited for, that canceling the plan ends its whole tree, and that every `create_process` call below passes `job`.
+    let job = cleanup_folders
+        .as_ref()
+        .filter(|folders| folders.holds_any())
+        .map(|_| PlanJob::create())
+        .transpose()?;
     let job_ref = job.as_ref();
 
     let result = (|| -> anyhow::Result<ExecutionOutput> {
@@ -662,13 +668,22 @@ fn run_plan(
     })();
 
     // Ending the plan's processes comes before this function returns, while `cleanup_folders` is still open.
-    if let Some(job) = job
-        && let Err(error) = job.release(&ctx.cancel_token)
-    {
-        warn!(error = format!("{error:#}"), "Failed to release the plan's job object");
-    }
+    let released = match job {
+        Some(job) => match job.release(&ctx.cancel_token) {
+            Ok(released) => released,
+            Err(error) => {
+                warn!(error = format!("{error:#}"), "Failed to release the plan's job object");
+                Released::Finished
+            }
+        },
+        None => Released::Finished,
+    };
 
-    return result;
+    // A plan canceled while it waited for a leftover run had its whole job ended, so it is reported canceled and not completed.
+    return match result {
+        Ok(_) if released == Released::Canceled => Err(anyhow::Error::new(OperationCanceled)),
+        result => result,
+    };
 
     fn prepare_verified_elevated_command(
         ctx: &ExecutionContext,

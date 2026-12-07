@@ -831,9 +831,20 @@ fn start_in_job(job: &PlanJob, process_info: &process::ProcessInformation) -> an
                 .context("failed to resume the process in the plan's job")
         });
     if let Err(error) = started {
+        // UNTESTED: A process that can't be assigned to the job or resumed is ended, and the call fails.
+        // A process that kept running would run outside the job, or stay suspended and never exit, and tests can't make the assignment or the resume fail.
+        // When changing this, check that every failure path ends the process and returns the error.
         // A suspended process that was not ended never exits, so waiting for it would hang.
-        if process_info.process.terminate(1).is_ok() {
-            let _ = process_info.process.wait(None);
+        match process_info.process.terminate(1) {
+            Ok(()) => {
+                let _ = process_info.process.wait(None);
+            }
+            Err(terminate_error) => {
+                warn!(
+                    error = format!("{terminate_error:#}"),
+                    "Failed to end a process that could not enter the plan's job"
+                );
+            }
         }
         return Err(error);
     }
@@ -847,9 +858,7 @@ fn start_in_job(job: &PlanJob, process_info: &process::ProcessInformation) -> an
 ///
 /// With a `job`, the whole job is then ended, whether or not the process exited after the event.
 /// Without one, only the root process is terminated, and only if the event could not be delivered or the grace period elapsed.
-/// Package managers spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install
-/// mid-way can corrupt the system, so a plan without a job lets an in-flight installer finish
-/// rather than guaranteeing that the whole tree dies.
+/// Package managers spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install mid-way can corrupt the system, so a plan without a job lets an in-flight installer finish rather than guaranteeing that the whole tree dies.
 fn stop_canceled_process(
     process_info: &process::ProcessInformation,
     session_id: u32,
