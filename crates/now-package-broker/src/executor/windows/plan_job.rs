@@ -6,7 +6,7 @@
 //! The job lets the plan find such processes and end them, and ends the whole tree if the broker dies.
 //!
 //! The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and without either breakaway flag.
-//! A descendant that asks to leave, through `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB`, so fails with access denied, unless `SeTcbPrivilege` lets it leave, which is unverified.
+//! So a descendant that asks to leave, through `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB`, fails with access denied, unless `SeTcbPrivilege` lets it leave, which is unverified.
 //! Before the job, that flag had no effect.
 //!
 //! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation while the plan waits for a leftover Chocolatey run.
@@ -723,7 +723,9 @@ mod tests {
                             .iter()
                             .any(|member| image_name(&member.process).as_deref() == Some(name))
                     };
-                    if has("ping.exe") && has("cmd.exe") {
+                    // The plan is canceled only once `waitfor` runs.
+                    // A `cmd` that gets the ctrl event before then can go on to start `waitfor`, which never sees the event, so the root would not exit on it.
+                    if has("ping.exe") && has("cmd.exe") && has("waitfor.exe") {
                         return members.into_iter().map(|member| member.process).collect::<Vec<_>>();
                     }
                     assert!(Instant::now() < deadline, "the plan's processes did not start");
