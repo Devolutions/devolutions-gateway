@@ -354,6 +354,7 @@ impl Drop for CaptureFinished {
 /// Run blocking `capture` work that ends by `deadline`.
 ///
 /// A capture whose thread starts at or after `deadline`, as `now` reads the time, fails without running.
+/// The cancellation follows the runtime clock instead, which `now` does not cover.
 /// From the deadline on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
 /// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
 ///
@@ -440,7 +441,8 @@ struct GrantAdmission {
     router: GrantRouterBuilder,
     /// Clients presenting a pending grant whose identity could not be captured.
     rejections: parking_lot::Mutex<LogRateLimit>,
-    /// Reads the time that grant expiries are compared against when a slot is claimed and when its capture starts.
+    /// Reads the time that other claims' expiries are compared against when a slot is claimed, and that the capture start check compares its deadline against.
+    /// The pending lookup compares the presented grant's expiry on the store's own clock, and the cancellation of a capture follows the runtime clock.
     now: fn() -> std::time::Instant,
 }
 
@@ -2547,7 +2549,7 @@ mod tests {
             .expect("pending grant")
             .expires_at();
         // The store reads the system clock, on which the grant has its whole lifetime left.
-        // The admission reads the time as 500 milliseconds before the grant expires, so the request is classified and its capture started in the grant's last moments, however long a loaded machine delays them.
+        // The admission reads the time as 500 milliseconds before the grant expires, so the request is classified and its capture started in the grant's last moments, and no delay before either step can expire the grant.
         PRESENTED_AT
             .set(expires_at - Duration::from_millis(500))
             .expect("the clock is set once");
