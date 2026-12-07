@@ -2589,14 +2589,30 @@ mod tests {
         // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
         let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
         let deadline = Instant::now() + Duration::from_millis(200);
-        let capture = spawn_interruptible_capture(deadline, Instant::now, move || {
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let mut capture = spawn_interruptible_capture(deadline, Instant::now, move || {
+            started_tx.send(()).expect("the test waits for the read");
             let mut byte = [0u8; 1];
             reader.read(&mut byte).context("read the pipe")
         });
-        let result = tokio::time::timeout(Duration::from_secs(5), capture)
-            .await
-            .expect("the blocked capture ends at its deadline")
-            .expect("the capture does not panic");
+        // A loaded machine can start the capture's thread late, so the wait for the capture to end starts once it reads.
+        // The receiver also resolves when the capture ends without reading, because its thread started past the deadline.
+        let _ = started.await;
+        // The capture then gets 50 cancellation intervals, the 5 seconds of an unstalled runtime, counted on this runtime as the task that cancels it counts its rounds.
+        // A stall of the runtime past the deadline then costs one interval instead of expiring a wall-clock timeout together with that task's first round.
+        let mut rounds = tokio::time::interval(CAPTURE_CANCEL_INTERVAL);
+        rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut rounds_left = 50;
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut capture => break result.expect("the capture does not panic"),
+                _ = rounds.tick() => {
+                    assert!(0 < rounds_left, "the blocked capture ends at its deadline");
+                    rounds_left -= 1;
+                }
+            }
+        };
 
         assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
         assert!(deadline <= Instant::now());
