@@ -2549,7 +2549,7 @@ mod tests {
             .expect("pending grant")
             .expires_at();
         // The store reads the system clock, on which the grant has its whole lifetime left.
-        // The admission reads the time as 1 millisecond before the grant expires.
+        // The admission reads the time as 1 millisecond before the grant expires, so no delay before the claim or the capture start can expire the grant.
         // Only the claim step, which drops other expired claims, and the capture start check see that time, so a capture deadline earlier than the expiry by 1 millisecond or more fails the test.
         PRESENTED_AT.get_or_init(|| expires_at - Duration::from_millis(1));
         let grants = Arc::new(GrantAdmission {
@@ -2577,19 +2577,23 @@ mod tests {
     // oracle: mutant starting a capture whose thread begins at its deadline, which runs identity work after the grant expired
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_capture_starting_at_its_deadline_is_refused_without_running() {
+        // The deadline is a minute ahead on the real clock, so a start check that read the real clock instead of `now` would run the capture.
+        // It is a `static` because a plain `fn` cannot capture a value.
         static DEADLINE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let deadline = *DEADLINE.get_or_init(|| Instant::now() + Duration::from_secs(60));
         let ran = Arc::new(AtomicBool::new(false));
 
-        let result = spawn_interruptible_capture(deadline, || *DEADLINE.get().expect("the deadline is set"), {
+        let capture = spawn_interruptible_capture(deadline, || *DEADLINE.get().expect("the deadline is set"), {
             let ran = Arc::clone(&ran);
             move || {
                 ran.store(true, Ordering::SeqCst);
                 Ok(())
             }
-        })
-        .await
-        .expect("the capture does not panic");
+        });
+        let result = tokio::time::timeout(Duration::from_secs(60), capture)
+            .await
+            .expect("the capture's thread did not end within a minute")
+            .expect("the capture does not panic");
 
         assert!(result.is_err(), "a capture starting at its deadline fails: {result:?}");
         assert!(!ran.load(Ordering::SeqCst), "the capture never ran");
