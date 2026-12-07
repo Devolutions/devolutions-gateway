@@ -403,9 +403,13 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
+    // A plan already canceled doesn't wait for a lookup that nothing can interrupt.
+    if ctx.cancel_token.is_cancelled() {
+        return Err(anyhow::Error::new(OperationCanceled));
+    }
     // The account lookup may wait on a domain controller that nothing can interrupt, so it runs before the plan takes its turn, which later plans wait for.
     // UNTESTED: A LocalSystem plan looks up its requester's account before it takes its turn, and `run_plan` reuses that lookup.
-    // Tests can't obtain the elevated token a LocalSystem plan needs; check that `lookup` is called before `wait_for_other_plans`, and that `run_plan` gets this `requester`.
+    // Nothing a test can observe tells when the lookup runs, and a plan that passes `check_local_system_plan` goes on to secure the machine `TEMP`; check that `lookup` is called before `wait_for_other_plans`, and that `run_plan` gets this `requester`.
     let requester = RequesterAccount::new(&ctx.user_sid);
     let _ = requester.lookup();
     // The plan takes its turn before `run_plan` reads the machine environment and checks the module folders, since the plan before it can change both, for example with an installer that adds a folder to the machine `PSModulePath`, which Chocolatey reads from the registry when it starts.
@@ -435,7 +439,7 @@ fn run_as_local_system(
     Ok(output)
 }
 
-/// Refuse to run `ctx` as LocalSystem unless it is a silent elevated Chocolatey plan, the only plan the routes give that account.
+/// Refuse to run `ctx` as LocalSystem unless it is a silent elevated Chocolatey plan without a custom install location, the only plan the routes give that account.
 ///
 /// The plan runs in session 0, where nobody sees an installer's window, so an interactive installer would wait until the operation is canceled.
 /// Chocolatey's option parser reads an option name after one `--`, `-` or `/` prefix, ignoring case, up to a value after `=` or `:`, and reads a trailing `+` or `-` as a boolean toggle, so the check recognizes each of these forms.
@@ -546,7 +550,7 @@ fn run_plan(
             } else {
                 prepare_verified_elevated_command(ctx, &user_env, elevated)
             };
-            // The account lookup and the folder checks can take a second or more, and a cancellation during them takes precedence over their outcome.
+            // The folder checks, and the account lookup of a plan that doesn't run as LocalSystem, can take a second or more, and a cancellation during them takes precedence over their outcome.
             // UNTESTED: An elevated plan canceled during these checks reports the cancellation, even when a check failed.
             // Tests can't obtain an elevated token; check that this test stays between the checks and the first process.
             if ctx.cancel_token.is_cancelled() {

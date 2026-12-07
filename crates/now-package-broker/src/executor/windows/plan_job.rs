@@ -799,6 +799,32 @@ mod tests {
         assert_a_job_still_busy_past_its_deadline_is_ended(Arrival::OtherProcess);
     }
 
+    // oracle: mutant listing the job again without a pause while processes keep joining it
+    #[test]
+    fn a_release_whose_job_keeps_changing_pauses_between_listings() {
+        let job = PlanJob::create().expect("create the job");
+        let started = Instant::now();
+        let mut listings: u32 = 0;
+
+        // A count no job reaches makes every pass see processes that joined during the listing, without starting any.
+        job.release_listing_with(
+            started,
+            started + Duration::from_secs(1),
+            &CancellationToken::new(),
+            &mut |_| {
+                listings += 1;
+                Ok((u32::MAX, Vec::new()))
+            },
+        )
+        .expect("release the job");
+
+        // A pause of `WAIT_SLICE_MS` between listings allows about ten in the second before the limit.
+        assert!(
+            listings <= 15,
+            "the release listed the job {listings} times in a second"
+        );
+    }
+
     // oracle: regression DGW-535
     #[test]
     fn a_chocolatey_run_that_joins_the_job_after_a_listing_is_waited_for() {
