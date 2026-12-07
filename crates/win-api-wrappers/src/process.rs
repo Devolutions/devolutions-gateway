@@ -1198,6 +1198,7 @@ mod tests {
 
     // oracle: regression DGW-534
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn exe_path_of_exited_process_fails_instead_of_looping() {
         let mut child = Command::new("cmd.exe")
             .args(["/c", "exit", "0"])
@@ -1212,6 +1213,7 @@ mod tests {
 
     // oracle: regression DGW-534
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn exe_path_returns_image_path_longer_than_max_path() {
         let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
         let source = PathBuf::from(system_root).join(r"System32\PING.EXE");
