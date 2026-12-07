@@ -11,8 +11,8 @@ use std::{ptr, slice};
 use anyhow::{Context, Result, bail};
 use tracing::{error, warn};
 use windows::Win32::Foundation::{
-    E_INVALIDARG, ERROR_INCORRECT_SIZE, ERROR_NO_MORE_FILES, FILETIME, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM,
-    MAX_PATH, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    E_INVALIDARG, ERROR_INCORRECT_SIZE, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME, FreeLibrary, HANDLE,
+    HMODULE, HWND, LPARAM, MAX_PATH, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Security::{TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
@@ -79,15 +79,16 @@ impl Process {
     }
 
     pub fn exe_path(&self) -> Result<PathBuf> {
-        let mut path = Vec::with_capacity(MAX_PATH as usize);
+        // The longest path `QueryFullProcessImageNameW` can return, including the terminating nul.
+        const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 
-        let mut status;
-        let mut length;
+        let mut path = vec![0u16; MAX_PATH as usize];
+
         loop {
-            length = u32::try_from(path.capacity())?;
+            let mut length = u32::try_from(path.len())?;
 
-            // SAFETY: `path` always has capacity of `length`.
-            status = unsafe {
+            // SAFETY: `path` is a writable buffer of exactly `length` UTF-16 units.
+            let status = unsafe {
                 QueryFullProcessImageNameW(
                     self.handle.raw(),
                     PROCESS_NAME_WIN32,
@@ -96,22 +97,31 @@ impl Process {
                 )
             };
 
-            // Break if successful or if path is becoming too big.
-            if status.is_ok() || path.capacity() > u16::MAX as usize {
-                break;
+            match status {
+                Ok(()) => {
+                    // On success `length` is the character count without the nul and never exceeds the buffer.
+                    let image = path
+                        .get(..length as usize)
+                        .context("image path length exceeds buffer")?;
+                    return Ok(OsString::from_wide(image).into());
+                }
+                Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                    // UNTESTED: The loop ends once the buffer reaches `MAX_IMAGE_PATH_UNITS`.
+                    // A buffer that stops growing would retry forever, and no test reaches the cap.
+                    // When changing the growth or this check, confirm every pass either grows the buffer or returns.
+                    if !(path.len() < MAX_IMAGE_PATH_UNITS) {
+                        return Err(error).context("process image path exceeds the longest possible path");
+                    }
+
+                    path.resize((path.len() * 2).min(MAX_IMAGE_PATH_UNITS), 0);
+                }
+                // UNTESTED: Any error other than `ERROR_INSUFFICIENT_BUFFER` returns at once, without growing the buffer.
+                // Growing on such an error would repeat a call that can't succeed and blame the failure on the cap.
+                // The tests still pass if the guard on the arm above is dropped.
+                // When changing the match, confirm that only `ERROR_INSUFFICIENT_BUFFER` reaches the growth arm.
+                Err(error) => return Err(error).context("query process image path"),
             }
-
-            // Double the capacity each time
-            path.reserve(path.capacity());
         }
-
-        status?;
-
-        // SAFETY: We assume `QueryFullProcessImageNameW` will set `length` to be less than or equal to its input value.
-        // This guarantees the length will fit in the vec's capacity.
-        unsafe { path.set_len(length as usize) };
-
-        Ok(OsString::from_wide(&path).into())
     }
 
     /// Returns the main image's transfer address and a candidate native path for it.
@@ -1159,9 +1169,103 @@ pub fn post_message_for_pid(pid: u32, msg: u32, wparam: WPARAM, lparam: LPARAM) 
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-    use super::termination_failure_is_complete;
+    use windows::Win32::Foundation::{MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+
+    use super::{Process, termination_failure_is_complete};
+
+    const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// Runs `exe_path` off-thread so a regression to a never-ending lookup fails the test instead of hanging it.
+    fn exe_path_within_timeout(process: Process) -> anyhow::Result<PathBuf> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(process.exe_path());
+        });
+        rx.recv_timeout(LOOKUP_TIMEOUT)
+            .expect("exe_path did not return within the timeout")
+    }
+
+    fn open(child: &Child) -> Process {
+        Process::get_by_pid(child.id(), PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
+            .expect("open the child process")
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    fn exe_path_of_exited_process_fails_instead_of_looping() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "exit", "0"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived process");
+        let process = open(&child);
+        child.wait().expect("wait for the process to exit");
+
+        exe_path_within_timeout(process).expect_err("the process image path of an exited process is unavailable");
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    fn exe_path_returns_image_path_longer_than_max_path() {
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let source = PathBuf::from(system_root).join(r"System32\PING.EXE");
+
+        // `canonicalize` returns the verbatim (`\\?\`) form, which lifts the `MAX_PATH` limit.
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .expect("canonicalize the temp folder")
+            .join(format!("exe-path-{}", std::process::id()));
+        let _cleanup = RemoveTree(root.clone());
+
+        let mut dir = root;
+        for _ in 0..6 {
+            dir.push("a".repeat(50));
+        }
+        std::fs::create_dir_all(&dir).expect("create deep folder");
+        let image = dir.join("ping.exe");
+        std::fs::copy(source, &image).expect("copy image into deep folder");
+        assert!((MAX_PATH as usize) < image.as_os_str().len());
+
+        let child = KillOnDrop(
+            Command::new(&image)
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn image with long path"),
+        );
+
+        let path = exe_path_within_timeout(open(&child.0)).expect("query long image path");
+
+        assert!((MAX_PATH as usize) < path.as_os_str().len());
+        assert_eq!(
+            std::fs::canonicalize(&path).expect("canonicalize returned path"),
+            std::fs::canonicalize(&image).expect("canonicalize created image"),
+        );
+
+        /// Removes a folder tree when dropped, so a failing test leaves nothing behind.
+        struct RemoveTree(PathBuf);
+
+        impl Drop for RemoveTree {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Kills and reaps a child when dropped, so its image no longer holds the folder open.
+        struct KillOnDrop(Child);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
 
     /// TerminateProcess may lose a race with normal process exit; a signaled process handle means termination is done.
     // oracle: spec TerminateProcess §Remarks
