@@ -216,6 +216,7 @@ impl McpProxy {
                     .tls_backend_preconfigured(tls_config)
                     .http1_only()
                     .no_proxy()
+                    .referer(false)
                     .redirect(reqwest::redirect::Policy::custom(|attempt| {
                         use reqwest::StatusCode;
 

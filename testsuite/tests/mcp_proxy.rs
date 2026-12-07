@@ -9,7 +9,7 @@ const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 async fn spawn_http_server(
     body: String,
     status_line: &'static str,
-    headers: &'static [(&'static str, &'static str)],
+    headers: &[(&str, &str)],
     delay: Option<Duration>,
 ) -> SocketAddr {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -17,6 +17,13 @@ async fn spawn_http_server(
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let addr = listener.local_addr().unwrap();
+
+    let mut response = format!("{status_line}\r\n");
+    for (k, v) in headers {
+        response.push_str(&format!("{k}: {v}\r\n"));
+    }
+    response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    response.push_str(&body);
 
     tokio::spawn(async move {
         if let Ok((mut stream, _)) = listener.accept().await {
@@ -51,14 +58,6 @@ async fn spawn_http_server(
                 tokio::time::sleep(delay).await;
             }
 
-            let mut response = format!("{status_line}\r\n");
-            for (k, v) in headers {
-                response.push_str(&format!("{k}: {v}\r\n"));
-            }
-            response.push_str(&format!("Content-Length: {}\r\n", body.len()));
-            response.push_str("\r\n");
-            response.push_str(&body);
-
             println!("Server write response...");
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;
@@ -71,6 +70,49 @@ async fn spawn_http_server(
     });
 
     addr
+}
+
+// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/unit.rs, redirect handling
+#[tokio::test]
+async fn http_redirect_does_not_send_referer() -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let target = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let location = format!("http://{}/redirect-target", target.local_addr()?);
+    let source = spawn_http_server(
+        String::new(),
+        "HTTP/1.1 303 See Other",
+        &[("Location", &location)],
+        None,
+    )
+    .await;
+    let mut proxy = McpProxy::init(Config::http(format!("http://{source}/source"), Some(HTTP_TEST_TIMEOUT))).await?;
+    let peer = async {
+        let (socket, _) = target.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut has_referer = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+            has_referer |= line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("referer"));
+        }
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await?;
+        Ok::<_, std::io::Error>(has_referer)
+    };
+    let (response, has_referer) = tokio::time::timeout(HTTP_TEST_TIMEOUT, async {
+        tokio::join!(proxy.send_message(DUMMY_REQUEST), peer)
+    })
+    .await?;
+    assert!(response.expect("request follows redirect").is_some());
+    assert!(!has_referer?);
+    Ok(())
 }
 
 #[tokio::test]
