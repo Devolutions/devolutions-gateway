@@ -13,7 +13,7 @@ It then installs the probe as the runner user, which must see the variable and t
 As LocalSystem, Chocolatey deletes `NuGetScratch` from the machine `TEMP` at the end of every run, after clearing the attributes of every file below it, through any junction.
 The runner user plants such a junction to a read-only file: a LocalSystem Chocolatey run outside the broker must clear the file's attribute, and the broker's run must leave it.
 The broker's run must also delete the junction rather than rename it, and leave `NuGetScratch` and `x` there as folders only administrators can change; `NuGetScratch` is still there because the broker keeps it open while Chocolatey tries to delete it.
-The broker's startup pass must then find the folders the plan secured, and a second plan of the same process must reuse them and its Chocolatey run must still succeed.
+A second plan of the same broker process must secure the folders again, and its Chocolatey run must still succeed.
 
 Changing machine ACLs and Chocolatey sources is only allowed on a disposable GitHub-hosted runner.
 #>

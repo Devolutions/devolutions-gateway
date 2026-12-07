@@ -74,9 +74,6 @@ impl WindowsExecutor {
         let is_system = detect_running_as_system();
         if is_system {
             info!("Executor initialized in SYSTEM (service) mode");
-            // UNTESTED: The broker secures the machine `TEMP` folders LocalSystem Chocolatey deletes when it starts as SYSTEM, and starts even if that fails.
-            // Tests don't run as SYSTEM, and the end-to-end step runs plans without an executor; check that nothing here waits for the thread or handles its outcome.
-            machine_temp::pin_cleanup_folders_in_background();
         } else {
             info!("Executor initialized in user (development) mode");
         }
@@ -382,6 +379,9 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
+    // UNTESTED: The plan holds the lock until `run_plan` returns and closes its cleanup folders, so another LocalSystem Chocolatey plan of the broker never finds them open and fails.
+    // Only the ignored end-to-end test reaches this line, and it runs one plan at a time; check that the guard stays bound to a named variable until the end of the function.
+    let _one_at_a_time = machine_temp::wait_for_other_plans(&ctx.cancel_token)?;
 
     let own = Process::current_process()
         .token(TOKEN_ALL_ACCESS)
@@ -518,7 +518,7 @@ fn run_plan(
         None => None,
     };
 
-    if let Some(elevated) = &elevated_env
+    let _cleanup_folders = if let Some(elevated) = &elevated_env
         && ctx.elevated_account == ElevatedAccount::LocalSystem
     {
         // SECURITY: Package scripts of a LocalSystem run keep `TEMP` in the run's profile only if Chocolatey's environment refresh reads the user variables; see `set_account_variables`.
@@ -529,19 +529,21 @@ fn run_plan(
             .context("refused to run Chocolatey as LocalSystem")?;
 
         // SECURITY: As LocalSystem, Chocolatey deletes folders of the machine `TEMP`, where users can create entries, at the end of the run; see `machine_temp`.
-        // The broker keeps the cleanup folders open until it exits, so nothing deletes or renames them while this run, a later one, or one that outlives this plan may still delete them.
-        // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan reuses the folders.
+        // The plan keeps the cleanup folders open until it ends, so nothing deletes or renames them while its Chocolatey run may still delete them.
+        // The end-to-end step checks that Chocolatey's own cleanup leaves `NuGetScratch` and that a second plan secures the folders again.
         // UNTESTED: The plan passes its profile, so a machine `TEMP` named after a profile variable keeps no folder open in it and the profile can be removed after the run.
         // No runner has such a machine `TEMP`; check that this argument stays the plan's own profile.
-        let pinned = machine_temp::pin_cleanup_folders(elevated.vars(), Some(elevated.profile()));
-        // A plan can wait here while another secures the folders, and a cancellation meanwhile takes precedence over the outcome.
+        let secured = machine_temp::secure_cleanup_folders(elevated.vars(), elevated.profile());
+        // Securing the folders checks every entry below a folder found there, and a cancellation meanwhile takes precedence over the outcome.
         // UNTESTED: A LocalSystem plan canceled while the folders were being secured reports the cancellation, even when securing them failed.
         // Tests can't obtain an elevated token; check that this test stays between securing the folders and the first process.
         if ctx.cancel_token.is_cancelled() {
             return Err(anyhow::Error::new(OperationCanceled));
         }
-        pinned?;
-    }
+        Some(secured?)
+    } else {
+        None
+    };
 
     // Elevated kills are limited to the requester's processes in the requester's session, also when the plan itself runs as LocalSystem in session 0.
     let kill_user = if requires_elevation && !ctx.kill_processes.is_empty() {
@@ -2743,11 +2745,7 @@ mod tests {
             );
         }
 
-        // The broker's startup pass, which expands the machine `TEMP` with the machine environment, finds the folders the plan secured with its own environment.
-        super::machine_temp::pin_cleanup_folders_with_machine_environment()
-            .expect("the startup pass reuses the folders the plan secured");
-
-        // A second plan reuses the cleanup folders the broker still keeps open, and its Chocolatey run, whose cleanup can't delete them, still succeeds.
+        // A second plan secures the cleanup folders again, and its Chocolatey run, whose cleanup can't delete them, still succeeds.
         let mut command = ctx.command.clone();
         command.push("--force".to_owned());
         let again = ExecutionContext {
