@@ -614,13 +614,18 @@ fn run_plan(
 
         // 3. Main package-manager command.
         //    A standard plan reloads the environment, because its pre-operation command may have updated persisted variables such as `PATH`.
-        let command = match elevated_command {
+        //    The elevated command is borrowed, so its working folder and the guards on its configuration folders last until `run_plan` returns, after the job has waited for what is left.
+        // UNTESTED: A Chocolatey run still going when the main command ends keeps its working folder, and the configuration folders stay guarded, until the job has waited for it.
+        // Tests can't obtain an elevated token; check that `elevated_command` is borrowed here and dropped only after `job.release`.
+        let prepared;
+        let command = match &elevated_command {
             Some(command) => command,
             None => {
                 let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
                     .context("failed to load user environment block")?;
                 let main_env = UserEnv::for_user(&main_vars, token)?;
-                prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?
+                prepared = prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?;
+                &prepared
             }
         };
         let output = create_process(
