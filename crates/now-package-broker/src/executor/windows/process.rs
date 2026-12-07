@@ -1236,7 +1236,7 @@ mod tests {
         // Nothing below may panic before the release file exists, so a failure cannot leave the child waiting.
         // The wait ends when the child reports its PID, exits, or 5 minutes pass.
         // PowerShell reported its PID within about 25 seconds in full-suite runs, so 5 minutes is about 12 times that, while still failing inside the CI job's time limit.
-        // With the test and its children capped to 0.1% of the machine's CPU in a job object, the whole test, which includes this wait, took between about 137 and 274 seconds over three runs, so the slowest came within about 26 seconds of the bound.
+        // With the test and its children capped to 0.1% of the machine's CPU in a job object, the whole test, which includes this wait, took between about 137 and 274 seconds over three runs, so this wait stayed at least about 26 seconds under the bound.
         let wait_deadline = Instant::now() + Duration::from_secs(5 * 60);
         let mut timed_out = false;
         let child_pid = loop {

@@ -2548,7 +2548,7 @@ mod tests {
             .pending(issued.grant.expose_secret())
             .expect("pending grant")
             .expires_at();
-        // The store reads the system clock, on which the grant has its whole 60-second lifetime left, so only a delay longer than that expires it in the store's lookup.
+        // The store reads the real clock (`Instant::now`), on which the grant has its whole 60-second lifetime left, so only a delay longer than that expires it in the store's lookup.
         // The admission reads the time as 1 millisecond before the grant expires, so no delay before the claim or the capture start can expire the grant in the admission's own checks.
         // Only the claim step, which drops other expired claims, and the capture start check see that time, so a capture deadline earlier than the expiry by 1 millisecond or more fails the test.
         PRESENTED_AT.get_or_init(|| expires_at - Duration::from_millis(1));
@@ -2583,6 +2583,9 @@ mod tests {
             .enable_all()
             .build()
             .expect("build the test's runtime");
+        // UNTESTED: a failed capture test ends without waiting for its capture thread; a capture thread that never ends would otherwise hang the whole test binary.
+        // No test makes a capture thread wait forever, since that thread would stay behind in the test binary.
+        // When changing this, make the capture thread wait forever in a copy and check that the test fails within its wait and the binary goes on and exits.
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test))) {
             runtime.shutdown_background();
             std::panic::resume_unwind(panic);
