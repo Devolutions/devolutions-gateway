@@ -203,7 +203,7 @@ fn secure_cleanup_folders_bounded(
     }
     if timed_out {
         let message = format!(
-            "securing the cleanup folders in the machine TEMP folder '{}' took longer than {limit:?}; another process may be holding up access to an entry there",
+            "securing the cleanup folders in the machine TEMP folder '{}' took longer than {limit:?}",
             temp.display()
         );
         return Err(match secured {
@@ -312,12 +312,7 @@ fn secure_cleanup_folder(temp_folder: &File, path: &Path, name: &str, stop: &Ato
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             // Nothing can delete or rename an entry another process keeps open without delete sharing.
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0.cast_signed()) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "another process keeps '{}' open, so the broker can't clear it before LocalSystem Chocolatey deletes it; close that process",
-                        path.display()
-                    )
-                });
+                return Err(error).with_context(|| format!("another process keeps '{}' open", path.display()));
             }
             Err(error) => return Err(error).with_context(|| format!("failed to open '{}'", path.display())),
         }

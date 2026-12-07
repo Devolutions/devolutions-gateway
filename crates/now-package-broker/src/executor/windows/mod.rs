@@ -424,9 +424,7 @@ fn check_local_system_plan(ctx: &ExecutionContext) -> anyhow::Result<()> {
         name.eq_ignore_ascii_case("notsilent") || name.eq_ignore_ascii_case("not-silent")
     };
     if ctx.command.iter().any(is_not_silent) {
-        bail!(
-            "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on"
-        );
+        bail!("interactive elevated Chocolatey operations are not supported");
     }
     Ok(())
 }
@@ -2508,7 +2506,7 @@ mod tests {
             .expect_err(option);
             assert_eq!(
                 error.to_string(),
-                "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on",
+                "interactive elevated Chocolatey operations are not supported",
                 "{option}"
             );
         }

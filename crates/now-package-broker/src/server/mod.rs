@@ -1019,7 +1019,7 @@ impl BrokerState {
             );
             return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
-                "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on",
+                "interactive elevated Chocolatey operations are not supported",
             )));
         }
 
@@ -2031,7 +2031,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::ValidationFailed);
         assert_eq!(
             error.message,
-            "interactive elevated Chocolatey operations are not supported, because an elevated Chocolatey run has no desktop to show an installer on"
+            "interactive elevated Chocolatey operations are not supported"
         );
 
         for (name, accepted) in [
