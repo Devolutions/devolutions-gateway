@@ -5,6 +5,8 @@ import type { MultiVideoPlayer } from './video-player/player';
 
 export interface LiveRecordingStreamOptions {
   controls?: boolean;
+  /** Asks Gateway to count this viewer in the `viewers` push events of the recording, so its producer can tell the recorded user. */
+  announce?: boolean;
   onReady?: () => void;
   onEnd?: () => void;
   onError?: (error: ShadowPlayerError) => void;
@@ -40,7 +42,7 @@ export class LiveRecordingStreamer {
       if (request !== this.streamRequest) {
         throw new DOMException('stream setup interrupted', 'AbortError');
       }
-      const shadowUrl = this.api.getShadowUrl();
+      const shadowUrl = this.api.getShadowUrl({ announce: options.announce === true });
 
       const player = document.createElement('shadow-player') as ShadowPlayer;
       this.shadowPlayer = player;
@@ -113,8 +115,13 @@ export class LiveRecordingStreamer {
     }
   }
 
-  async streamAndTransition(container: HTMLElement, staticPlayer: Pick<MultiVideoPlayer, 'play'>): Promise<void> {
+  async streamAndTransition(
+    container: HTMLElement,
+    staticPlayer: Pick<MultiVideoPlayer, 'play'>,
+    options: Pick<LiveRecordingStreamOptions, 'announce'> = {},
+  ): Promise<void> {
     await this.stream(container, {
+      announce: options.announce,
       onEnd: async () => {
         const request = this.streamRequest;
         const player = this.shadowPlayer;

@@ -185,6 +185,7 @@ streamer.disconnect();
 
 `stream(container, options?: LiveRecordingStreamOptions): Promise<ShadowPlayer>` resolves after component setup, without waiting for media readiness.
 Calling `stream(container)` keeps controls enabled by default.
+`announce: true` asks Gateway to count this viewer in the `viewers` push events of the recording, so that its producer can tell the recorded user; without it the viewer stays silent on a Gateway that reads `announce`.
 Existing calls also work with ShadowPlayer versions without the new lifecycle APIs.
 Requesting `controls: false` or `onReady` requires a ShadowPlayer that supports that feature; otherwise setup rejects with an explicit compatibility error.
 `onReady` means the first clip is playable, while `onEnd` means the server finished sending the stream, not that buffered playback finished.

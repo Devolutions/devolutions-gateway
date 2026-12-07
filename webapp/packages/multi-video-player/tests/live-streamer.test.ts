@@ -99,6 +99,18 @@ describe('public live recording stream', () => {
     expect(streamer.isConnected()).toBe(true);
   });
 
+  it('stays silent on the shadow request unless the host asks to announce the viewer', async () => {
+    await streamer.stream(container);
+    expect(mockPlayers[0].srcChange).toHaveBeenCalledWith('wss://gateway.test/jet/jrec/shadow/session?token=token');
+  });
+
+  it('asks Gateway to announce the viewer when the host says so', async () => {
+    await streamer.stream(container, { announce: true });
+    expect(mockPlayers[0].srcChange).toHaveBeenCalledWith(
+      'wss://gateway.test/jet/jrec/shadow/session?token=token&announce=true',
+    );
+  });
+
   it.each([false, true])('supports baseline ShadowPlayer with explicit controls=%s', async (explicitControls) => {
     mockLegacyPlayer = true;
     const player = await streamer.stream(container, explicitControls ? { controls: true } : undefined);
@@ -300,6 +312,14 @@ describe('public live recording stream', () => {
         expect(String(arg)).not.toContain(secret);
       }
     }
+  });
+
+  it('asks Gateway to announce the viewer of a stream that transitions to playback', async () => {
+    const staticPlayer: Pick<MultiVideoPlayer, 'play'> = { play: jest.fn().mockResolvedValue(undefined) };
+    await streamer.streamAndTransition(container, staticPlayer, { announce: true });
+    expect(mockPlayers[0].srcChange).toHaveBeenCalledWith(
+      'wss://gateway.test/jet/jrec/shadow/session?token=token&announce=true',
+    );
   });
 
   it('does not log a secret-bearing transition failure object or message', async () => {
