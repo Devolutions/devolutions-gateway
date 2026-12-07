@@ -341,6 +341,7 @@ That is the ID WinGet gives an uninstall entry under `HKLM` it does not link to 
 Every other row is `UNKNOWN`, including any row whose evidence disagrees with what the Agent reads.
 
 Names and versions compare exactly, including case.
+The Agent reads each `REG_SZ` value of an uninstall entry, `DisplayName`, `DisplayVersion` and `InstallLocation`, only up to 2,048 UTF-16 code units, trailing NULs included, and treats a longer value, or one whose data is an odd number of bytes, as absent; it ignores trailing NULs.
 An `installedEntry` is compared by version only, because a row linked to a catalog package carries the catalog's name.
 A scope proven from an `installedEntry` means that the installation the entry names exists, is owned as that scope says, and has the row's version; it does not prove that WinGet linked the row's package to that installation, which only WinGet's matching in the target user's session establishes and the Agent does not run.
 A forged `installedEntry` can therefore name any trusted machine entry with the row's version that no other row of its manager names.

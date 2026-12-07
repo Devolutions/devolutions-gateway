@@ -622,7 +622,12 @@ fn reg_sz(key: &windows_registry::Key, name: &str) -> Option<String> {
     if status != ERROR_SUCCESS || kind != REG_SZ {
         return None;
     }
-    let units = buffer.get(..usize::try_from(size).ok()? / 2)?;
+    // A string is whole UTF-16 units, so an odd byte count is malformed data rather than a string to truncate.
+    let size = usize::try_from(size).ok()?;
+    if size % 2 != 0 {
+        return None;
+    }
+    let units = buffer.get(..size / 2)?;
     let end = units.iter().rposition(|unit| *unit != 0).map_or(0, |last| last + 1);
     String::from_utf16(&units[..end]).ok()
 }
@@ -796,23 +801,41 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn registry_strings_longer_than_the_read_buffer_are_refused() {
+    fn registry_strings_longer_than_the_read_buffer_or_of_odd_length_are_refused() {
         // oracle: reference RegQueryValueExW fails with ERROR_MORE_DATA without filling a buffer too small for the value, https://learn.microsoft.com/windows/win32/api/winreg/nf-winreg-regqueryvalueexw
         let path = format!(r"Software\DevolutionsAgentRegSzTest-{}", std::process::id());
         let key = windows_registry::CURRENT_USER.create(&path).expect("create key");
         key.set_string("Short", "1.2.3").expect("set value");
         key.set_string("Long", "9".repeat(100_000)).expect("set value");
         key.set_u32("Number", 1).expect("set value");
+        let odd: Vec<u8> = "1.2.3"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain([0x41])
+            .collect();
+        // SAFETY: `key` is an open registry key, and the name and data outlive the call.
+        let status = unsafe {
+            windows::Win32::System::Registry::RegSetValueExW(
+                windows::Win32::System::Registry::HKEY(key.as_raw()),
+                windows::core::w!("Odd"),
+                None,
+                windows::Win32::System::Registry::REG_SZ,
+                Some(&odd),
+            )
+        };
+        assert_eq!(status, windows::Win32::Foundation::ERROR_SUCCESS);
 
         let short = reg_sz(&key, "Short");
         let long = reg_sz(&key, "Long");
         let number = reg_sz(&key, "Number");
+        let odd = reg_sz(&key, "Odd");
         drop(key);
         let _ = windows_registry::CURRENT_USER.remove_tree(&path);
 
         assert_eq!(short.as_deref(), Some("1.2.3"));
         assert_eq!(long, None);
         assert_eq!(number, None);
+        assert_eq!(odd, None);
     }
 
     #[cfg(windows)]
