@@ -295,8 +295,11 @@ impl Policy {
                 others.push((sid.clone(), ace.mask, ace.flags));
                 (Some(self.access_of(sid).ok_or_else(|| refused(Refusal::Access))?), sid)
             };
+            // An entry that only files inherit grants nothing on this directory or the directories in it.
+            let flags = u32::from(ace.flags);
+            let applies_to_directories = flags & INHERIT_ONLY_ACE.0 == 0 || flags & CONTAINER_INHERIT_ACE.0 != 0;
             let item_mask = access.map_or(0, |access| mask(access, self.kind));
-            if ace.mask & !item_mask != 0 {
+            if applies_to_directories && ace.mask & !item_mask != 0 {
                 return Err(refused(Refusal::Access));
             }
             // A directory entry that files inherit gives them its mask, where FILE_ADD_FILE is FILE_WRITE_DATA and

@@ -498,6 +498,29 @@ fn an_add_only_entry_that_files_inherit_fails_a_rule_whose_files_get_no_access()
     );
     Ok(())
 }
+
+// oracle: spec Microsoft Learn "ACE_HEADER structure" §INHERIT_ONLY_ACE
+#[test]
+fn an_entry_only_files_inherit_is_checked_against_file_access_alone() -> anyhow::Result<()> {
+    // Catches a check that compares an inherit-only entry for files with the directory's access, refusing a file read
+    // entry that a grant's file fallback allows although it grants nothing on the directory.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    drop(base.create_dir("dir", &user_rule(), Existing::Check)?);
+    set_dacl(
+        &test.path().join("dir"),
+        &[
+            (user(), FULL, INHERITED_BY_CHILDREN),
+            (users(), READ, FILES_INHERIT_ONLY),
+        ],
+        InheritableAclKind::Protected,
+    )?;
+    let rule = user_rule().grant_or(Account::Users, Access::AddOnly, Fallback::Access(Access::Read));
+    base.open_dir("dir", &rule, Share::Shared)?
+        .context("the directory exists")?;
+    Ok(())
+}
+
 // oracle: intent crates/private-fs/INTENT.md §rules
 #[test]
 fn a_broader_grant_subsumes_read_and_add_only_access_for_one_account_in_any_order() -> anyhow::Result<()> {
