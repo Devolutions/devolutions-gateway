@@ -665,7 +665,7 @@ mod tests {
             .expect("query the token elevation")
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_missing_cleanup_folder_is_created_for_administrators_only_and_kept_open() {
         let temp = tempfile::tempdir().expect("create the temporary folder");
@@ -682,7 +682,7 @@ mod tests {
         std::fs::remove_dir(&path).expect("delete the cleanup folder once the broker closed it");
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_junction_at_a_cleanup_folder_is_deleted_without_touching_its_target() {
         let temp = tempfile::tempdir().expect("create the temporary folder");
@@ -731,7 +731,7 @@ mod tests {
         std::fs::set_permissions(&file, permissions).expect("make the target file writable");
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn cleanup_folders_others_can_change_are_renamed_aside() {
         let owned_by_the_user = format!("O:{}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)", token_user());
@@ -763,7 +763,7 @@ mod tests {
         }
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_file_at_a_cleanup_folder_path_is_renamed_aside() {
         let temp = tempfile::tempdir().expect("create the temporary folder");
@@ -800,7 +800,7 @@ mod tests {
         assert!(intact(&path), "the planted entry changed");
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn securing_that_was_told_to_stop_leaves_a_junction_in_place() {
         let target = tempfile::tempdir().expect("create the junction target");
@@ -814,7 +814,7 @@ mod tests {
         );
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn securing_that_was_told_to_stop_leaves_a_file_in_place() {
         assert_securing_that_was_told_to_stop_leaves_the_entry_in_place(
@@ -827,7 +827,7 @@ mod tests {
         );
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn securing_that_was_told_to_stop_leaves_a_folder_others_can_change_in_place() {
         let writable_by_users = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)";
@@ -841,7 +841,7 @@ mod tests {
         );
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_cleanup_folder_whose_security_the_broker_cant_read_is_renamed_aside() {
         // Neither folder grants the test token, which owns them, `SYNCHRONIZE`, which only a folder's own DACL can grant, so the full open fails as it does for SYSTEM on a folder a user created with no entry for SYSTEM, or with one denying it everything.
@@ -885,7 +885,7 @@ mod tests {
         }
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_cleanup_folder_another_process_keeps_open_refuses_the_plan() {
         let temp = tempfile::tempdir().expect("create the temporary folder");
@@ -915,7 +915,7 @@ mod tests {
         );
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_cleanup_folder_only_administrators_can_change_is_kept() {
         // Making Administrators the owner requires an elevated token.
@@ -944,7 +944,7 @@ mod tests {
         drop(folders);
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn an_administrator_owned_cleanup_folder_holding_an_entry_others_can_change_is_renamed_aside() {
         // Making Administrators the owner requires an elevated token.
@@ -999,7 +999,7 @@ mod tests {
         }
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_plan_waiting_for_another_returns_when_canceled() {
         let running = wait_for_other_plans(&CancellationToken::new()).expect("start a plan");
@@ -1025,7 +1025,7 @@ mod tests {
         assert!(is_canceled_error(&error), "{error:#}");
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_machine_temp_inside_the_run_profile_is_left_alone() {
         let profile = tempfile::tempdir().expect("create the run's profile");
@@ -1194,7 +1194,7 @@ mod tests {
         (temp_path, outcome)
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn securing_a_file_held_with_an_oplock_ends_at_the_deadline() {
         let (temp, outcome) = secure_held_file(Duration::from_secs(1), None, Duration::from_secs(10));
@@ -1207,7 +1207,7 @@ mod tests {
         assert!(1 < error.chain().count(), "{message}");
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn securing_a_file_held_with_an_oplock_returns_when_canceled() {
         let (_, outcome) = secure_held_file(

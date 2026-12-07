@@ -506,7 +506,7 @@ mod tests {
         started
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_child_of_a_plan_process_belongs_to_the_job() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -524,7 +524,7 @@ mod tests {
         );
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn clearing_kill_on_close_keeps_a_leftover_running_after_the_job_closes() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -543,7 +543,7 @@ mod tests {
         );
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn closing_the_job_without_clearing_kill_on_close_ends_a_leftover() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -558,7 +558,7 @@ mod tests {
         assert!(exits_within(&leftover, 30), "closing the job left the process running");
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_leftover_chocolatey_run_is_ended_at_the_deadline_while_another_leftover_keeps_running() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -592,7 +592,7 @@ mod tests {
         );
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn a_leftover_chocolatey_run_that_ends_before_the_deadline_is_waited_for_only_until_it_ends() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -620,7 +620,7 @@ mod tests {
         );
     }
 
-    // oracle: mutant ignoring the cancellation while waiting for a leftover Chocolatey run, which then holds the canceled plan until its deadline
+    // oracle: regression DGW-535
     #[test]
     fn canceling_while_a_chocolatey_run_is_left_ends_the_job_without_waiting_for_the_deadline() {
         let dir = tempfile::tempdir().expect("create temp dir");
@@ -671,7 +671,7 @@ mod tests {
             .map(|name| name.to_string_lossy().to_ascii_lowercase())
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-534
     #[test]
     fn the_image_path_of_a_process_that_has_exited_is_an_error_not_a_hang() {
         let mut child = std::process::Command::new(system_path(r"System32\cmd.exe"))
@@ -693,7 +693,7 @@ mod tests {
         result.expect_err("an exited process has no image path to read");
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn canceling_a_plan_ends_its_whole_tree() {
         // The root exits on the ctrl event, as most console programs do.

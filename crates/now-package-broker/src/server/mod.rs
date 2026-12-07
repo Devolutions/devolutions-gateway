@@ -2009,7 +2009,7 @@ mod tests {
 
     #[test]
     fn interactive_elevated_chocolatey_requests_are_refused() {
-        // oracle: regression DGW-515
+        // oracle: regression DGW-535
         let state = state();
         // Chocolatey acts machine-wide, so its requests name the machine scope, which elevates them.
         let request_for = |manager: ManagerName, source: &str, id: &str, interactive: bool| {

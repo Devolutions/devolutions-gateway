@@ -2363,7 +2363,7 @@ mod tests {
         }
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn interactive_chocolatey_plans_never_run_as_local_system() {
         // `--not-silent` is the other spelling Chocolatey accepts for the option, and it matches option names without regard to case.
@@ -2391,7 +2391,7 @@ mod tests {
         }
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn elevated_chocolatey_keeps_its_cache_in_the_run_profile() {
         let profile_parent = tempfile::tempdir().expect("create profile parent");
@@ -2520,7 +2520,7 @@ mod tests {
         }
     }
 
-    // oracle: regression DGW-515
+    // oracle: regression DGW-535
     #[test]
     fn machine_module_folders_written_in_another_spelling_pass_the_module_folder_check() {
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
