@@ -552,17 +552,13 @@ fn run_plan(
         None
     };
 
-    // SECURITY: A plan that holds the cleanup folders runs every process it starts in one job object, so that nothing the plan started outlives it unnoticed.
-    // The folders are why only these plans get a job: a Chocolatey run that outlives the plan deletes them after the plan released them.
-    // UNTESTED: Exactly the plans that hold at least one cleanup folder run their processes in the job, and the job ends, or waits for, what is left before `run_plan` returns and releases the folders.
-    // Tests can't obtain an elevated or LocalSystem token, so no test checks that exactly these plans have a job, that the job is released before the folders, or that every `create_process` call passes it.
+    // SECURITY: A LocalSystem Chocolatey plan runs every process it starts in one job object, so that canceling the plan, its timeout or the broker exiting ends all of them, and nothing the plan started outlives it unnoticed.
+    // Its processes run in session 0, where nobody sees or ends what is left, and a Chocolatey run that outlives the plan would delete the cleanup folders after the plan released them.
+    // UNTESTED: Every LocalSystem Chocolatey plan runs its processes in the job, and the job ends, or waits for, what is left before `run_plan` returns and releases the folders.
+    // Tests can't obtain an elevated or LocalSystem token, so no test checks that `run_plan` takes its job from `plan_job`, that the job is released before the folders, or that every `create_process` call passes it.
     // The ignored end-to-end test `local_system_runs_an_elevated_chocolatey_plan_in_session_0` runs commands through the job, but not those checks.
     // Check with an elevated Chocolatey plan through the service that a nested `choco.exe` is waited for, that canceling the plan ends its whole tree, and that every `create_process` call below passes `job`.
-    let job = cleanup_folders
-        .as_ref()
-        .filter(|folders| folders.holds_any())
-        .map(|_| PlanJob::create())
-        .transpose()?;
+    let job = plan_job(cleanup_folders.as_ref())?;
     let job_ref = job.as_ref();
 
     let result = (|| -> anyhow::Result<ExecutionOutput> {
@@ -704,6 +700,13 @@ fn run_plan(
         }
         Ok(command)
     }
+}
+
+/// The job that holds every process of a plan whose cleanup folders are `cleanup_folders`, which only a LocalSystem Chocolatey plan has.
+///
+/// Such a plan gets the job even when its machine `TEMP` lies in its profile and it holds no folder open: its processes still run in session 0, and canceling the plan or its timeout must end all of them.
+fn plan_job(cleanup_folders: Option<&machine_temp::CleanupFolders>) -> anyhow::Result<Option<PlanJob>> {
+    cleanup_folders.map(|_| PlanJob::create()).transpose()
 }
 
 /// Verify that the token running the plan has the elevation the request was evaluated for.

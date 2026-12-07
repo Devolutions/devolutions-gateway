@@ -304,10 +304,9 @@ pub(super) fn create_process(
         );
         completeness.mark_now();
     }
-    // Strict sinks and plans with a job use polling readers that can be stopped; a descendant that inherited a
-    // write end can otherwise keep a blocking read pending after the child exited.
-    // A plan with a job holds the machine `TEMP` cleanup folders, and the lock that runs one such plan at a time, until it ends,
-    // so a process it leaves running must not keep it waiting for output.
+    // Strict sinks and plans with a job use polling readers that can be stopped, since a descendant that inherited a write end can otherwise keep a blocking read pending after the child exited.
+    // A plan with a job is a LocalSystem Chocolatey plan, which holds the lock that runs one such plan at a time, and usually the machine `TEMP` cleanup folders, until it ends, so a process it leaves running must not keep it waiting for output.
+    // The stopped readers close the read ends, so that process's later writes to its output fail and aren't captured.
     let bounded_drain = strict_sink.is_some() || job.is_some();
     let reader_stop = ReaderStop::default();
     let _stop_on_drop = StopOnDrop(reader_stop.clone());
@@ -902,7 +901,7 @@ fn stop_canceled_process(
     // UNTESTED: What a canceled plan leaves running differs between plans with a job and plans without one.
     // A plan with a job ends every process it started, including an installer child that is mid-way, which can corrupt that installation.
     // A package's MSI runs in the Windows Installer service, outside the job, so ending the job does not reach it.
-    // Only plans that hold the LocalSystem Chocolatey cleanup folders have a job, and tests can't obtain the elevated or LocalSystem token such a plan needs, so only the job mechanics are tested, not this choice.
+    // Only LocalSystem Chocolatey plans have a job, and tests can't obtain the elevated or LocalSystem token such a plan needs, so only the job mechanics are tested, not this choice.
     // A plan without a job ends only its root process, so its installer children keep running.
     // They run in the requester's session, where the user can answer an installer window or end it.
     // An orphaned MSI installer also holds the Windows Installer mutex, which blocks later MSI installs until it exits or an administrator ends it.

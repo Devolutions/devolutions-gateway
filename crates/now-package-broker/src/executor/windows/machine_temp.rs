@@ -230,14 +230,7 @@ fn open_folder(path: &Path) -> std::io::Result<File> {
 /// Chocolatey retries the deletion for under a second, records the failure in its log file only, and skips the rest of that cleanup, whose other folders are below `x`, which stays too, or in the run's profile, which the broker removes.
 #[must_use]
 pub(super) struct CleanupFolders {
-    handles: Vec<File>,
-}
-
-impl CleanupFolders {
-    /// Whether the plan holds at least one cleanup folder open.
-    pub(super) fn holds_any(&self) -> bool {
-        !self.handles.is_empty()
-    }
+    _handles: Vec<File>,
 }
 
 /// Leave each of `names` in the folder `temp` as a folder only administrators can change, and keep it open, unless `temp` is inside the folder `run_profile`.
@@ -268,7 +261,7 @@ fn secure_cleanup_folders_in(
             .and_then(|folder| policy_security::final_path_from_handle(&folder).map_err(std::io::Error::other))
             .with_context(|| format!("failed to resolve the run's profile '{}'", profile.display()))?;
         if temp.starts_with(&profile) {
-            return Ok(CleanupFolders { handles: Vec::new() });
+            return Ok(CleanupFolders { _handles: Vec::new() });
         }
     }
 
@@ -277,7 +270,7 @@ fn secure_cleanup_folders_in(
         handles.push(secure_cleanup_folder(&temp_folder, &temp.join(name), name, stop)?);
     }
 
-    Ok(CleanupFolders { handles })
+    Ok(CleanupFolders { _handles: handles })
 }
 
 /// The machine `TEMP` value `temp` as Chocolatey resolves it in a process whose environment is `vars`.
@@ -1043,12 +1036,29 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{case}: {error:#}"));
 
             assert_eq!(temp.join(NAME).exists(), secured, "{case}");
-            assert_eq!(folders.handles.len(), usize::from(secured), "{case}");
+            assert_eq!(folders._handles.len(), usize::from(secured), "{case}");
             drop(folders);
             if secured {
                 std::fs::remove_dir(temp.join(NAME)).unwrap_or_else(|error| panic!("{case}: {error}"));
             }
         }
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn a_plan_whose_machine_temp_is_inside_its_profile_still_runs_in_a_job() {
+        let profile = tempfile::tempdir().expect("create the run's profile");
+        let temp = profile.path().join(r"AppData\Local\Temp");
+        std::fs::create_dir_all(&temp).expect("create the profile's temporary folder");
+        let folders = secure_cleanup_folders_in(&temp, &[NAME], Some(profile.path()), &AtomicBool::new(false))
+            .expect("leave the cleanup folders in the profile alone");
+
+        let job = super::super::plan_job(Some(&folders)).expect("create the plan's job");
+
+        assert!(
+            job.is_some(),
+            "a plan that holds no cleanup folder open runs without a job"
+        );
     }
 
     /// `FSCTL_REQUEST_BATCH_OPLOCK`, from the Windows SDK's `winioctl.h`.

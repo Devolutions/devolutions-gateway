@@ -1,6 +1,6 @@
 //! The job object that holds every process of a LocalSystem Chocolatey plan.
 //!
-//! Only these plans get a job, because only they hold the cleanup folders of the machine `TEMP` (see `machine_temp`).
+//! Every such plan gets one, because its processes run in session 0, where nobody sees or ends what it leaves running, and because it holds the cleanup folders of the machine `TEMP` (see `machine_temp`), unless that `TEMP` lies in its profile.
 //! The plan keeps those folders open until it ends, so that nothing deletes or renames them while a Chocolatey run may still delete them.
 //! A process the plan started that outlives it, such as a nested `choco` run started by a package script, would delete the folders after the plan released them.
 //! The job lets the plan find such processes and end them, and ends the whole tree if the broker dies.
