@@ -10,6 +10,7 @@
 //! Before the job, that flag had no effect.
 //!
 //! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation while the plan waits for a leftover Chocolatey run.
+//! A cancellation while the plan waits for a leftover doesn't change the plan's result, which the exit of its own command decided.
 //! A plan that ends otherwise waits for the Chocolatey runs left in the job and ends them at the plan's deadline, then clears the kill-on-close limit before it closes the job.
 //! The plan keeps the result of its own command even when it ends a run at the deadline, since the operation's result is that of the process the broker launched, and the broker's log names each run it ended.
 //! Other leftovers keep running, because a package may start an application on purpose, and such an application is not the plan's to end.
@@ -96,16 +97,22 @@ impl PlanJob {
         unsafe { TerminateJobObject(self.job.raw(), TERMINATED_EXIT_CODE) }.context("TerminateJobObject failed")
     }
 
-    /// Finish the plan's use of the job: wait for the Chocolatey runs left in it until the plan's deadline, then close the job and leave the other processes running.
+    /// Finish the plan's use of the job, and return `outcome`, the result of the plan's own processes.
     ///
+    /// The plan waits for the Chocolatey runs left in the job until its deadline, then closes the job and leaves the other processes running.
     /// A Chocolatey run left in the job can still delete the cleanup folders at its end, so the plan, which holds them open, waits for it.
-    /// A run still going at the deadline is ended and logged, and the whole job is ended if `cancel` fires meanwhile, which the result reports.
-    pub(super) fn release(self, cancel: &CancellationToken) -> anyhow::Result<Released> {
+    /// A run still going at the deadline is ended and logged, and the whole job is ended at once if `cancel` fires meanwhile.
+    /// Neither changes `outcome`: the plan's own processes have ended by then, and an operation ends as the exit of the process the broker launched decides.
+    /// A failure to release the job is logged, and doesn't change `outcome` either.
+    pub(super) fn release<T>(self, cancel: &CancellationToken, outcome: anyhow::Result<T>) -> anyhow::Result<T> {
         let deadline = self.deadline;
-        self.release_by(deadline, cancel)
+        if let Err(error) = self.release_by(deadline, cancel) {
+            warn!(error = format!("{error:#}"), "Failed to release the plan's job object");
+        }
+        outcome
     }
 
-    fn release_by(self, deadline: Instant, cancel: &CancellationToken) -> anyhow::Result<Released> {
+    fn release_by(self, deadline: Instant, cancel: &CancellationToken) -> anyhow::Result<()> {
         // The runs this release terminated.
         // A terminated run executes no more Chocolatey code, so it is not waited for or terminated again, and its handle keeps its process ID from being reused meanwhile.
         // UNTESTED: A terminated run that is slow to exit is not terminated again, so its second termination can't fail and end the whole job, with the leftovers that should keep running.
@@ -168,10 +175,12 @@ impl PlanJob {
             };
 
             if cancel.is_cancelled() {
-                info!("Plan canceled while waiting for a leftover Chocolatey run; ending the plan's job");
+                info!(
+                    "Plan canceled while waiting for a leftover Chocolatey run; ending the plan's job and keeping the plan's result"
+                );
                 self.terminate()?;
-                // The job is ended and the caller reports the cancellation, so the limit stays.
-                return Ok(Released::Canceled);
+                // Every process in the job is ended, so the kill-on-close limit can stay.
+                return Ok(());
             }
             if deadline <= Instant::now() {
                 let mut failed = false;
@@ -222,8 +231,7 @@ impl PlanJob {
 
         // Closing the job would end whatever is left in it, so the limit goes first.
         self.set_kill_on_close(false)
-            .context("failed to let the plan's remaining processes outlive its job")?;
-        Ok(Released::Finished)
+            .context("failed to let the plan's remaining processes outlive its job")
     }
 
     /// The processes in the job, each opened through a handle that also proves it is in the job.
@@ -380,16 +388,6 @@ fn image_path(process: &Process) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(path)))
 }
 
-/// How [`PlanJob::release`] left the plan.
-#[derive(Debug, PartialEq, Eq)]
-#[must_use]
-pub(super) enum Released {
-    /// The plan's leftovers were waited for or left running, as the plan's deadline allows.
-    Finished,
-    /// The plan was canceled while it waited for a leftover Chocolatey run, so the whole job was ended.
-    Canceled,
-}
-
 /// A process in the job.
 struct Member {
     process: Process,
@@ -536,10 +534,8 @@ mod tests {
 
     fn release_by_in(job: PlanJob, seconds: u64) -> Instant {
         let started = Instant::now();
-        let released = job
-            .release_by(started + Duration::from_secs(seconds), &CancellationToken::new())
+        job.release_by(started + Duration::from_secs(seconds), &CancellationToken::new())
             .expect("release the job");
-        assert_eq!(released, Released::Finished);
         started
     }
 
@@ -659,29 +655,31 @@ mod tests {
 
     // oracle: regression DGW-535
     #[test]
-    fn canceling_while_a_chocolatey_run_is_left_ends_the_job_without_waiting_for_the_deadline() {
+    fn canceling_while_a_chocolatey_run_is_left_ends_the_job_at_once_and_keeps_the_plans_result() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let choco = dir.path().join("choco.exe");
         std::fs::copy(ping(), &choco).expect("copy a harmless executable as choco.exe");
         let job = PlanJob::create().expect("create the job");
         let mut reaper = Reaper(Vec::new());
-        run_in_job(
+        // The root exits on its own with a code of its own, which the plan's result must carry.
+        let outcome = run_in_job(
             &job,
-            &start_sleeper(&choco, SLEEP_SECONDS, &dir.path().join("choco.pid")),
+            &format!(
+                "{}exit 3",
+                start_sleeper(&choco, SLEEP_SECONDS, &dir.path().join("choco.pid"))
+            ),
             None,
-        )
-        .expect("run the root");
+        );
         let choco = reaper.adopt(read_pid(&dir.path().join("choco.pid")));
         assert!(is_running(&choco));
         let cancel = CancellationToken::new();
         cancel.cancel();
 
         let started = Instant::now();
-        let released = job
-            .release_by(started + Duration::from_secs(60), &cancel)
-            .expect("release the job");
+        let outcome = job.release(&cancel, outcome);
 
-        assert_eq!(released, Released::Canceled);
+        let output = outcome.expect("a plan canceled after its root exited on its own keeps the root's result");
+        assert_eq!(output.exit_code, 3, "the plan's result is not the root's exit");
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "the canceled plan waited for the Chocolatey run"

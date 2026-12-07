@@ -35,7 +35,7 @@ mod token;
 mod user_env;
 
 use elevated_env::ElevatedEnvironment;
-use plan_job::{PlanJob, Released};
+use plan_job::PlanJob;
 use privileges::SharedPrivileges;
 use process::{ChildEnvironment, OutputCapture, create_process};
 use token::{detect_running_as_system, find_user_session, get_elevated_token, user_session_token};
@@ -668,23 +668,10 @@ fn run_plan(
     })();
 
     // Ending the plan's processes comes before this function returns, while `cleanup_folders` is still open.
-    let released = match job {
-        Some(job) => match job.release(&ctx.cancel_token) {
-            Ok(released) => released,
-            Err(error) => {
-                warn!(error = format!("{error:#}"), "Failed to release the plan's job object");
-                Released::Finished
-            }
-        },
-        None => Released::Finished,
-    };
-
-    // A plan canceled while it waited for a leftover run had its whole job ended, so it is reported canceled and not completed.
-    // UNTESTED: A completed plan canceled while its job waits for a leftover run reports the cancellation, not success.
-    // No test cancels `run_plan` with a job, the ignored LocalSystem end-to-end test included, so only the job's own result is tested; check that `Released::Canceled` still turns a completed plan into `OperationCanceled`.
-    return match result {
-        Ok(_) if released == Released::Canceled => Err(anyhow::Error::new(OperationCanceled)),
-        result => result,
+    // The release returns the plan's result unchanged, also on a cancellation while it waits for a leftover run, since how the main command ended has already decided it.
+    return match job {
+        Some(job) => job.release(&ctx.cancel_token, result),
+        None => result,
     };
 
     fn prepare_verified_elevated_command(
