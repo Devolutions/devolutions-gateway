@@ -1221,18 +1221,25 @@ mod tests {
         let mut lengths = Vec::new();
 
         let result = query_image_path(|buffer, length| {
+            // oracle: spec QueryFullProcessImageNameW §Parameters
             assert_eq!(buffer.len(), *length as usize, "the length passed is the buffer's");
-            assert!(lengths.len() < 64, "the lookup kept retrying: {lengths:?}");
+            // Each buffer is larger than the last and none is past the bound, so the lookup ends.
+            assert!(
+                lengths.last().is_none_or(|&last| last < buffer.len()),
+                "each retry offers a larger buffer: {lengths:?}"
+            );
+            // Twice the longest path leaves room for any growth step past it, and still catches a lookup with no upper bound.
+            assert!(buffer.len() <= 2 * 32_768, "the lookup has no upper bound: {lengths:?}");
             lengths.push(buffer.len());
-            Err(ERROR_INSUFFICIENT_BUFFER.into())
+            // `from_hresult` builds the error `QueryFullProcessImageNameW` returns without reading the thread's error info, which miri can't do.
+            Err(windows::core::Error::from_hresult(
+                ERROR_INSUFFICIENT_BUFFER.to_hresult(),
+            ))
         });
 
         result.expect_err("a path that never fits is an error");
-        assert!(
-            lengths.windows(2).all(|pair| pair[0] < pair[1]),
-            "each retry offers a larger buffer: {lengths:?}"
-        );
         // A path can be 32,767 UTF-16 units long, so the last buffer must also hold the terminating nul.
+        // oracle: spec Maximum Path Length Limitation §Maximum Path Length Limitation
         assert!(
             lengths.last().is_some_and(|&last| 32_768 <= last),
             "the last buffer holds the longest path: {lengths:?}"
@@ -1246,7 +1253,7 @@ mod tests {
 
         let result = query_image_path(|_, _| {
             calls += 1;
-            Err(ERROR_ACCESS_DENIED.into())
+            Err(windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult()))
         });
 
         result.expect_err("a failed query is an error");
