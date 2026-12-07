@@ -824,10 +824,13 @@ mod tests {
         });
 
         // The leftover keeps the pipe open for 2 minutes, so a plan that waited for it to close would still be waiting.
-        let output = receiver
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the plan waited for the leftover to close its output pipe")
-            .expect("run the plan");
+        let output = match receiver.recv_timeout(Duration::from_secs(60)) {
+            Ok(result) => result.expect("run the plan"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the plan waited for the leftover to close its output pipe")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the plan's thread panicked"),
+        };
 
         assert_eq!(output.exit_code, 0, "captured output: {:?}", output.stdout);
         assert!(

@@ -328,8 +328,8 @@ pub(super) fn create_process(
     });
 
     let deadline = Instant::now() + OperationTracker::operation_timeout();
-    // Whenever the loop breaks, the process has exited (or was terminated). Readers then
-    // reach EOF unless a descendant retains a write end; strict sinks and plans with a job bound that wait below.
+    // Whenever the loop breaks, the process has exited or was terminated.
+    // The readers then reach EOF unless a descendant retains a write end, a wait that strict sinks and plans with a job bound below.
     let outcome = loop {
         if let Some(cancel) = cancel
             && cancel.is_cancelled()

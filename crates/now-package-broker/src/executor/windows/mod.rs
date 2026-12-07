@@ -540,7 +540,7 @@ fn run_plan(
         if ctx.cancel_token.is_cancelled() {
             return Err(anyhow::Error::new(OperationCanceled));
         }
-        Some(secured?)
+        Some(secured.context("refused to run Chocolatey as LocalSystem")?)
     } else {
         None
     };
@@ -681,7 +681,7 @@ fn run_plan(
 
     // A plan canceled while it waited for a leftover run had its whole job ended, so it is reported canceled and not completed.
     // UNTESTED: A completed plan canceled while its job waits for a leftover run reports the cancellation, not success.
-    // No test cancels a plan with a job, the ignored LocalSystem end-to-end test included, so only the job's own result is tested; check that `Released::Canceled` still turns a completed plan into `OperationCanceled`.
+    // No test cancels `run_plan` with a job, the ignored LocalSystem end-to-end test included, so only the job's own result is tested; check that `Released::Canceled` still turns a completed plan into `OperationCanceled`.
     return match result {
         Ok(_) if released == Released::Canceled => Err(anyhow::Error::new(OperationCanceled)),
         result => result,
