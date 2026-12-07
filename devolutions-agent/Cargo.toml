@@ -37,11 +37,14 @@ ipnetwork = "0.20"
 parking_lot = "0.12"
 prost = "0.13"
 prost-types = "0.13"
-quinn = "0.11"
+quinn = { version = "0.11", default-features = false, features = ["bloom", "log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs"] }
 rand = "0.8" # FIXME(@CBenoit): maybe we don't need this crate
-rcgen = { version = "0.13", features = ["pem"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "socks", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "socks", "json", "system-proxy"] }
+# Keep HTTPS and SOCKS enabled for IronRDP's Reqwest 0.12 network client.
+reqwest-ironrdp = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-native-roots-no-provider", "socks"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws-lc-rs"] }
+rustls-native-certs = "0.8"
 rustls-pemfile = "2.2"
 rustls-pki-types = "1"
 sha2 = "0.10"
@@ -50,7 +53,7 @@ serde = { version = "1", features = ["derive"] }
 sysevent = { path = "../crates/sysevent" }
 tap = "1.0"
 tempfile = "3"
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "aws-lc-rs"] }
 tokio-stream = "0.1"
 tonic = { version = "0.12", features = ["transport", "tls-native-roots"] }
 tracing = "0.1"
@@ -93,8 +96,6 @@ now-package-broker = { path = "../crates/now-package-broker" }
 now-policy-api = "0.8.0"
 private-fs = { path = "../crates/private-fs" }
 sysevent-winevent = { path = "../crates/sysevent-winevent" }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "socks"] }
-rustls-platform-verifier = "0.7"
 thiserror = "2"
 uuid = { version = "1.17", features = ["v4"] }
 win-api-wrappers = { path = "../crates/win-api-wrappers" }

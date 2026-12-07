@@ -104,7 +104,7 @@ fn tls_config(ip: IpAddr) -> anyhow::Result<(tokio_rustls::rustls::ServerConfig,
         .signed_by(&server_key, &ca_cert, &ca_key)
         .context("sign TLS server certificate")?;
 
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let mut config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions")?
@@ -268,7 +268,7 @@ mod tests {
         roots.add(CertificateDer::from(
             x509_cert::Certificate::from_pem(ca_pem.as_bytes())?.to_der()?,
         ))?;
-        let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
         let client = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)

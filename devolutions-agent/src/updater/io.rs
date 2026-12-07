@@ -28,21 +28,6 @@ pub(crate) fn parse_file_url(url: &str) -> Option<&Utf8Path> {
     }
 }
 
-/// Creates an HTTP client builder that uses the OS verifier unless certificate roots are configured explicitly.
-///
-/// Unlike a static root snapshot, the OS verifier can fetch missing trusted roots and applies
-/// enterprise trust policy, such as TLS inspection CAs deployed by group policy.
-pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
-    match crate::windows_tls_client_config() {
-        Ok(Some(tls_config)) => reqwest::Client::builder().use_preconfigured_tls(tls_config),
-        Ok(None) => crate::native_roots_http_client_builder(),
-        Err(error) => {
-            warn!(%error, "Failed to configure platform certificate verifier; falling back to native root certificates");
-            crate::native_roots_http_client_builder()
-        }
-    }
-}
-
 /// Download binary file to memory.
 pub(crate) async fn download_binary(url: &str, proxy_conf: &ProxyConf) -> Result<Vec<u8>, UpdaterError> {
     if let Some(path) = parse_file_url(url) {
@@ -56,7 +41,8 @@ pub(crate) async fn download_binary(url: &str, proxy_conf: &ProxyConf) -> Result
 
         let proxy_config = proxy_conf.to_proxy_config();
 
-        let client = http_client_proxy::get_or_create_cached_client(http_client_builder(), &target_url, &proxy_config)
+        let client = crate::http_client_builder()
+            .and_then(|builder| http_client_proxy::get_or_create_cached_client(builder, &target_url, &proxy_config))
             .map_err(|source| UpdaterError::FileDownload {
                 source,
                 url: url.to_owned(),

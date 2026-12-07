@@ -4,7 +4,7 @@ use std::time::Duration;
 use mcp_proxy::{Config, McpProxy};
 
 const DUMMY_REQUEST: &str = r#"{"jsonrpc": "2.0", "id": 1, "method": "x"}"#;
-const MCP_PROXY_SHORTISH_TIMEOUT: Duration = Duration::from_millis(200);
+const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn spawn_http_server(
     body: String,
@@ -30,8 +30,10 @@ async fn spawn_http_server(
                 if reader.read_line(&mut line).await.unwrap() == 0 {
                     break;
                 }
-                if line.starts_with("Content-Length:") {
-                    content_length = line.trim().split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("Content-Length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
                 }
                 if line.trim().is_empty() {
                     break;
@@ -82,7 +84,7 @@ async fn http_plain_json_ok() {
     )
     .await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -94,13 +96,49 @@ async fn http_plain_json_ok() {
     assert_eq!(out.as_raw(), server_response);
 }
 
+// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/unit.rs, POST redirect handling
+#[tokio::test]
+async fn http_does_not_replay_post_on_temporary_redirect() {
+    let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+    let addr = spawn_http_server(
+        body.to_owned(),
+        "HTTP/1.1 307 Temporary Redirect",
+        &[("Location", "/redirect-target")],
+        None,
+    )
+    .await;
+
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
+        .await
+        .unwrap();
+
+    let out = proxy.send_message(DUMMY_REQUEST).await.unwrap().unwrap();
+    assert_eq!(out.as_raw(), body);
+}
+
+// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/response.rs, INTO_STRING_LIMIT
+#[tokio::test]
+async fn http_rejects_responses_over_ten_mib() {
+    let mut body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_owned();
+    body.push_str(&" ".repeat(10 * 1024 * 1024 + 1 - body.len()));
+    let addr = spawn_http_server(body, "HTTP/1.1 200 OK", &[], None).await;
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        proxy.send_message(DUMMY_REQUEST).await,
+        Err(mcp_proxy::SendError::Transient { .. })
+    ));
+}
+
 #[tokio::test]
 async fn http_sse_with_data() {
     let server_response = r#"{"result": {"ok": true}}"#;
     let sse = format!("event: message\r\ndata: {server_response}\r\n\r\n");
     let addr = spawn_http_server(sse, "HTTP/1.1 200 OK", &[("Content-Type", "text/event-stream")], None).await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -112,7 +150,7 @@ async fn http_sse_with_data() {
 async fn http_sse_no_data_found_error() {
     let addr = spawn_http_server(String::new(), "HTTP/1.1 200 OK", &[], None).await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -128,7 +166,7 @@ async fn http_notification() {
     let sse = "event: message\nretry: 1000\n\n".to_owned();
     let addr = spawn_http_server(sse, "HTTP/1.1 200 OK", &[("Content-Type", "text/event-stream")], None).await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -161,7 +199,7 @@ async fn http_timeout_triggers() {
     match proxy.send_message(DUMMY_REQUEST).await {
         Err(mcp_proxy::SendError::Transient { message, source }) => {
             let msg = message.expect("should have error message");
-            // HTTP client (ureq…) error text varies; assert on our added context.
+            // HTTP client error text varies; assert on the added context.
             assert!(msg.as_raw().contains("\"code\":-32099"));
             assert!(msg.as_raw().contains("failed to send request to MCP server"));
             // Also verify the source error contains timeout info.

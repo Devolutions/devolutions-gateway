@@ -191,14 +191,14 @@ fn rustls_check_chain(
 
     let intermediates: Vec<_> = certs.collect();
     let now = pki_types::UnixTime::now();
-    let ring_crypto_provider = rustls::crypto::ring::default_provider();
+    let crypto_provider = rustls::crypto::aws_lc_rs::default_provider();
 
     verify_server_cert_signed_by_trust_anchor(
         &end_entity_cert,
         root_store,
         &intermediates,
         now,
-        ring_crypto_provider.signature_verification_algorithms.all,
+        crypto_provider.signature_verification_algorithms.all,
     )
     .inspect_err(|error| {
         if let Error::InvalidCertificate(cert_error) = error {

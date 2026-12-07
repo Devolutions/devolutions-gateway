@@ -18,7 +18,9 @@ test = false
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "macros", "io-util", "process", "fs", "net"] }
-ureq = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+webpki-roots = "1"
 tinyjson = "2"
 anyhow = "1"
 tracing = "0.1"

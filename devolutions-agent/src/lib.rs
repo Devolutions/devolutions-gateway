@@ -5,8 +5,6 @@ use ctrlc as _;
 #[macro_use]
 extern crate tracing;
 
-#[cfg(windows)]
-use std::result::Result as StdResult;
 use std::sync::{Arc, LazyLock};
 
 use sysevent::SystemEventSink;
@@ -28,33 +26,26 @@ pub mod session_manager;
 #[cfg(windows)]
 pub mod updater;
 
-#[cfg(windows)]
-pub(crate) fn native_roots_http_client_builder() -> reqwest::ClientBuilder {
-    // UNTESTED: An explicit bundle must stay exclusive even if another crate enables reqwest's bundled roots.
-    // Check that a workspace-built Agent rejects a public certificate whose root is absent from the bundle.
-    reqwest::Client::builder()
-        .use_rustls_tls()
-        .tls_built_in_root_certs(false)
-        .tls_built_in_native_certs(true)
-}
-
-#[cfg(windows)]
-pub(crate) fn windows_tls_client_config() -> StdResult<Option<rustls::ClientConfig>, rustls::Error> {
-    use rustls_platform_verifier::BuilderVerifierExt as _;
-
-    // Keep reqwest's exclusive trust overrides, including its treatment of an empty directory list.
+pub(crate) fn http_client_builder() -> anyhow::Result<reqwest::ClientBuilder> {
+    let builder = reqwest::Client::builder().tls_backend_rustls();
     let has_cert_dir = std::env::var_os("SSL_CERT_DIR")
         .is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| !dir.as_os_str().is_empty()));
-    if std::env::var_os("SSL_CERT_FILE").is_some() || has_cert_dir {
-        return Ok(None);
+    if std::env::var_os("SSL_CERT_FILE").is_none() && !has_cert_dir {
+        return Ok(builder);
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_platform_verifier()?
-        .with_no_client_auth();
-    Ok(Some(config))
+    let roots = rustls_native_certs::load_native_certs();
+    for error in roots.errors {
+        warn!(%error, "Failed to load a certificate from the configured trust paths");
+    }
+    let certs = roots
+        .certs
+        .iter()
+        .map(|cert| reqwest::Certificate::from_der(cert.as_ref()))
+        .collect::<reqwest::Result<Vec<_>>>()?;
+    // UNTESTED: The configured roots must remain exclusive even with workspace feature unification.
+    // Check that a workspace-built Agent rejects a public certificate whose root is absent from the bundle.
+    Ok(builder.tls_certs_only(certs))
 }
 
 pub enum CustomAgentServiceEvent {}

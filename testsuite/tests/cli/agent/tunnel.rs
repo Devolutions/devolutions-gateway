@@ -650,7 +650,7 @@ async fn enrollment_honors_explicit_trust(#[case] variable: &str, #[case] trust_
         .extended_key_usages
         .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
     let cert = params.signed_by(&key, &ca, &ca_key)?;
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(

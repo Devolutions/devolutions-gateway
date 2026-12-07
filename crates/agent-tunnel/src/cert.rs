@@ -331,8 +331,7 @@ impl CaManager {
     pub fn build_server_tls_config(&self, hostname: &str) -> anyhow::Result<rustls::ServerConfig> {
         use rustls::pki_types::PrivateKeyDer;
 
-        // Ensure rustls crypto provider is installed (ring).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let (server_cert_path, server_key_path) = self.ensure_server_cert(hostname)?;
 
