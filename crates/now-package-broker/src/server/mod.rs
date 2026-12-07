@@ -1865,6 +1865,8 @@ mod tests {
                 .find(|capability| capability.manager == manager)
                 .expect("advertised manager");
             let mut request = request();
+            // Elevation is checked apart from the advertised operations, and an elevated Windows PowerShell request is always refused.
+            request.client.requested_elevation = Elevation::Standard;
             request.manager = manager;
             request.source.name = source.to_owned();
             request.package.id = api::PackageIdentifier(id.to_owned());

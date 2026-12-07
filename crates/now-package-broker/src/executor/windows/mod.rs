@@ -881,9 +881,33 @@ fn prepare_chocolatey_script_in_with_default_install_root(
         resolve_trusted_chocolatey_executable(user_env, default_install_root, requires_elevation)?;
     append_batch_set_value(&mut script, "ChocolateyInstall", &install_root.display().to_string())?;
     script.push_str("\r\n");
-    if requires_elevation {
+    // SECURITY: An elevated run resolves a source name only through configuration that administrators control.
+    // Chocolatey reads its sources from `config\chocolatey.config` under the install root.
+    // It reads a name that no configured source has as a folder relative to its current directory, such as the user-writable `System32\Tasks`.
+    // So that file must be administrator-only, and the run starts in an empty folder only administrators can write.
+    // A process the install leaves running keeps that folder as its current directory, so it may outlive the run.
+    // UNTESTED: Chocolatey reads sources only from that file, and resolves an unconfigured name against its current directory.
+    // Tests can't create administrator-owned files, so they don't build the elevated script.
+    // A script without the change of folder, or a Chocolatey with another source input, would let a user redirect elevated installs.
+    // Check with a source name that no configured source has and a matching folder under `System32\Tasks`.
+    let (working_dir, config_folder_guards) = if requires_elevation {
+        let opener: &dyn policy_security::PathOpener = match user_env {
+            Some(env) => env,
+            None => &policy_security::ServiceOpener,
+        };
+        let config_folder_guards = policy_security::verify_elevated_configuration_file(
+            opener,
+            &install_root.join("config").join("chocolatey.config"),
+            "Chocolatey configuration file",
+        )?;
         ensure_chocolatey_http_cache(&system_program_data_dir()?)?;
-    }
+        let working_dir = AdminOnlyTempDir::create(temp_dir)?;
+        append_batch_change_directory(&mut script, &working_dir.path().display().to_string())?;
+        script.push_str("\r\n");
+        (Some(working_dir), config_folder_guards)
+    } else {
+        (None, Vec::new())
+    };
     append_batch_executable(&mut script, &executable.display().to_string())?;
     for arg in args {
         script.push(' ');
@@ -913,7 +937,10 @@ fn prepare_chocolatey_script_in_with_default_install_root(
         temp_script.path_string(),
     ];
 
-    Ok(PreparedCommand::with_script(prepared, temp_script).with_exe_guard(exe_guard))
+    Ok(PreparedCommand::with_script(prepared, temp_script)
+        .with_exe_guard(exe_guard)
+        .with_temp_dir(working_dir)
+        .with_folder_guards(config_folder_guards))
 }
 
 /// Folder of the HTTP cache that elevated Chocolatey runs use, under `ProgramData`.
@@ -1240,6 +1267,47 @@ fn broker_temp_script(extension: &str, temp_dir: Option<&Path>) -> anyhow::Resul
         create_file_with_security_descriptor(path, &security_descriptor)
     })
     .context("failed to create broker temporary script")
+}
+
+/// A folder created for one command with [`elevated_env::ADMIN_ONLY_DIRECTORY_DACL`], removed on drop.
+///
+/// The SYSTEM broker creates the folder before it launches the command, so the owner is SYSTEM or built-in Administrators.
+/// The command itself runs with the requesting user's linked administrator token, which reaches the folder through the built-in Administrators entry.
+// UNTESTED: Non-administrators can't replace the folder, because they can't delete or rename entries of the broker's temporary folder.
+// For SYSTEM, `std::env::temp_dir` calls `GetTempPath2W`, which returns `C:\Windows\SystemTemp`, a folder that processes not running as SYSTEM can't open.
+// Without `GetTempPath2W`, it returns `C:\Windows\Temp`, where users can create entries but not delete them.
+// A temporary folder that let users delete entries would let them swap in a folder of their own.
+// Check the rights on the broker's temporary folder whenever the broker changes how it picks that folder.
+struct AdminOnlyTempDir {
+    path: PathBuf,
+}
+
+impl AdminOnlyTempDir {
+    /// Creates the folder in `parent`, or in the broker's temporary folder.
+    ///
+    /// The security descriptor is supplied at creation time, so the folder never exists with permissions inherited from its parent.
+    fn create(parent: Option<&Path>) -> anyhow::Result<Self> {
+        let descriptor = OwnedSecurityDescriptor::from_sddl(elevated_env::ADMIN_ONLY_DIRECTORY_DACL)
+            .context("failed to build broker folder security descriptor")?;
+        let parent = parent.map_or_else(std::env::temp_dir, Path::to_owned);
+        let path = parent.join(format!("devolutions-broker-{}", uuid::Uuid::new_v4()));
+        elevated_env::create_directory_with_security_descriptor(&path, &descriptor)
+            .with_context(|| format!("failed to create broker folder {}", path.display()))?;
+
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for AdminOnlyTempDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            warn!(%error, path = %self.path.display(), "Failed to remove broker folder");
+        }
+    }
 }
 
 /// A self-relative security descriptor allocated with `LocalAlloc`, freed on drop.
@@ -1601,6 +1669,19 @@ fn append_batch_argument(script: &mut String, value: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Append a command that makes the broker-resolved folder `path` current, ending the script if it can't.
+fn append_batch_change_directory(script: &mut String, path: &str) -> anyhow::Result<()> {
+    if path.contains(['\0', '\r', '\n', '"']) {
+        bail!("batch working folder cannot contain control line separators or quotes");
+    }
+
+    script.push_str("cd /d \"");
+    script.push_str(&path.replace('%', "%%"));
+    script.push_str("\" || exit /b 1");
+
+    Ok(())
+}
+
 fn append_batch_set_value(script: &mut String, name: &str, value: &str) -> anyhow::Result<()> {
     if value.contains(['\0', '\r', '\n', '"']) {
         bail!("batch environment values cannot contain control line separators or quotes");
@@ -1621,6 +1702,10 @@ struct PreparedCommand {
     /// Keeps a verified elevated executable embedded in the generated script locked
     /// against modification and replacement until the command has finished running.
     _exe_guard: Option<policy_security::VerifiedExecutable>,
+    /// A folder the command uses, removed once the command has finished running.
+    temp_dir: Option<AdminOnlyTempDir>,
+    /// Handles that stop the verified folders the command reads from being renamed or replaced until the command has finished running.
+    _folder_guards: Vec<std::fs::File>,
 }
 
 impl PreparedCommand {
@@ -1629,6 +1714,8 @@ impl PreparedCommand {
             command: command.to_vec(),
             _script: None,
             _exe_guard: None,
+            temp_dir: None,
+            _folder_guards: Vec::new(),
         }
     }
 
@@ -1637,11 +1724,23 @@ impl PreparedCommand {
             command,
             _script: Some(script),
             _exe_guard: None,
+            temp_dir: None,
+            _folder_guards: Vec::new(),
         }
     }
 
     fn with_exe_guard(mut self, exe_guard: Option<policy_security::VerifiedExecutable>) -> Self {
         self._exe_guard = exe_guard;
+        self
+    }
+
+    fn with_temp_dir(mut self, temp_dir: Option<AdminOnlyTempDir>) -> Self {
+        self.temp_dir = temp_dir;
+        self
+    }
+
+    fn with_folder_guards(mut self, folder_guards: Vec<std::fs::File>) -> Self {
+        self._folder_guards = folder_guards;
         self
     }
 
@@ -1748,6 +1847,22 @@ mod tests {
 
         let script = std::fs::read_to_string(&command.args()[5]).expect("read temp script");
         assert_eq!(script, "@chcp 65001 > nul\r\necho héllo");
+    }
+
+    // oracle: mutant creating the folder with permissions inherited from its parent, or leaving it behind
+    #[test]
+    fn admin_only_folder_is_protected_and_removed_on_drop() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let folder = super::AdminOnlyTempDir::create(Some(temp_dir.path())).expect("create folder");
+        let path = folder.path().to_owned();
+        assert_eq!(path.parent(), Some(temp_dir.path()));
+        assert_eq!(
+            read_file_dacl_sddl(&path),
+            super::elevated_env::ADMIN_ONLY_DIRECTORY_DACL
+        );
+
+        drop(folder);
+        assert!(!path.exists(), "the folder is removed on drop");
     }
 
     // oracle: mutant writing the script to a temporary `.ps1` file, which a `Restricted` execution policy refuses to run
@@ -2284,6 +2399,44 @@ mod tests {
 
         append_batch_executable(&mut String::new(), "C:\\Tools\\\"x\".exe")
             .expect_err("a quoted executable path must be rejected");
+    }
+
+    // oracle: reference cmd.exe, which runs the generated line
+    #[test]
+    fn batch_change_directory_enters_the_folder_or_ends_the_script() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let folder = temp_dir.path().join("100%");
+        std::fs::create_dir(&folder).expect("create folder");
+        let run = |target: &Path| {
+            let mut script = String::new();
+            super::append_batch_change_directory(&mut script, &target.display().to_string())
+                .expect("append change directory");
+            script.push_str("\r\ncd\r\nexit /b 7\r\n");
+            let batch = temp_dir.path().join("change-directory.bat");
+            std::fs::write(&batch, script).expect("write script");
+            std::process::Command::new(trusted_system32_executable("cmd.exe"))
+                .args(["/D", "/Q", "/C"])
+                .arg(&batch)
+                .output()
+                .expect("run cmd.exe")
+        };
+
+        let output = run(&folder);
+        assert_eq!(output.status.code(), Some(7));
+        assert!(
+            crate::policy_security::windows_paths_equal(
+                Path::new(String::from_utf8_lossy(&output.stdout).trim()),
+                &folder
+            ),
+            "{output:?}"
+        );
+
+        let output = run(&temp_dir.path().join("missing"));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+
+        for path in ["C:\\Tools\\\"x\"", "C:\\Tools\r\nx", "C:\\Tools\0"] {
+            super::append_batch_change_directory(&mut String::new(), path).expect_err(path);
+        }
     }
 
     #[test]

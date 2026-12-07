@@ -501,4 +501,68 @@ mod tests {
             build_chocolatey_command(&request).expect_err("unsupported source must be rejected");
         }
     }
+
+    // oracle: reference chocolatey/choco 2.7.5 `GenericRunner.SetSourceType`, which matches `--source` against the source types of `SourceTypes.cs` ignoring case, before any configured source name, and choco 1.4.8 `WebPiService`, whose source type is `webpi`
+    #[test]
+    fn source_type_names_are_rejected() {
+        for source in [
+            "cygwin",
+            "python",
+            "Ruby",
+            "WebPI",
+            "WINDOWSFEATURE",
+            "windowsfeatures",
+            " python ",
+        ] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            let error = build_chocolatey_command(&request).expect_err(source);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Chocolatey package source name '{}' selects a Chocolatey source type, not a configured source",
+                    source.trim()
+                )
+            );
+        }
+
+        for source in ["pythons", "rubygems", "cygwin-mirror", "normal"] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            build_chocolatey_command(&request).expect(source);
+        }
+    }
+
+    // oracle: reference chocolatey/choco 1.0.0 `GenericRunner.set_source_type`, which reads `--source` with `Enum.TryParse(config.Sources, true, out sourceType)`; .NET Framework 4.8 `Enum.TryParse` accepts `1`, `007`, `+3`, ` 3 ` and `ruby, python`
+    #[test]
+    fn source_names_that_older_chocolatey_parses_as_a_type_are_rejected() {
+        for source in ["1", "6", "007", "7", "99999999999"] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            let error = build_chocolatey_command(&request).expect_err(source);
+            assert!(
+                error.to_string().contains("selects a Chocolatey source type"),
+                "{source}: {error:#}"
+            );
+        }
+
+        // A sign or a comma list fails source name validation first.
+        for source in ["+3", "-1", "ruby,python", "ruby, python"] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            let error = build_chocolatey_command(&request).expect_err(source);
+            let message = error.to_string();
+            assert!(
+                message.contains("must start with an alphanumeric character")
+                    || message.contains("unsupported characters"),
+                "{source}: {error:#}"
+            );
+        }
+
+        for source in ["feed1", "1feed", "1.0", "1 2"] {
+            let mut request = make_request();
+            request.source.name = source.to_owned();
+            build_chocolatey_command(&request).expect(source);
+        }
+    }
 }

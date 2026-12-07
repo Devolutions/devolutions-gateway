@@ -817,6 +817,54 @@ pub(crate) fn verify_elevated_executable_security(
     }))
 }
 
+/// Verify that only administrators can change the package-manager configuration file at `path`.
+///
+/// The path must not go through a reparse point, because the package manager opens it again by that path.
+/// The file must be writable only by SYSTEM, built-in Administrators, or `NT SERVICE\TrustedInstaller`.
+/// Untrusted principals must not be able to add entries to its folder, nor rename or delete any ancestor.
+/// No other handle may be open for writing or deleting it, because a handle opened before the permissions were tightened keeps its access.
+/// A handle opened earlier with only `WRITE_DAC` or `WRITE_OWNER` access doesn't conflict with sharing and can still loosen the permissions afterwards; Windows offers no way to find such a handle.
+/// The file is not kept open, so the package manager can still rewrite it.
+///
+/// Returns handles to the folders that hold the file, opened without delete sharing, so no one can rename or replace them while the caller keeps the handles.
+/// A handle opened earlier with delete access, for example while the folder's permissions were looser, makes the open fail.
+/// The caller keeps them until the package manager has finished.
+// UNTESTED: The elevated Chocolatey command keeps the returned handles until it exits, so no folder on the path can be renamed or replaced during the run.
+// Tests can't create administrator-owned files, so this function never returns handles to them; check that `PreparedCommand` still holds them when changing how the command is prepared.
+pub(crate) fn verify_elevated_configuration_file(
+    opener: &dyn PathOpener,
+    path: &Path,
+    subject: &str,
+) -> anyhow::Result<Vec<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ.0);
+    let file = opener
+        .open(&options, path)
+        .with_context(|| format!("failed to open {subject}"))?;
+    let final_path = verify_local_final_path(&file).with_context(|| format!("failed to resolve {subject}"))?;
+    let expected_path = dos_path_from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>());
+    if !windows_paths_equal(&final_path, &expected_path) {
+        bail!(
+            "{subject} '{}' resolved to another location '{}'",
+            path.display(),
+            final_path.display()
+        );
+    }
+
+    verify_handle_security(
+        &file,
+        subject,
+        TrustedWriters::AdminOrTrustedInstaller,
+        WRITE_ACCESS_MASK,
+    )?;
+    retain_ancestor_directories(
+        final_path.parent(),
+        TrustedWriters::AdminOrTrustedInstaller,
+        PARENT_DIRECTORY_TAMPER_MASK,
+        subject,
+    )
+}
+
 /// Verify that only administrators can change the folder at `path` or what an elevated process creates in it, and that other principals can't rename or retarget it or its ancestors.
 ///
 /// The folder must be on a local disk volume and must not be a reparse point.
@@ -1426,8 +1474,9 @@ fn retain_ancestor_directories(
 
     while let Some(dir) = current {
         let dir_subject = format!("{subject} ancestor directory '{}'", dir.display());
+        // Windows checks share access only for opens that ask for data, execute (traverse) or delete access, so without `FILE_TRAVERSE` the missing delete sharing would neither fail on an existing delete handle nor block a later one.
         let handle = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+            .access_mode((FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL).0)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(dir)
@@ -1768,6 +1817,7 @@ mod tests {
         Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee, set_named_security_info,
     };
     use win_api_wrappers::str::U16CString;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GRANT_ACCESS, SDDL_REVISION_1,
     };
@@ -3166,6 +3216,102 @@ mod tests {
             error.to_string().contains("elevated package-manager executable"),
             "unexpected error: {error}"
         );
+    }
+
+    // oracle: mutant skipping the check of a configuration file that elevated runs read their sources from
+    #[test]
+    fn configuration_file_that_non_administrators_can_write_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // A short-name temporary path would fail the path comparison before the file is checked.
+        let config = canonical_dir(temp_dir.path()).join("chocolatey.config");
+        std::fs::write(&config, b"<chocolatey />").unwrap();
+
+        let everyone = Sid::from_well_known(WinWorldSid, None).unwrap();
+        set_security(&config, None, &[grant(GENERIC_ALL.0, everyone)]).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
+        // The folder chain is user-owned too, so only a file-level error shows that the file itself was checked.
+        let message = error.to_string();
+        assert!(
+            message.starts_with("test configuration file "),
+            "unexpected error: {error:#}"
+        );
+        assert!(!message.contains("ancestor directory"), "unexpected error: {error:#}");
+        assert!(!message.contains("another location"), "unexpected error: {error:#}");
+    }
+
+    // oracle: reference Windows `CreateFileW` sharing rules, which refuse an open that shares only reading while another handle has write access
+    #[test]
+    fn configuration_file_open_for_writing_elsewhere_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = canonical_dir(temp_dir.path()).join("chocolatey.config");
+        std::fs::write(&config, b"<chocolatey />").unwrap();
+        let _writer = OpenOptions::new().write(true).open(&config).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
+        assert_eq!(error.to_string(), "failed to open test configuration file", "{error:#}");
+        let os_error = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error);
+        assert_eq!(os_error, i32::try_from(ERROR_SHARING_VIOLATION.0).ok(), "{error:#}");
+    }
+
+    // oracle: reference Windows `IoCheckShareAccess`, which checks sharing for an open that asks for execute access, and `CreateFileW` sharing rules, which refuse an open that doesn't share deleting while another handle has delete access
+    // oracle: mutant opening the folders with only attribute and security access, which Windows exempts from sharing checks
+    #[test]
+    fn retained_folder_with_a_delete_handle_elsewhere_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp_dir.path());
+        let _deleter = OpenOptions::new()
+            .access_mode(DELETE.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&folder)
+            .unwrap();
+
+        let error = retain_ancestor_directories(
+            Some(&folder),
+            TrustedWriters::AdminOrTrustedInstaller,
+            PARENT_DIRECTORY_TAMPER_MASK,
+            "test folder",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("failed to open test folder ancestor directory '{}'", folder.display()),
+            "{error:#}"
+        );
+        let os_error = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error);
+        assert_eq!(os_error, i32::try_from(ERROR_SHARING_VIOLATION.0).ok(), "{error:#}");
+    }
+
+    // oracle: mutant checking the target of a link while the package manager opens the configuration by the original path, whose link a user may retarget
+    #[test]
+    fn configuration_path_through_a_link_is_rejected() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let link = temp_dir.path().join("config");
+        std::os::windows::fs::symlink_dir(Path::new(&system_root).join("System32"), &link).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &link.join("cmd.exe"), "test file").unwrap_err();
+        assert!(
+            error.to_string().contains("another location"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    // oracle: mutant rejecting a configuration file only administrators can write
+    #[test]
+    fn protected_system32_file_is_accepted_as_configuration() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let system32 = Path::new(&system_root).join("System32");
+
+        verify_elevated_configuration_file(&ServiceOpener, &system32.join("cmd.exe"), "test file")
+            .expect("a protected System32 file must be accepted");
     }
 
     #[test]
