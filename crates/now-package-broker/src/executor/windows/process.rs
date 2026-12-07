@@ -1230,7 +1230,8 @@ mod tests {
         });
 
         // Nothing below may panic before the release file exists, so a failure cannot leave the child waiting.
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // The wait ends when the child reports its PID or exits, however long a loaded machine takes to start PowerShell.
+        // A child that does neither is terminated by `create_process` at the operation timeout.
         let child_pid = loop {
             if let Some(pid) = std::fs::read_to_string(&pid_file)
                 .ok()
@@ -1238,7 +1239,7 @@ mod tests {
             {
                 break Some(pid);
             }
-            if spawned.is_finished() || Instant::now() >= deadline {
+            if spawned.is_finished() {
                 break None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1282,7 +1283,12 @@ mod tests {
         std::fs::write(&release_file, b"").expect("release the child");
         let output = spawned.join().expect("spawn thread").expect("create_process");
 
-        let child_pid = child_pid.expect("the child never reported its PID");
+        let child_pid = child_pid.unwrap_or_else(|| {
+            panic!(
+                "the child exited with code {} without reporting its PID; captured output: {:?}",
+                output.exit_code, output.stdout
+            )
+        });
         assert_eq!(
             probe,
             Some(Probe::NotHeld),
