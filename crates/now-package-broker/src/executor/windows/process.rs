@@ -19,11 +19,13 @@ use win_api_wrappers::utils::{self, CommandLine, Pipe, WideString};
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::System::Pipes::PeekNamedPipe;
 use windows::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, NORMAL_PRIORITY_CLASS, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use super::elevated_env::ElevatedEnvironment;
+use super::plan_job::PlanJob;
 use super::user_env::UserEnv;
 use crate::event_channel::{OperationEventSink, OutputStream};
 use crate::executor::{
@@ -90,7 +92,15 @@ pub(super) enum ChildEnvironment<'a> {
 /// When `cancel` is provided and fires while the process is running, the process is
 /// stopped (gracefully first, forcefully after [`CANCEL_GRACE_PERIOD`]) and an error
 /// chain containing [`OperationCanceled`] is returned.
+///
+/// With a `job`, the process enters the job before it runs any code, so its descendants belong to the job too.
+/// Cancellation and the operation timeout then end the whole job, not only this process.
+/// A process that can't enter the job is ended and the call fails.
 #[allow(clippy::cast_possible_wrap)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent aspect of one spawn, and the callers pass them by name; grouping them would only move the list"
+)]
 pub(super) fn create_process(
     token: &Token,
     command: &[String],
@@ -99,6 +109,7 @@ pub(super) fn create_process(
     environment: ChildEnvironment<'_>,
     process_started: Option<ProcessStartedCallback>,
     cancel: Option<&CancellationToken>,
+    job: Option<&PlanJob>,
 ) -> anyhow::Result<ExecutionOutput> {
     let requires_elevation = matches!(environment, ChildEnvironment::Elevated(_));
 
@@ -184,7 +195,15 @@ pub(super) fn create_process(
 
     // `CREATE_NEW_PROCESS_GROUP` makes the child's PID a process group ID so a
     // console ctrl event can later target the whole group for graceful cancellation.
-    let creation_flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | NORMAL_PRIORITY_CLASS;
+    // A process that goes into a job starts suspended, so that it enters the job before it runs any code.
+    let creation_flags = CREATE_NEW_CONSOLE
+        | CREATE_NEW_PROCESS_GROUP
+        | NORMAL_PRIORITY_CLASS
+        | if job.is_some() {
+            CREATE_SUSPENDED
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
 
     debug!("Calling process::create_process_as_user");
 
@@ -247,6 +266,9 @@ pub(super) fn create_process(
             });
         }
     };
+    if let Some(job) = job {
+        start_in_job(job, &process_info)?;
+    }
     let started_at = Utc::now();
     if let Some(process_started) = process_started {
         process_started(started_at);
@@ -305,7 +327,7 @@ pub(super) fn create_process(
         if let Some(cancel) = cancel
             && cancel.is_cancelled()
         {
-            stop_canceled_process(&process_info, session_id)?;
+            stop_canceled_process(&process_info, session_id, job)?;
             break WaitOutcome::Canceled;
         }
 
@@ -324,10 +346,17 @@ pub(super) fn create_process(
                 pid = process_info.process_id,
                 "Process timed out; terminating"
             );
-            process_info
-                .process
-                .terminate(1)
-                .context("failed to terminate timed-out process")?;
+            // UNTESTED: The operation timeout ends the whole job of a plan that has one, and only the root process of a plan without one.
+            // The timeout is a constant that tests can't shorten, so no test reaches this branch; check that the two arms stay in step with `stop_canceled_process`, which ends the job for cancellation.
+            match job {
+                Some(job) => job
+                    .terminate()
+                    .context("failed to terminate the timed-out plan's job")?,
+                None => process_info
+                    .process
+                    .terminate(1)
+                    .context("failed to terminate timed-out process")?,
+            }
             let _ = process_info.process.wait(None);
             break WaitOutcome::TimedOut;
         }
@@ -783,23 +812,46 @@ fn resolve_executable(
     bail!("trusted executable '{exe_name}' not found in target user PATH");
 }
 
+/// Make a process created suspended run, once it is in `job`.
+///
+/// A process that can't enter the job, or can't be resumed, is ended instead, because it would otherwise run outside the job or never run.
+fn start_in_job(job: &PlanJob, process_info: &process::ProcessInformation) -> anyhow::Result<()> {
+    let started = job
+        .assign(&process_info.process)
+        .context("failed to assign the process to the plan's job")
+        .and_then(|()| {
+            process_info
+                .thread
+                .resume()
+                .context("failed to resume the process in the plan's job")
+        });
+    if let Err(error) = started {
+        let _ = process_info.process.terminate(1);
+        let _ = process_info.process.wait(None);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Stop a process whose operation was canceled.
 ///
 /// Attempts a graceful stop first by delivering a `CTRL_BREAK_EVENT` to the child's
 /// process group, then waits up to [`CANCEL_GRACE_PERIOD`] for the process to exit.
-/// If the event cannot be delivered or the grace period elapses, the root process is
-/// forcefully terminated.
 ///
-/// Only the root process is terminated on fallback — deliberately. Package managers
-/// spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install
-/// mid-way can corrupt the system; letting an in-flight installer finish is preferred
-/// over guaranteeing the whole tree dies (job-object based tree termination was
-/// considered and rejected for this reason).
-fn stop_canceled_process(process_info: &process::ProcessInformation, session_id: u32) -> anyhow::Result<()> {
+/// With a `job`, the whole job is then ended, whether or not the process exited after the event.
+/// Without one, only the root process is terminated, and only if the event could not be delivered or the grace period elapsed.
+/// Package managers spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install
+/// mid-way can corrupt the system, so a plan without a job lets an in-flight installer finish
+/// rather than guaranteeing that the whole tree dies.
+fn stop_canceled_process(
+    process_info: &process::ProcessInformation,
+    session_id: u32,
+    job: Option<&PlanJob>,
+) -> anyhow::Result<()> {
     let pid = process_info.process_id;
     info!(session_id, pid, "Cancellation requested; stopping process");
 
-    match send_ctrl_break(pid) {
+    let exited_after_event = match send_ctrl_break(pid) {
         Ok(()) => {
             let grace_ms = u32::try_from(CANCEL_GRACE_PERIOD.as_millis()).expect("grace period fits into u32");
             if process_info
@@ -809,9 +861,11 @@ fn stop_canceled_process(process_info: &process::ProcessInformation, session_id:
                 != WAIT_TIMEOUT
             {
                 info!(session_id, pid, "Canceled process exited after ctrl event");
-                return Ok(());
+                true
+            } else {
+                warn!(session_id, pid, "Canceled process ignored ctrl event; terminating");
+                false
             }
-            warn!(session_id, pid, "Canceled process ignored ctrl event; terminating");
         }
         Err(error) => {
             warn!(
@@ -820,13 +874,30 @@ fn stop_canceled_process(process_info: &process::ProcessInformation, session_id:
                 error = format!("{error:#}"),
                 "Failed to deliver ctrl event to canceled process; terminating"
             );
+            false
         }
+    };
+
+    // UNTESTED: What a canceled plan leaves running differs between plans with a job and plans without one.
+    // A plan with a job ends every process it started, including an installer child that is mid-way, which can corrupt that installation.
+    // A package's MSI runs in the Windows Installer service, outside the job, so ending the job does not reach it.
+    // Only plans that hold the LocalSystem Chocolatey cleanup folders have a job, and tests can't obtain the elevated or LocalSystem token such a plan needs, so only the job mechanics are tested, not this choice.
+    // A plan without a job ends only its root process, so its installer children keep running.
+    // They run in the requester's session, where the user can answer an installer window or end it.
+    // An orphaned MSI installer also holds the Windows Installer mutex, which blocks later MSI installs until it exits or an administrator ends it.
+    // Check both cases when changing this function, and weigh interrupting an installation against orphaning it.
+    if let Some(job) = job {
+        job.terminate().context("failed to terminate the canceled plan's job")?;
+        if !exited_after_event {
+            let _ = process_info.process.wait(None);
+        }
+        info!(session_id, pid, "Canceled plan's processes terminated");
+        return Ok(());
+    }
+    if exited_after_event {
+        return Ok(());
     }
 
-    // UNTESTED: Only the root process is terminated, so its installer children keep running.
-    // For a LocalSystem plan they run as SYSTEM in session 0, where nobody can answer an installer that opens a window anyway, and the operation waits for it until canceled.
-    // An orphaned MSI installer also holds the Windows Installer mutex, which blocks later MSI installs until it exits or an administrator ends it.
-    // Ending the whole tree instead would interrupt installations; weigh both when changing this.
     process_info
         .process
         .terminate(1)
@@ -890,7 +961,7 @@ fn is_trusted_winget_path(candidate: &Path, env: &UserEnv<'_>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::executor::windows) mod tests {
     use std::collections::HashMap;
 
     use now_policy_api::event_channel::EventFrame;
@@ -1089,14 +1160,16 @@ mod tests {
     }
 
     /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the test's token is elevated, as for an administrator without UAC.
-    fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
+    pub(in crate::executor::windows) fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
         token
             .is_elevated()
             .expect("query token elevation")
             .then(|| ElevatedEnvironment::create(None, &token_user(token)).expect("build the elevated environment"))
     }
 
-    fn child_environment(elevated: Option<&ElevatedEnvironment>) -> ChildEnvironment<'_> {
+    pub(in crate::executor::windows) fn child_environment(
+        elevated: Option<&ElevatedEnvironment>,
+    ) -> ChildEnvironment<'_> {
         elevated.map_or(ChildEnvironment::User, ChildEnvironment::Elevated)
     }
 
@@ -1131,6 +1204,7 @@ mod tests {
                     child_environment(elevated.as_ref()),
                     Some(process_started),
                     Some(&cancel),
+                    None,
                 )
             }
         });
@@ -1228,6 +1302,7 @@ mod tests {
                 session_id,
                 OutputCapture::new(true, None),
                 child_environment(elevated.as_ref()),
+                None,
                 None,
                 None,
             )
@@ -1373,6 +1448,7 @@ mod tests {
             session_id,
             OutputCapture::new(true, None),
             child_environment(elevated.as_ref()),
+            None,
             None,
             None,
         )
@@ -1546,6 +1622,7 @@ mod tests {
             session_id,
             OutputCapture::new(true, None),
             ChildEnvironment::Elevated(&elevated),
+            None,
             None,
             None,
         )

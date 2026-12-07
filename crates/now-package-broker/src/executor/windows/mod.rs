@@ -28,12 +28,14 @@ use crate::policy_security;
 
 mod elevated_env;
 mod machine_temp;
+mod plan_job;
 mod privileges;
 mod process;
 mod token;
 mod user_env;
 
 use elevated_env::ElevatedEnvironment;
+use plan_job::PlanJob;
 use privileges::SharedPrivileges;
 use process::{ChildEnvironment, OutputCapture, create_process};
 use token::{detect_running_as_system, find_user_session, get_elevated_token, user_session_token};
@@ -518,7 +520,7 @@ fn run_plan(
         None => None,
     };
 
-    let _cleanup_folders = if let Some(elevated) = &elevated_env
+    let cleanup_folders = if let Some(elevated) = &elevated_env
         && ctx.elevated_account == ElevatedAccount::LocalSystem
     {
         // SECURITY: Package scripts of a LocalSystem run keep `TEMP` in the run's profile only if Chocolatey's environment refresh reads the user variables; see `set_account_variables`.
@@ -552,99 +554,121 @@ fn run_plan(
         None
     };
 
-    // 1. Kill requested processes (best-effort; a missing process is not an error,
-    //    but a cancellation request must still be honored).
-    for process_name in &ctx.kill_processes {
-        let kill_cmd = kill_command(process_name, ctx.session_id, kill_user.as_deref());
-        match create_process(
-            token,
-            &kill_cmd,
-            spawn_session_id,
-            OutputCapture::disabled(),
-            child_env,
-            None,
-            Some(&ctx.cancel_token),
-        ) {
-            Ok(out) => info!(%process_name, exit_code = out.exit_code, "Kill-before-operation completed"),
-            Err(error) if is_canceled_error(&error) => return Err(error),
-            Err(error) => warn!(%process_name, %error, "Kill-before-operation failed (ignored)"),
-        }
-    }
+    // SECURITY: A plan that holds the cleanup folders runs every process it starts in one job object, so that nothing the plan started outlives it unnoticed.
+    // The folders are why only these plans get a job: a Chocolatey run that outlives the plan deletes them after the plan released them.
+    // UNTESTED: Exactly the plans that hold cleanup folders run their processes in the job, and the job ends, or waits for, what is left before `run_plan` returns and releases the folders.
+    // Tests can't obtain an elevated or LocalSystem token, so no test reaches this wiring; check with an elevated Chocolatey plan through the service that a nested `choco.exe` is waited for, that canceling the plan ends its whole tree, and that every `create_process` call below passes `job`.
+    let job = cleanup_folders.as_ref().map(|_| PlanJob::create()).transpose()?;
+    let job_ref = job.as_ref();
 
-    // 2. Pre-operation command — must succeed before the main operation runs.
-    if let Some(pre) = &ctx.pre_command {
-        info!("Running pre-operation command");
-        let command = prepare_shell_command(token, pre)?;
-        let out = create_process(
+    let result = (|| -> anyhow::Result<ExecutionOutput> {
+        // 1. Kill requested processes (best-effort; a missing process is not an error,
+        //    but a cancellation request must still be honored).
+        for process_name in &ctx.kill_processes {
+            let kill_cmd = kill_command(process_name, ctx.session_id, kill_user.as_deref());
+            match create_process(
+                token,
+                &kill_cmd,
+                spawn_session_id,
+                OutputCapture::disabled(),
+                child_env,
+                None,
+                Some(&ctx.cancel_token),
+                job_ref,
+            ) {
+                Ok(out) => info!(%process_name, exit_code = out.exit_code, "Kill-before-operation completed"),
+                Err(error) if is_canceled_error(&error) => return Err(error),
+                Err(error) => warn!(%process_name, %error, "Kill-before-operation failed (ignored)"),
+            }
+        }
+
+        // 2. Pre-operation command — must succeed before the main operation runs.
+        if let Some(pre) = &ctx.pre_command {
+            info!("Running pre-operation command");
+            let command = prepare_shell_command(token, pre)?;
+            let out = create_process(
+                token,
+                command.args(),
+                spawn_session_id,
+                OutputCapture::new(ctx.capture_output, ctx.event_sink.as_ref()),
+                child_env,
+                None,
+                Some(&ctx.cancel_token),
+                job_ref,
+            )
+            .context("failed to run pre-operation command")?;
+            if out.exit_code != 0 {
+                bail!(
+                    "pre-operation command exited with code {}: {}",
+                    out.exit_code,
+                    out.stdout.trim()
+                );
+            }
+        }
+
+        // 3. Main package-manager command.
+        //    A standard plan reloads the environment, because its pre-operation command may have updated persisted variables such as `PATH`.
+        let command = match elevated_command {
+            Some(command) => command,
+            None => {
+                let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
+                    .context("failed to load user environment block")?;
+                let main_env = UserEnv::for_user(&main_vars, token)?;
+                prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?
+            }
+        };
+        let output = create_process(
             token,
             command.args(),
             spawn_session_id,
             OutputCapture::new(ctx.capture_output, ctx.event_sink.as_ref()),
             child_env,
-            None,
+            process_started,
             Some(&ctx.cancel_token),
-        )
-        .context("failed to run pre-operation command")?;
-        if out.exit_code != 0 {
-            bail!(
-                "pre-operation command exited with code {}: {}",
-                out.exit_code,
-                out.stdout.trim()
-            );
-        }
-    }
+            job_ref,
+        )?;
 
-    // 3. Main package-manager command.
-    //    A standard plan reloads the environment, because its pre-operation command may have updated persisted variables such as `PATH`.
-    let command = match elevated_command {
-        Some(command) => command,
-        None => {
-            let main_vars = win_api_wrappers::utils::environment_block(Some(token), false)
-                .context("failed to load user environment block")?;
-            let main_env = UserEnv::for_user(&main_vars, token)?;
-            prepare_main_command_in(&ctx.command, None, Some(&main_env), requires_elevation)?
-        }
-    };
-    let output = create_process(
-        token,
-        command.args(),
-        spawn_session_id,
-        OutputCapture::new(ctx.capture_output, ctx.event_sink.as_ref()),
-        child_env,
-        process_started,
-        Some(&ctx.cancel_token),
-    )?;
-
-    // 4. Post-operation command — runs after the main command; failures are logged only
-    //    so a completed main operation is never reported as failed by its post-hook.
-    //    Skipped when cancellation was requested, and cancellable while it runs.
-    if let Some(post) = &ctx.post_command {
-        if ctx.cancel_token.is_cancelled() {
-            info!("Skipping post-operation command: operation was canceled");
-        } else {
-            info!("Running post-operation command");
-            match prepare_shell_command(token, post) {
-                Ok(command) => {
-                    match create_process(
-                        token,
-                        command.args(),
-                        spawn_session_id,
-                        OutputCapture::disabled(),
-                        child_env,
-                        None,
-                        Some(&ctx.cancel_token),
-                    ) {
-                        Ok(out) if out.exit_code == 0 => {}
-                        Ok(out) => warn!(exit_code = out.exit_code, "Post-operation command exited non-zero"),
-                        Err(error) => warn!(%error, "Post-operation command failed"),
+        // 4. Post-operation command — runs after the main command; failures are logged only
+        //    so a completed main operation is never reported as failed by its post-hook.
+        //    Skipped when cancellation was requested, and cancellable while it runs.
+        if let Some(post) = &ctx.post_command {
+            if ctx.cancel_token.is_cancelled() {
+                info!("Skipping post-operation command: operation was canceled");
+            } else {
+                info!("Running post-operation command");
+                match prepare_shell_command(token, post) {
+                    Ok(command) => {
+                        match create_process(
+                            token,
+                            command.args(),
+                            spawn_session_id,
+                            OutputCapture::disabled(),
+                            child_env,
+                            None,
+                            Some(&ctx.cancel_token),
+                            job_ref,
+                        ) {
+                            Ok(out) if out.exit_code == 0 => {}
+                            Ok(out) => warn!(exit_code = out.exit_code, "Post-operation command exited non-zero"),
+                            Err(error) => warn!(%error, "Post-operation command failed"),
+                        }
                     }
+                    Err(error) => warn!(%error, "Failed to prepare post-operation command"),
                 }
-                Err(error) => warn!(%error, "Failed to prepare post-operation command"),
             }
         }
+
+        Ok(output)
+    })();
+
+    // Ending the plan's processes comes before this function returns, while `cleanup_folders` is still open.
+    if let Some(job) = job
+        && let Err(error) = job.release(&ctx.cancel_token)
+    {
+        warn!(error = format!("{error:#}"), "Failed to release the plan's job object");
     }
 
-    return Ok(output);
+    return result;
 
     fn prepare_verified_elevated_command(
         ctx: &ExecutionContext,
@@ -2650,6 +2674,7 @@ mod tests {
                         .map_or(super::ChildEnvironment::User, super::ChildEnvironment::Elevated),
                     Some(started),
                     Some(&victim_cancel),
+                    None,
                 )
                 .map(|output| output.exit_code)
             })
