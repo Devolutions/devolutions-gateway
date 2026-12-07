@@ -9,8 +9,8 @@
 //! So a descendant that asks to leave, through `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB`, fails with access denied, unless `SeTcbPrivilege` lets it leave, which is unverified.
 //! Before the job, that flag had no effect.
 //!
-//! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation while the plan waits for a leftover Chocolatey run.
-//! A cancellation while the plan waits for a leftover doesn't change the plan's result, which the exit of its own command decided.
+//! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation that arrives once the plan's own command has exited and before the plan has released the job, whether or not a Chocolatey run is left.
+//! A cancellation after the plan's own command exited doesn't change the plan's result, which that exit decided.
 //! A plan that ends otherwise waits for the Chocolatey runs left in the job and ends them at the plan's deadline, then clears the kill-on-close limit before it closes the job.
 //! If it still finds Chocolatey runs, or processes still join the job, 10 seconds past the deadline, it ends the whole job, so that a leftover that keeps starting Chocolatey runs can't keep it, and the plans waiting for their turn, waiting without limit.
 //! The plan keeps the result of its own command even when it ends a run, or the whole job, past the deadline, since the operation's result is that of the process the broker launched, and the broker's log records each ending.
@@ -108,7 +108,7 @@ impl PlanJob {
     ///
     /// The plan waits for the Chocolatey runs left in the job until its deadline, then closes the job and leaves the other processes running.
     /// A Chocolatey run left in the job can still delete the cleanup folders at its end, so the plan, which holds them open, waits for it.
-    /// A run still going at the deadline is ended and logged, and the whole job is ended at once if `cancel` fires meanwhile, or if runs are still found, or processes still join the job, [`PAST_DEADLINE_LIMIT`] past the deadline.
+    /// A run still going at the deadline is ended and logged, and the whole job is ended at once if `cancel` has fired by the time a listing is checked, or if runs are still found, or processes still join the job, [`PAST_DEADLINE_LIMIT`] past the deadline.
     /// None of these changes `outcome`: the plan's own processes have ended by then, and an operation ends as the exit of the process the broker launched decides.
     /// A failure to release the job is logged, and doesn't change `outcome` either.
     pub(super) fn release<T>(self, cancel: &CancellationToken, outcome: anyhow::Result<T>) -> anyhow::Result<T> {
@@ -168,6 +168,13 @@ impl PlanJob {
                     pending.push(process);
                 }
             }
+            // A cancellation ends every process of the plan, the leftovers it would otherwise keep included, so it is checked before the release can end with none left to wait for.
+            if cancel.is_cancelled() {
+                info!("Plan canceled before its job was released; ending the plan's job and keeping the plan's result");
+                self.terminate()?;
+                // Every process in the job is ended, so the kill-on-close limit can stay.
+                return Ok(());
+            }
             let Some(first) = pending.first() else {
                 // A run the listing named may have exited before the release checked it, and may have started another run first, which joined the job after the listing.
                 // UNTESTED: The release ends only after a listing during which no process joined the job, so a Chocolatey run started by a run that exited right after the listing is found.
@@ -189,14 +196,6 @@ impl PlanJob {
                 }
             };
 
-            if cancel.is_cancelled() {
-                info!(
-                    "Plan canceled while waiting for a leftover Chocolatey run; ending the plan's job and keeping the plan's result"
-                );
-                self.terminate()?;
-                // Every process in the job is ended, so the kill-on-close limit can stay.
-                return Ok(());
-            }
             if limit <= Instant::now() {
                 return self.end_past_deadline();
             }
@@ -846,6 +845,36 @@ mod tests {
         assert!(
             exits_within(&choco, 30),
             "the canceled plan left the Chocolatey run going"
+        );
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn canceling_once_no_chocolatey_run_is_left_still_ends_the_job_and_keeps_the_plans_result() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let job = PlanJob::create().expect("create the job");
+        let mut reaper = Reaper(Vec::new());
+        // The root leaves a process that is not a Chocolatey run, which a plan that ends normally keeps, and exits on its own with a code of its own.
+        let outcome = run_in_job(
+            &job,
+            &format!(
+                "{}exit 3",
+                start_sleeper(&ping(), SLEEP_SECONDS, &dir.path().join("kept.pid"))
+            ),
+            None,
+        );
+        let kept = reaper.adopt(read_pid(&dir.path().join("kept.pid")));
+        assert!(is_running(&kept));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let outcome = job.release(&cancel, outcome);
+
+        let output = outcome.expect("a plan canceled after its root exited on its own keeps the root's result");
+        assert_eq!(output.exit_code, 3, "the plan's result is not the root's exit");
+        assert!(
+            exits_within(&kept, 30),
+            "the canceled plan left a process it started running"
         );
     }
 
