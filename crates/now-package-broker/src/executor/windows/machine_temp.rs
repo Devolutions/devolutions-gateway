@@ -14,10 +14,9 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use parking_lot::{Mutex, MutexGuard};
@@ -35,6 +34,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 
 use super::elevated_env::{self, ADMIN_ONLY_DIRECTORY_DACL};
+use super::interruptible::run_interruptible;
 use super::{OperationCanceled, OwnedSecurityDescriptor, RegistryString};
 use crate::policy_security;
 use crate::policy_store::windows::rename_file_handle;
@@ -109,9 +109,6 @@ pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::
 /// When changing this deadline, or when a Chocolatey or NuGet version changes where it writes, check that nothing makes `x` grow from run to run.
 const SECURE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// How often securing is checked for having finished, and, once it is canceled or past its deadline, interrupted again.
-const SECURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
 /// Leave each folder Chocolatey deletes from the machine `TEMP` as a folder only administrators can change, and keep it open until the returned guard is dropped.
 ///
 /// Nothing is secured when the machine `TEMP` resolves into `run_profile`, the profile folder of the plan whose environment `vars` is.
@@ -144,18 +141,12 @@ pub(super) fn secure_cleanup_folders(
     )
 }
 
-/// Run [`secure_cleanup_folders_in`] on a thread of its own, and end it when `cancel_token` fires or `limit` elapses.
+/// Run [`secure_cleanup_folders_in`], and end it when `cancel_token` fires or `limit` elapses.
 ///
-/// Securing opens, inspects, renames and deletes entries any user can create in `temp`.
-/// A user can hold an oplock on such an entry, and the broker's open then waits until the holder acknowledges the break, which an uncooperative holder never does.
-/// Ending the wait takes `CancelSynchronousIo`, which only cancels the synchronous I/O a thread waits on, so securing runs on a thread whose I/O can be canceled while this one watches.
-/// The canceled open fails, and securing returns and closes what it opened.
+/// Securing opens, inspects, renames and deletes entries any user can create in `temp`, and a user can hold up such an open with an oplock it never releases.
+/// So securing runs through [`run_interruptible`], whose canceled open fails, and securing then returns and closes what it opened.
 /// Securing is told to stop before its I/O is canceled, so no canceled check is read as an entry that others can change and acted on.
 /// A rename or deletion whose check passed just before the stop still runs, on a genuine finding.
-///
-/// UNTESTED: The securing thread is joined on every path after it is spawned.
-/// A thread left running would keep securing, renaming entries and holding folder handles after the plan returned and released the plan lock, so the next plan would fail with a sharing violation.
-/// When changing this function, check that no return path lies between the spawn and the join.
 ///
 /// UNTESTED: Securing waits on other processes only in synchronous file I/O; see `secure_cleanup_folders_in`.
 fn secure_cleanup_folders_bounded(
@@ -165,56 +156,20 @@ fn secure_cleanup_folders_bounded(
     cancel_token: &CancellationToken,
     limit: Duration,
 ) -> anyhow::Result<CleanupFolders> {
-    use windows::Win32::System::IO::CancelSynchronousIo;
-
-    let deadline = Instant::now() + limit;
-    let stop = Arc::new(AtomicBool::new(false));
-    let securing = {
-        let temp = temp.to_owned();
-        let run_profile: Option<PathBuf> = run_profile.map(Path::to_owned);
-        let stop = Arc::clone(&stop);
-        std::thread::Builder::new()
-            .name("secure-chocolatey-cleanup-folders".to_owned())
-            .spawn(move || secure_cleanup_folders_in(&temp, names, run_profile.as_deref(), &stop))
-            .context("failed to start securing the cleanup folders")?
-    };
-
-    let mut canceled = false;
-    let mut timed_out = false;
-    while !securing.is_finished() {
-        canceled |= cancel_token.is_cancelled();
-        timed_out |= deadline <= Instant::now();
-        if canceled || timed_out {
-            // Set before the first cancellation, so that no canceled I/O can be read as a finding about an entry.
-            stop.store(true, Ordering::SeqCst);
-            // Fails with `ERROR_NOT_FOUND` while the thread is between I/O calls, which the next round retries.
-            // SAFETY: `std` creates its threads with full access, which includes `THREAD_TERMINATE`, the access `CancelSynchronousIo` requires, and the handle stays open until `securing` is joined.
-            let _ = unsafe { CancelSynchronousIo(HANDLE(securing.as_raw_handle())) };
-        }
-        std::thread::sleep(SECURE_POLL_INTERVAL);
-    }
-    let secured = match securing.join() {
-        Ok(secured) => secured,
-        Err(panic) => std::panic::resume_unwind(panic),
-    };
-
-    if canceled {
-        return Err(anyhow::Error::new(OperationCanceled));
-    }
-    if timed_out {
-        let message = format!(
-            "securing the cleanup folders in the machine TEMP folder '{}' took longer than {limit:?}",
-            temp.display()
-        );
-        return Err(match secured {
-            Ok(_) => anyhow::anyhow!(message),
-            Err(error) => error.context(message),
-        });
-    }
-    secured
+    run_interruptible(
+        "secure-chocolatey-cleanup-folders",
+        || {
+            format!(
+                "securing the cleanup folders in the machine TEMP folder '{}'",
+                temp.display()
+            )
+        },
+        cancel_token,
+        limit,
+        |stop| secure_cleanup_folders_in(temp, names, run_profile, stop),
+    )
 }
 
-/// Open the folder at `path` to resolve it and open entries relative to it.
 fn open_folder(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .access_mode((FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES).0)
@@ -536,11 +491,12 @@ fn delete_by_handle(file: &File) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeSet;
     use std::mem::ManuallyDrop;
     use std::os::windows::fs::MetadataExt as _;
     use std::path::PathBuf;
+    use std::time::Instant;
 
     use windows::Win32::System::IO::OVERLAPPED;
 
@@ -1067,7 +1023,7 @@ mod tests {
     /// A file held with a batch oplock, whose break its holder never acknowledges.
     ///
     /// An open of the file for more than its attributes breaks the oplock and waits for the acknowledgement.
-    struct HeldFile {
+    pub(crate) struct HeldFile {
         file: File,
         event: ManuallyDrop<OwnedHandle>,
         // The pending request writes to it until it completes, so it stays in place until the drop has seen the request end, and is leaked if that can't be shown.
@@ -1076,7 +1032,7 @@ mod tests {
 
     impl HeldFile {
         /// Hold `path`, retrying for a few seconds, since antivirus can hold a file the test has just written and the oplock is then not granted.
-        fn new(path: &Path) -> Self {
+        pub(crate) fn new(path: &Path) -> Self {
             let give_up = Instant::now() + Duration::from_secs(5);
             loop {
                 match Self::try_new(path) {

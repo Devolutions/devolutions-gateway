@@ -27,6 +27,7 @@ use crate::command_builder::BATCH_METACHARACTERS;
 use crate::policy_security;
 
 mod elevated_env;
+mod interruptible;
 mod machine_temp;
 mod plan_job;
 mod privileges;
@@ -370,6 +371,14 @@ fn execute_as_current_user(
 /// Session of a plan that runs as LocalSystem, which has no interactive desktop.
 const LOCAL_SYSTEM_SESSION_ID: u32 = 0;
 
+/// How long a LocalSystem plan may take to check its main command and module folders before it is refused, which is as long as securing its cleanup folders may take.
+///
+/// The plan holds its turn while they run, so a check that another process holds up must end.
+/// The module folder checks read the owner and DACL of every entry below each module folder, which took about 0.4 milliseconds per entry with a warm cache, so 30 seconds is enough for about 75,000 entries.
+// UNTESTED: The checks of large module sets end well within this deadline.
+// A deadline they outlast refuses every LocalSystem Chocolatey plan with an error saying the checks took longer; check this deadline against a machine with large module sets when changing it or the checks.
+const LOCAL_SYSTEM_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Run the elevated plan `ctx` as LocalSystem in session 0, once the caller has obtained the requester's elevated linked token.
 ///
 /// The broker runs as a LocalSystem service with no service SID or privilege restriction, so a duplicate of its own token is a full LocalSystem token.
@@ -381,6 +390,10 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
+    // The plan takes its turn before `run_plan` reads the machine environment and checks the module folders, since the plan before it can change both, for example with an installer that adds a folder to the machine `PSModulePath`, which Chocolatey reads from the registry when it starts.
+    // UNTESTED: The plan holds the lock from before `run_plan` reads the machine environment until `run_plan` returns and closes its cleanup folders, so its checks see what the plan before it left, and another LocalSystem Chocolatey plan of the broker never finds the folders open and fails.
+    // Only the ignored end-to-end test reaches this line, and it runs one plan at a time; check that the guard is taken before `run_plan` and stays bound to a named variable until the end of the function.
+    let _one_at_a_time = machine_temp::wait_for_other_plans(&ctx.cancel_token)?;
 
     let own = Process::current_process()
         .token(TOKEN_ALL_ACCESS)
@@ -503,7 +516,13 @@ fn run_plan(
     // Tests can't obtain an elevated token; check that an elevated plan whose module folder grants users write access fails without running its kill commands.
     let elevated_command = match &elevated_env {
         Some(elevated) => {
-            let command = prepare_verified_elevated_command(ctx, &user_env, elevated);
+            // UNTESTED: A LocalSystem plan, which holds its turn here, prepares its command within `LOCAL_SYSTEM_CHECK_DEADLINE`, so a check another process holds up refuses that plan instead of keeping later plans waiting without limit.
+            // Tests can't obtain the elevated token a LocalSystem plan needs, so only the bounded check itself is tested; check that this branch stays for every plan that `run_as_local_system` runs.
+            let command = if ctx.elevated_account == ElevatedAccount::LocalSystem {
+                prepare_local_system_command(ctx, &user_env, elevated)
+            } else {
+                prepare_verified_elevated_command(ctx, &user_env, elevated)
+            };
             // The account lookup and the folder checks can take a second or more, and a cancellation during them takes precedence over their outcome.
             // UNTESTED: An elevated plan canceled during these checks reports the cancellation, even when a check failed.
             // Tests can't obtain an elevated token; check that this test stays between the checks and the first process.
@@ -513,16 +532,6 @@ fn run_plan(
             Some(command?)
         }
         None => None,
-    };
-
-    // A LocalSystem plan waits for its turn only once its module folders are verified above, since that check can wait on files users can hold open, and a check held up that way then holds up only its own operation.
-    // Only administrators can change those folders once the check passed, so its result stays valid while the plan waits.
-    // UNTESTED: A LocalSystem plan takes its turn after its module folders are verified, and keeps it until `run_plan` returns and closes its cleanup folders, so another LocalSystem Chocolatey plan of the broker never finds them open and fails.
-    // Tests can't obtain the elevated token a LocalSystem plan needs, and the ignored end-to-end test runs one plan at a time; check that this guard is taken after `elevated_command`, and declared before `cleanup_folders` and `job`, so it's dropped after them.
-    let _one_at_a_time = if elevated_env.is_some() && ctx.elevated_account == ElevatedAccount::LocalSystem {
-        Some(machine_temp::wait_for_other_plans(&ctx.cancel_token)?)
-    } else {
-        None
     };
 
     let cleanup_folders = if let Some(elevated) = &elevated_env
@@ -680,6 +689,27 @@ fn run_plan(
         Some(job) => job.release(&ctx.cancel_token, result),
         None => result,
     };
+
+    /// Prepare the main command of a LocalSystem plan as `prepare_verified_elevated_command` does, within `LOCAL_SYSTEM_CHECK_DEADLINE`.
+    ///
+    /// The checks open files that other processes can hold up, for example with an oplock they never release, such as Chocolatey's configuration file and the modules below the module folders.
+    ///
+    /// UNTESTED: The checks wait on other processes only in synchronous file I/O, which `CancelSynchronousIo` interrupts.
+    /// A wait it can't interrupt would keep later LocalSystem plans waiting past the deadline, and only an oplock on the first open of a module folder is tested.
+    /// When adding a check to `prepare_verified_elevated_command`, check that whatever it can wait on is synchronous file I/O.
+    fn prepare_local_system_command(
+        ctx: &ExecutionContext,
+        user_env: &UserEnv<'_>,
+        elevated: &ElevatedEnvironment,
+    ) -> anyhow::Result<PreparedCommand> {
+        interruptible::run_interruptible(
+            "check-local-system-chocolatey-command",
+            || "checking the command and module folders of the LocalSystem Chocolatey run".to_owned(),
+            &ctx.cancel_token,
+            LOCAL_SYSTEM_CHECK_DEADLINE,
+            |_| prepare_verified_elevated_command(ctx, user_env, elevated),
+        )
+    }
 
     fn prepare_verified_elevated_command(
         ctx: &ExecutionContext,
@@ -2435,6 +2465,44 @@ mod tests {
         let folder = host.parent().expect("the host has a folder").join("Modules");
 
         crate::policy_security::verify_elevated_module_folder(&folder).expect("the Windows PowerShell modules folder");
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn a_module_folder_check_held_up_by_another_process_ends_at_its_deadline() {
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        // A file held with an oplock stands in for a module folder: the check's first open of it breaks the oplock and waits for an acknowledgement that never comes.
+        let module_folder = temp.path().join("Modules");
+        std::fs::write(&module_folder, "planted").expect("plant the file");
+        let held = super::machine_temp::tests::HeldFile::new(&module_folder);
+        let checking = std::thread::spawn(move || {
+            super::interruptible::run_interruptible(
+                "test-module-folder-check",
+                || "checking the module folder".to_owned(),
+                &tokio_util::sync::CancellationToken::new(),
+                Duration::from_secs(1),
+                |_| crate::policy_security::verify_elevated_module_folder(&module_folder),
+            )
+        });
+
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !checking.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = checking.is_finished();
+        // Releasing the oplock first lets a check that ignores its deadline end, so it fails the test instead of hanging it.
+        drop(held);
+        let outcome = checking.join().expect("the checking thread");
+
+        assert!(
+            finished,
+            "a module folder check held up by an oplock did not end within 10 seconds"
+        );
+        let error = outcome.expect_err("a check held up by another process must refuse the plan");
+        assert!(!crate::executor::is_canceled_error(&error), "{error:#}");
+        assert!(format!("{error:#}").contains("took longer than"), "{error:#}");
     }
 
     fn plan_context(command: &[&str], elevation: Elevation) -> ExecutionContext {
