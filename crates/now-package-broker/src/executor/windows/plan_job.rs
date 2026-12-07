@@ -818,9 +818,9 @@ mod tests {
         )
         .expect("release the job");
 
-        // A pause of `WAIT_SLICE_MS` between listings allows about ten in the second before the limit.
+        // A pause of `WAIT_SLICE_MS` between listings allows a listing per pause in the second before the limit.
         assert!(
-            listings <= 15,
+            listings <= 1000 / WAIT_SLICE_MS + 5,
             "the release listed the job {listings} times in a second"
         );
     }

@@ -391,10 +391,10 @@ fn nt_create_file(
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
 }
 
-/// Fail once securing was told to stop, so that the canceled I/O that follows is not acted on.
 /// The error of securing that was told to stop.
 const STOPPED: &str = "securing the cleanup folders was stopped";
 
+/// Fail once securing was told to stop, so that the canceled I/O that follows is not acted on.
 fn ensure_not_stopped(stop: &AtomicBool) -> anyhow::Result<()> {
     if stop.load(Ordering::SeqCst) {
         bail!(STOPPED);
@@ -407,6 +407,7 @@ fn ensure_not_stopped(stop: &AtomicBool) -> anyhow::Result<()> {
 /// Fails without renaming or deleting anything once `stop` is set.
 ///
 /// UNTESTED: Nothing is renamed or deleted once `stop` is set, and a check canceled by the stop is not read as a finding about the entry.
+/// A deletion of a reparse point that the stop cut short also keeps its error, which names the entry, as the cause of the refusal.
 /// Tests set `stop` before securing starts, but can't make an I/O fail as canceled at a chosen point without racing the thread.
 /// Check that each call of `delete_by_handle` and `rename_file_handle` follows a check of `stop` that comes after the checks it acts on.
 fn clear_unless_admin_only(
@@ -429,7 +430,11 @@ fn clear_unless_admin_only(
             // UNTESTED: A reparse point that can't be deleted through its handle is renamed aside.
             // NTFS volumes, which tests use, delete it; check on a volume without POSIX delete semantics.
             Err(error) => {
-                ensure_not_stopped(stop)?;
+                let error = error.context(format!("failed to delete the reparse point at {subject}"));
+                // A deletion held up by another process, for example through an oplock, fails as canceled once securing is stopped, and its error names the entry.
+                if stop.load(Ordering::SeqCst) {
+                    return Err(error.context(STOPPED));
+                }
                 warn!(
                     path = %path.display(),
                     error = format!("{error:#}"),
@@ -779,17 +784,28 @@ pub(super) mod tests {
 
     // oracle: regression DGW-535
     #[test]
-    fn securing_that_was_stopped_during_a_folder_check_keeps_the_checks_error() {
+    fn securing_that_was_told_to_stop_keeps_its_folder_checks_error_as_the_cause() {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let path = temp.path().join(NAME);
         create_folder(&path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)").expect("plant the folder");
+        // The error names the folder as Windows resolves it, which differs from the runners' `TEMP`, written with short names.
+        let resolved = std::fs::canonicalize(&path).expect("resolve the folder");
+        let resolved = resolved
+            .to_str()
+            .and_then(|resolved| resolved.strip_prefix(r"\\?\"))
+            .expect("a local path");
 
+        // The folder check runs although the stop is already set, as a check the stop cuts short has, and it fails on the folder others can change.
         let Err(error) = secure_cleanup_folders_in(temp.path(), &[NAME], None, &AtomicBool::new(true)) else {
             panic!("securing that was told to stop succeeded");
         };
 
-        // The check's error names the entry it was checking, which a stall below the folder would leave as the only clue.
-        assert!(format!("{error:#}").contains(&path.display().to_string()), "{error:#}");
+        // The check's error names the entry it was checking, which a stall below the folder would leave as the only clue, and stays the cause of the stop.
+        assert!(!error.to_string().contains(resolved), "{error:#}");
+        assert!(
+            error.chain().skip(1).any(|cause| cause.to_string().contains(resolved)),
+            "{error:#}"
+        );
     }
 
     // oracle: regression DGW-535

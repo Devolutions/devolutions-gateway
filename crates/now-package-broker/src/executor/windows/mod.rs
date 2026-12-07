@@ -404,6 +404,8 @@ fn run_as_local_system(
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
     // A plan already canceled doesn't wait for a lookup that nothing can interrupt.
+    // UNTESTED: A plan canceled before this point returns without looking up its requester's account.
+    // `wait_for_other_plans` reports the same cancellation right after the lookup, so no test can tell whether the lookup ran; keep this check before `lookup`.
     if ctx.cancel_token.is_cancelled() {
         return Err(anyhow::Error::new(OperationCanceled));
     }
