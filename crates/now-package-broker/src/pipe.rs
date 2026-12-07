@@ -2590,16 +2590,26 @@ mod tests {
         let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
         // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
         let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
-        let deadline = Instant::now() + Duration::from_millis(200);
+        // The start check reads this frozen time, which is before the deadline, so a late thread start cannot skip the read.
+        // Subtracting from `Instant::now` instead could panic below the clock's origin on a recently booted machine.
+        static SPAWNED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let deadline = *SPAWNED_AT.get_or_init(Instant::now) + Duration::from_millis(200);
         let (started_tx, started) = tokio::sync::oneshot::channel();
-        let mut capture = spawn_interruptible_capture(deadline, Instant::now, move || {
-            started_tx.send(()).expect("the test waits for the read");
-            let mut byte = [0u8; 1];
-            reader.read(&mut byte).context("read the pipe")
-        });
+        let mut capture = spawn_interruptible_capture(
+            deadline,
+            || *SPAWNED_AT.get().expect("the time is frozen"),
+            move || {
+                started_tx.send(()).expect("the test waits for the read");
+                let mut byte = [0u8; 1];
+                reader.read(&mut byte).context("read the pipe")
+            },
+        );
         // A loaded machine can start the capture's thread late, so the wait for the capture to end starts once it reads.
-        // The receiver also resolves when the capture ends without reading, because its thread started past the deadline.
-        let _ = started.await;
+        // A thread that has not started after a minute is stuck, not slow: under a 0.1% CPU cap the slowest start seen was over 7 seconds.
+        tokio::time::timeout(Duration::from_secs(60), started)
+            .await
+            .expect("the capture's thread did not start reading within a minute")
+            .expect("the capture ended without reading the pipe");
         // The capture then gets 50 cancellation intervals, the 5 seconds of an unstalled runtime, counted on this runtime as the task that cancels it counts its rounds.
         // A stall of the runtime past the deadline then costs one interval instead of expiring a wall-clock timeout together with that task's first round.
         let mut rounds = tokio::time::interval(CAPTURE_CANCEL_INTERVAL);
