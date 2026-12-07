@@ -108,7 +108,7 @@ impl PlanJob {
         // The runs this release terminated.
         // A terminated run executes no more Chocolatey code, so it is not waited for or terminated again, and its handle keeps its process ID from being reused meanwhile.
         // UNTESTED: A terminated run that is slow to exit is not terminated again, so its second termination can't fail and end the whole job, with the leftovers that should keep running.
-        // The tests' runs exit as soon as they are terminated; when changing this, check that `pending` leaves out every run in `terminated`, and that each terminated run is added to it.
+        // The tests' runs exit as soon as they are terminated; when changing this, check that `pending` leaves out every run in `terminated` whose process ID can be read, and that each terminated run is added to it.
         let mut terminated: Vec<Process> = Vec::new();
 
         loop {
@@ -158,7 +158,7 @@ impl PlanJob {
                     if let Err(error) = process.terminate(TERMINATED_EXIT_CODE) {
                         // A run that exited since the check can't be terminated any more, which is no failure.
                         // UNTESTED: A run that exits between the check and its termination doesn't count as a failed termination, which would end the whole job.
-                        // Tests can't make a run exit at that point; when changing this, check that this test reads whether the run has exited, not the termination's error.
+                        // Tests can't make a run exit at that point; when changing this, check that the code here reads whether the run has exited, not the termination's error.
                         if process.wait(Some(0)).is_ok_and(|status| status != WAIT_TIMEOUT) {
                             continue;
                         }

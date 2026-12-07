@@ -616,7 +616,8 @@ fn run_plan(
         //    A standard plan reloads the environment, because its pre-operation command may have updated persisted variables such as `PATH`.
         //    The elevated command is borrowed, so its working folder and the guards on its configuration folders last until `run_plan` returns, after the job has waited for what is left.
         // UNTESTED: A Chocolatey run still going when the main command ends keeps its working folder, and the configuration folders stay guarded, until the job has waited for it.
-        // Tests can't obtain an elevated token; check that `elevated_command` is borrowed here and dropped only after `job.release`.
+        // Such a run still reads the configuration through those folders and uses that folder as its current directory, so releasing them early would let a folder on the configuration path be renamed or replaced while it runs, and would empty its current directory.
+        // No test leaves such a run behind, the ignored LocalSystem end-to-end test included; check that `elevated_command` is borrowed here and dropped only after `job.release`.
         let prepared;
         let command = match &elevated_command {
             Some(command) => command,
@@ -685,8 +686,8 @@ fn run_plan(
     };
 
     // A plan canceled while it waited for a leftover run had its whole job ended, so it is reported canceled and not completed.
-    // UNTESTED: A plan canceled while its job waits for a leftover run reports the cancellation.
-    // Tests can't obtain the token a plan with a job needs, so only the job's own result is tested; check that `Released::Canceled` still turns a completed plan into `OperationCanceled`.
+    // UNTESTED: A completed plan canceled while its job waits for a leftover run reports the cancellation, not success.
+    // No test cancels a plan with a job, the ignored LocalSystem end-to-end test included, so only the job's own result is tested; check that `Released::Canceled` still turns a completed plan into `OperationCanceled`.
     return match result {
         Ok(_) if released == Released::Canceled => Err(anyhow::Error::new(OperationCanceled)),
         result => result,
