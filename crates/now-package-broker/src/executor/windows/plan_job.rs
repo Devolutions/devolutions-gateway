@@ -11,6 +11,7 @@
 //!
 //! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation while the plan waits for a leftover Chocolatey run.
 //! A plan that ends otherwise waits for the Chocolatey runs left in the job and ends them at the plan's deadline, then clears the kill-on-close limit before it closes the job.
+//! The plan keeps the result of its own command even when it ends a run at the deadline, since the operation's result is that of the process the broker launched, and the broker's log names each run it ended.
 //! Other leftovers keep running, because a package may start an application on purpose, and such an application is not the plan's to end.
 //! A leftover that is not a Chocolatey run, such as a script that starts `choco` later, can still run Chocolatey after the plan released the cleanup folders.
 //! A package's MSI runs in the Windows Installer service, outside the job, so neither ending the job nor waiting for its processes covers it.
@@ -98,7 +99,7 @@ impl PlanJob {
     /// Finish the plan's use of the job: wait for the Chocolatey runs left in it until the plan's deadline, then close the job and leave the other processes running.
     ///
     /// A Chocolatey run left in the job can still delete the cleanup folders at its end, so the plan, which holds them open, waits for it.
-    /// A run still going at the deadline is ended, and the whole job is ended if `cancel` fires meanwhile, which the result reports.
+    /// A run still going at the deadline is ended and logged, and the whole job is ended if `cancel` fires meanwhile, which the result reports.
     pub(super) fn release(self, cancel: &CancellationToken) -> anyhow::Result<Released> {
         let deadline = self.deadline;
         self.release_by(deadline, cancel)
@@ -173,12 +174,19 @@ impl PlanJob {
                 return Ok(Released::Canceled);
             }
             if deadline <= Instant::now() {
-                warn!(
-                    count = pending.len(),
-                    "A leftover Chocolatey run is still going at the plan's deadline; terminating it"
-                );
                 let mut failed = false;
                 for process in &pending {
+                    // UNTESTED: Each run ended at the deadline is logged with its process ID and image path.
+                    // The plan keeps the result of its own command, so this log is the only record that a run was ended; tests don't capture the log.
+                    // When changing this, check that the warning stays inside this loop, before the termination.
+                    let image = image_path(process).map_or_else(
+                        |error| format!("unknown ({error:#})"),
+                        |path| path.display().to_string(),
+                    );
+                    warn!(
+                        pid = process.process_id().ok(),
+                        image, "Terminating a leftover Chocolatey run still going at the plan's deadline"
+                    );
                     if let Err(error) = process.terminate(TERMINATED_EXIT_CODE) {
                         // A run that exited since the check can't be terminated any more, which is no failure.
                         // UNTESTED: A run that exits between the check and its termination doesn't count as a failed termination, which would end the whole job.
