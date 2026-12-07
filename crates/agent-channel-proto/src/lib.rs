@@ -103,18 +103,34 @@ mod tests {
         let inventory = InventoryReport {
             target_user_uuid: USER.to_owned(),
             registry_epoch: EPOCH.to_owned(),
-            scan_completed_at: Some(timestamp),
+            ..Default::default()
+        };
+        assert_eq!(
+            inventory.encode_to_vec(),
+            [text_field(9, USER), text_field(10, EPOCH)].concat()
+        );
+
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let manager = PackageManager {
+            installed_scan: ManagerScanState::Completed.into(),
+            installed_scan_completed_at: Some(timestamp),
             update_scan_completed_at: Some(timestamp),
             ..Default::default()
         };
-        let expected = [
-            text_field(9, USER),
-            text_field(10, EPOCH),
-            vec![0x5a, 4, 8, 1, 16, 2],
-            vec![0x62, 4, 8, 1, 16, 2],
-        ]
-        .concat();
-        assert_eq!(inventory.encode_to_vec(), expected);
+        assert_eq!(
+            manager.encode_to_vec(),
+            [0x28, 1, 0x32, 4, 8, 1, 16, 2, 0x3a, 4, 8, 1, 16, 2]
+        );
+        let states = [
+            ManagerScanState::Unspecified,
+            ManagerScanState::Completed,
+            ManagerScanState::Failed,
+            ManagerScanState::TimedOut,
+            ManagerScanState::NotScanned,
+            ManagerScanState::Disabled,
+            ManagerScanState::NotInstalled,
+        ];
+        assert_eq!(states.map(|state| state as i32), [0, 1, 2, 3, 4, 5, 6]);
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations

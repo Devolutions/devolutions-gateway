@@ -126,10 +126,11 @@ message UniGetUiInstance {
 }
 
 // Inventory pages share a report ID and page count. Only the final index has last = true.
-// The first page carries the managers and sources. A complete inventory replaces the previous one.
+// The first page carries the managers and sources, which replace the previous lists as a whole.
+// A complete inventory replaces the previous rows only of each manager whose installed_scan is COMPLETED.
 message InventoryReport {
-  reserved 6;
-  reserved "target_user_sid";
+  reserved 6, 11, 12;
+  reserved "target_user_sid", "scan_completed_at", "update_scan_completed_at";
   string report_id = 1;
   bool last = 2;
   repeated InstalledPackage packages = 3;
@@ -139,10 +140,6 @@ message InventoryReport {
   uint32 page_count = 8;
   string target_user_uuid = 9;
   string registry_epoch = 10;
-  // Completion time of the installed-package scan, not the report time.
-  google.protobuf.Timestamp scan_completed_at = 11;
-  // Completion time of the update scan; absent when no complete update scan is available.
-  google.protobuf.Timestamp update_scan_completed_at = 12;
 }
 
 message InventoryUnavailable {
@@ -181,6 +178,24 @@ message PackageManager {
   bool installed = 2;
   bool enabled = 3;
   string version = 4;
+  // Outcome of the manager's last installed-package scan.
+  ManagerScanState installed_scan = 5;
+  // Completion time of that scan, not the report time; present exactly when installed_scan is COMPLETED.
+  google.protobuf.Timestamp installed_scan_completed_at = 6;
+  // Completion time of the manager's update scan; present only when installed_scan is COMPLETED and that update scan listed the manager without failure.
+  google.protobuf.Timestamp update_scan_completed_at = 7;
+}
+
+// Only COMPLETED replaces the manager's previous rows; every other state keeps them as out of date.
+enum ManagerScanState {
+  MANAGER_SCAN_STATE_UNSPECIFIED = 0;
+  MANAGER_SCAN_STATE_COMPLETED = 1;
+  MANAGER_SCAN_STATE_FAILED = 2;
+  MANAGER_SCAN_STATE_TIMED_OUT = 3;
+  // No completed scan of the manager exists yet, or the manager was not ready for it.
+  MANAGER_SCAN_STATE_NOT_SCANNED = 4;
+  MANAGER_SCAN_STATE_DISABLED = 5;
+  MANAGER_SCAN_STATE_NOT_INSTALLED = 6;
 }
 
 message PackageSource {

@@ -20,7 +20,7 @@
 //! publisher signature check instead, which a request to skip the hash check does not ask for.
 
 use anyhow::bail;
-use now_policy_api::{ManagerName, Operation, PackageRequest, Scope};
+use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest, Scope};
 
 use super::{quote_powershell_literal, uses_default_source, validate_package_version, validate_source_name};
 
@@ -41,7 +41,18 @@ const SCRIPT_SUFFIX: &str = "; exit 0";
 
 /// Build a Windows PowerShell 5.x (PowerShellGet) command from a validated request.
 pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, false)?;
+    build_powershell5(request, crate::evaluator::effective_execution_elevation(request))
+}
+
+/// Build a Windows PowerShell 5.x command for a bypass request, which runs with the requested elevation.
+///
+/// The caller must enforce the bypass token's target-user token and requested elevation.
+pub(super) fn build_powershell5_bypass_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+    build_powershell5(request, request.client.requested_elevation)
+}
+
+fn build_powershell5(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
+    validate_powershell_request(request, false, elevation)?;
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
@@ -112,7 +123,13 @@ pub(super) fn build_powershell7_bypass_command(request: &PackageRequest) -> anyh
 }
 
 fn build_powershell7(request: &PackageRequest, bypass: bool) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, bypass)?;
+    // A bypass request runs with the requested elevation, even with a machine scope.
+    let elevation = if bypass {
+        request.client.requested_elevation
+    } else {
+        crate::evaluator::effective_execution_elevation(request)
+    };
+    validate_powershell_request(request, bypass, elevation)?;
 
     let mut script = SCRIPT_PREFIX.to_owned();
 
@@ -182,7 +199,31 @@ fn build_powershell7(request: &PackageRequest, bypass: bool) -> anyhow::Result<V
     ])
 }
 
-fn validate_powershell_request(request: &PackageRequest, allow_default_update_source: bool) -> anyhow::Result<()> {
+/// Validate a request that runs with `elevation`.
+fn validate_powershell_request(
+    request: &PackageRequest,
+    allow_default_update_source: bool,
+    elevation: Elevation,
+) -> anyhow::Result<()> {
+    // SECURITY: Code the user runs unelevated must not get code loaded into the user's elevated run.
+    // An elevated run uses the user's linked administrator token, so it reads the user's own registry hive, which the user's unelevated processes can change.
+    // Windows PowerShell's PackageManagement loads the provider assemblies registered there without checking their signatures, and the user's shell folder settings can redirect the folders it searches, whatever the operation.
+    // PSResourceGet resolves repository names only through registrations in the user's profile, and its store can't be moved.
+    // Uninstall downloads nothing, so it resolves no repository.
+    if elevation == Elevation::Elevated {
+        if request.manager == ManagerName::PowerShell {
+            bail!(
+                "elevated Windows PowerShell requests are not supported by the broker, \
+                 because PackageManagement loads package providers that the user's unelevated processes can register"
+            );
+        }
+        if request.operation != Operation::Uninstall {
+            bail!(
+                "elevated PowerShell 7 installs and updates are not supported by the broker, \
+                 because PSResourceGet resolves repository names only through the user's own registrations"
+            );
+        }
+    }
     if request.source.url.is_some() {
         bail!("PowerShell package sources with URLs are not supported by the broker");
     }
@@ -373,6 +414,8 @@ mod tests {
     #[test]
     fn bypass_allows_powershell7_default_source_update_only() {
         let mut request = make_request(ManagerName::PowerShell7);
+        // Bypass tokens elevate only WinGet.
+        request.client.requested_elevation = Elevation::Standard;
         request.operation = Operation::Update;
         request.source.name = String::new();
 
@@ -396,6 +439,7 @@ mod tests {
     #[test]
     fn bypass_named_source_update_is_unchanged() {
         let mut request = make_request(ManagerName::PowerShell7);
+        request.client.requested_elevation = Elevation::Standard;
         request.operation = Operation::Update;
 
         assert_eq!(
@@ -461,9 +505,11 @@ mod tests {
 
     #[test]
     fn powershell5_machine_scope_is_allusers() {
+        // Only a bypass request runs a machine-scope Windows PowerShell request without elevation.
         let mut request = make_request(ManagerName::PowerShell);
         request.options.scope = Some(Scope::Machine);
-        let cmd = build_powershell5_command(&request).expect("build command");
+        request.client.requested_elevation = Elevation::Standard;
+        let cmd = crate::command_builder::build_bypass_command(&request).expect("build command");
         let script = script_of(&cmd);
         assert!(script.contains("-Scope AllUsers"));
     }
@@ -855,5 +901,87 @@ mod tests {
         );
 
         assert_ne!(crate::executor::run_prepared_for_test(&cmd, None), Some(0));
+    }
+
+    /// A request that runs with the administrator token.
+    fn elevated_request(manager: ManagerName, operation: Operation) -> PackageRequest {
+        let mut request = make_request(manager);
+        request.operation = operation;
+        request.options.scope = Some(Scope::Machine);
+        request
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: reference PSResourceGet v1.1.1 `RepositorySettings`, whose only repository store is `LocalApplicationData\PSResourceGet\PSResourceRepository.xml` in the user's profile
+    #[test]
+    fn elevated_powershell7_install_and_update_are_rejected() {
+        for operation in [Operation::Install, Operation::Update] {
+            let error = build_powershell7_command(&elevated_request(ManagerName::PowerShell7, operation))
+                .expect_err("elevated PSResourceGet resolves the user's repositories");
+            assert!(error.to_string().contains("PowerShell 7"), "{operation:?}: {error:#}");
+
+            let mut request = elevated_request(ManagerName::PowerShell7, operation);
+            request.options.scope = Some(Scope::User);
+            build_powershell7_command(&request).expect("a user-scope run is not elevated");
+        }
+
+        build_powershell7_command(&elevated_request(ManagerName::PowerShell7, Operation::Uninstall))
+            .expect("uninstall resolves no repository");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: mutant refusing an elevated Windows PowerShell request only for an unrelated reason, such as an install without a repository
+    #[test]
+    fn elevated_windows_powershell_requests_are_rejected() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for repository in ["PSGallery", "Internal", ""] {
+                let mut request = elevated_request(ManagerName::PowerShell, operation);
+                request.source.name = repository.to_owned();
+                for error in [
+                    build_powershell5_command(&request).expect_err("an elevated Windows PowerShell run"),
+                    crate::command_builder::build_bypass_command(&request)
+                        .expect_err("an elevated Windows PowerShell bypass request"),
+                ] {
+                    assert!(
+                        error
+                            .to_string()
+                            .starts_with("elevated Windows PowerShell requests are not supported"),
+                        "{operation:?} {repository:?}: {error:#}"
+                    );
+                }
+            }
+
+            let mut request = elevated_request(ManagerName::PowerShell, operation);
+            request.options.scope = Some(Scope::User);
+            build_powershell5_command(&request).expect("a user-scope run is not elevated");
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn standard_bypass_with_machine_scope_keeps_user_repositories() {
+        for operation in [Operation::Install, Operation::Update] {
+            let mut request = elevated_request(ManagerName::PowerShell, operation);
+            request.client.requested_elevation = Elevation::Standard;
+            request.source.name = "Internal".to_owned();
+            crate::command_builder::build_bypass_command(&request).expect("PowerShell 5 bypass runs standard");
+
+            let mut request = elevated_request(ManagerName::PowerShell7, operation);
+            request.client.requested_elevation = Elevation::Standard;
+            request.source.name = "Internal".to_owned();
+            crate::command_builder::build_bypass_command(&request).expect("PowerShell 7 bypass runs standard");
+
+            request.source.name = "PSGallery".to_owned();
+            crate::command_builder::build_bypass_command(&request).expect("PSGallery bypass");
+
+            request.client.requested_elevation = Elevation::Elevated;
+            crate::command_builder::build_bypass_command(&request)
+                .expect_err("an elevated PowerShell 7 bypass resolves the user's repositories");
+        }
+
+        let mut request = elevated_request(ManagerName::PowerShell7, Operation::Update);
+        request.client.requested_elevation = Elevation::Standard;
+        request.source.name = String::new();
+        crate::command_builder::build_bypass_command(&request).expect("default-source PowerShell 7 bypass");
     }
 }

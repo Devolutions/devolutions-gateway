@@ -117,12 +117,9 @@ enum TrustedWriters {
     /// it is a low-privilege shared service identity, and accepting it for elevated
     /// executables would open a privilege-escalation path.
     AdminOrTrustedInstaller,
-    /// SYSTEM, the built-in Administrators group, and `NT SERVICE\TrustedInstaller`, for an
-    /// elevated custom install location.
+    /// SYSTEM, the built-in Administrators group, and `NT SERVICE\TrustedInstaller`, for an elevated custom install location or another folder an elevated process writes into.
     ///
-    /// Inheritable ACEs are checked too, since they grant their rights on the folders and files
-    /// the installer creates; `CREATOR OWNER` is accepted on inherit-only ACEs because the
-    /// administrator token creates those objects.
+    /// Inheritable ACEs are checked too, since they grant their rights on the folders and files the elevated process creates; `CREATOR OWNER` is accepted on inherit-only ACEs because the administrator token creates those objects.
     InstallLocation,
 }
 
@@ -820,6 +817,205 @@ pub(crate) fn verify_elevated_executable_security(
     }))
 }
 
+/// Verify that only administrators can change the package-manager configuration file at `path`.
+///
+/// The path must not go through a reparse point, because the package manager opens it again by that path.
+/// The file must be writable only by SYSTEM, built-in Administrators, or `NT SERVICE\TrustedInstaller`.
+/// Untrusted principals must not be able to add entries to its folder, nor rename or delete any ancestor.
+/// No other handle may be open for writing or deleting it, because a handle opened before the permissions were tightened keeps its access.
+/// A handle opened earlier with only `WRITE_DAC` or `WRITE_OWNER` access doesn't conflict with sharing and can still loosen the permissions afterwards; Windows offers no way to find such a handle.
+/// The file is not kept open, so the package manager can still rewrite it.
+///
+/// Returns handles to the folders that hold the file, opened without delete sharing, so no one can rename or replace them while the caller keeps the handles.
+/// A handle opened earlier with delete access, for example while the folder's permissions were looser, makes the open fail.
+/// The caller keeps them until the package manager has finished.
+// UNTESTED: The elevated Chocolatey command keeps the returned handles until it exits, so no folder on the path can be renamed or replaced during the run.
+// Tests can't create administrator-owned files, so this function never returns handles to them; check that `PreparedCommand` still holds them when changing how the command is prepared.
+pub(crate) fn verify_elevated_configuration_file(
+    opener: &dyn PathOpener,
+    path: &Path,
+    subject: &str,
+) -> anyhow::Result<Vec<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ.0);
+    let file = opener
+        .open(&options, path)
+        .with_context(|| format!("failed to open {subject}"))?;
+    let final_path = verify_local_final_path(&file).with_context(|| format!("failed to resolve {subject}"))?;
+    let expected_path = dos_path_from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>());
+    if !windows_paths_equal(&final_path, &expected_path) {
+        bail!(
+            "{subject} '{}' resolved to another location '{}'",
+            path.display(),
+            final_path.display()
+        );
+    }
+
+    verify_handle_security(
+        &file,
+        subject,
+        TrustedWriters::AdminOrTrustedInstaller,
+        WRITE_ACCESS_MASK,
+    )?;
+    retain_ancestor_directories(
+        final_path.parent(),
+        TrustedWriters::AdminOrTrustedInstaller,
+        PARENT_DIRECTORY_TAMPER_MASK,
+        subject,
+    )
+}
+
+/// Verify that only administrators can change the folder at `path` or what an elevated process creates in it, and that other principals can't rename or retarget it or its ancestors.
+///
+/// The folder must be on a local disk volume and must not be a reparse point.
+/// Its owner and DACL, including inheritable ACEs, must not let principals other than SYSTEM, Administrators and TrustedInstaller write it.
+/// Its ancestors may let other principals add entries, as `ProgramData` does, but not rename or delete them.
+/// Every entry it already holds must pass the same owner and DACL check and must not be a reparse point.
+pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow::Result<()> {
+    let subject = format!("{subject} '{}'", path.display());
+    let _handle = verify_elevated_folder_itself(path, &subject)?;
+
+    // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
+    // UNTESTED: The entries of the folder are checked.
+    // Tests can't create a folder that passes the checks above and holds an entry users can change, so dropping this call would go unnoticed and let an elevated process read files users replaced; check that the call stays after the folder checks.
+    verify_folder_contents(path, &subject)
+}
+
+/// Verify that only administrators can change the PowerShell module folder at `path` or the modules it holds, or create it when it is missing.
+///
+/// An existing folder gets the checks of [`verify_elevated_cache_folder`].
+/// For a missing folder, its nearest existing ancestor gets the same checks except for its entries, so that only administrators can create the folder.
+///
+/// SECURITY: The check rejects the rights to change a folder's DACL or owner, so a folder that passes stays closed to non-administrators.
+/// Two exceptions remain: a handle opened while a non-administrator could still write the folder keeps that access, and backup and restore privileges bypass the DACL.
+pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
+    let mut existing = path;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing
+                    .parent()
+                    .with_context(|| format!("module folder '{}' has no existing ancestor", path.display()))?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to inspect module folder '{}'", path.display()));
+            }
+        }
+    }
+    // UNTESTED: An existing module folder gets the entry checks too.
+    // Tests can't create a folder that passes the folder checks and holds an entry users can change, so checking an existing folder like a missing folder's ancestor would go unnoticed; check that this branch stays.
+    if existing == path {
+        return verify_elevated_cache_folder(path, "module folder");
+    }
+
+    let subject = format!(
+        "nearest existing folder '{}' of module folder '{}'",
+        existing.display(),
+        path.display()
+    );
+    verify_elevated_folder_itself(existing, &subject)?;
+
+    Ok(())
+}
+
+/// Verify the folder at `path`, but not its entries, as [`verify_elevated_cache_folder`] describes, and return the handle it was verified through.
+fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<File> {
+    let handle = install_location_pin_options()
+        .open(path)
+        .with_context(|| format!("failed to open {subject}"))?;
+    verify_local_plain_directory(&handle, path, subject)?;
+    verify_handle_security(
+        &handle,
+        subject,
+        TrustedWriters::InstallLocation,
+        INSTALL_LOCATION_TAMPER_MASK,
+    )
+    .with_context(|| format!("{subject} is writable by non-administrators"))?;
+    retain_ancestor_directories(
+        path.parent(),
+        TrustedWriters::AdminOrTrustedInstaller,
+        DIRECTORY_TAMPER_MASK,
+        subject,
+    )?;
+
+    Ok(handle)
+}
+
+/// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
+///
+/// A folder secured after non-administrators wrote into it, or entries given their own DACL, can still hold files they can change even though the folder itself passes.
+fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
+
+    // Only administrators can delete entries here, so an entry removed during the check needs no verification.
+    let mut pending = vec![(folder.to_owned(), subject.to_owned())];
+    while let Some((directory, directory_subject)) = pending.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("failed to list {directory_subject}")),
+        };
+        for entry in entries {
+            let path = entry
+                .with_context(|| format!("failed to list {directory_subject}"))?
+                .path();
+            let entry_subject = format!("{subject} entry '{}'", path.display());
+            let handle = match options.open(&path) {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error).with_context(|| format!("failed to open {entry_subject}")),
+            };
+
+            if is_reparse_point(&handle).with_context(|| format!("failed to inspect {entry_subject}"))? {
+                bail!("{entry_subject} is a reparse point");
+            }
+            let is_dir = handle
+                .metadata()
+                .with_context(|| format!("failed to inspect {entry_subject}"))?
+                .is_dir();
+            let tamper_mask = if is_dir {
+                INSTALL_LOCATION_TAMPER_MASK
+            } else {
+                WRITE_ACCESS_MASK
+            };
+            verify_handle_security(&handle, &entry_subject, TrustedWriters::InstallLocation, tamper_mask)
+                .with_context(|| format!("{entry_subject} is writable by non-administrators"))?;
+
+            if is_dir {
+                pending.push((path, entry_subject));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verify that `handle`, opened from `path`, is a directory on a local disk volume, is not a reparse point, and resolves to `path`, so the folder later used through `path` is the one verified.
+fn verify_local_plain_directory(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
+    verify_local_volume_file(handle).with_context(|| format!("failed to verify {subject}"))?;
+    if is_reparse_point(handle).with_context(|| format!("failed to inspect {subject}"))? {
+        bail!("{subject} is a reparse point");
+    }
+    if !handle
+        .metadata()
+        .with_context(|| format!("failed to inspect {subject}"))?
+        .is_dir()
+    {
+        bail!("{subject} is not a directory");
+    }
+    let resolved = final_path_from_handle(handle).with_context(|| format!("failed to resolve {subject}"))?;
+    if !windows_paths_equal(&resolved, path) {
+        bail!("{subject} resolved to an unexpected location '{}'", resolved.display());
+    }
+
+    Ok(())
+}
+
 /// Pin an executable the broker launches directly, verifying it when it runs elevated.
 ///
 /// App execution aliases are resolved and validated first, because they cannot be opened
@@ -913,21 +1109,7 @@ pub(crate) fn verify_elevated_install_location(
     };
 
     let subject = format!("install location folder '{}'", folder.display());
-    verify_local_volume_file(&handle).with_context(|| format!("failed to verify {subject}"))?;
-    if is_reparse_point(&handle).with_context(|| format!("failed to inspect {subject}"))? {
-        bail!("{subject} is a reparse point");
-    }
-    if !handle
-        .metadata()
-        .with_context(|| format!("failed to inspect {subject}"))?
-        .is_dir()
-    {
-        bail!("{subject} is not a directory");
-    }
-    let resolved = final_path_from_handle(&handle).with_context(|| format!("failed to resolve {subject}"))?;
-    if !windows_paths_equal(&resolved, folder) {
-        bail!("{subject} resolved to an unexpected location '{}'", resolved.display());
-    }
+    verify_local_plain_directory(&handle, folder, &subject)?;
 
     verify_handle_security(
         &handle,
@@ -1292,8 +1474,9 @@ fn retain_ancestor_directories(
 
     while let Some(dir) = current {
         let dir_subject = format!("{subject} ancestor directory '{}'", dir.display());
+        // Windows checks share access only for opens that ask for data, execute (traverse) or delete access, so without `FILE_TRAVERSE` the missing delete sharing would neither fail on an existing delete handle nor block a later one.
         let handle = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
+            .access_mode((FILE_READ_ATTRIBUTES | FILE_TRAVERSE | READ_CONTROL).0)
             .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(dir)
@@ -1634,6 +1817,7 @@ mod tests {
         Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee, set_named_security_info,
     };
     use win_api_wrappers::str::U16CString;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GRANT_ACCESS, SDDL_REVISION_1,
     };
@@ -2754,6 +2938,142 @@ mod tests {
         set_named_security_info(&name, SE_FILE_OBJECT, owner, None, Some(&dacl), None)
     }
 
+    // oracle: mutant rejecting a folder that only administrators and TrustedInstaller can change, or its entries
+    #[test]
+    fn protected_system_folder_is_accepted_as_an_elevated_cache_folder() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let folder = Path::new(&system_root).join(PROTECTED_SYSTEM_FOLDER);
+
+        verify_elevated_cache_folder(&folder, "test cache folder")
+            .expect("a Windows folder only administrators and TrustedInstaller can change");
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn cache_folder_file_a_user_can_change_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        std::fs::write(folder.join("response.dat"), b"cached feed response").unwrap();
+
+        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("entry") && message.contains("response.dat"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn cache_folder_subfolder_a_user_can_change_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        std::fs::create_dir(folder.join("feed")).unwrap();
+
+        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("entry") && message.contains("feed"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn cache_folder_entry_that_is_a_reparse_point_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        // A junction, which needs no privilege to create, unlike a symbolic link.
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(folder.join("feed"))
+            .arg(Path::new(&system_root).join(PROTECTED_SYSTEM_FOLDER))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success(), "failed to create the junction");
+
+        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("is a reparse point"), "unexpected error: {message}");
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn module_folder_a_user_can_change_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+
+        let error = verify_elevated_module_folder(&folder).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("module folder") && message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn missing_module_folder_a_user_can_create_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = canonical_dir(temp.path());
+
+        let error = verify_elevated_module_folder(&parent.join("PowerShell").join("Modules")).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("folder '{}'", parent.display()))
+                && message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn missing_module_folder_in_a_folder_users_can_add_to_is_refused() {
+        // `ProgramData` belongs to SYSTEM and lets users add folders, but not change or remove them.
+        let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
+        let folder = Path::new(&program_data)
+            .join(format!("devolutions-broker-test-{}", uuid::Uuid::new_v4()))
+            .join("Modules");
+
+        let error = verify_elevated_module_folder(&folder).unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("nearest existing folder") && message.contains("is writable by non-administrators"),
+            "unexpected error: {message}"
+        );
+    }
+
+    // oracle: mutant refusing every missing module folder, or checking the nearest existing folder's entries
+    #[test]
+    fn missing_module_folder_only_administrators_can_create_is_accepted() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        // The Windows folder holds entries users can write, such as its Temp folder, which a missing module folder doesn't depend on.
+        let folder = Path::new(&system_root).join(r"NoSuchEdition\Modules");
+
+        verify_elevated_module_folder(&folder)
+            .expect("only administrators and TrustedInstaller can create folders in the Windows folder");
+    }
+
+    /// A folder under the Windows folder whose entries, like itself, only administrators and TrustedInstaller can change.
+    const PROTECTED_SYSTEM_FOLDER: &str = r"System32\drivers\etc";
+
     #[test]
     fn everyone_writable_policy_file_is_rejected() {
         let temp = tempfile::NamedTempFile::new().unwrap();
@@ -2896,6 +3216,102 @@ mod tests {
             error.to_string().contains("elevated package-manager executable"),
             "unexpected error: {error}"
         );
+    }
+
+    // oracle: mutant skipping the check of a configuration file that elevated runs read their sources from
+    #[test]
+    fn configuration_file_that_non_administrators_can_write_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // A short-name temporary path would fail the path comparison before the file is checked.
+        let config = canonical_dir(temp_dir.path()).join("chocolatey.config");
+        std::fs::write(&config, b"<chocolatey />").unwrap();
+
+        let everyone = Sid::from_well_known(WinWorldSid, None).unwrap();
+        set_security(&config, None, &[grant(GENERIC_ALL.0, everyone)]).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
+        // The folder chain is user-owned too, so only a file-level error shows that the file itself was checked.
+        let message = error.to_string();
+        assert!(
+            message.starts_with("test configuration file "),
+            "unexpected error: {error:#}"
+        );
+        assert!(!message.contains("ancestor directory"), "unexpected error: {error:#}");
+        assert!(!message.contains("another location"), "unexpected error: {error:#}");
+    }
+
+    // oracle: reference Windows `CreateFileW` sharing rules, which refuse an open that shares only reading while another handle has write access
+    #[test]
+    fn configuration_file_open_for_writing_elsewhere_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = canonical_dir(temp_dir.path()).join("chocolatey.config");
+        std::fs::write(&config, b"<chocolatey />").unwrap();
+        let _writer = OpenOptions::new().write(true).open(&config).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &config, "test configuration file").unwrap_err();
+        assert_eq!(error.to_string(), "failed to open test configuration file", "{error:#}");
+        let os_error = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error);
+        assert_eq!(os_error, i32::try_from(ERROR_SHARING_VIOLATION.0).ok(), "{error:#}");
+    }
+
+    // oracle: reference Windows `IoCheckShareAccess`, which checks sharing for an open that asks for execute access, and `CreateFileW` sharing rules, which refuse an open that doesn't share deleting while another handle has delete access
+    // oracle: mutant opening the folders with only attribute and security access, which Windows exempts from sharing checks
+    #[test]
+    fn retained_folder_with_a_delete_handle_elsewhere_is_rejected() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp_dir.path());
+        let _deleter = OpenOptions::new()
+            .access_mode(DELETE.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&folder)
+            .unwrap();
+
+        let error = retain_ancestor_directories(
+            Some(&folder),
+            TrustedWriters::AdminOrTrustedInstaller,
+            PARENT_DIRECTORY_TAMPER_MASK,
+            "test folder",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("failed to open test folder ancestor directory '{}'", folder.display()),
+            "{error:#}"
+        );
+        let os_error = error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error);
+        assert_eq!(os_error, i32::try_from(ERROR_SHARING_VIOLATION.0).ok(), "{error:#}");
+    }
+
+    // oracle: mutant checking the target of a link while the package manager opens the configuration by the original path, whose link a user may retarget
+    #[test]
+    fn configuration_path_through_a_link_is_rejected() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let link = temp_dir.path().join("config");
+        std::os::windows::fs::symlink_dir(Path::new(&system_root).join("System32"), &link).unwrap();
+
+        let error = verify_elevated_configuration_file(&ServiceOpener, &link.join("cmd.exe"), "test file").unwrap_err();
+        assert!(
+            error.to_string().contains("another location"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    // oracle: mutant rejecting a configuration file only administrators can write
+    #[test]
+    fn protected_system32_file_is_accepted_as_configuration() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let system32 = Path::new(&system_root).join("System32");
+
+        verify_elevated_configuration_file(&ServiceOpener, &system32.join("cmd.exe"), "test file")
+            .expect("a protected System32 file must be accepted");
     }
 
     #[test]
