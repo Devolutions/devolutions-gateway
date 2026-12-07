@@ -98,6 +98,7 @@ rustls-platform-verifier = "0.7"
 thiserror = "2"
 uuid = { version = "1.17", features = ["v4"] }
 win-api-wrappers = { path = "../crates/win-api-wrappers" }
+windows-registry = "0.5"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
@@ -110,6 +111,8 @@ features = [
     "Win32_Security_Cryptography",
     "Win32_Security_Authorization",
     "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Registry",
+    "Win32_System_Environment",
     "Win32_System_RemoteDesktop",
     # Used by `psu_agent::process_tree`, see its module documentation.
     "Win32_System_JobObjects",

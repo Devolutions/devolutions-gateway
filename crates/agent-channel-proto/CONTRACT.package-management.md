@@ -276,7 +276,37 @@ The Agent sets `available_version` only from an update whose installed version e
 The Authority does not treat an available version as proof or authorization.
 Every inventory request includes the target user UUID, as do install, update and uninstall requests.
 The ownership `scope` is `USER`, `MACHINE` or `UNKNOWN`.
-The Agent reports `UNKNOWN` for every installation.
+The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name or version, establishes it alone.
+The Agent reports `MACHINE` for a row whose manager is WinGet when all of the following hold, and `UNKNOWN` for every other row:
+
+- The row's package ID is `ARP\Machine\<architecture>\<key>`, the ID WinGet gives a machine-wide uninstall entry that it does not link to a catalog package, where `<architecture>` is `X64`, `Arm64` or `X86` and `<key>` contains no backslash and no NUL.
+- No other WinGet row names the same key in the same view, in any case; the Agent compares package IDs after full Unicode uppercasing, which treats as one every pair of names the registry treats as one, and a few more, such as `ß` and `SS`.
+- The key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 32-bit registry view for `X86` and the 64-bit view otherwise, reached without following a registry link at any level, has a `REG_SZ` `DisplayName` equal to the row's `name` and a `REG_SZ` `DisplayVersion` equal to its `version`.
+- Only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` own that key or are granted a right to change its values or security descriptor or to delete it, apart from `TERMINAL SERVER USER`, which Windows adds to Remote Desktop users' tokens only while `TSUserEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` is nonzero.
+- `TSUserEnabled` is absent or zero.
+- The key belongs to the machine rather than to one user.
+  Windows Installer writes the uninstall key of a product installed for one user under `HKLM` too, with the same security, and registers the product under `HKLM\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\<SID>\Products\<packed code>` in the 64-bit view, with `S-1-5-18` for a machine-wide installation.
+  `<packed code>` is the product code with the digits of its first three groups reversed and the two digits of each byte of its last two groups swapped.
+  When `<key>` is a braced product code registered under any SID, it must be registered under `S-1-5-18` alone, and each registration must be reached without following a registry link and pass the ownership check above.
+  When `<key>` has a `WindowsInstaller` value, it must be such a product code.
+  When `<key>` has neither a `WindowsInstaller` value nor a registration, an elevated installer may still have written it for an installation in one user's profile, so it must have a `REG_SZ` `InstallLocation` that is a plain local drive path, optionally in double quotes: `<letter>:\` followed by components with no `:`, `/`, NUL or `~`, none of them empty or ending in `.` or a space, and an optional trailing `\`, since Windows resolves those spellings to other directories, and that path must lie outside the directory `ProfilesDirectory` names and outside every profile directory `ProfileImagePath` names under `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList` in the 64-bit view.
+  The Agent expands those values as Windows expands a `REG_EXPAND_SZ` value, compares paths as written with `CompareStringOrdinal` ignoring case, a path being inside a directory when it is that directory or continues it after a `\`, and requires the `ProfileList` key and each of its subkeys to be reached without a registry link and to pass the ownership check above.
+  The subkeys of `ProfileList` must not change while the Agent lists them, and when `ProfileList` or one of its subkeys changes between that listing and the end of the Agent's checks, no row is `MACHINE`.
+  The directory `InstallLocation` names must exist and be reached without a reparse point at any level, the Agent opening each component on its own without following one and holding it open with read sharing only until the check ends, and its final path must equal the `InstallLocation` path as written, ignoring a trailing `\`, so that no link, junction, mount point, drive mapping or short name can lead it into a profile.
+  Such an entry is machine-wide even when the installation's security lets only one user run it, because ownership is who installed the package and where, not who may run it.
+  A failure to read the `WindowsInstaller` value or a registration other than its absence, a registry link on the way to a registration, even one whose target is missing, and a change to the subkeys of `UserData` while the Agent lists them each count as a mismatch.
+  When the subkeys of `UserData`, of a SID key below it or of that SID's `Products` key change between that listing and the end of the Agent's checks, including when a `Products` key is created, no row is `MACHINE`.
+- The Agent reads `DisplayName`, `DisplayVersion`, `WindowsInstaller` and `InstallLocation` again after the ownership check, and they are unchanged.
+
+Names and versions compare exactly, including case.
+When the Agent cannot read `TSUserEnabled`, it reports `UNKNOWN` for every row.
+The Agent reads `TSUserEnabled` again once it has checked every row, and reports `UNKNOWN` for every row unless it is still absent or zero.
+A key whose `SymbolicLinkValue` the Agent cannot query, other than because it is absent, counts as a registry link.
+A key changed by a Remote Desktop user while `TSUserEnabled` was nonzero, or by a session that logged on then and has not logged off, can still prove a row.
+A catalog-linked WinGet row carries the catalog's package ID and name, so it is `UNKNOWN`.
+The Agent does not report `USER`.
+The Authority accepts `USER`, `MACHINE` and `UNKNOWN`, and rejects a collection containing any other scope value.
+An Authority that accepts only `UNKNOWN` rejects every collection that contains a `MACHINE` row, so the Agent requires an Authority that accepts all three values.
 `reported_scope` preserves UniGetUI's raw `reportedScope` value separately from ownership.
 When `reportedScope` is null or absent, `reported_scope` is empty.
 UniGetUI aliases `Global` to `Machine` and `Local` to `User`, but those labels do not establish ownership across managers.
@@ -321,7 +351,7 @@ The Agent sends `InventoryUnavailable` as `DeviceManagementReport.inventory_unav
 The Authority maps `UNSPECIFIED` and unrecognized reasons to generic unavailability, never success or authorization.
 It stores or displays only an allowlisted reason or a generic label, not raw diagnostics.
 An unavailable result discards only that request's staged pages and preserves the last completed inventory and last-successful sync.
-The Agent and Authority must both understand unavailable reports, complete-page validation and per-manager scan states; mixed versions are unsupported.
+The Agent and Authority must both understand unavailable reports, complete-page validation, per-manager scan states and `USER` and `MACHINE` ownership; mixed versions are unsupported.
 
 Any refresh after a package operation uses a new `SyncInventory` request with its own correlation and generation.
 Such a refresh neither determines the operation's outcome nor retries the write.
@@ -438,6 +468,10 @@ For other updates and uninstalls, the Broker scope is `User` and UniGetUI applie
 The Broker rejects any `Source.Url` the grant does not authorize.
 Matching a source name or URL in the request alone does not establish the feed the manager uses.
 For install and update, the grant binds the requested source name or the choice of the target user's default feed.
+On every route, a Chocolatey install or update that the Broker would otherwise run is rejected when its `Source.Name` is `cygwin`, `python`, `ruby`, `webpi`, `windowsfeature` or `windowsfeatures` ignoring ASCII case, or consists only of ASCII digits, because Chocolatey reads such a name as a source type that runs another installer; the response is HTTP 422, `Code` `ValidationFailed` and the `Message` `Chocolatey package source name '<name>' selects a Chocolatey source type, not a configured source`, where `<name>` is the `Source.Name`.
+Chocolatey 1.0 and 1.1 read the name with .NET `Enum.TryParse`, which also accepts a sign, surrounding spaces and comma lists, but those need no rule of their own: the Broker rejects a source name with surrounding whitespace and accepts only Chocolatey source names that start with an ASCII letter or digit and contain only ASCII letters, digits, `.`, `-`, `_` and spaces, and the all-digit rule also covers numbers that select no type.
+On every route, a `PowerShell` install, update or uninstall that would run elevated is rejected before anything runs, because the elevated run uses the target user's linked administrator token and so reads that user's own registry, where the user's unelevated processes can register the package provider assemblies that Windows PowerShell's PackageManagement loads without checking their signatures, and redirect the folders it searches for them, so code running unelevated as that user could get code loaded into the elevated run.
+On every route, a `PowerShell7` install or update that would run elevated is rejected before anything runs, because PSResourceGet resolves a repository name only through the target user's own registrations, which the user's unelevated processes can change; an uninstall resolves no repository, so this rule does not apply to it.
 Elevated operations are limited to WinGet in machine scope.
 Elevated WinGet installs and updates rely on WinGet's administrator-protected source configuration; the Agent and Broker do not verify the effective feed or whether the installed WinGet version enforces that protection.
 A user-scope operation that requires elevation is rejected.
