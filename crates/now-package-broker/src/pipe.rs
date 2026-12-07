@@ -2548,8 +2548,8 @@ mod tests {
             .pending(issued.grant.expose_secret())
             .expect("pending grant")
             .expires_at();
-        // The store reads the system clock, on which the grant has its whole lifetime left.
-        // The admission reads the time as 1 millisecond before the grant expires, so no delay before the claim or the capture start can expire the grant.
+        // The store reads the system clock, on which the grant has its whole 60-second lifetime left, so only a delay longer than that expires it in the store's lookup.
+        // The admission reads the time as 1 millisecond before the grant expires, so no delay before the claim or the capture start can expire the grant in the admission's own checks.
         // Only the claim step, which drops other expired claims, and the capture start check see that time, so a capture deadline earlier than the expiry by 1 millisecond or more fails the test.
         PRESENTED_AT.get_or_init(|| expires_at - Duration::from_millis(1));
         let grants = Arc::new(GrantAdmission {
@@ -2574,84 +2574,104 @@ mod tests {
         serving.await.expect("serving task");
     }
 
+    /// Runs a test of a capture whose thread may never end, so that a failure ends the test instead of hanging it.
+    /// Dropping a runtime waits for its blocking threads without limit, as a `#[tokio::test]` runtime does even after a failed assertion.
+    /// So after a failure this runtime is shut down in the background, which leaves a capture thread that never ends behind.
+    fn run_capture_test(test: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build the test's runtime");
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test))) {
+            runtime.shutdown_background();
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     // oracle: mutant starting a capture whose thread begins at its deadline, which runs identity work after the grant expired
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_capture_starting_at_its_deadline_is_refused_without_running() {
-        // The deadline is a minute ahead on the real clock, so a start check that read the real clock instead of `now` would run the capture.
-        // It is a `static` because a plain `fn` cannot capture a value.
-        static DEADLINE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let deadline = *DEADLINE.get_or_init(|| Instant::now() + Duration::from_secs(60));
-        let ran = Arc::new(AtomicBool::new(false));
+    #[test]
+    fn a_capture_starting_at_its_deadline_is_refused_without_running() {
+        run_capture_test(async {
+            // The deadline is two minutes ahead on the real clock, beyond the minute the test waits for the capture, so a start check that read the real clock instead of `now` would run the capture.
+            // It is a `static` because a plain `fn` cannot capture a value.
+            static DEADLINE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let deadline = *DEADLINE.get_or_init(|| Instant::now() + Duration::from_secs(120));
+            let ran = Arc::new(AtomicBool::new(false));
 
-        let capture = spawn_interruptible_capture(deadline, || *DEADLINE.get().expect("the deadline is set"), {
-            let ran = Arc::clone(&ran);
-            move || {
-                ran.store(true, Ordering::SeqCst);
-                Ok(())
-            }
+            let capture = spawn_interruptible_capture(deadline, || *DEADLINE.get().expect("the deadline is set"), {
+                let ran = Arc::clone(&ran);
+                move || {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            // A thread that has not ended after a minute is stuck, not slow: under a 0.1% CPU cap the slowest start seen was over 7 seconds.
+            let result = tokio::time::timeout(Duration::from_secs(60), capture)
+                .await
+                .expect("the capture's thread did not end within a minute")
+                .expect("the capture does not panic");
+
+            assert!(result.is_err(), "a capture starting at its deadline fails: {result:?}");
+            assert!(!ran.load(Ordering::SeqCst), "the capture never ran");
         });
-        let result = tokio::time::timeout(Duration::from_secs(60), capture)
-            .await
-            .expect("the capture's thread did not end within a minute")
-            .expect("the capture does not panic");
-
-        assert!(result.is_err(), "a capture starting at its deadline fails: {result:?}");
-        assert!(!ran.load(Ordering::SeqCst), "the capture never ran");
     }
 
     // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps a blocking thread after its grant expired
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
-        use std::io::Read as _;
-        use std::os::windows::io::FromRawHandle as _;
+    #[test]
+    fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
+        run_capture_test(async {
+            use std::io::Read as _;
+            use std::os::windows::io::FromRawHandle as _;
 
-        let mut read = windows::Win32::Foundation::HANDLE::default();
-        let mut write = windows::Win32::Foundation::HANDLE::default();
-        // SAFETY: Both output pointers are valid, and no security attributes are passed.
-        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
-            .expect("create an anonymous pipe");
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
-        // The start check reads this frozen time, which is before the deadline, so a late thread start cannot skip the read.
-        // The time is a `static` because a plain `fn` cannot capture a value, so the frozen time is stored where the `fn` can read it.
-        static SPAWNED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let deadline = *SPAWNED_AT.get_or_init(Instant::now) + Duration::from_millis(200);
-        let (started_tx, started) = tokio::sync::oneshot::channel();
-        let mut capture = spawn_interruptible_capture(
-            deadline,
-            || *SPAWNED_AT.get().expect("the time is frozen"),
-            move || {
-                started_tx.send(()).expect("the test waits for the read");
-                let mut byte = [0u8; 1];
-                reader.read(&mut byte).context("read the pipe")
-            },
-        );
-        // A loaded machine can start the capture's thread late, so the wait for the capture to end starts once it reads.
-        // A thread that has not started after a minute is stuck, not slow: under a 0.1% CPU cap the slowest start seen was over 7 seconds.
-        tokio::time::timeout(Duration::from_secs(60), started)
-            .await
-            .expect("the capture's thread did not start reading within a minute")
-            .expect("the capture ended without reading the pipe");
-        // The capture then gets 50 cancellation intervals, the 5 seconds of an unstalled runtime, counted on this runtime as the task that cancels it counts its rounds.
-        // A stall of the runtime past the deadline then costs one interval instead of expiring a wall-clock timeout together with that task's first round.
-        let mut rounds = tokio::time::interval(CAPTURE_CANCEL_INTERVAL);
-        rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut rounds_left = 50;
-        let result = loop {
-            tokio::select! {
-                biased;
-                result = &mut capture => break result.expect("the capture does not panic"),
-                _ = rounds.tick() => {
-                    assert!(0 < rounds_left, "the blocked capture ends at its deadline");
-                    rounds_left -= 1;
+            let mut read = windows::Win32::Foundation::HANDLE::default();
+            let mut write = windows::Win32::Foundation::HANDLE::default();
+            // SAFETY: Both output pointers are valid, and no security attributes are passed.
+            unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
+                .expect("create an anonymous pipe");
+            // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+            let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
+            // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+            let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+            // The start check reads this frozen time, which is before the deadline, so a late thread start cannot skip the read.
+            // The time is a `static` because a plain `fn` cannot capture a value, so the frozen time is stored where the `fn` can read it.
+            static SPAWNED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let deadline = *SPAWNED_AT.get_or_init(Instant::now) + Duration::from_millis(200);
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let mut capture = spawn_interruptible_capture(
+                deadline,
+                || *SPAWNED_AT.get().expect("the time is frozen"),
+                move || {
+                    started_tx.send(()).expect("the test waits for the read");
+                    let mut byte = [0u8; 1];
+                    reader.read(&mut byte).context("read the pipe")
+                },
+            );
+            // A loaded machine can start the capture's thread late, so the wait for the capture to end starts once it reads.
+            // A thread that has not started after a minute is stuck, not slow: under a 0.1% CPU cap the slowest start seen was over 7 seconds.
+            tokio::time::timeout(Duration::from_secs(60), started)
+                .await
+                .expect("the capture's thread did not start reading within a minute")
+                .expect("the capture ended without reading the pipe");
+            // The capture then gets 50 cancellation intervals, the 5 seconds of an unstalled runtime, counted on this runtime as the task that cancels it counts its rounds.
+            // A stall of the runtime past the deadline then costs one interval instead of expiring a wall-clock timeout together with that task's first round.
+            let mut rounds = tokio::time::interval(CAPTURE_CANCEL_INTERVAL);
+            rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut rounds_left = 50;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut capture => break result.expect("the capture does not panic"),
+                    _ = rounds.tick() => {
+                        assert!(0 < rounds_left, "the blocked capture ends at its deadline");
+                        rounds_left -= 1;
+                    }
                 }
-            }
-        };
+            };
 
-        assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
-        assert!(deadline <= Instant::now());
+            assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
+            assert!(deadline <= Instant::now());
+        });
     }
 
     // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends
