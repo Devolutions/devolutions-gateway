@@ -102,6 +102,11 @@ pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::
 /// Securing touches only a few local folders and normally takes milliseconds.
 /// Taking longer usually means another process is holding up an open, for example with an oplock it doesn't release, and users can create such entries in the machine `TEMP`.
 /// A long walk of what is below the folders, for example many entries under `x`, takes longer too, and `CancelSynchronousIo` can't shorten it.
+///
+/// UNTESTED: The walk of what is below `x` stays well within this deadline.
+/// Once `x` is secured, only administrators and SYSTEM can add entries below it, and no broker run writes there, since Chocolatey's NuGet works in the run's own `TEMP`.
+/// A walk that outlasted the deadline would refuse every LocalSystem Chocolatey plan, with an error naming the entry the walk was on.
+/// When changing this deadline, or when a Chocolatey or NuGet version changes where it writes, check that nothing makes `x` grow from run to run.
 const SECURE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How often securing is checked for having finished, and, once it is canceled or past its deadline, interrupted again.
