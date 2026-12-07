@@ -1217,29 +1217,44 @@ mod tests {
         let token = current_process_token();
         let session_id = token.session_id().expect("query token session id");
         let elevated = elevated_environment_for(&token);
-        let spawned = std::thread::spawn(move || {
-            create_process(
-                &token,
-                &command,
-                session_id,
-                OutputCapture::new(true, None),
-                child_environment(elevated.as_ref()),
-                None,
-                None,
-            )
+        let cancel = CancellationToken::new();
+        let spawned = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(true, None),
+                    child_environment(elevated.as_ref()),
+                    None,
+                    Some(&cancel),
+                )
+            }
         });
 
         // Nothing below may panic before the release file exists, so a failure cannot leave the child waiting.
-        // The wait ends when the child reports its PID or exits, however long a loaded machine takes to start PowerShell.
-        // A child that does neither is terminated by `create_process` at the operation timeout.
+        // The wait ends when the child reports its PID, exits, or 5 minutes pass.
+        // PowerShell reported its PID within about 25 seconds at normal load, and a child under a 0.1% CPU cap reported it and exited within about 140 seconds.
+        // So 5 minutes leaves a wide margin while still failing inside the CI job's time limit.
+        let wait_deadline = Instant::now() + Duration::from_secs(5 * 60);
+        let mut timed_out = false;
         let child_pid = loop {
+            // Sampled before the read, so that a child writing its PID and exiting in between is not reported as exiting without one.
+            let finished = spawned.is_finished();
             if let Some(pid) = std::fs::read_to_string(&pid_file)
                 .ok()
                 .and_then(|text| text.trim().parse::<u32>().ok())
             {
                 break Some(pid);
             }
-            if spawned.is_finished() {
+            if finished {
+                break None;
+            }
+            if wait_deadline <= Instant::now() {
+                // Ends the child, so that `create_process` returns once the release file exists.
+                cancel.cancel();
+                timed_out = true;
                 break None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1281,7 +1296,12 @@ mod tests {
         });
 
         std::fs::write(&release_file, b"").expect("release the child");
-        let output = spawned.join().expect("spawn thread").expect("create_process");
+        let created = spawned.join().expect("spawn thread");
+        assert!(
+            !timed_out,
+            "the PowerShell child reported no PID within 5 minutes; create_process returned {created:?}"
+        );
+        let output = created.expect("create_process");
 
         let child_pid = child_pid.unwrap_or_else(|| {
             panic!(
