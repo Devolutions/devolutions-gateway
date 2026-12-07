@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, trace, warn};
 use win_api_wrappers::handle::Handle;
 use win_api_wrappers::process::Process;
 use windows::Win32::Foundation::{ERROR_MORE_DATA, WAIT_TIMEOUT};
@@ -293,7 +293,8 @@ impl PlanJob {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
-                    debug!(
+                    // A failure can repeat at every listing while the release waits.
+                    trace!(
                         pid,
                         error = format!("{error:#}"),
                         "Failed to query whether a process is in the plan's job; skipping it"
@@ -306,7 +307,7 @@ impl PlanJob {
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("choco.exe")),
                 Err(error) => {
-                    debug!(
+                    trace!(
                         pid,
                         error = format!("{error:#}"),
                         "Failed to read the image path of a process in the plan's job"
