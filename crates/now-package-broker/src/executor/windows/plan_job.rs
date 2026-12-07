@@ -572,6 +572,39 @@ mod tests {
         );
     }
 
+    // oracle: mutant ignoring the cancellation while waiting for a leftover Chocolatey run, which then holds the canceled plan until its deadline
+    #[test]
+    fn canceling_while_a_chocolatey_run_is_left_ends_the_job_without_waiting_for_the_deadline() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let choco = dir.path().join("choco.exe");
+        std::fs::copy(ping(), &choco).expect("copy a harmless executable as choco.exe");
+        let job = PlanJob::create().expect("create the job");
+        let mut reaper = Reaper(Vec::new());
+        run_in_job(
+            &job,
+            &start_sleeper(&choco, SLEEP_SECONDS, &dir.path().join("choco.pid")),
+            None,
+        )
+        .expect("run the root");
+        let choco = reaper.adopt(read_pid(&dir.path().join("choco.pid")));
+        assert!(is_running(&choco));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let started = Instant::now();
+        job.release_by(started + Duration::from_secs(60), &cancel)
+            .expect("release the job");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the canceled plan waited for the Chocolatey run"
+        );
+        assert!(
+            exits_within(&choco, 30),
+            "the canceled plan left the Chocolatey run going"
+        );
+    }
+
     /// Cancels the plan when dropped, so that a failure of the thread that should cancel it can't leave the plan waiting for its root.
     struct CancelOnDrop(CancellationToken);
 
