@@ -230,13 +230,13 @@ fn open_folder(path: &Path) -> std::io::Result<File> {
 /// Chocolatey retries the deletion for under a second, records the failure in its log file only, and skips the rest of that cleanup, whose other folders are below `x`, which stays too, or in the run's profile, which the broker removes.
 #[must_use]
 pub(super) struct CleanupFolders {
-    _handles: Vec<File>,
+    handles: Vec<File>,
 }
 
 impl CleanupFolders {
     /// Whether the plan holds at least one cleanup folder open.
     pub(super) fn holds_any(&self) -> bool {
-        !self._handles.is_empty()
+        !self.handles.is_empty()
     }
 }
 
@@ -268,7 +268,7 @@ fn secure_cleanup_folders_in(
             .and_then(|folder| policy_security::final_path_from_handle(&folder).map_err(std::io::Error::other))
             .with_context(|| format!("failed to resolve the run's profile '{}'", profile.display()))?;
         if temp.starts_with(&profile) {
-            return Ok(CleanupFolders { _handles: Vec::new() });
+            return Ok(CleanupFolders { handles: Vec::new() });
         }
     }
 
@@ -277,7 +277,7 @@ fn secure_cleanup_folders_in(
         handles.push(secure_cleanup_folder(&temp_folder, &temp.join(name), name, stop)?);
     }
 
-    Ok(CleanupFolders { _handles: handles })
+    Ok(CleanupFolders { handles })
 }
 
 /// The machine `TEMP` value `temp` as Chocolatey resolves it in a process whose environment is `vars`.
@@ -1048,7 +1048,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{case}: {error:#}"));
 
             assert_eq!(temp.join(NAME).exists(), secured, "{case}");
-            assert_eq!(folders._handles.len(), usize::from(secured), "{case}");
+            assert_eq!(folders.handles.len(), usize::from(secured), "{case}");
             drop(folders);
             if secured {
                 std::fs::remove_dir(temp.join(NAME)).unwrap_or_else(|error| panic!("{case}: {error}"));
