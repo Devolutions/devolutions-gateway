@@ -301,7 +301,7 @@ async fn serve_over_limit(
     // It also holds the grant slot, so that the slot stays taken until the capture ends or the grant expires.
     let capture = {
         let grants = Arc::clone(&grants);
-        spawn_interruptible_capture(capture_deadline, move || {
+        spawn_interruptible_capture(capture_deadline, grants.now, move || {
             let _slot = slot;
             (grants.router)(&pipe)
         })
@@ -353,6 +353,7 @@ impl Drop for CaptureFinished {
 
 /// Run blocking `capture` work that ends by `deadline`.
 ///
+/// A capture whose thread starts at or after `deadline`, as `now` reads the time, fails without running.
 /// From the deadline on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
 /// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
 ///
@@ -361,6 +362,7 @@ impl Drop for CaptureFinished {
 /// Check the waits of `PipeClient::from_connected_pipe` when changing it.
 fn spawn_interruptible_capture<T>(
     deadline: std::time::Instant,
+    now: fn() -> std::time::Instant,
     capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> JoinHandle<anyhow::Result<T>>
 where
@@ -394,7 +396,7 @@ where
 
     tokio::task::spawn_blocking(move || {
         let _finished = CaptureFinished(Arc::clone(&state));
-        if deadline <= std::time::Instant::now() {
+        if deadline <= now() {
             anyhow::bail!("identity capture deadline exceeded before it started");
         }
         // SAFETY: No preconditions.
@@ -438,6 +440,8 @@ struct GrantAdmission {
     router: GrantRouterBuilder,
     /// Clients presenting a pending grant whose identity could not be captured.
     rejections: parking_lot::Mutex<LogRateLimit>,
+    /// Reads the time that grant expiries are compared against when a slot is claimed and when its capture starts.
+    now: fn() -> std::time::Instant,
 }
 
 impl GrantAdmission {
@@ -452,6 +456,7 @@ impl GrantAdmission {
             pending: Box::new(pending),
             router: Box::new(router),
             rejections: parking_lot::Mutex::new(LogRateLimit::default()),
+            now: std::time::Instant::now,
         }
     }
 
@@ -478,7 +483,7 @@ impl GrantAdmission {
     fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<GrantSlot> {
         let grant = (self.pending)(presented_grant(request)?)?;
         let mut claimed = self.claimed.lock();
-        let now = std::time::Instant::now();
+        let now = (self.now)();
         claimed.retain(|claim| now < claim.expires_at());
         if self.max_connections <= claimed.len() || !claimed.insert(grant) {
             return None;
@@ -2533,25 +2538,34 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_grant_presented_shortly_before_it_expires_is_served() {
+        static PRESENTED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
         let store = crate::remote_grant::RemoteGrantStore::new();
-        let grants = Arc::new(GrantAdmission::new(
-            1,
-            {
-                let store = store.clone();
-                move |grant| store.pending(grant)
-            },
-            |_server| {
-                Ok(axum::Router::new().route(
-                    "/v1/package-operations/execute-grant",
-                    axum::routing::post(|| async { "served" }),
-                ))
-            },
-        ));
+        let issued = store.issue(install_spec(&current_user_sid())).expect("issue grant");
+        let expires_at = store
+            .pending(issued.grant.expose_secret())
+            .expect("pending grant")
+            .expires_at();
+        // The store reads the system clock, on which the grant has its whole lifetime left.
+        // The admission reads the time as 500 milliseconds before the grant expires, so the request is classified and its capture started in the grant's last moments, however long a loaded machine delays them.
+        PRESENTED_AT
+            .set(expires_at - Duration::from_millis(500))
+            .expect("the clock is set once");
+        let grants = Arc::new(GrantAdmission {
+            now: || *PRESENTED_AT.get().expect("the clock is set"),
+            ..GrantAdmission::new(
+                1,
+                move |grant| store.pending(grant),
+                |_server| {
+                    Ok(axum::Router::new().route(
+                        "/v1/package-operations/execute-grant",
+                        axum::routing::post(|| async { "served" }),
+                    ))
+                },
+            )
+        });
         let (mut client, serving) = connect_over_limit(&unique_pipe_name("grant-last-second"), &grants).await;
 
-        let issued = store
-            .issue_expiring_in(Duration::from_millis(500), install_spec(&current_user_sid()))
-            .expect("issue grant");
         let response = exchange(&mut client, &grant_request(issued.grant.expose_secret())).await;
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -2575,7 +2589,7 @@ mod tests {
         // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
         let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
         let deadline = Instant::now() + Duration::from_millis(200);
-        let capture = spawn_interruptible_capture(deadline, move || {
+        let capture = spawn_interruptible_capture(deadline, Instant::now, move || {
             let mut byte = [0u8; 1];
             reader.read(&mut byte).context("read the pipe")
         });
