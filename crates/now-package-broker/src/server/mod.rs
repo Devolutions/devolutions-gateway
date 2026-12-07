@@ -2088,30 +2088,35 @@ mod tests {
         // oracle: mutant running an elevated Chocolatey plan with the requester's linked token, or another manager's as LocalSystem
         let executor = Arc::new(CapturingExecutor::default());
         let state = state_with_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+        // Uninstall is the only elevated PowerShell 7 operation the broker accepts.
         let cases = [
             (
                 ManagerName::Chocolatey,
+                api::Operation::Install,
                 "chocolatey",
                 "contoso",
                 ElevatedAccount::LocalSystem,
             ),
             (
                 ManagerName::Winget,
+                api::Operation::Install,
                 "winget",
                 "Contoso.Tools",
                 ElevatedAccount::RequesterLinkedToken,
             ),
             (
                 ManagerName::PowerShell7,
+                api::Operation::Uninstall,
                 "PSGallery",
                 "Pester",
                 ElevatedAccount::RequesterLinkedToken,
             ),
         ];
-        for (index, (manager, source, id, _)) in cases.iter().enumerate() {
+        for (index, (manager, operation, source, id, _)) in cases.iter().enumerate() {
             let mut request = request();
             request.request_id = api::ResourceId::from(format!("req-{index}"));
             request.manager = *manager;
+            request.operation = *operation;
             request.source.name = (*source).to_owned();
             request.package.id = api::PackageIdentifier((*id).to_owned());
             request.options.scope = Some(Scope::Machine);
@@ -2122,7 +2127,7 @@ mod tests {
 
         let contexts = executor.contexts.lock().expect("contexts lock");
         assert_eq!(contexts.len(), cases.len());
-        for (context, (manager, _, _, account)) in contexts.iter().zip(cases) {
+        for (context, (manager, _, _, _, account)) in contexts.iter().zip(cases) {
             assert!(context.requires_elevation(), "{manager:?}");
             assert_eq!(context.elevated_account, account, "{manager:?}");
         }
