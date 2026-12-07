@@ -436,6 +436,10 @@ fn check_local_system_plan(ctx: &ExecutionContext) -> anyhow::Result<()> {
     if ctx.command.iter().any(is_not_silent) {
         bail!("interactive elevated Chocolatey operations are not supported");
     }
+    // The install location check opens folders that other processes can hold up, without a deadline, and would run while the plan holds its turn.
+    if ctx.custom_install_location.is_some() {
+        bail!("Chocolatey custom install locations are not supported by the broker");
+    }
     Ok(())
 }
 
@@ -2547,6 +2551,17 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn local_system_plans_with_a_custom_install_location_are_refused() {
+        let mut ctx = plan_context(&["choco.exe", "install", "example", "-y"], Elevation::Elevated);
+        super::check_local_system_plan(&ctx).expect("the same plan without an install location runs as LocalSystem");
+        ctx.custom_install_location = Some(PathBuf::from(r"C:\Tools"));
+
+        // `run_as_local_system` runs this check before the plan takes its turn.
+        super::check_local_system_plan(&ctx).expect_err("a LocalSystem plan with a custom install location runs");
     }
 
     // oracle: regression DGW-535
