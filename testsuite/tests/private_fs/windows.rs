@@ -57,6 +57,8 @@ const TRAVERSE: u32 = 0x20;
 const DELETE_CHILD: u32 = 0x40;
 /// `FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | SYNCHRONIZE`.
 const ADD_ENTRIES: u32 = 0x0010_0006;
+/// `FILE_ADD_FILE | SYNCHRONIZE`, exactly what an add-only grant gives a directory.
+const ADD_FILE: u32 = 0x0010_0002;
 /// `CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE`.
 const INHERITED_BY_CHILDREN: u32 = 0x3;
 /// `CONTAINER_INHERIT_ACE`, inherited by directories only.
@@ -471,6 +473,31 @@ fn a_read_entry_that_passes_traverse_on_to_files_fails_a_read_rule() -> anyhow::
     Ok(())
 }
 
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_ADD_FILE
+#[test]
+fn an_add_only_entry_that_files_inherit_fails_a_rule_whose_files_get_no_access() -> anyhow::Result<()> {
+    // Catches a check that bounds a directory entry files inherit only by execute, accepting FILE_ADD_FILE, which files
+    // inherit as FILE_WRITE_DATA although the rule's fallback gives the account nothing on a file.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    // Created through private-fs so that the current user owns it even when elevated, and the check reaches the entry.
+    drop(base.create_dir("dir", &user_rule(), Existing::Check)?);
+    set_dacl(
+        &test.path().join("dir"),
+        &[
+            (user(), FULL, INHERITED_BY_CHILDREN),
+            (users(), ADD_FILE, INHERITED_BY_CHILDREN),
+        ],
+        InheritableAclKind::Protected,
+    )?;
+    let rule = user_rule().grant_or(Account::Users, Access::AddOnly, Fallback::NoAccess);
+    let error = refusal(base.open_dir("dir", &rule, Share::Shared));
+    assert!(
+        is_refused(&error, |refusal| matches!(refusal, Refusal::Access)),
+        "{error:?}"
+    );
+    Ok(())
+}
 // oracle: intent crates/private-fs/INTENT.md §rules
 #[test]
 fn a_broader_grant_subsumes_read_and_add_only_access_for_one_account_in_any_order() -> anyhow::Result<()> {

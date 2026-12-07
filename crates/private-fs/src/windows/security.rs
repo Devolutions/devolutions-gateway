@@ -22,7 +22,7 @@ use windows::Win32::Security::{
     SetSecurityDescriptorOwner,
 };
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_TRAVERSE, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::SystemServices::{
@@ -98,6 +98,9 @@ pub(super) struct Policy {
     exact: bool,
     /// One grant per SID: several accounts can map to one SID, as CurrentUser and System do for LocalSystem.
     grants: Vec<(Sid, Access)>,
+    /// For a directory, the access the rule gives each SID on a file, which bounds what an entry files inherit may grant;
+    /// a grant a file can't hold, whose fallback gives none, gives no access there.
+    file_grants: Vec<(Sid, Access)>,
     owners: Vec<Sid>,
     /// Whether an owner that is a member of BUILTIN\Administrators is allowed.
     administrator_members_own: bool,
@@ -130,6 +133,23 @@ impl Policy {
                 Err(access) => return Err(Error::unsupported(path, account, access)),
             }
         }
+        let mut file_granted: Vec<(Sid, Vec<Access>)> = Vec::new();
+        if kind == Kind::Directory {
+            for grant in &rule.grants {
+                let Ok(Some(access)) = effective_access(grant, Kind::File, path) else {
+                    continue;
+                };
+                let sid = accounts.sid(grant.account);
+                match file_granted.iter_mut().find(|(existing, _)| existing == sid) {
+                    Some((_, accesses)) => accesses.push(access),
+                    None => file_granted.push((sid.clone(), vec![access])),
+                }
+            }
+        }
+        let file_grants = file_granted
+            .into_iter()
+            .filter_map(|(sid, accesses)| Access::union(accesses).ok().flatten().map(|access| (sid, access)))
+            .collect();
         let mut owners: Vec<Sid> = Vec::new();
         for owner in &rule.owners {
             let sid = accounts.sid(*owner);
@@ -142,6 +162,7 @@ impl Policy {
             kind,
             exact: rule.exact,
             grants,
+            file_grants,
             owners,
             administrator_members_own: rule.owners.contains(&Account::Administrators),
             rule_sids,
@@ -158,6 +179,13 @@ impl Policy {
     /// Reports whether the rule allows the current user to own what it covers, as creation requires.
     pub(super) fn allows_user_owner(&self) -> bool {
         self.owners.contains(&self.accounts.user)
+    }
+
+    fn file_access_of(&self, sid: &Sid) -> Option<Access> {
+        self.file_grants
+            .iter()
+            .find(|(granted, _)| granted == sid)
+            .map(|(_, access)| *access)
     }
 
     fn access_of(&self, sid: &Sid) -> Option<Access> {
@@ -260,22 +288,28 @@ impl Policy {
             if u32::from(ace.flags) & !allowed_flags != 0 {
                 return Err(refused(Refusal::Access));
             }
-            let access = if *sid == self.accounts.owner_rights {
+            let (access, grantee) = if *sid == self.accounts.owner_rights {
                 owner_rights.push((ace.mask, ace.flags));
-                owner_access
+                (owner_access, owner)
             } else {
                 others.push((sid.clone(), ace.mask, ace.flags));
-                Some(self.access_of(sid).ok_or_else(|| refused(Refusal::Access))?)
+                (Some(self.access_of(sid).ok_or_else(|| refused(Refusal::Access))?), sid)
             };
-            let granted = access.map_or(0, |access| mask(access, self.kind));
-            if ace.mask & !granted != 0 {
+            let item_mask = access.map_or(0, |access| mask(access, self.kind));
+            if ace.mask & !item_mask != 0 {
                 return Err(refused(Refusal::Access));
             }
-            // A directory entry that files inherit gives them its mask, in which FILE_TRAVERSE is FILE_EXECUTE.
+            // A directory entry that files inherit gives them its mask, where FILE_ADD_FILE is FILE_WRITE_DATA and
+            // FILE_TRAVERSE is FILE_EXECUTE, so it may grant no more than the rule gives that account on a file.
+            // FILE_DELETE_CHILD means nothing on a file.
             let files_inherit = self.kind == Kind::Directory && u32::from(ace.flags) & OBJECT_INHERIT_ACE.0 != 0;
-            let files_may_execute = access.is_some_and(|access| mask(access, Kind::File) & FILE_EXECUTE.0 != 0);
-            if files_inherit && ace.mask & FILE_EXECUTE.0 != 0 && !files_may_execute {
-                return Err(refused(Refusal::Access));
+            if files_inherit {
+                let file_granted = self
+                    .file_access_of(grantee)
+                    .map_or(0, |access| mask(access, Kind::File));
+                if ace.mask & !(file_granted | FILE_DELETE_CHILD.0) != 0 {
+                    return Err(refused(Refusal::Access));
+                }
             }
         }
         // Without an OWNER RIGHTS entry that applies to the item itself, the owner keeps READ_CONTROL and WRITE_DAC,

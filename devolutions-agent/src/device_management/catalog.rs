@@ -1174,6 +1174,33 @@ mod tests {
         assert_eq!(machine.catalog(), Some(document("a")));
     }
 
+    // DVLS numbers revisions from 1 and always sends a document or a deletion.
+    // An administrator's catalog provisioned before the Agent applied any revision must survive an invalid request.
+    // oracle: reference Devolutions/RDM@90dbb49ba1ba:DVLS/Server/server/Common/V2/Infractructure/Persistence/DeviceManagementCatalogDeploymentDataStore.cs
+    #[rstest::rstest]
+    #[case::revision_zero(0, Some(catalog_sync::Content::Document(document("x"))))]
+    #[case::negative_revision(-1, Some(catalog_sync::Content::Document(document("x"))))]
+    #[case::no_content(1, None)]
+    #[case::delete_false(1, Some(catalog_sync::Content::Delete(false)))]
+    fn an_invalid_request_is_refused_and_leaves_the_catalog(
+        #[case] revision: i64,
+        #[case] content: Option<catalog_sync::Content>,
+    ) {
+        let machine = Machine::new();
+        std::fs::create_dir_all(machine.catalog_dir()).expect("create catalog directory");
+        std::fs::write(machine.catalog_path(), document("provisioned")).expect("provision catalog");
+        let refused = sync(
+            &machine.locations,
+            &machine.rules,
+            AUTHORITY,
+            CatalogSync { revision, content },
+            &|| false,
+        );
+        assert!(refused.is_err());
+        assert_eq!(machine.catalog(), Some(document("provisioned")));
+        machine.publish(1, &document("a")).expect("publish revision 1");
+        assert_eq!(machine.catalog(), Some(document("a")));
+    }
     // System.Text.Json's default MaxDepth is 64.
     // oracle: spec Microsoft Learn "JsonSerializerOptions.MaxDepth Property" §Remarks
     #[test]
