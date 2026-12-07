@@ -110,6 +110,13 @@ impl PlanJob {
         // UNTESTED: A terminated run that is slow to exit is not terminated again, so its second termination can't fail and end the whole job, with the leftovers that should keep running.
         // The tests' runs exit as soon as they are terminated; when changing this, check that `pending` leaves out every run in `terminated` whose process ID can be read, and that each terminated run is added to it.
         let mut terminated: Vec<Process> = Vec::new();
+        // The runs a listing named that had exited by the time the release checked them.
+        // Such a run may have started another run after the listing, which only a new listing finds, so the release lists the job again before it ends.
+        // Each handle keeps its process ID from being reused, so a run found here doesn't make a later listing count as having found another.
+        // UNTESTED: A Chocolatey run that exits right after a listing, having started another run, doesn't let the release end while that other run still goes.
+        // The other run would delete the cleanup folders after the plan released them, and tests can't make a run exit between the listing and the check.
+        // When changing this, check that the loop ends only after a listing in which every run named is going, terminated, or already in `exited`.
+        let mut exited: Vec<Process> = Vec::new();
 
         loop {
             let members = match self.members() {
@@ -128,17 +135,34 @@ impl PlanJob {
                     break;
                 }
             };
-            let pending: Vec<Process> = members
+            let mut pending: Vec<Process> = Vec::new();
+            let mut found_exited = false;
+            for process in members
                 .into_iter()
                 .filter(|member| member.is_chocolatey)
                 .map(|member| member.process)
-                .filter(|process| process.wait(Some(0)).is_ok_and(|status| status == WAIT_TIMEOUT))
-                .filter(|process| {
-                    let pid = process.process_id().ok();
-                    pid.is_none() || !terminated.iter().any(|done| done.process_id().ok() == pid)
-                })
-                .collect();
+            {
+                let pid = process.process_id().ok();
+                if pid.is_some()
+                    && terminated
+                        .iter()
+                        .chain(&exited)
+                        .any(|seen| seen.process_id().ok() == pid)
+                {
+                    continue;
+                }
+                if process.wait(Some(0)).is_ok_and(|status| status == WAIT_TIMEOUT) {
+                    pending.push(process);
+                } else if pid.is_some() {
+                    // Only a run whose process ID can be read is recognized in a later listing, so only such a run makes the release list again, which could otherwise go on forever.
+                    found_exited = true;
+                    exited.push(process);
+                }
+            }
             let Some(first) = pending.first() else {
+                if found_exited {
+                    continue;
+                }
                 break;
             };
 
