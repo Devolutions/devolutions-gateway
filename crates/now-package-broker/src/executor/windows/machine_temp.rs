@@ -1008,6 +1008,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(&temp).expect("create the profile's temporary folder");
         let folders = secure_cleanup_folders_in(&temp, &[NAME], Some(profile.path()), &AtomicBool::new(false))
             .expect("leave the cleanup folders in the profile alone");
+        assert!(folders._handles.is_empty(), "the plan holds a cleanup folder open");
 
         let job = super::super::plan_job(Some(&folders)).expect("create the plan's job");
 
