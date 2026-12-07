@@ -895,7 +895,7 @@ pub(crate) fn verify_elevated_executable_security(
 /// A handle opened earlier with delete access, for example while the folder's permissions were looser, makes the open fail.
 /// The caller keeps them until the package manager has finished.
 // UNTESTED: The elevated Chocolatey command keeps the returned handles until it exits, so no folder on the path can be renamed or replaced during the run.
-// Tests can't create administrator-owned files, so this function never returns handles to them; check that `PreparedCommand` still holds them when changing how the command is prepared.
+// Only the ignored LocalSystem end-to-end test gets handles from this function, and it doesn't check that they are kept; check that `PreparedCommand` still holds them when changing how the command is prepared.
 pub(crate) fn verify_elevated_configuration_file(
     opener: &dyn PathOpener,
     path: &Path,

@@ -685,6 +685,8 @@ fn run_plan(
     };
 
     // A plan canceled while it waited for a leftover run had its whole job ended, so it is reported canceled and not completed.
+    // UNTESTED: A plan canceled while its job waits for a leftover run reports the cancellation.
+    // Tests can't obtain the token a plan with a job needs, so only the job's own result is tested; check that `Released::Canceled` still turns a completed plan into `OperationCanceled`.
     return match result {
         Ok(_) if released == Released::Canceled => Err(anyhow::Error::new(OperationCanceled)),
         result => result,
@@ -1217,7 +1219,7 @@ fn prepare_chocolatey_script_in_with_default_install_root(
     // So that file must be administrator-only, and the run starts in an empty folder only administrators can write.
     // A process the install leaves running keeps that folder as its current directory, so it may outlive the run.
     // UNTESTED: Chocolatey reads sources only from that file, and resolves an unconfigured name against its current directory.
-    // Tests can't create administrator-owned files, so they don't build the elevated script.
+    // Only the ignored LocalSystem end-to-end test builds the elevated script, and it doesn't check how Chocolatey resolves a source name.
     // A script without the change of folder, or a Chocolatey with another source input, would let a user redirect elevated installs.
     // Check with a source name that no configured source has and a matching folder under `System32\Tasks`.
     let (working_dir, config_folder_guards) = if requires_elevation {
