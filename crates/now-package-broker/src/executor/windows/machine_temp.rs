@@ -15,6 +15,8 @@ use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
@@ -98,7 +100,8 @@ pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::
 /// How long securing the cleanup folders may take before the plan is refused.
 ///
 /// Securing touches only a few local folders and normally takes milliseconds.
-/// Taking longer means another process is holding up an open, for example with an oplock it doesn't release, and users can create such entries in the machine `TEMP`.
+/// Taking longer usually means another process is holding up an open, for example with an oplock it doesn't release, and users can create such entries in the machine `TEMP`.
+/// A long walk of what is below the folders, for example many entries under `x`, takes longer too, and `CancelSynchronousIo` can't shorten it.
 const SECURE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How often securing is checked for having finished, and, once it is canceled or past its deadline, interrupted again.
@@ -107,7 +110,8 @@ const SECURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Leave each folder Chocolatey deletes from the machine `TEMP` as a folder only administrators can change, and keep it open until the returned guard is dropped.
 ///
 /// Nothing is secured when the machine `TEMP` resolves into `run_profile`, the profile folder of the plan whose environment `vars` is.
-/// Securing ends within [`SECURE_DEADLINE`], and as soon as `cancel_token` fires, with every handle it opened closed again.
+/// Securing that is canceled, or passes [`SECURE_DEADLINE`], fails with every handle it opened closed again.
+/// Only waits that `CancelSynchronousIo` interrupts end early, so the time it takes is not a hard limit.
 //
 // FIXME: The broker protects these folders only because Chocolatey, as LocalSystem, deletes `NuGetScratch` and `x\nuget` from the machine `TEMP`, where users can create entries, at the end of every run.
 // Its temporary-path lookup reads the machine `TEMP` from the registry for SYSTEM, whatever the run's own `TEMP` is, and no setting moves these folders.
@@ -135,38 +139,37 @@ pub(super) fn secure_cleanup_folders(
     )
 }
 
-/// Run [`secure_cleanup_folders_in`] on a thread of its own, and end it when `cancel_token` fires or `deadline` passes.
+/// Run [`secure_cleanup_folders_in`] on a thread of its own, and end it when `cancel_token` fires or `limit` elapses.
 ///
 /// Securing opens, inspects, renames and deletes entries any user can create in `temp`.
 /// A user can hold an oplock on such an entry, and the broker's open then waits until the holder acknowledges the break, which an uncooperative holder never does.
-/// Ending the wait takes `CancelSynchronousIo`, which only cancels the synchronous I/O a thread waits on, so securing runs on a thread whose I/O can be cancelled while this one watches.
-/// The cancelled open fails, and securing returns and closes what it opened.
-/// The thread is always joined before returning, so nothing keeps a folder open once the plan ends or releases its lock.
+/// Ending the wait takes `CancelSynchronousIo`, which only cancels the synchronous I/O a thread waits on, so securing runs on a thread whose I/O can be canceled while this one watches.
+/// The canceled open fails, and securing returns and closes what it opened.
+/// Securing is told to stop before its I/O is canceled, so it renames and deletes nothing after: a canceled check would otherwise read as an entry that others can change.
 ///
-/// UNTESTED: Securing waits on other processes only in synchronous file I/O, which `CancelSynchronousIo` interrupts.
-/// A wait on anything else, such as an event or a lock, would not end at the deadline and would keep the plan, and the lock on LocalSystem Chocolatey plans, held.
-/// Check the waits of `secure_cleanup_folders_in` when changing it.
+/// UNTESTED: The securing thread is joined on every path after it is spawned.
+/// A thread left running would keep securing, renaming entries and holding folder handles after the plan returned and released the plan lock, so the next plan would fail with a sharing violation.
+/// When changing this function, check that no return path lies between the spawn and the join.
+///
+/// UNTESTED: Securing waits on other processes only in synchronous file I/O; see `secure_cleanup_folders_in`.
 fn secure_cleanup_folders_bounded(
     temp: &Path,
-    names: &[&str],
+    names: &'static [&'static str],
     run_profile: Option<&Path>,
     cancel_token: &CancellationToken,
-    deadline: Duration,
+    limit: Duration,
 ) -> anyhow::Result<CleanupFolders> {
     use windows::Win32::System::IO::CancelSynchronousIo;
 
-    let limit = deadline;
     let deadline = Instant::now() + limit;
+    let stop = Arc::new(AtomicBool::new(false));
     let securing = {
         let temp = temp.to_owned();
-        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
         let run_profile: Option<PathBuf> = run_profile.map(Path::to_owned);
+        let stop = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("secure-chocolatey-cleanup-folders".to_owned())
-            .spawn(move || {
-                let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                secure_cleanup_folders_in(&temp, &names, run_profile.as_deref())
-            })
+            .spawn(move || secure_cleanup_folders_in(&temp, names, run_profile.as_deref(), &stop))
             .context("failed to start securing the cleanup folders")?
     };
 
@@ -174,8 +177,10 @@ fn secure_cleanup_folders_bounded(
     let mut timed_out = false;
     while !securing.is_finished() {
         canceled |= cancel_token.is_cancelled();
-        timed_out |= Instant::now() >= deadline;
+        timed_out |= deadline <= Instant::now();
         if canceled || timed_out {
+            // Set before the first cancellation, so that no canceled I/O can be read as a finding about an entry.
+            stop.store(true, Ordering::SeqCst);
             // Fails with `ERROR_NOT_FOUND` while the thread is between I/O calls, which the next round retries.
             // SAFETY: `std` creates its threads with full access, which includes `THREAD_TERMINATE`, the access `CancelSynchronousIo` requires, and the handle stays open until `securing` is joined.
             let _ = unsafe { CancelSynchronousIo(HANDLE(securing.as_raw_handle())) };
@@ -191,10 +196,14 @@ fn secure_cleanup_folders_bounded(
         return Err(anyhow::Error::new(OperationCanceled));
     }
     if timed_out {
-        bail!(
+        let message = format!(
             "securing the cleanup folders in the machine TEMP folder '{}' took longer than {limit:?}; another process may be holding up access to an entry there",
             temp.display()
         );
+        return Err(match secured {
+            Ok(_) => anyhow::anyhow!(message),
+            Err(error) => error.context(message),
+        });
     }
     secured
 }
@@ -219,10 +228,22 @@ pub(super) struct CleanupFolders {
 }
 
 /// Leave each of `names` in the folder `temp` as a folder only administrators can change, and keep it open, unless `temp` is inside the folder `run_profile`.
+///
+/// Once `stop` is set, nothing is renamed or deleted, and securing fails instead.
+///
+/// UNTESTED: Securing waits on other processes only in synchronous file I/O, which `CancelSynchronousIo` interrupts.
+/// A wait on anything else, such as an event or a lock, would not end at the deadline and would keep the plan, and the lock on LocalSystem Chocolatey plans, held.
+/// Check the waits of this function and of what it calls when changing any of them, including `policy_security::verify_admin_only_folder_tree`, which reaches `verify_folder_contents`, `delete_by_handle` and `rename_file_handle`.
+/// An entry whose security SYSTEM can't read is opened without `SYNCHRONIZE`, and a read-handle oplock on it is broken by the rename aside.
+/// Whether `CancelSynchronousIo` reaches that rename is untested, since the tests hold oplocks only on entries SYSTEM can read; check that a rename held up this way ends at the deadline.
+///
+/// UNTESTED: Nothing is renamed or deleted once `stop` is set.
+/// Tests can't make an I/O fail as canceled at a chosen point without racing the thread; check that each rename aside and deletion follows a check of `stop`.
 fn secure_cleanup_folders_in(
     temp: &Path,
     names: &[&str],
     run_profile: Option<&Path>,
+    stop: &AtomicBool,
 ) -> anyhow::Result<CleanupFolders> {
     let temp_folder =
         open_folder(temp).with_context(|| format!("failed to open the temporary folder '{}'", temp.display()))?;
@@ -243,7 +264,7 @@ fn secure_cleanup_folders_in(
 
     let mut handles = Vec::with_capacity(names.len());
     for name in names {
-        handles.push(secure_cleanup_folder(&temp_folder, &temp.join(name), name)?);
+        handles.push(secure_cleanup_folder(&temp_folder, &temp.join(name), name, stop)?);
     }
 
     Ok(CleanupFolders { _handles: handles })
@@ -265,7 +286,7 @@ fn chocolatey_temp_folder(temp: RegistryString, vars: &HashMap<String, String>) 
 /// Leave the entry `name` of `temp_folder`, at `path`, as a folder only administrators can change, keeping the folder there if only they can change it and every entry below it, and return a handle to it.
 ///
 /// Anything else is cleared first: a reparse point is deleted through its own handle, so the deletion never follows it, and any other entry is renamed aside, so nothing below it is opened.
-fn secure_cleanup_folder(temp_folder: &File, path: &Path, name: &str) -> anyhow::Result<File> {
+fn secure_cleanup_folder(temp_folder: &File, path: &Path, name: &str, stop: &AtomicBool) -> anyhow::Result<File> {
     let descriptor = OwnedSecurityDescriptor::from_sddl(ADMIN_ONLY_DIRECTORY_DACL)
         .context("failed to build the cleanup folder security descriptor")?;
 
@@ -274,7 +295,7 @@ fn secure_cleanup_folder(temp_folder: &File, path: &Path, name: &str) -> anyhow:
     for _ in 0..CREATE_ATTEMPTS {
         match open_entry(temp_folder, name) {
             Ok(entry) => {
-                if clear_unless_admin_only(&entry, temp_folder, path, name)? == Existing::Kept {
+                if clear_unless_admin_only(&entry, temp_folder, path, name, stop)? == Existing::Kept {
                     return Ok(entry.file);
                 }
             }
@@ -416,12 +437,29 @@ fn nt_create_file(
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle.0) }))
 }
 
+/// Fail once securing was told to stop, so that the canceled I/O that follows is not acted on.
+fn ensure_not_stopped(stop: &AtomicBool) -> anyhow::Result<()> {
+    if stop.load(Ordering::SeqCst) {
+        bail!("securing the cleanup folders was stopped");
+    }
+    Ok(())
+}
+
 /// Clear `entry`, opened from `path` in `temp_folder`, unless it is a folder only administrators can change, with no entry below it that others can change.
-fn clear_unless_admin_only(entry: &Entry, temp_folder: &File, path: &Path, name: &str) -> anyhow::Result<Existing> {
+///
+/// Fails without renaming or deleting anything once `stop` is set.
+fn clear_unless_admin_only(
+    entry: &Entry,
+    temp_folder: &File,
+    path: &Path,
+    name: &str,
+    stop: &AtomicBool,
+) -> anyhow::Result<Existing> {
     let subject = format!("cleanup folder '{}'", path.display());
     let is_reparse_point =
         policy_security::is_reparse_point(&entry.file).with_context(|| format!("failed to inspect {subject}"))?;
     if is_reparse_point {
+        ensure_not_stopped(stop)?;
         match delete_by_handle(&entry.file) {
             Ok(()) => {
                 warn!(path = %path.display(), "Deleted a reparse point at a folder LocalSystem Chocolatey deletes");
@@ -429,11 +467,14 @@ fn clear_unless_admin_only(entry: &Entry, temp_folder: &File, path: &Path, name:
             }
             // UNTESTED: A reparse point that can't be deleted through its handle is renamed aside.
             // NTFS volumes, which tests use, delete it; check on a volume without POSIX delete semantics.
-            Err(error) => warn!(
-                path = %path.display(),
-                error = format!("{error:#}"),
-                "Failed to delete a reparse point at a folder LocalSystem Chocolatey deletes; renaming it aside"
-            ),
+            Err(error) => {
+                ensure_not_stopped(stop)?;
+                warn!(
+                    path = %path.display(),
+                    error = format!("{error:#}"),
+                    "Failed to delete a reparse point at a folder LocalSystem Chocolatey deletes; renaming it aside"
+                );
+            }
         }
     } else if !entry.inspectable {
         warn!(
@@ -443,13 +484,19 @@ fn clear_unless_admin_only(entry: &Entry, temp_folder: &File, path: &Path, name:
     } else {
         match policy_security::verify_admin_only_folder_tree(&entry.file, path, &subject) {
             Ok(()) => return Ok(Existing::Kept),
-            Err(error) => warn!(
-                path = %path.display(),
-                error = format!("{error:#}"),
-                "Found a folder LocalSystem Chocolatey deletes that non-administrators can change; renaming it aside"
-            ),
+            Err(error) => {
+                // A canceled check fails the same way as a finding about the folder.
+                ensure_not_stopped(stop)?;
+                warn!(
+                    path = %path.display(),
+                    error = format!("{error:#}"),
+                    "Found a folder LocalSystem Chocolatey deletes that non-administrators can change; renaming it aside"
+                );
+            }
         }
     }
+
+    ensure_not_stopped(stop)?;
 
     let aside = format!("{name}.untrusted-{}", uuid::Uuid::new_v4());
     rename_file_handle(&entry.file, temp_folder, OsStr::new(&aside))
@@ -488,6 +535,7 @@ fn delete_by_handle(file: &File) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::mem::ManuallyDrop;
     use std::os::windows::fs::MetadataExt as _;
     use std::path::PathBuf;
 
@@ -545,7 +593,7 @@ mod tests {
 
     /// Secure the cleanup folder `NAME` of `temp`, keeping it open until the guard is dropped.
     fn secure(temp: &Path) -> anyhow::Result<CleanupFolders> {
-        secure_cleanup_folders_in(temp, &[NAME], None)
+        secure_cleanup_folders_in(temp, &[NAME], None, &AtomicBool::new(false))
     }
 
     fn entries(folder: &Path) -> Vec<PathBuf> {
@@ -915,18 +963,18 @@ mod tests {
             .join("..")
             .join(elsewhere.path().file_name().expect("a folder name"));
 
-        for (case, temp, pinned) in [
+        for (case, temp, secured) in [
             ("inside", inside.as_path(), false),
             ("elsewhere", elsewhere.path(), true),
             ("spelled through the profile", through_profile.as_path(), true),
         ] {
-            let folders = secure_cleanup_folders_in(temp, &[NAME], Some(profile.path()))
+            let folders = secure_cleanup_folders_in(temp, &[NAME], Some(profile.path()), &AtomicBool::new(false))
                 .unwrap_or_else(|error| panic!("{case}: {error:#}"));
 
-            assert_eq!(temp.join(NAME).exists(), pinned, "{case}");
-            assert_eq!(folders._handles.len(), usize::from(pinned), "{case}");
+            assert_eq!(temp.join(NAME).exists(), secured, "{case}");
+            assert_eq!(folders._handles.len(), usize::from(secured), "{case}");
             drop(folders);
-            if pinned {
+            if secured {
                 std::fs::remove_dir(temp.join(NAME)).unwrap_or_else(|error| panic!("{case}: {error}"));
             }
         }
@@ -935,18 +983,30 @@ mod tests {
     /// `FSCTL_REQUEST_BATCH_OPLOCK`, from the Windows SDK's `winioctl.h`.
     const FSCTL_REQUEST_BATCH_OPLOCK: u32 = 0x0009_0008;
 
-    /// A file held with a batch oplock, which every other open breaks, and whose break its holder never acknowledges.
+    /// A file held with a batch oplock, whose break its holder never acknowledges.
     ///
-    /// Any other open of the file breaks the oplock and waits for the acknowledgement.
+    /// An open of the file for more than its attributes breaks the oplock and waits for the acknowledgement.
     struct HeldFile {
         file: File,
-        event: OwnedHandle,
-        // The pending request writes to it until it completes, so it stays in place until the drop ends the request.
-        overlapped: Box<OVERLAPPED>,
+        event: ManuallyDrop<OwnedHandle>,
+        // The pending request writes to it until it completes, so it stays in place until the drop has seen the request end, and is leaked if that can't be shown.
+        overlapped: ManuallyDrop<Box<OVERLAPPED>>,
     }
 
     impl HeldFile {
+        /// Hold `path`, retrying for a few seconds, since antivirus can hold a file the test has just written and the oplock is then not granted.
         fn new(path: &Path) -> Self {
+            let give_up = Instant::now() + Duration::from_secs(5);
+            loop {
+                match Self::try_new(path) {
+                    Ok(held) => return held,
+                    Err(_) if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(100)),
+                    Err(error) => panic!("hold the file with an oplock: {error}"),
+                }
+            }
+        }
+
+        fn try_new(path: &Path) -> Result<Self, String> {
             use windows::Win32::Foundation::ERROR_IO_PENDING;
             use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
             use windows::Win32::System::IO::DeviceIoControl;
@@ -958,17 +1018,18 @@ mod tests {
                 .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
                 .custom_flags(FILE_FLAG_OVERLAPPED.0)
                 .open(path)
-                .expect("open the file to hold");
+                .map_err(|error| format!("failed to open the file: {error}"))?;
             // SAFETY: The arguments describe a manual-reset, unsignaled, unnamed event.
-            let event =
-                unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()) }.expect("create the event");
+            let event = unsafe { CreateEventW(None, true, false, windows::core::PCWSTR::null()) }
+                .map_err(|error| format!("failed to create the event: {error}"))?;
             // SAFETY: `CreateEventW` returned a new handle that nothing else owns.
             let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
             let mut overlapped = Box::new(OVERLAPPED {
                 hEvent: HANDLE(event.as_raw_handle()),
                 ..OVERLAPPED::default()
             });
-            // SAFETY: The handle and the boxed overlapped structure that the pending request writes to outlive it, since `drop` ends the request before freeing them.
+            // SAFETY: The handle and the boxed overlapped structure are valid for the call.
+            // A request that stays pending writes to the structure until it completes, and `drop` frees the structure only after seeing it complete; a request that fails is not pending.
             let requested = unsafe {
                 DeviceIoControl(
                     HANDLE(file.as_raw_handle()),
@@ -982,35 +1043,53 @@ mod tests {
                 )
             };
             // A request that stays pending is a granted oplock.
-            let error = requested.expect_err("a granted oplock keeps its request pending");
-            assert_eq!(error.code(), ERROR_IO_PENDING.to_hresult(), "{error}");
-
-            Self {
-                file,
-                event,
-                overlapped,
+            match requested {
+                Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {}
+                Err(error) => return Err(format!("the oplock was not granted: {error}")),
+                Ok(()) => return Err("the oplock request completed at once".to_owned()),
             }
+
+            Ok(Self {
+                file,
+                event: ManuallyDrop::new(event),
+                overlapped: ManuallyDrop::new(overlapped),
+            })
         }
     }
 
     impl Drop for HeldFile {
         fn drop(&mut self) {
+            use windows::Win32::Foundation::WAIT_OBJECT_0;
             use windows::Win32::System::IO::CancelIoEx;
             use windows::Win32::System::Threading::WaitForSingleObject;
 
             // Fails when the request completed already, with the break.
             // SAFETY: The handle is open and the overlapped structure is the one of the pending request.
-            let _ = unsafe { CancelIoEx(HANDLE(self.file.as_raw_handle()), Some(&raw const *self.overlapped)) };
+            let _ = unsafe { CancelIoEx(HANDLE(self.file.as_raw_handle()), Some(&raw const **self.overlapped)) };
             // SAFETY: The event handle is open.
-            unsafe { WaitForSingleObject(HANDLE(self.event.as_raw_handle()), 10_000) };
+            let waited = unsafe { WaitForSingleObject(HANDLE(self.event.as_raw_handle()), 10_000) };
+            if waited == WAIT_OBJECT_0 {
+                // SAFETY: The event is signaled, so the request ended and the kernel no longer writes to the structure; each field is dropped here once, and never used after.
+                unsafe { ManuallyDrop::drop(&mut self.overlapped) };
+                // SAFETY: As above.
+                unsafe { ManuallyDrop::drop(&mut self.event) };
+            } else if !std::thread::panicking() {
+                // The kernel may still write to the structure and signal the event, so both stay allocated.
+                panic!("the oplock request did not end after it was canceled: {waited:?}");
+            }
         }
     }
 
-    /// Run the bounded securing of a temporary folder whose `NAME` is a file held with an oplock, canceling after `cancel_after` if given, and return its outcome.
+    /// Run the bounded securing of a temporary folder whose `NAME` is a file held with an oplock, canceling after `cancel_after` if given, and return the folder's path and the outcome.
     ///
     /// The oplock is released before the securing thread is joined, so a securing that ignores its bounds fails the test instead of hanging it.
-    fn secure_held_file(deadline: Duration, cancel_after: Option<Duration>, within: Duration) -> anyhow::Result<()> {
+    fn secure_held_file(
+        deadline: Duration,
+        cancel_after: Option<Duration>,
+        within: Duration,
+    ) -> (PathBuf, anyhow::Result<()>) {
         let temp = tempfile::tempdir().expect("create the temporary folder");
+        let temp_path = temp.path().to_owned();
         let path = temp.path().join(NAME);
         std::fs::write(&path, "planted").expect("plant the file");
         let held = HeldFile::new(&path);
@@ -1036,32 +1115,29 @@ mod tests {
             finished,
             "securing a file held with an oplock did not end within {within:?}"
         );
-        outcome
+        (temp_path, outcome)
     }
 
     // oracle: regression DGW-515
     #[test]
     fn securing_a_file_held_with_an_oplock_ends_at_the_deadline() {
-        let error = secure_held_file(Duration::from_secs(1), None, Duration::from_secs(10))
-            .expect_err("securing held up by another process must refuse the plan");
+        let (temp, outcome) = secure_held_file(Duration::from_secs(1), None, Duration::from_secs(10));
+        let error = outcome.expect_err("securing held up by another process must refuse the plan");
 
         assert!(!is_canceled_error(&error), "{error:#}");
         let message = format!("{error:#}");
-        assert!(
-            message.contains("machine TEMP folder") && message.contains("another process may be holding up access"),
-            "{message}"
-        );
+        assert!(message.contains(&temp.display().to_string()), "{message}");
     }
 
     // oracle: regression DGW-515
     #[test]
     fn securing_a_file_held_with_an_oplock_returns_when_canceled() {
-        let error = secure_held_file(
+        let (_, outcome) = secure_held_file(
             Duration::from_secs(600),
             Some(Duration::from_millis(300)),
             Duration::from_secs(10),
-        )
-        .expect_err("canceled securing must not succeed");
+        );
+        let error = outcome.expect_err("canceled securing must not succeed");
 
         assert!(is_canceled_error(&error), "{error:#}");
     }

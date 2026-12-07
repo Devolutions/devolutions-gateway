@@ -874,6 +874,8 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
 /// Verify that only administrators can change the folder `handle`, opened from `path`, or any entry below it, as [`verify_elevated_cache_folder`] checks except for the folder's ancestors.
 ///
 /// For a folder whose parent the caller trusts, so that the folder can be verified through a handle that keeps it from being renamed meanwhile.
+///
+/// The machine `TEMP` securing deadline depends on this waiting on other processes only in synchronous file I/O; see `secure_cleanup_folders_in` in `executor/windows/machine_temp.rs`.
 pub(crate) fn verify_admin_only_folder_tree(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
     verify_admin_only_folder(handle, path, subject)?;
 
