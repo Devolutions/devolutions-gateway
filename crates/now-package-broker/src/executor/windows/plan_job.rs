@@ -801,7 +801,7 @@ mod tests {
         }
     }
 
-    // oracle: mutant joining a plan's output readers without a bound, which waits for a leftover holding the inherited stdout write end
+    // oracle: regression DGW-535
     #[test]
     fn a_leftover_holding_the_output_pipe_does_not_keep_the_plan_waiting() {
         // `start /b` runs the leftover without a console of its own, and it inherits the root's handles, the write end of the output pipe included.

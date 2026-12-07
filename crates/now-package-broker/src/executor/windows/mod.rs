@@ -381,9 +381,6 @@ fn run_as_local_system(
     process_started: Option<ProcessStartedCallback>,
 ) -> anyhow::Result<ExecutionOutput> {
     check_local_system_plan(ctx)?;
-    // UNTESTED: The plan holds the lock until `run_plan` returns and closes its cleanup folders, so another LocalSystem Chocolatey plan of the broker never finds them open and fails.
-    // Only the ignored end-to-end test reaches this line, and it runs one plan at a time; check that the guard stays bound to a named variable until the end of the function.
-    let _one_at_a_time = machine_temp::wait_for_other_plans(&ctx.cancel_token)?;
 
     let own = Process::current_process()
         .token(TOKEN_ALL_ACCESS)
@@ -516,6 +513,16 @@ fn run_plan(
             Some(command?)
         }
         None => None,
+    };
+
+    // A LocalSystem plan waits for its turn only once its module folders are verified above, since that check can wait on files users can hold open, and a check held up that way then holds up only its own operation.
+    // Only administrators can change those folders once the check passed, so its result stays valid while the plan waits.
+    // UNTESTED: A LocalSystem plan takes its turn after its module folders are verified, and keeps it until `run_plan` returns and closes its cleanup folders, so another LocalSystem Chocolatey plan of the broker never finds them open and fails.
+    // Tests can't obtain the elevated token a LocalSystem plan needs, and the ignored end-to-end test runs one plan at a time; check that this guard is taken after `elevated_command`, and declared before `cleanup_folders` and `job`, so it's dropped after them.
+    let _one_at_a_time = if elevated_env.is_some() && ctx.elevated_account == ElevatedAccount::LocalSystem {
+        Some(machine_temp::wait_for_other_plans(&ctx.cancel_token)?)
+    } else {
+        None
     };
 
     let cleanup_folders = if let Some(elevated) = &elevated_env
