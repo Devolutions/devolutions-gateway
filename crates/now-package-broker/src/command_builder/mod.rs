@@ -54,7 +54,7 @@ fn build_manager_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
 /// Build a command line for a bypass request.
 ///
 /// Unlike [`build_command`], this allows a PowerShell 7 update with an empty source and scopes its uninstalls.
-/// PowerShell requests are validated for the requested elevation a bypass request runs with, even with a machine scope.
+/// A bypass request runs with its requested elevation, even with a machine scope, so PowerShell requests are validated for that elevation.
 pub(crate) fn build_bypass_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     match request.manager {
         ManagerName::PowerShell => powershell::build_powershell5_bypass_command(request),
