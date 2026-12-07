@@ -371,7 +371,7 @@ fn execute_as_current_user(
 /// Session of a plan that runs as LocalSystem, which has no interactive desktop.
 const LOCAL_SYSTEM_SESSION_ID: u32 = 0;
 
-/// How long a LocalSystem plan may take to check its main command and module folders before it is refused, which is as long as securing its cleanup folders may take.
+/// How long a LocalSystem plan may take to check its main command and module folders before it is refused.
 ///
 /// The plan holds its turn while they run, so a check that another process holds up must end.
 /// The module folder checks read the owner and DACL of every entry below each module folder, which took about 0.4 milliseconds per entry with a warm cache, so 30 seconds is enough for about 75,000 entries.
@@ -688,7 +688,7 @@ fn run_plan(
     })();
 
     // Ending the plan's processes comes before this function returns, while `cleanup_folders` is still open.
-    // The release returns the plan's result unchanged, also on a cancellation while it waits for a leftover run, since how the main command ended has already decided it.
+    // The release returns the plan's result unchanged, also when it ends the whole job on a cancellation or past the deadline, since how the main command ended has already decided it.
     return match job {
         Some(job) => job.release(&ctx.cancel_token, result),
         None => result,
@@ -2481,6 +2481,7 @@ mod tests {
         let module_folder = temp.path().join("Modules");
         std::fs::write(&module_folder, "planted").expect("plant the file");
         let held = super::machine_temp::tests::HeldFile::new(&module_folder);
+        let started = Instant::now();
         let checking = std::thread::spawn(move || {
             super::interruptible::run_interruptible(
                 "test-module-folder-check",
@@ -2496,6 +2497,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let finished = checking.is_finished();
+        let elapsed = started.elapsed();
         // Releasing the oplock first lets a check that ignores its deadline end, so it fails the test instead of hanging it.
         drop(held);
         let outcome = checking.join().expect("the checking thread");
@@ -2506,7 +2508,11 @@ mod tests {
         );
         let error = outcome.expect_err("a check held up by another process must refuse the plan");
         assert!(!crate::executor::is_canceled_error(&error), "{error:#}");
-        assert!(format!("{error:#}").contains("took longer than"), "{error:#}");
+        // The planted file is no folder, so a check the oplock didn't hold up fails at once, before the deadline.
+        assert!(
+            Duration::from_secs(1) <= elapsed,
+            "the check ended after {elapsed:?}, before its deadline: {error:#}"
+        );
     }
 
     fn plan_context(command: &[&str], elevation: Elevation) -> ExecutionContext {

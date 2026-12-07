@@ -12,7 +12,7 @@
 //! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation that arrives once the plan's own command has exited and before the plan has released the job, whether or not a Chocolatey run is left.
 //! A cancellation after the plan's own command exited doesn't change the plan's result, which that exit decided.
 //! A plan that ends otherwise waits for the Chocolatey runs left in the job and ends them at the plan's deadline, then clears the kill-on-close limit before it closes the job.
-//! If it still finds Chocolatey runs, or processes still join the job, 10 seconds past the deadline, it ends the whole job, so that a leftover that keeps starting Chocolatey runs can't keep it, and the plans waiting for their turn, waiting without limit.
+//! If it still finds Chocolatey runs, or processes still join the job, [`PAST_DEADLINE_LIMIT`] past the deadline, it ends the whole job, so that a leftover that keeps starting Chocolatey runs can't keep it, and the plans waiting for their turn, waiting without limit.
 //! The plan keeps the result of its own command even when it ends a run, or the whole job, past the deadline, since the operation's result is that of the process the broker launched, and the broker's log records each ending.
 //! Other leftovers keep running, unless the whole job ends, because a package may start an application on purpose, and such an application is not the plan's to end.
 //! A leftover that is not a Chocolatey run, such as a script that starts `choco` later, can still run Chocolatey after the plan released the cleanup folders.
@@ -120,17 +120,17 @@ impl PlanJob {
     }
 
     fn release_by(self, deadline: Instant, cancel: &CancellationToken) -> anyhow::Result<()> {
-        self.release_listing_with(deadline, cancel, &mut Self::listing)
+        self.release_listing_with(deadline, deadline + PAST_DEADLINE_LIMIT, cancel, &mut Self::listing)
     }
 
-    /// [`Self::release_by`], with each listing of the job taken by `list`, through which tests add processes to the job.
+    /// [`Self::release_by`], with the whole job ended at `limit` if it is still busy then, and each listing of the job taken by `list`, through which tests choose the limit and add processes to the job.
     fn release_listing_with(
         self,
         deadline: Instant,
+        limit: Instant,
         cancel: &CancellationToken,
         list: &mut dyn FnMut(&Self) -> anyhow::Result<Listing>,
     ) -> anyhow::Result<()> {
-        let limit = deadline + PAST_DEADLINE_LIMIT;
         // The runs this release terminated.
         // A terminated run executes no more Chocolatey code, so it is not waited for or terminated again, and its handle keeps its process ID from being reused meanwhile.
         // UNTESTED: A terminated run that is slow to exit is not terminated again, so its second termination can't fail and end the whole job, with the leftovers that should keep running.
@@ -177,13 +177,15 @@ impl PlanJob {
             }
             let Some(first) = pending.first() else {
                 // A run the listing named may have exited before the release checked it, and may have started another run first, which joined the job after the listing.
-                // UNTESTED: The release ends only after a listing during which no process joined the job, so a Chocolatey run started by a run that exited right after the listing is found.
-                // The other run would delete the cleanup folders after the plan released them, and tests can't make a run exit between the listing and the check.
-                // When changing this, check that the count is taken before the listing and compared once the listed runs are checked.
+                // So the release ends only after a listing during which no process joined the job.
                 match self.processes_joined() {
                     Ok(now) if now == joined => break,
                     Ok(_) if limit <= Instant::now() => return self.end_past_deadline(),
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        // Processes that keep joining the job would otherwise keep the release listing it without a pause.
+                        std::thread::sleep(Duration::from_millis(WAIT_SLICE_MS.into()));
+                        continue;
+                    }
                     Err(error) => {
                         // Without the count, the plan can't tell whether a run joined the job, and ending the whole job ends any such run.
                         warn!(
@@ -256,15 +258,18 @@ impl PlanJob {
         // UNTESTED: Ending the whole job past the deadline is logged.
         // The plan keeps the result of its own command, so this log is the only record that the job was ended; tests don't capture the log.
         warn!(
-            "Chocolatey runs are still starting in the plan's job past its deadline; ending the whole job, other leftovers included"
+            "Chocolatey runs are still found, or processes still join, in the plan's job past its deadline; ending the whole job, other leftovers included"
         );
         self.terminate()?;
         // Every process in the job is ended, so the kill-on-close limit can stay.
         Ok(())
     }
 
-    /// List the job, counting the processes that joined it first, so that a process that joins the job after the listing changes the count.
+    /// List the job, counting the processes that joined it first, so that a process that joins the job while or after it is listed changes the count.
     fn listing(&self) -> anyhow::Result<Listing> {
+        // UNTESTED: The count is read before the listing, so a process that joins the job while it is listed makes the release list again.
+        // A Chocolatey run that joined unlisted and uncounted would delete the cleanup folders after the plan released them, and tests add processes only between listings.
+        // When changing this, check that the count is read before `members`.
         let joined = self.processes_joined()?;
         Ok((joined, self.members()?))
     }
@@ -692,13 +697,34 @@ mod tests {
         OtherProcess,
     }
 
-    /// Release a job that has a leftover the plan keeps, and whose listings each find `arrival`, with a deadline 1 second away, and check that the whole job is ended once the limit past the deadline passes.
-    fn assert_a_job_still_busy_past_its_deadline_is_ended(arrival: Arrival) {
+    /// Start `exe`, a copy of `ping`, for about `seconds` without a window, and add it to `job`.
+    fn start_in_job(job: &PlanJob, exe: &Path, seconds: u32) -> anyhow::Result<Process> {
         use std::os::windows::process::CommandExt as _;
 
         use windows::Win32::System::Threading::PROCESS_SET_QUOTA;
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let child = std::process::Command::new(exe)
+            .args(["-n", &seconds.to_string(), "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .context("start a process")?;
+        // Assigning a process to a job takes `PROCESS_SET_QUOTA` access as well as `PROCESS_TERMINATE`.
+        let process = Process::get_by_pid(
+            child.id(),
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_SET_QUOTA,
+        )
+        .context("open the started process")?;
+        if let Err(error) = job.assign(&process) {
+            let _ = process.terminate(TERMINATED_EXIT_CODE);
+            return Err(error);
+        }
+        Ok(process)
+    }
+
+    /// Release a job that has a leftover the plan keeps, and whose listings each find `arrival`, with a deadline 1 second away and the limit 2 seconds past it, and check that the whole job is ended once the limit passes.
+    fn assert_a_job_still_busy_past_its_deadline_is_ended(arrival: Arrival) {
         let dir = tempfile::tempdir().expect("create temp dir");
         let choco = dir.path().join("choco.exe");
         std::fs::copy(ping(), &choco).expect("copy a harmless executable as choco.exe");
@@ -719,27 +745,15 @@ mod tests {
                 started.elapsed() < Duration::from_secs(60),
                 "the release was still listing the job 60 seconds after it started"
             );
-            // Spaced out, so that the test starts about ten processes a second.
+            // Spaced out, so that the test starts at most about ten processes a second.
             std::thread::sleep(Duration::from_millis(WAIT_SLICE_MS.into()));
-            let child = std::process::Command::new(exe)
-                .args(["-n", &SLEEP_SECONDS.to_string(), "127.0.0.1"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .context("start a process")?;
-            // Assigning a process to a job takes `PROCESS_SET_QUOTA` access as well as `PROCESS_TERMINATE`.
-            let process = Process::get_by_pid(
-                child.id(),
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_SET_QUOTA,
-            )
-            .context("open the started process")?;
-            let process = Arc::new(process);
-            joined.push(Arc::clone(&process));
-            job.assign(&process)
+            joined.push(Arc::new(start_in_job(job, exe, SLEEP_SECONDS)?));
+            Ok(())
         };
 
         job.release_listing_with(
             started + Duration::from_secs(1),
+            started + Duration::from_secs(3),
             &CancellationToken::new(),
             &mut |job| match arrival {
                 Arrival::ChocolateyRun => {
@@ -758,7 +772,7 @@ mod tests {
         reaper.0.extend(joined.iter().cloned());
 
         assert!(
-            Duration::from_secs(11) <= elapsed,
+            Duration::from_secs(3) <= elapsed,
             "the whole job was ended before the limit past the deadline, after {elapsed:?}"
         );
         assert!(
@@ -780,7 +794,41 @@ mod tests {
     // oracle: regression DGW-535
     #[test]
     fn a_job_that_processes_keep_joining_past_its_deadline_is_ended() {
+        // A process that joins the job after the count can't be told from a Chocolatey run until a listing finds it, so a job that processes keep joining may be one in which Chocolatey runs keep appearing.
         assert_a_job_still_busy_past_its_deadline_is_ended(Arrival::OtherProcess);
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn a_chocolatey_run_that_joins_the_job_after_a_listing_is_waited_for() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let choco = dir.path().join("choco.exe");
+        std::fs::copy(ping(), &choco).expect("copy a harmless executable as choco.exe");
+        let job = PlanJob::create().expect("create the job");
+        let mut reaper = Reaper(Vec::new());
+        let mut run: Option<Arc<Process>> = None;
+        let started = Instant::now();
+
+        // The run joins the job right after the first listing, as a run started by a run that exited right after a listing does, so that listing misses it.
+        job.release_listing_with(
+            started + Duration::from_secs(60),
+            started + Duration::from_secs(70),
+            &CancellationToken::new(),
+            &mut |job| {
+                let listing = job.listing()?;
+                if run.is_none() {
+                    run = Some(reaper.push(start_in_job(job, &choco, 3)?));
+                }
+                Ok(listing)
+            },
+        )
+        .expect("release the job");
+
+        let run = run.expect("the run joined the job");
+        assert!(
+            !is_running(&run),
+            "the release ended while a Chocolatey run that joined the job after a listing was still going"
+        );
     }
 
     // oracle: regression DGW-535

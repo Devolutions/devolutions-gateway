@@ -170,6 +170,7 @@ fn secure_cleanup_folders_bounded(
     )
 }
 
+/// Open the folder at `path` to resolve it and open entries relative to it.
 fn open_folder(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .access_mode((FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES).0)

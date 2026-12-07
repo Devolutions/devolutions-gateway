@@ -43,6 +43,8 @@ pub(super) fn run_interruptible<T: Send>(
             .name(thread_name.to_owned())
             .spawn_scoped(scope, || {
                 // Work that can't be interrupted could keep the caller waiting without limit, so it doesn't run.
+                // UNTESTED: The work doesn't run when the thread's handle can't be opened.
+                // Tests can't make `DuplicateHandle` fail; when changing this, check that `work` runs only once the handle is set.
                 worker_handle
                     .set(current_thread_handle().context("failed to open the thread for interruption")?)
                     .expect("only this thread sets its handle");
@@ -57,6 +59,8 @@ pub(super) fn run_interruptible<T: Send>(
                 && let Some(handle) = worker_handle.get()
             {
                 // Set before the first cancellation, so that no canceled I/O can be read as a finding.
+                // UNTESTED: `stop` is set before the first `CancelSynchronousIo`.
+                // The tests that stop securing set the flag before it starts, so they pass in either order; when changing this, check that the store comes first.
                 stop.store(true, Ordering::SeqCst);
                 // Fails with `ERROR_NOT_FOUND` while the thread is between I/O calls, which the next round retries.
                 // SAFETY: The handle has `THREAD_TERMINATE` access, which `CancelSynchronousIo` requires, and stays open until the scope ends.
