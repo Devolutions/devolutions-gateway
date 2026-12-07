@@ -478,12 +478,13 @@ mod tests {
         script: &str,
         cancel: Option<&CancellationToken>,
     ) -> anyhow::Result<crate::executor::ExecutionOutput> {
-        run_command_in_job(job, &powershell(script), cancel)
+        run_command_in_job(job, &powershell(script), OutputCapture::disabled(), cancel)
     }
 
     fn run_command_in_job(
         job: &PlanJob,
         command: &[String],
+        capture: OutputCapture<'_>,
         cancel: Option<&CancellationToken>,
     ) -> anyhow::Result<crate::executor::ExecutionOutput> {
         let token: Token = current_process_token();
@@ -493,7 +494,7 @@ mod tests {
             &token,
             command,
             session_id,
-            OutputCapture::disabled(),
+            capture,
             child_environment(elevated.as_ref()),
             None,
             cancel,
@@ -738,7 +739,7 @@ mod tests {
             }
         });
         let started = Instant::now();
-        let result = run_command_in_job(&job, &command, Some(&cancel));
+        let result = run_command_in_job(&job, &command, OutputCapture::disabled(), Some(&cancel));
         let elapsed = started.elapsed();
         cancel.cancel();
         let members = canceler.join().expect("canceler thread");
@@ -759,5 +760,56 @@ mod tests {
         for member in &members {
             assert!(exits_within(member, 30), "a process of the plan is still running");
         }
+    }
+
+    /// Ends every process of the job when dropped, so that a test leaves nothing running even when it fails.
+    struct TerminateOnDrop(Arc<PlanJob>);
+
+    impl Drop for TerminateOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.terminate();
+        }
+    }
+
+    // oracle: mutant joining a plan's output readers without a bound, which waits for a leftover holding the inherited stdout write end
+    #[test]
+    fn a_leftover_holding_the_output_pipe_does_not_keep_the_plan_waiting() {
+        // `start /b` runs the leftover without a console of its own, and it inherits the root's handles, the write end of the output pipe included.
+        let command = vec![
+            system_path(r"System32\cmd.exe").display().to_string(),
+            "/d".to_owned(),
+            "/c".to_owned(),
+            format!("start /b {} -n {SLEEP_SECONDS} 127.0.0.1", ping().display()),
+        ];
+        let job = Arc::new(PlanJob::create().expect("create the job"));
+        let _terminate = TerminateOnDrop(Arc::clone(&job));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let job = Arc::clone(&job);
+            move || {
+                let _ = sender.send(run_command_in_job(&job, &command, OutputCapture::new(true, None), None));
+            }
+        });
+
+        // The leftover keeps the pipe open for 2 minutes, so a plan that waited for it to close would still be waiting.
+        let output = receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the plan waited for the leftover to close its output pipe")
+            .expect("run the plan");
+
+        assert_eq!(output.exit_code, 0, "captured output: {:?}", output.stdout);
+        assert!(
+            output.stdout.contains("127.0.0.1"),
+            "the leftover writes to the plan's output pipe: {:?}",
+            output.stdout
+        );
+        let leftover_running =
+            job.members().expect("list the job's processes").iter().any(|member| {
+                image_name(&member.process).as_deref() == Some("ping.exe") && is_running(&member.process)
+            });
+        assert!(
+            leftover_running,
+            "the leftover was still running when the plan returned"
+        );
     }
 }

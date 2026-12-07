@@ -304,8 +304,11 @@ pub(super) fn create_process(
         );
         completeness.mark_now();
     }
-    // Strict sinks use polling readers that can be stopped; a descendant that inherited a
+    // Strict sinks and plans with a job use polling readers that can be stopped; a descendant that inherited a
     // write end can otherwise keep a blocking read pending after the child exited.
+    // A plan with a job holds the machine `TEMP` cleanup folders, and the lock that runs one such plan at a time, until it ends,
+    // so a process it leaves running must not keep it waiting for output.
+    let bounded_drain = strict_sink.is_some() || job.is_some();
     let reader_stop = ReaderStop::default();
     let _stop_on_drop = StopOnDrop(reader_stop.clone());
     let stdout_reader = stdout_read.map(|pipe| {
@@ -313,7 +316,7 @@ pub(super) fn create_process(
             pipe,
             event_sink.cloned(),
             OutputStream::Stdout,
-            strict_sink.map(|_| reader_stop.clone()),
+            bounded_drain.then(|| reader_stop.clone()),
         )
     });
     let stderr_reader = stderr_read.map(|pipe| {
@@ -321,13 +324,13 @@ pub(super) fn create_process(
             pipe,
             event_sink.cloned(),
             OutputStream::Stderr,
-            strict_sink.map(|_| reader_stop.clone()),
+            bounded_drain.then(|| reader_stop.clone()),
         )
     });
 
     let deadline = Instant::now() + OperationTracker::operation_timeout();
     // Whenever the loop breaks, the process has exited (or was terminated). Readers then
-    // reach EOF unless a descendant retains a write end; strict sinks bound that wait below.
+    // reach EOF unless a descendant retains a write end; strict sinks and plans with a job bound that wait below.
     let outcome = loop {
         if let Some(cancel) = cancel
             && cancel.is_cancelled()
@@ -368,9 +371,9 @@ pub(super) fn create_process(
     };
 
     // Join the reader threads on every outcome so they are never left detached.
-    let drain = strict_sink.map(|sink| PostExitDrain {
+    let drain = bounded_drain.then_some(PostExitDrain {
         stop: &reader_stop,
-        sink,
+        sink: event_sink,
         timeout: POST_EXIT_DRAIN_TIMEOUT,
     });
     let (stdout_tail, stderr_tail) = drain_readers(stdout_reader, stderr_reader, drain);
@@ -593,7 +596,7 @@ fn join_output_reader(handle: std::thread::JoinHandle<ReaderResult>) -> ReaderRe
     })
 }
 
-/// How long a strict sink waits, after the process exited, for the readers to reach EOF.
+/// How long a strict sink, or a plan with a job, waits after the process exited for the readers to reach EOF.
 ///
 /// A descendant that inherited a write end can keep the pipe open indefinitely; output
 /// is then declared incomplete rather than waiting for it.
@@ -625,10 +628,10 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Post-exit wait configuration for strict sinks.
+/// Post-exit wait configuration for strict sinks and plans with a job.
 struct PostExitDrain<'a> {
     stop: &'a ReaderStop,
-    sink: &'a OperationEventSink,
+    sink: Option<&'a OperationEventSink>,
     timeout: Duration,
 }
 
@@ -651,7 +654,9 @@ fn drain_readers(
         }
         if !all_finished() {
             warn!("Output pipes stayed open after process exit; output is incomplete");
-            drain.sink.mark_incomplete();
+            if let Some(sink) = drain.sink {
+                sink.mark_incomplete();
+            }
             drain.stop.stop();
         }
     }
@@ -1044,7 +1049,7 @@ pub(in crate::executor::windows) mod tests {
 
         let drain = PostExitDrain {
             stop: &stop,
-            sink: &sink,
+            sink: Some(&sink),
             timeout: Duration::from_secs(5),
         };
         let (stdout, _) = drain_readers(Some(reader), None, Some(drain));
@@ -1079,7 +1084,7 @@ pub(in crate::executor::windows) mod tests {
         let started = Instant::now();
         let drain = PostExitDrain {
             stop: &stop,
-            sink: &sink,
+            sink: Some(&sink),
             timeout: Duration::from_millis(300),
         };
         // The write end stays open, as when a descendant inherited it: the join must
@@ -1493,11 +1498,11 @@ pub(in crate::executor::windows) mod tests {
         );
     }
 
-    // UNTESTED: the post-exit drain against a real descendant holding an inherited write end.
-    // Only an in-process retained write end is exercised.
+    // UNTESTED: A strict sink's post-exit drain against a real descendant holding an inherited write end.
+    // Only an in-process retained write end is exercised for a strict sink; a real descendant is exercised only for a plan with a job.
     // Strict captured output is deliberately never completed (`STRICT_CAPTURE_COMPLETION_TRUSTED`).
-    // The operation timeout bounds only the wait for the process, and non-strict sinks then join readers that block in `ReadFile`.
-    // Such a join waits until the descendant exits.
+    // Without a strict sink or a job, the operation timeout bounds only the wait for the process, and the readers then block in `ReadFile`.
+    // Their join waits until every descendant holding a write end exits.
     // Check these when changing handle inheritance, the reader threads, or the spawn/drain in `create_process`.
 
     fn grant(permissions: u32, sid: Sid) -> ExplicitAccess {
