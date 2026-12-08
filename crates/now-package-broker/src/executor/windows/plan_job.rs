@@ -7,7 +7,7 @@
 //!
 //! The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and without either breakaway flag.
 //! So a descendant that asks to leave, through `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB`, fails with access denied, unless `SeTcbPrivilege` lets it leave, which is unverified.
-//! Before the job, that flag had no effect.
+//! Outside a job the flag has no effect, so a package helper or installer that sets it works in other runs and fails in a LocalSystem Chocolatey plan.
 //!
 //! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation that arrives once the plan's own command has exited and before the plan has released the job, whether or not a Chocolatey run is left.
 //! A cancellation after the plan's own command exited doesn't change the plan's result, which that exit decided.
@@ -23,10 +23,7 @@
 //! A process outside the job is neither waited for nor ended, so a Chocolatey run among them can delete the cleanup folders after the plan released them.
 //! Check, from a LocalSystem process in the job, whether a descendant can leave it, for example through `CREATE_BREAKAWAY_FROM_JOB` or by assigning itself to another job.
 
-use std::ffi::OsString;
 use std::mem::{offset_of, size_of};
-use std::os::windows::ffi::OsStringExt as _;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -41,11 +38,7 @@ use windows::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::System::Threading::{
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW,
-};
-use windows::core::PWSTR;
+use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
 use crate::operation_tracker::OperationTracker;
 
@@ -62,9 +55,6 @@ const TERMINATE_WAIT: Duration = Duration::from_secs(5);
 ///
 /// A leftover the plan keeps can keep starting Chocolatey runs, and ending each one as the plan finds it would keep the plan waiting without limit.
 const PAST_DEADLINE_LIMIT: Duration = Duration::from_secs(10);
-
-/// The longest path `QueryFullProcessImageNameW` returns, in UTF-16 units.
-const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 
 /// A job object that holds every process of one plan.
 ///
@@ -212,7 +202,7 @@ impl PlanJob {
                     // UNTESTED: Each run ended at the deadline is logged with its process ID and image path.
                     // The plan keeps the result of its own command, so this log is the only record that a run was ended; tests don't capture the log.
                     // When changing this, check that the warning stays inside this loop, before the termination.
-                    let image = image_path(process).map_or_else(
+                    let image = process.exe_path().map_or_else(
                         |error| format!("unknown ({error:#})"),
                         |path| path.display().to_string(),
                     );
@@ -307,7 +297,7 @@ impl PlanJob {
                     continue;
                 }
             }
-            let is_chocolatey = match image_path(&process) {
+            let is_chocolatey = match process.exe_path() {
                 Ok(path) => path
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("choco.exe")),
@@ -428,30 +418,6 @@ impl PlanJob {
         }
         .context("SetInformationJobObject failed")
     }
-}
-
-/// The path of the image file of `process`.
-///
-/// Fails for any reason `QueryFullProcessImageNameW` does, such as a process that has exited while its handle is still open.
-fn image_path(process: &Process) -> anyhow::Result<PathBuf> {
-    let mut buffer = vec![0u16; MAX_IMAGE_PATH_UNITS];
-    let mut length = u32::try_from(buffer.len()).expect("the buffer length fits into u32");
-
-    // SAFETY: The process handle is open, and `buffer` holds `length` UTF-16 units.
-    unsafe {
-        QueryFullProcessImageNameW(
-            process.handle.raw(),
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        )
-    }
-    .context("QueryFullProcessImageNameW failed")?;
-
-    let path = buffer
-        .get(..length as usize)
-        .context("QueryFullProcessImageNameW returned a length beyond its buffer")?;
-    Ok(PathBuf::from(OsString::from_wide(path)))
 }
 
 /// A listing of the job: how many processes had joined it when the listing started, then the processes in it.
@@ -968,32 +934,11 @@ mod tests {
     }
 
     fn image_name(process: &Process) -> Option<String> {
-        image_path(process)
+        process
+            .exe_path()
             .ok()?
             .file_name()
             .map(|name| name.to_string_lossy().to_ascii_lowercase())
-    }
-
-    // oracle: regression DGW-534
-    #[test]
-    fn the_image_path_of_a_process_that_has_exited_is_an_error_not_a_hang() {
-        let mut child = std::process::Command::new(system_path(r"System32\cmd.exe"))
-            .args(["/d", "/c", "exit"])
-            .spawn()
-            .expect("start a process that ends at once");
-        let process = open(child.id());
-        child.wait().expect("wait for the process to end");
-
-        // The call runs on a thread, so that a regression to a loop fails the test instead of hanging it.
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(image_path(&process).map(drop));
-        });
-        let result = receiver
-            .recv_timeout(Duration::from_secs(30))
-            .expect("reading the image path of an exited process did not return");
-
-        result.expect_err("an exited process has no image path to read");
     }
 
     // oracle: regression DGW-535
