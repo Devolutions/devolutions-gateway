@@ -5,14 +5,14 @@
 //!
 //! The rule is in [CONTRACT.package-management.md §inventory "Inventory"][contract].
 //!
-//! [contract]: ../../../crates/agent-channel-proto/CONTRACT.package-management.md#inventory
+//! [contract]: ../../../agent-channel-proto/CONTRACT.package-management.md#inventory
 
 /// The SID under which Windows Installer registers machine-wide products.
 const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 
 /// The account a machine uninstall entry belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum EntryOwner {
+pub enum EntryOwner {
     /// The installation is machine-wide.
     Machine,
     /// Windows Installer installed the product for the user with this SID only.
@@ -26,7 +26,7 @@ pub(super) enum EntryOwner {
 /// `registrations` is empty when the entry's key name is not a product code.
 /// An entry that is not a Windows Installer product is machine-wide only when it records an install location outside every profile, because an elevated installer can also write such an entry for an installation in one user's profile.
 /// A Windows Installer product belongs to the single account it is registered for, and to none when it has no registration or several.
-pub(super) fn entry_owner(windows_installer: bool, registrations: &[String], outside_profiles: bool) -> EntryOwner {
+fn entry_owner(windows_installer: bool, registrations: &[String], outside_profiles: bool) -> EntryOwner {
     match registrations {
         [] if windows_installer || !outside_profiles => EntryOwner::Unknown,
         [] => EntryOwner::Machine,
@@ -39,7 +39,7 @@ pub(super) fn entry_owner(windows_installer: bool, registrations: &[String], out
 /// Returns the packed form Windows Installer stores a product code under, for a key name that is a braced product code.
 ///
 /// The packed form reverses the hexadecimal digits of the first three groups and swaps the two digits of each byte of the last two.
-pub(super) fn packed_product_code(key: &str) -> Option<String> {
+fn packed_product_code(key: &str) -> Option<String> {
     let groups: Vec<&str> = key.strip_prefix('{')?.strip_suffix('}')?.split('-').collect();
     let [first, second, third, fourth, fifth] = groups.as_slice() else {
         return None;
@@ -87,11 +87,9 @@ pub(super) fn plain_install_location(location: &str) -> Option<&str> {
 }
 
 /// Where Windows Installer registers products for each account.
-#[cfg(windows)]
 const USER_DATA_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Installer\UserData";
 
 /// The subkeys of a registry key, with the state of the key, of each subkey and optionally of one child of each subkey, as listed.
-#[cfg(windows)]
 struct Listing {
     key: windows_registry::Key,
     names: Vec<String>,
@@ -100,10 +98,8 @@ struct Listing {
 }
 
 /// A key's subkey count and last write time.
-#[cfg(windows)]
 type KeyState = (u32, u32, u32);
 
-#[cfg(windows)]
 impl Listing {
     /// Lists the subkeys of `key`, failing when the list changes while it is read or cannot be read whole.
     ///
@@ -131,16 +127,15 @@ impl Listing {
 /// Returns the state of `key`, then of each subkey `names` lists and, when `child` is set, of that child of each, `None` standing for a child that does not exist.
 ///
 /// Changing a subkey's values changes that subkey's state, and adding a key below a child changes the child's state, or the subkey's when it creates that child.
-#[cfg(windows)]
 fn states(key: &windows_registry::Key, names: &[String], child: Option<&str>) -> Option<Vec<Option<KeyState>>> {
     use windows::Win32::System::Registry::KEY_WOW64_64KEY;
 
     let mut states = vec![Some(subkey_state(key)?)];
     for name in names {
-        let subkey = super::ownership::open_existing_without_links(key, name, KEY_WOW64_64KEY.0).ok()??;
+        let subkey = super::open_existing_without_links(key, name, KEY_WOW64_64KEY.0).ok()??;
         states.push(Some(subkey_state(&subkey)?));
         if let Some(child) = child {
-            let child = super::ownership::open_existing_without_links(&subkey, child, KEY_WOW64_64KEY.0).ok()?;
+            let child = super::open_existing_without_links(&subkey, child, KEY_WOW64_64KEY.0).ok()?;
             states.push(match child {
                 Some(child) => Some(subkey_state(&child)?),
                 None => None,
@@ -151,13 +146,11 @@ fn states(key: &windows_registry::Key, names: &[String], child: Option<&str>) ->
 }
 
 /// The accounts Windows Installer keeps product registrations for, read once per inventory.
-#[cfg(windows)]
-pub(super) struct Registrations(Listing);
+pub struct Registrations(Listing);
 
-#[cfg(windows)]
 impl Registrations {
     /// Lists the SIDs under `Installer\UserData`, failing when the list changes while it is read or cannot be read whole.
-    pub(super) fn read() -> Option<Self> {
+    pub fn read() -> Option<Self> {
         Self::read_at(windows_registry::LOCAL_MACHINE, USER_DATA_KEY)
     }
 
@@ -165,19 +158,18 @@ impl Registrations {
     fn read_at(root: &windows_registry::Key, path: &str) -> Option<Self> {
         use windows::Win32::System::Registry::KEY_WOW64_64KEY;
 
-        let user_data = super::ownership::open_without_links(root, path, KEY_WOW64_64KEY.0)?;
+        let user_data = super::open_without_links(root, path, KEY_WOW64_64KEY.0)?;
         Listing::read(user_data, Some("Products")).map(Self)
     }
 
     /// Returns whether the SIDs under `Installer\UserData` and the products registered under each are still in the state they were listed in, so that no registration added since can have been missed.
-    pub(super) fn are_current(&self) -> bool {
+    pub fn are_current(&self) -> bool {
         self.0.is_current()
     }
 }
 
 /// The profile directories of every account and the directory Windows creates new profiles in, as administrators recorded them.
-#[cfg(windows)]
-pub(super) struct Profiles {
+pub struct Profiles {
     directories: Vec<std::path::PathBuf>,
     /// The SID and profile directory of every account that has one.
     accounts: Vec<(String, std::path::PathBuf)>,
@@ -185,16 +177,15 @@ pub(super) struct Profiles {
     listing: Option<Listing>,
 }
 
-#[cfg(windows)]
 impl Profiles {
     /// Reads `ProfilesDirectory` and every `ProfileImagePath` under `ProfileList`, from keys reached without a registry link that only trusted principals can change, failing when the list changes while it is read.
     // UNTESTED: `ProfilesDirectory` and the `ProfileImagePath` of every profile are read from `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList` in the 64-bit view, expanded as Windows expands them, and any failure other than a profile without `ProfileImagePath` withholds every directory.
     // A missed directory would let an entry recording an installation in that profile prove `MACHINE`; check the key path, the trust checks and the listing checks when changing this function.
-    pub(super) fn read(trust: &now_package_broker::MachineRegistryTrust) -> Option<Self> {
+    pub fn read(trust: &crate::MachineRegistryTrust) -> Option<Self> {
         use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{HKEY, KEY_WOW64_64KEY};
 
-        let list = super::ownership::open_without_links(
+        let list = super::open_without_links(
             windows_registry::LOCAL_MACHINE,
             r"Software\Microsoft\Windows NT\CurrentVersion\ProfileList",
             KEY_WOW64_64KEY.0,
@@ -206,7 +197,7 @@ impl Profiles {
         let mut directories = vec![expand_environment(&listing.key.get_hstring("ProfilesDirectory").ok()?)?];
         let mut accounts = Vec::new();
         for sid in &listing.names {
-            let key = super::ownership::open_without_links(&listing.key, sid, KEY_WOW64_64KEY.0)?;
+            let key = super::open_without_links(&listing.key, sid, KEY_WOW64_64KEY.0)?;
             // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
             unsafe { trust.verify_key(HKEY(key.as_raw()), "profile key") }.ok()?;
             match key.get_hstring("ProfileImagePath") {
@@ -227,12 +218,12 @@ impl Profiles {
     }
 
     /// Returns the SID and profile directory of every account that has one.
-    pub(super) fn accounts(&self) -> &[(String, std::path::PathBuf)] {
+    pub fn accounts(&self) -> &[(String, std::path::PathBuf)] {
         &self.accounts
     }
 
     /// Returns whether the profile list is still in the state it was read in, so that no profile added or moved since can have been missed.
-    pub(super) fn are_current(&self) -> bool {
+    pub fn are_current(&self) -> bool {
         self.listing.as_ref().is_none_or(Listing::is_current)
     }
 
@@ -243,13 +234,12 @@ impl Profiles {
             !self
                 .directories
                 .iter()
-                .any(|directory| now_package_broker::path_within(location, directory))
+                .any(|directory| crate::path_within(location, directory))
         })
     }
 }
-/// Expands environment references the way Windows expands a `REG_EXPAND_SZ` value, from the Agent's environment.
-#[cfg(windows)]
-pub(super) fn expand_environment(text: &windows_registry::HSTRING) -> Option<std::path::PathBuf> {
+/// Expands environment references the way Windows expands a `REG_EXPAND_SZ` value, from this process's environment.
+pub fn expand_environment(text: &windows_registry::HSTRING) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows::core::PCWSTR;
 
@@ -270,7 +260,6 @@ pub(super) fn expand_environment(text: &windows_registry::HSTRING) -> Option<std
 }
 
 /// Returns the subkey count and last write time of `key`.
-#[cfg(windows)]
 fn subkey_state(key: &windows_registry::Key) -> Option<(u32, u32, u32)> {
     use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
     use windows::Win32::System::Registry::{HKEY, RegQueryInfoKeyW};
@@ -303,9 +292,8 @@ fn subkey_state(key: &windows_registry::Key) -> Option<(u32, u32, u32)> {
 // UNTESTED: A product counts as registered under a SID when `HKLM\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\<SID>\Products\<packed code>` exists in the 64-bit view, and every registration found must be reached without a registry link and pass the trusted-writer check.
 // Any lookup failure other than a missing key or value, including a link whose target is missing, makes the owner unknown, so a registration the Agent cannot read never makes a per-user product machine-wide.
 // Tests cannot register Windows Installer products; check the path, the view and the fail-closed lookups when changing this function.
-#[cfg(windows)]
 pub(super) fn read_entry_owner(
-    trust: &now_package_broker::MachineRegistryTrust,
+    trust: &crate::MachineRegistryTrust,
     registrations: Option<&Registrations>,
     key: &str,
     windows_installer: bool,
@@ -323,12 +311,11 @@ pub(super) fn read_entry_owner(
     let mut found = Vec::new();
     for sid in &registrations.0.names {
         let path = format!(r"{sid}\Products\{packed}");
-        let registration =
-            match super::ownership::open_existing_without_links(&registrations.0.key, &path, KEY_WOW64_64KEY.0) {
-                Ok(Some(registration)) => registration,
-                Ok(None) => continue,
-                Err(()) => return EntryOwner::Unknown,
-            };
+        let registration = match super::open_existing_without_links(&registrations.0.key, &path, KEY_WOW64_64KEY.0) {
+            Ok(Some(registration)) => registration,
+            Ok(None) => continue,
+            Err(()) => return EntryOwner::Unknown,
+        };
         // SAFETY: `registration` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
         if unsafe { trust.verify_key(HKEY(registration.as_raw()), "Windows Installer product registration") }.is_err() {
             return EntryOwner::Unknown;
@@ -440,7 +427,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn install_location_inside_a_profile_or_the_profiles_directory_is_not_outside_them() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
@@ -457,7 +443,6 @@ mod tests {
         assert!(!profiles.exclude(r"\\server\share\App"));
     }
 
-    #[cfg(windows)]
     #[test]
     fn registrations_are_stale_once_a_product_is_registered_under_any_sid() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory

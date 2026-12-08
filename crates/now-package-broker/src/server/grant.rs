@@ -158,6 +158,7 @@ pub(super) async fn execute_grant(
         scope: request.options.scope,
         token_elevation_check: TokenElevationCheck::Exact,
         custom_install_location: None,
+        machine_installation: None,
         capture_output: true,
         cancel_token: tokio_util::sync::CancellationToken::new(),
         event_sink: None,

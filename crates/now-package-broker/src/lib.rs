@@ -20,6 +20,8 @@ pub mod executor;
 #[cfg(windows)]
 mod impersonation;
 #[cfg(windows)]
+pub mod machine_install;
+#[cfg(windows)]
 pub mod operation_tracker;
 #[cfg(windows)]
 pub mod pipe;
