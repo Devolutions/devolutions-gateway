@@ -57,8 +57,14 @@ const TRAVERSE: u32 = 0x20;
 const DELETE_CHILD: u32 = 0x40;
 /// `FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | SYNCHRONIZE`.
 const ADD_ENTRIES: u32 = 0x0010_0006;
+/// `FILE_ADD_FILE | SYNCHRONIZE`, exactly what an add-only grant gives a directory.
+const ADD_FILE: u32 = 0x0010_0002;
 /// `CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE`.
 const INHERITED_BY_CHILDREN: u32 = 0x3;
+/// `CONTAINER_INHERIT_ACE`, inherited by directories only.
+const CONTAINER_INHERIT: u32 = 0x2;
+/// `OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE`, inherited by files only and not applying to the directory itself.
+const FILES_INHERIT_ONLY: u32 = 0x9;
 /// `ERROR_SHARING_VIOLATION`.
 const SHARING_VIOLATION: i32 = 32;
 /// `ERROR_INVALID_OWNER`, which setting an owner without the restore privilege fails with.
@@ -81,7 +87,24 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        remove_obstructed(&self.0);
+    }
+}
+
+/// Removes `path` and everything below it, first resetting the access and read-only attribute of entries a test left
+/// obstructed, which the current user owns and can still change the access of.
+fn remove_obstructed(path: &Utf8Path) {
+    if std::fs::remove_dir_all(path).is_err() && path.exists() {
+        let quiet = |program: &str, args: &[&str]| {
+            let _ = Command::new(program)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        };
+        quiet("icacls", &[path.as_str(), "/reset", "/T", "/C", "/Q"]);
+        quiet("attrib", &["-R", &format!("{path}\\*"), "/S", "/D"]);
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 
@@ -388,6 +411,161 @@ fn add_only_access_to_a_file_without_a_fallback_is_unsupported() -> anyhow::Resu
         "{error:?}"
     );
     assert!(!test.path().join("file").exists());
+    Ok(())
+}
+
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_GENERIC_READ
+#[test]
+fn a_read_grant_to_users_gives_builtin_users_read_and_traverse_on_directories_and_read_on_files() -> anyhow::Result<()>
+{
+    // Catches a read grant mapped to a mask with write or delete access, to an account other than BUILTIN\Users, to a
+    // directory without FILE_TRAVERSE, which an account denied the bypass-traverse privilege needs, or to a directory
+    // entry that files inherit, which would give them FILE_EXECUTE, the same bit as FILE_TRAVERSE.
+    let test = TestDir::new();
+    let rule = user_rule().grant(Account::Users, Access::Read);
+    let base = Dir::create_base(test.path(), &rule)?;
+    drop(base.create_file("file", &rule, FileOptions::new())?);
+    assert_eq!(
+        security(test.path())?,
+        (
+            user(),
+            sorted(vec![
+                (user(), FULL, INHERITED_BY_CHILDREN),
+                (users(), READ | TRAVERSE, CONTAINER_INHERIT),
+                (users(), READ, FILES_INHERIT_ONLY),
+            ])
+        )
+    );
+    assert_eq!(
+        security(&test.path().join("file"))?,
+        (user(), sorted(vec![(user(), FULL, 0), (users(), READ, 0)]))
+    );
+    // A file another program creates in the directory, without setting its access, inherits read without execute.
+    std::fs::write(test.path().join("inherited"), "saved by another program")?;
+    let inherited = dacl_sddl(&test.path().join("inherited"))?;
+    assert!(inherited.contains("(A;ID;FR;;;BU)"), "{inherited}");
+    assert_eq!(inherited.matches(";;;BU)").count(), 1, "{inherited}");
+    Ok(())
+}
+
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_EXECUTE
+#[test]
+fn a_read_entry_that_passes_traverse_on_to_files_fails_a_read_rule() -> anyhow::Result<()> {
+    // Catches a check that compares a directory entry's mask with the directory's access alone, accepting a read entry
+    // with FILE_TRAVERSE that files inherit as FILE_EXECUTE.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    // Created through private-fs so that the current user owns it even when elevated, and the check reaches the entry.
+    drop(base.create_dir("dir", &user_rule(), Existing::Check)?);
+    set_dacl(
+        &test.path().join("dir"),
+        &[
+            (user(), FULL, INHERITED_BY_CHILDREN),
+            (users(), READ | TRAVERSE, INHERITED_BY_CHILDREN),
+        ],
+        InheritableAclKind::Protected,
+    )?;
+    let error = refusal(base.open_dir("dir", &user_rule().grant(Account::Users, Access::Read), Share::Shared));
+    assert!(
+        is_refused(&error, |refusal| matches!(refusal, Refusal::Access)),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_ADD_FILE
+#[test]
+fn an_add_only_entry_that_files_inherit_fails_a_rule_whose_files_get_no_access() -> anyhow::Result<()> {
+    // Catches a check that bounds a directory entry files inherit only by execute, accepting FILE_ADD_FILE, which files
+    // inherit as FILE_WRITE_DATA although the rule's fallback gives the account nothing on a file.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    // Created through private-fs so that the current user owns it even when elevated, and the check reaches the entry.
+    drop(base.create_dir("dir", &user_rule(), Existing::Check)?);
+    set_dacl(
+        &test.path().join("dir"),
+        &[
+            (user(), FULL, INHERITED_BY_CHILDREN),
+            (users(), ADD_FILE, INHERITED_BY_CHILDREN),
+        ],
+        InheritableAclKind::Protected,
+    )?;
+    let rule = user_rule().grant_or(Account::Users, Access::AddOnly, Fallback::NoAccess);
+    let error = refusal(base.open_dir("dir", &rule, Share::Shared));
+    assert!(
+        is_refused(&error, |refusal| matches!(refusal, Refusal::Access)),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+// oracle: spec Microsoft Learn "ACE_HEADER structure" §INHERIT_ONLY_ACE
+#[test]
+fn an_entry_only_files_inherit_is_checked_against_file_access_alone() -> anyhow::Result<()> {
+    // Catches a check that compares an inherit-only entry for files with the directory's access, refusing a file read
+    // entry that a grant's file fallback allows although it grants nothing on the directory.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    drop(base.create_dir("dir", &user_rule(), Existing::Check)?);
+    set_dacl(
+        &test.path().join("dir"),
+        &[
+            (user(), FULL, INHERITED_BY_CHILDREN),
+            (users(), READ, FILES_INHERIT_ONLY),
+        ],
+        InheritableAclKind::Protected,
+    )?;
+    let rule = user_rule().grant_or(Account::Users, Access::AddOnly, Fallback::Access(Access::Read));
+    base.open_dir("dir", &rule, Share::Shared)?
+        .context("the directory exists")?;
+    Ok(())
+}
+
+// oracle: intent crates/private-fs/INTENT.md §rules
+#[test]
+fn a_broader_grant_subsumes_read_and_add_only_access_for_one_account_in_any_order() -> anyhow::Result<()> {
+    // Catches a merge that refuses read and add-only access before a later full grant to the same account subsumes them.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    let rule = user_rule()
+        .grant(Account::Users, Access::Read)
+        .grant(Account::Users, Access::AddOnly)
+        .grant(Account::Users, Access::Full);
+    base.create_dir("dir", &rule, Existing::Check)?;
+    assert_eq!(
+        security(&test.path().join("dir"))?,
+        (
+            user(),
+            sorted(vec![
+                (user(), FULL, INHERITED_BY_CHILDREN),
+                (users(), FULL, INHERITED_BY_CHILDREN),
+            ])
+        )
+    );
+    Ok(())
+}
+
+// oracle: intent crates/private-fs/INTENT.md §rules
+#[test]
+fn read_and_add_only_access_for_one_account_is_unsupported() -> anyhow::Result<()> {
+    // Catches two grants to one account merged into a kind of access broader than both, such as read and write.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    let rule = user_rule()
+        .grant(Account::Users, Access::Read)
+        .grant(Account::Users, Access::AddOnly);
+    let error = refusal(base.create_dir("dir", &rule, Existing::Check));
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::Unsupported {
+                account: Account::Users,
+                access: Access::AddOnly
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!test.path().join("dir").exists());
     Ok(())
 }
 
@@ -763,6 +941,31 @@ fn a_directory_above_whose_entries_others_can_delete_is_refused() -> anyhow::Res
 }
 
 // oracle: intent crates/private-fs/INTENT.md §paths
+#[rstest]
+#[case::read(Access::Read)]
+#[case::add_only(Access::AddOnly)]
+fn a_grant_that_cannot_replace_does_not_let_its_account_replace_a_directory_above(
+    #[case] access: Access,
+) -> anyhow::Result<()> {
+    // Catches an ancestor check that allows every account a rule names, so that a read or add-only grant to Users would
+    // let any user replace the base.
+    let test = TestDir::new();
+    std::fs::create_dir(test.path())?;
+    set_dacl(
+        test.path(),
+        &[(user(), FULL, INHERITED_BY_CHILDREN), (users(), DELETE_CHILD, 0)],
+        InheritableAclKind::Protected,
+    )?;
+    let rule = user_rule().grant_or(Account::Users, access, Fallback::NoAccess);
+    let error = refusal(Dir::create_base(&test.path().join("base"), &rule));
+    assert!(
+        is_refused(&error, |refusal| matches!(refusal, Refusal::Replaceable)),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+// oracle: intent crates/private-fs/INTENT.md §paths
 #[test]
 fn a_directory_above_whose_entries_an_administrators_member_can_delete_is_accepted() -> anyhow::Result<()> {
     // Catches an ancestor check that, for an entry, compares with the BUILTIN\Administrators SID only.
@@ -1053,6 +1256,61 @@ fn entries_leave_out_an_entry_pending_deletion() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Gives the owner of `path`, the current user, nothing but reading its attributes, and nobody else anything, as an
+/// entry planted to obstruct its removal would.
+///
+/// The owner keeps READ_CONTROL and WRITE_DAC, which the removals under test never ask for, so that [`TestDir`] can
+/// remove the entry afterwards.
+fn obstruct(path: &Utf8Path) -> anyhow::Result<()> {
+    // FILE_READ_ATTRIBUTES, READ_CONTROL and WRITE_DAC, without SYNCHRONIZE.
+    set_dacl(path, &[(owner_rights(), 0x6_0080, 0)], InheritableAclKind::Protected)
+}
+
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_DELETE_CHILD
+#[test]
+fn remove_file_removes_a_file_whose_dacl_grants_nothing_through_its_parent() -> anyhow::Result<()> {
+    // Catches a removal that asks the file for SYNCHRONIZE, which only its DACL grants.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    std::fs::write(test.path().join("file"), "planted")?;
+    obstruct(&test.path().join("file"))?;
+    assert!(base.remove_file("file")?);
+    assert!(!test.path().join("file").exists());
+    Ok(())
+}
+
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_DELETE_CHILD
+#[test]
+fn rename_moves_a_directory_whose_dacl_withholds_synchronize_through_its_parent() -> anyhow::Result<()> {
+    // Catches a rename that asks the entry for SYNCHRONIZE, which only its DACL grants.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    std::fs::create_dir(test.path().join("dir"))?;
+    obstruct(&test.path().join("dir"))?;
+    base.rename("dir", "aside", Replace::Refuse)?;
+    assert!(std::fs::symlink_metadata(test.path().join("dir")).is_err());
+    assert!(std::fs::symlink_metadata(test.path().join("aside")).is_ok());
+    Ok(())
+}
+
+// A read-only file can't be deleted or replaced without FILE_WRITE_ATTRIBUTES on it, but it can be renamed.
+// oracle: spec Microsoft Learn "File Security and Access Rights" §FILE_DELETE_CHILD
+#[test]
+fn rename_moves_a_read_only_file_whose_dacl_grants_nothing_through_its_parent() -> anyhow::Result<()> {
+    // Catches a rename that asks the file for SYNCHRONIZE, which only its DACL grants.
+    let test = TestDir::new();
+    let base = Dir::create_base(test.path(), &user_rule())?;
+    let file = test.path().join("file");
+    std::fs::write(&file, "planted")?;
+    let mut permissions = std::fs::metadata(&file)?.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&file, permissions)?;
+    obstruct(&file)?;
+    base.rename("file", "aside", Replace::Refuse)?;
+    assert!(std::fs::symlink_metadata(&file).is_err());
+    assert!(std::fs::symlink_metadata(test.path().join("aside")).is_ok());
+    Ok(())
+}
 // oracle: mutant remove_file reporting the inverse of whether the file existed
 #[test]
 fn remove_file_reports_whether_the_file_existed() -> anyhow::Result<()> {
