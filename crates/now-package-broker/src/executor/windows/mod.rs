@@ -1039,7 +1039,7 @@ fn elevated_plan_module_folders(
 ///
 /// The argument covers neither the folders Chocolatey deletes from the machine `TEMP` at the end of a LocalSystem run nor the cache of a Chocolatey run that a package script starts, which gets no such argument.
 /// As LocalSystem, such a run caches in `chocolatey` in the machine `TEMP`, which `machine_temp` secures with those folders, unless Chocolatey's configuration sets `cacheLocation`.
-/// It uses a configured `cacheLocation` as is, and only administrators can set one, since `verify_elevated_configuration_file` requires the configuration file to be changeable only by administrators.
+/// It uses a configured `cacheLocation` as is: only administrators can set one, since `verify_elevated_configuration_file` requires the configuration file to be changeable only by administrators, and the broker doesn't check who can change the folder it names, which is their choice.
 fn elevated_main_command<'a>(
     command: &'a [String],
     elevated: &ElevatedEnvironment,

@@ -296,8 +296,8 @@ fn secure_cleanup_folders_in(
 ///
 /// .NET expands a `REG_EXPAND_SZ` value as it reads it, and Chocolatey expands the result again.
 ///
-/// Chocolatey resolves the value again for its cleanup at the end of the run, after `Update-SessionEnvironment` may have added the variables of SYSTEM's own `HKCU\Environment`.
-/// Both resolve to the same folder unless the machine `TEMP` value names a variable that SYSTEM's `HKCU\Environment` defines differently.
+/// Chocolatey resolves the value again for its cleanup at the end of the run, and a Chocolatey run that a package script starts resolves it for its cache, both after `Update-SessionEnvironment` may have added the variables of SYSTEM's own `HKCU\Environment`.
+/// Each resolves to the same folder unless the machine `TEMP` value, or a machine variable it names, changes meanwhile, or the value names a variable that SYSTEM's `HKCU\Environment` defines differently.
 /// Only administrators and SYSTEM can set either value, and Windows' default, `%SystemRoot%\TEMP`, resolves to the same folder after a refresh.
 fn chocolatey_temp_folder(temp: RegistryString, vars: &HashMap<String, String>) -> String {
     let temp = if temp.expandable {
@@ -491,7 +491,7 @@ fn clear_unless_admin_only(
         ensure_not_stopped(stop)?;
         match delete_by_handle(&entry.file) {
             Ok(()) => {
-                warn!(path = %path.display(), "Deleted a reparse point at a folder LocalSystem Chocolatey deletes");
+                warn!(path = %path.display(), "Deleted a reparse point at a folder LocalSystem Chocolatey uses");
                 return Ok(Existing::Cleared);
             }
             // UNTESTED: A reparse point that can't be deleted through its handle is renamed aside.
@@ -505,7 +505,7 @@ fn clear_unless_admin_only(
                 warn!(
                     path = %path.display(),
                     error = format!("{error:#}"),
-                    "Failed to delete a reparse point at a folder LocalSystem Chocolatey deletes; renaming it aside"
+                    "Failed to delete a reparse point at a folder LocalSystem Chocolatey uses; renaming it aside"
                 );
             }
         }
@@ -513,7 +513,7 @@ fn clear_unless_admin_only(
         ensure_not_stopped(stop)?;
         warn!(
             path = %path.display(),
-            "Found a folder LocalSystem Chocolatey deletes whose security SYSTEM can't read; renaming it aside"
+            "Found a folder LocalSystem Chocolatey uses whose security SYSTEM can't read; renaming it aside"
         );
     } else {
         match policy_security::verify_admin_only_folder_tree(&entry.file, path, &subject) {
@@ -526,7 +526,7 @@ fn clear_unless_admin_only(
                 warn!(
                     path = %path.display(),
                     error = format!("{error:#}"),
-                    "Found a folder LocalSystem Chocolatey deletes that non-administrators can change; renaming it aside"
+                    "Found a folder LocalSystem Chocolatey uses that non-administrators can change; renaming it aside"
                 );
             }
         }
@@ -584,6 +584,16 @@ pub(super) mod tests {
     const NAME: &str = "NuGetScratch";
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    /// `path` as Windows resolves it, as securing names a folder in its errors, which differs from the runners' `TEMP`, written with short names.
+    fn resolved_path(path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).expect("resolve the folder");
+        resolved
+            .to_str()
+            .and_then(|resolved| resolved.strip_prefix(r"\\?\"))
+            .expect("a local path")
+            .to_owned()
+    }
 
     /// The folder's DACL as Windows writes it in SDDL: whether it is protected from inheritance, and the trustee of each entry, by its SDDL name.
     fn access(path: &Path) -> (bool, BTreeSet<String>) {
@@ -877,14 +887,9 @@ pub(super) mod tests {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let path = temp.path().join(NAME);
         create_folder(&path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)").expect("plant the folder");
-        // The error names the folder as Windows resolves it, which differs from the runners' `TEMP`, written with short names.
-        let resolved = std::fs::canonicalize(&path).expect("resolve the folder");
-        let resolved = resolved
-            .to_str()
-            .and_then(|resolved| resolved.strip_prefix(r"\\?\"))
-            .expect("a local path");
+        let resolved = &resolved_path(&path);
 
-        // The folder check runs although the stop is already set, as a check the stop cuts short has, and it fails on the folder others can change.
+        // The stop is set before securing starts, so the folder check runs as one the stop cut short would, and fails on the folder others can change.
         let Err(error) = secure_cleanup_folders_in(temp.path(), &[NAME], None, &AtomicBool::new(true)) else {
             panic!("securing that was told to stop succeeded");
         };
@@ -961,12 +966,7 @@ pub(super) mod tests {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let path = temp.path().join(NAME);
         std::fs::create_dir(&path).expect("create the folder");
-        // The error names the folder as Windows resolves it, which differs from the runners' `TEMP`, written with short names.
-        let resolved = std::fs::canonicalize(&path).expect("resolve the folder");
-        let resolved = resolved
-            .to_str()
-            .and_then(|resolved| resolved.strip_prefix(r"\\?\"))
-            .expect("a local path");
+        let resolved = &resolved_path(&path);
         // Only a handle with read, write or delete access, such as listing the folder, takes part in sharing checks.
         let _held = OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY.0)
