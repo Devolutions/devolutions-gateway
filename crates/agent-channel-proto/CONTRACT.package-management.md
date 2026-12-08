@@ -222,7 +222,7 @@ Other members are ignored.
 
 An installed-package item may also carry `installLocation`, an absolute local folder the manager reported for the package or derived from the root its listing read, without surrounding quotes.
 That folder may be shared by other packages of the same root.
-UniGetUI omits it when unknown, never sends it as null, and sends it on no `updates` item.
+UniGetUI sends it on every row of a manager in the table below whose folder it knows, omits it when unknown, never sends it as null, and sends it on no `updates` item.
 It is evidence for the Agent only, which never forwards it to the Authority.
 For the managers below, `installLocation` is the folder that holds the package:
 
@@ -237,7 +237,8 @@ For the managers below, `installLocation` is the folder that holds the package:
 | `dotnet-tool` | `<tools root>\.store\<id>\<version>` for a global tool |
 
 For other managers, such as WinGet, the `installer` manager, Cargo (its root's `bin`) and vcpkg (`installed\<triplet>`), the folder is not specific to the package, so the Agent does not use it.
-The Agent treats an `installLocation` that is not a plain local drive path, `<letter>:\...` with no other `:` and no NUL, as absent for that row.
+The Agent treats an `installLocation` that is not a drive-letter path, `<letter>:\...` with no other `:` and no NUL, as absent for that row.
+This is looser than the plain local drive path rule for uninstall entries in §inventory, because the Agent compares the folder's resolved final path rather than the path as written.
 `GetInventorySnapshot` returns scan timestamps as RFC 3339 strings with UTC offset zero, at most nine fractional digits and no leap seconds.
 `installedPackages` lists packages only of managers whose `installedScan` is `Completed`, and `updates` lists updates only of managers whose `updatesCompletedAt` is a string.
 When UniGetUI cannot report its managers and copy their scans as `CONTRACT.package-management.md §inventory` requires, it answers `Failed` or `UnsupportedCommand` without a snapshot.
@@ -362,7 +363,7 @@ It resolves the folder's final path, after links and junctions, and reports `UNK
 
 | Manager | The final path | The folder contains |
 | --- | --- | --- |
-| `scoop` | ends with `apps\<package ID>` | a file `<version>\manifest.json` |
+| `scoop` | ends with `apps\<package ID>` | a file `<version>\scoop-manifest.json` or `<version>\manifest.json` |
 | `chocolatey` | ends with `lib\<package ID>` | a file `<package ID>.nuspec` declaring the row's version |
 | `uv` | ends with `<package ID>` | a file `uv-receipt.toml` and a file `Lib\site-packages\<name>-<version>.dist-info\METADATA` recording the package and version |
 | `npm`, `bun` | ends with `node_modules\<package ID>` and holds no other `node_modules` component, where `/` in a scoped package ID `@<scope>/<name>` separates two components | a file `package.json` whose `name` is the package ID and whose `version` is the row's version |
@@ -371,8 +372,13 @@ It resolves the folder's final path, after links and junctions, and reports `UNK
 | `pip` | any | a file `<name>-<version>.dist-info\METADATA` recording the package and version |
 
 For `uv` and `pip`, `<name>` is the package ID lowercased with each run of `-`, `_` and `.` replaced by one `_`, or the package ID with each `-` replaced by `_`.
-A `METADATA` file records the package and version when, among the header lines before its first empty line, a `Name:` value normalizes as `<name>` does to the package ID's normalized name and a `Version:` value, trimmed, equals the row's version.
-A `.nuspec` file declares the row's version when, skipping XML comments and processing instructions, and `CDATA` sections outside that element, its elements nest properly and are all closed, a comment or processing instruction ends only at a terminator after its whole opener, it holds exactly one unprefixed `version` element, closed by `</version` with optional whitespace and `>`, holding neither a `CDATA` section nor another element, and that element's trimmed text equals the row's version; a document type declaration declares no version.
+A `METADATA` file records the package and version when, among the header lines before its first empty line, exactly one `Name` field and exactly one `Version` field appear, field names comparing ignoring ASCII case.
+The `Name` value must normalize as `<name>` does to the package ID's normalized name, and the trimmed `Version` value must equal the row's version.
+A `.nuspec` file declares the row's version when all of the following hold, reading it after skipping XML comments and processing instructions, and `CDATA` sections outside the `version` element.
+Its elements nest properly and are all closed, a `>` inside a quoted attribute value does not end a tag, and a comment or processing instruction ends only at a terminator after its whole opener.
+It holds exactly one `version` element and no prefixed one, such as `n:version`.
+That element is closed by `</version` with optional whitespace and `>`, holds neither a `CDATA` section nor another element, and its trimmed text equals the row's version.
+A manifest with a document type declaration declares no version.
 Path components compare ignoring ASCII case, and a file read for its content is at most 1 MiB.
 A package ID or version that is empty, `.` or `..`, or contains `\`, `/` (other than the one in a scoped npm or Bun package ID), `:` or NUL is never used, and its row is `UNKNOWN`; the Agent still resolves its folder to tell which installation the row names.
 
@@ -381,11 +387,11 @@ The profile directories are those read for trusted machine entries, from the sam
 The Agent compares the folder's final path with each profile directory as written, without resolving the profile directory, because doing so with its own rights could follow a link to a remote share and with the user's rights could follow a drive letter that user redefined; a path is inside a directory when it is that directory or continues it after a `\`, comparing with `CompareStringOrdinal` ignoring case.
 A folder in a profile reached through a link is therefore outside every profile.
 
-- `USER` when the final path is inside the target user's profile directory; the Agent checks the folder's contents with the target user's rights, and each entry it checks must resolve to exactly the folder's final path followed by the entry's relative path.
-- `MACHINE` when the final path is outside every profile directory, is in its manager's directory for every user, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced; each directory and file it opens must resolve to exactly the volume GUID path it named.
+- `USER` when the final path is inside the target user's profile directory and outside every other account's profile directory; the Agent checks the folder's contents with the target user's rights, and each entry it checks must resolve to exactly the folder's final path followed by the entry's relative path.
+- `MACHINE` when the final path is outside every profile directory, is in its manager's directory for every user, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced; it opens each directory and file below the volume root relative to the handle of its held parent, so that no ancestor is resolved again, and each must resolve to exactly the volume GUID path it named.
   No directory on the way may be a link, be owned by a principal other than SYSTEM, the Administrators group, `NT SERVICE\TrustedInstaller` or a Windows process trust label, or grant any other principal a right to delete, rename or re-permission it or to delete its entries; the folder also grants no other principal a right to add entries or write its attributes, since an empty folder whose attributes can be written could become a junction.
-  The Agent checks the folder's contents the same way, and each file it checks grants no other principal a right to change it.
-- `UNKNOWN` when the final path is inside another account's profile; when the folder is missing, unreadable or not on a local disk volume; when the Agent cannot act as the target user; or when the `ProfileList` key, one of its subkeys or the `TSUserEnabled` value cannot be read, or the `ProfileList` key or one of its subkeys, reached without a link, is not a trusted key as defined for trusted machine entries.
+  The Agent checks the folder's contents the same way: each subdirectory it opens below the folder must meet the folder's own rules, including granting no other principal a right to add entries or write its attributes, and each file it checks grants no other principal a right to change it.
+- `UNKNOWN` when the final path is inside another account's profile, even when it is also inside the target user's; when the folder is missing, unreadable or not on a local disk volume; when the Agent cannot act as the target user; or when the `ProfileList` key, one of its subkeys or the `TSUserEnabled` value cannot be read, or the `ProfileList` key or one of its subkeys, reached without a link, is not a trusted key as defined for trusted machine entries.
 
 A manager's directory for every user is, as the Agent's environment expands it, for `scoop` the folder's parent equal to `%SCOOP_GLOBAL%\apps`, or to `%ProgramData%\scoop\apps` when `SCOOP_GLOBAL` is unset; for `chocolatey` the parent equal to `%ChocolateyInstall%\lib`, or to `%ProgramData%\chocolatey\lib` when `ChocolateyInstall` is unset; for `winps` the grandparent equal to `%ProgramFiles%\WindowsPowerShell\Modules` or `%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules`; and for `pwsh` the grandparent equal to one of those or to `%ProgramFiles%\PowerShell\Modules` or `%ProgramFiles%\PowerShell\7\Modules`.
 The other managers have none.

@@ -51,7 +51,7 @@ pub(super) enum InstalledEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Evidence {
     pub(super) installed_entry: Option<InstalledEntry>,
-    /// The package's install directory, as a plain local drive path.
+    /// The package's install directory, as a drive-letter path; only its resolved final path is compared, so it needs no stricter form.
     pub(super) install_location: Option<String>,
 }
 
@@ -166,7 +166,7 @@ pub(super) fn parse_evidence(snapshot: &Value) -> Vec<Evidence> {
 /// An `HKLM` uninstall entry with the row's version proves the scope of its owner, an uninstall entry of the target user with the row's version proves `USER`, and an MSIX package registered for the target user with the row's version proves `USER`.
 /// A WinGet row without an installed entry proves the scope of the owner of the `HKLM` uninstall entry its package ID `ARP\Machine\<architecture>\<key>` names, when that entry has the row's name and version.
 /// An `HKLM` uninstall entry owned by the machine proves `MACHINE`, and one Windows Installer installed for the user `user_sid` alone proves `USER`.
-/// A row of another manager is classified from its install location, once the directory's final path and contents show it holds this package and version: the target user's profile proves `USER`, and a directory outside every profile that only trusted principals can change proves `MACHINE`.
+/// A row of another manager is classified from its install location, once the directory's final path and contents show it holds this package and version: the target user's profile proves `USER`, and a directory outside every profile, in its manager's shared installation directory, that only trusted principals can change proves `MACHINE`.
 /// A row proves nothing when an installation it names, through its installed entry, package ID or install location, is also named by another row of its manager, or when its installed entry and package ID name different installations.
 pub(super) fn classify_rows(
     installations: &mut dyn Installations,
@@ -444,8 +444,13 @@ fn install_location_scope(
                 .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
     };
     let belongs = match manager.as_str() {
-        // Scoop keeps each installed version in its own directory, next to the `current` link.
-        "scoop" => ends_with(&["apps", id]) && installations.contains(&[version, "manifest.json"], true),
+        // Scoop keeps each installed version in its own directory, next to the `current` link, with its manifest under the name Scoop 0.6 gives it or the earlier one.
+        "scoop" => {
+            ends_with(&["apps", id])
+                && ["scoop-manifest.json", "manifest.json"]
+                    .iter()
+                    .any(|manifest| installations.contains(&[version, manifest], true))
+        }
         "chocolatey" => {
             ends_with(&["lib", id])
                 && installations
@@ -498,6 +503,7 @@ fn install_location_scope(
         "winps" | "pwsh" => Some(2),
         _ => None,
     };
+    // INVARIANT: `belongs` holds only after `ends_with` matched `lib\<id>`, `apps\<id>` or `Modules\<id>\<version>`, so `components` holds more than `root_depth` components.
     let machine_wide = belongs
         && root_depth.is_some_and(|depth| {
             installations.is_machine_root(&manager, &components[..components.len() - depth].join(r"\"))
@@ -540,7 +546,17 @@ fn nuspec_version(nuspec: &str) -> Option<String> {
         } else if tag.starts_with("<!") {
             return None;
         } else {
-            let end = tag.find('>')?;
+            // A `>` inside a quoted attribute value does not end the tag.
+            let mut quote = None;
+            let end = tag.char_indices().find_map(|(index, character)| {
+                match (quote, character) {
+                    (None, '"' | '\'') => quote = Some(character),
+                    (Some(open), _) if open == character => quote = None,
+                    (None, '>') => return Some(index),
+                    _ => {}
+                }
+                None
+            })?;
             let inner = &tag[1..end];
             let (closing, body) = match inner.strip_prefix('/') {
                 Some(body) => (true, body),
@@ -574,33 +590,47 @@ fn nuspec_version(nuspec: &str) -> Option<String> {
     (open.is_empty() && text.is_none()).then_some(found).flatten()
 }
 
-/// Returns whether the directory `relative` below the checked directory holds the metadata of `id` at `version`, as the Python installed-project specification records it.
+/// Returns whether the directory `relative` below the checked directory holds the metadata of `id` at `version`, as the [Python packaging specification "Recording installed projects"][spec] records it.
+///
+/// The metadata directory is named after the normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase, or after the name with each `-` replaced by `_`.
+/// Its `METADATA` header names fields case-insensitively, and a header that gives the name or version twice declares neither.
+///
+/// [spec]: https://packaging.python.org/en/latest/specifications/recording-installed-packages/
 fn holds_distribution(installations: &mut dyn Installations, relative: &[&str], id: &str, version: &str) -> bool {
     // The package ID is normalized once, because a manifest may repeat its header many times.
     let wanted = distribution_name(id);
-    dist_info_names(id, version).iter().any(|name| {
-        let path: Vec<&str> = relative.iter().copied().chain([name.as_str(), "METADATA"]).collect();
+    let directories = [
+        format!("{wanted}-{version}.dist-info"),
+        format!("{}-{version}.dist-info", id.replace('-', "_")),
+    ];
+    return directories.iter().any(|directory| {
+        let path: Vec<&str> = relative
+            .iter()
+            .copied()
+            .chain([directory.as_str(), "METADATA"])
+            .collect();
         installations.read(&path).is_some_and(|metadata| {
+            let mut names = 0;
+            let mut versions = 0;
             let mut name_matches = false;
             let mut version_matches = false;
             for line in metadata.lines().take_while(|line| !line.is_empty()) {
-                if let Some(value) = line.strip_prefix("Name:") {
-                    name_matches = distribution_name(value.trim()) == wanted;
-                } else if let Some(value) = line.strip_prefix("Version:") {
-                    version_matches = value.trim() == version;
+                if let Some(value) = field(line, "Name") {
+                    names += 1;
+                    name_matches = distribution_name(value) == wanted;
+                } else if let Some(value) = field(line, "Version") {
+                    versions += 1;
+                    version_matches = value == version;
                 }
             }
-            name_matches && version_matches
+            names == 1 && versions == 1 && name_matches && version_matches
         })
-    })
-}
+    });
 
-/// Returns the names an installer gives a Python distribution's metadata directory: after the normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase, or after the name with each `-` replaced by `_`.
-fn dist_info_names(id: &str, version: &str) -> [String; 2] {
-    [
-        format!("{}-{version}.dist-info", distribution_name(id)),
-        format!("{}-{version}.dist-info", id.replace('-', "_")),
-    ]
+    fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    }
 }
 
 /// Returns a Python distribution's normalized name, where each run of `-`, `_` and `.` becomes one `_` and letters are lowercase.
@@ -774,7 +804,7 @@ impl DeviceInstallations<'_> {
         let session_user = self.session_user.as_ref()?;
         let mut found = None;
         if let Err(error) = session_user.run(&mut || found = lookup()) {
-            warn!(
+            trace!(
                 error = format!("{error:#}"),
                 "Cannot act as the target user for an install folder lookup"
             );
@@ -895,11 +925,15 @@ impl Installations for DeviceInstallations<'_> {
         }
         // A machine directory's trust and the profile list both rest on registry keys that legacy application compatibility mode lets users write.
         self.trust.as_ref()?;
+        // Without the profile list no folder can prove a scope, so the path is not even resolved.
+        self.entry_profiles.as_ref()?;
         let resolved = self.as_user(|| now_package_broker::resolve_directory(std::path::Path::new(path)).ok())?;
         let final_path = resolved.path.to_str()?.to_owned();
 
         // Profile directories are compared as written: resolving them as SYSTEM could follow a link to a remote share, and as the user could follow a drive letter that user redefined.
         // A folder in a profile reached through a link is then outside every profile, and only a manager's shared directory can prove it machine-wide.
+        // UNTESTED: A folder inside another account's profile is never the target's, even when it is also inside the target's profile, and SIDs compare ignoring ASCII case as SID strings do.
+        // Tests use a fake for this decision; check both when changing this loop, because getting either wrong would let a folder in another account's profile prove `USER`.
         let profiles = self.entry_profiles.as_ref()?;
         let mut target = false;
         let mut other = false;
@@ -1003,6 +1037,8 @@ impl Installations for DeviceInstallations<'_> {
         let directory = std::path::Path::new(directory);
         roots.iter().any(|root| {
             super::windows_installer::expand_environment(&windows_registry::HSTRING::from(*root)).is_some_and(|root| {
+                // A variable ending in `\` doubles the separator; components compare lexically, without resolving links.
+                let root: std::path::PathBuf = root.components().collect();
                 now_package_broker::path_within(directory, &root) && now_package_broker::path_within(&root, directory)
             })
         })
@@ -2039,6 +2075,10 @@ mod tests {
             read(&format!("{}<version>3.0</version>", "<!---->".repeat(100_000))).as_deref(),
             Some("3.0")
         );
+        assert_eq!(
+            read(r#"<metadata><repository branch="a>b" /><version>1.0</version></metadata>"#).as_deref(),
+            Some("1.0")
+        );
         for nuspec in [
             "<version>1<![CDATA[.2]]>.3</version>",
             "<version>1.0</version",
@@ -2091,7 +2131,7 @@ mod tests {
                 (r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages", USER),
             ],
             &[
-                (r"C:\Users\alice\scoop\apps\git\2.47.0\manifest.json", "{}"),
+                (r"C:\Users\alice\scoop\apps\git\2.47.0\scoop-manifest.json", "{}"),
                 (
                     r"C:\ProgramData\chocolatey\lib\git\git.nuspec",
                     "<package><metadata><version>2.47.0</version></metadata></package>",
@@ -2440,11 +2480,41 @@ mod tests {
                 row("bun", "chalk", "chalk", "5.0.0"),
                 at(r"C:\Users\alice\.bun\install\global\chalk"),
             ),
-            // A directory the Agent cannot classify.
+            // A directory the Agent resolved but cannot verify, holding the package's manifest.
             (row("scoop", "git", "git", "2.47.0"), at(r"C:\Users\bob\scoop\apps\git")),
         ];
+        installations.directories.push((
+            r"C:\Users\bob\scoop\apps\git",
+            DirectoryOwner::Unverified,
+            r"C:\Users\bob\scoop\apps\git",
+        ));
+        installations
+            .files
+            .push((r"C:\Users\bob\scoop\apps\git\2.47.0\manifest.json", "{}"));
 
         assert_eq!(classify(&mut installations, rows), ["UNKNOWN"; 23]);
+    }
+
+    #[test]
+    fn python_metadata_headers_match_in_any_case_and_once_only() {
+        // oracle: reference the core metadata header fields are case-insensitive email headers, https://packaging.python.org/en/latest/specifications/core-metadata/
+        let site = r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages";
+        for (metadata, expected) in [
+            ("metadata-version: 2.1\nname: six\nversion: 1.16.0\n", "USER"),
+            ("Name: six\nVersion: 1.16.0\nVersion: 9.9\n", "UNKNOWN"),
+            ("Name: six\nName: other\nVersion: 1.16.0\n", "UNKNOWN"),
+        ] {
+            let mut installations = layout(
+                &[(site, USER)],
+                &[(
+                    r"C:\Users\alice\AppData\Roaming\Python\Python312\site-packages\six-1.16.0.dist-info\METADATA",
+                    metadata,
+                )],
+                &[],
+            );
+            let rows = vec![(row("pip", "six", "six", "1.16.0"), at(site))];
+            assert_eq!(classify(&mut installations, rows), [expected], "{metadata}");
+        }
     }
 
     #[test]

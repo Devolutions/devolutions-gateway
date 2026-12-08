@@ -1188,7 +1188,8 @@ pub fn resolve_directory(path: &Path) -> anyhow::Result<ResolvedDirectory> {
 /// A directory that only SYSTEM, Administrators, `NT SERVICE\TrustedInstaller` and Windows process trust labels own or can change, held open with its ancestors so that none of them can be renamed or replaced.
 pub struct MachineDirectory {
     path: PathBuf,
-    _handles: Vec<File>,
+    /// The directory and its ancestors, root first.
+    handles: Vec<File>,
 }
 
 /// Opens `volume_path` from its volume root, one directory at a time without following a link, and verifies the directory and each ancestor.
@@ -1218,12 +1219,16 @@ pub fn open_machine_directory(volume_path: &Path) -> anyhow::Result<MachineDirec
     let mut handles = vec![open_trusted_directory(&path, names.is_empty())?];
     for (index, name) in names.iter().enumerate() {
         path.push(name);
-        handles.push(open_trusted_directory(&path, index + 1 == names.len())?);
+        let name = name.to_str().context("volume path is not valid Unicode")?;
+        let parent = handles.last().expect("the volume root is held");
+        handles.push(open_trusted_child_directory(
+            parent,
+            name,
+            &path,
+            index + 1 == names.len(),
+        )?);
     }
-    Ok(MachineDirectory {
-        path,
-        _handles: handles,
-    })
+    Ok(MachineDirectory { path, handles })
 }
 
 impl MachineDirectory {
@@ -1252,26 +1257,37 @@ impl MachineDirectory {
             bail!("no entry named");
         };
         let mut path = self.path.clone();
-        let mut held = Vec::new();
+        let mut held: Vec<File> = Vec::new();
         for name in directories {
             ensure_entry_name(name)?;
             path.push(name);
-            held.push(open_trusted_directory(&path, true)?);
+            let parent = held
+                .last()
+                .or_else(|| self.handles.last())
+                .expect("the directory is held");
+            let directory = open_trusted_child_directory(parent, name, &path, true)?;
+            held.push(directory);
         }
         ensure_entry_name(last)?;
         path.push(last);
+        let parent = held
+            .last()
+            .or_else(|| self.handles.last())
+            .expect("the directory is held");
         if !file {
-            return Ok((open_trusted_directory(&path, true)?, held));
+            return Ok((open_trusted_child_directory(parent, last, &path, true)?, held));
         }
 
         let subject = format!("machine file '{}'", path.display());
         let read_access = if read { FILE_READ_DATA.0 } else { 0 };
-        let handle = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | read_access)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(&path)
-            .with_context(|| format!("failed to open {subject}"))?;
+        let handle = open_child(
+            parent,
+            last,
+            FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | read_access,
+            FILE_SHARE_READ.0,
+            false,
+        )
+        .with_context(|| format!("failed to open {subject}"))?;
         if is_reparse_point(&handle)? {
             bail!("{subject} is a reparse point");
         }
@@ -1301,17 +1317,99 @@ fn is_volume_guid_prefix(prefix: std::path::Prefix<'_>) -> bool {
         && name.ends_with('}')
 }
 
+/// Access to a held machine directory: listing access, because a share mode only constrains other opens of a handle with data access; without it the directory could still be renamed or deleted.
+const TRUSTED_DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0;
+
+/// Share mode of a held machine directory, which keeps it from being renamed or deleted.
+const TRUSTED_DIRECTORY_SHARE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
+
 /// Opens the directory `path` without following a link, and verifies that only trusted principals own it or can change it, or add entries to it when `leaf`.
-///
-/// The handle also has listing access, because a share mode only constrains other opens of a handle with data access; without it the directory could still be renamed or deleted.
 fn open_trusted_directory(path: &Path, leaf: bool) -> anyhow::Result<File> {
     let subject = format!("machine directory '{}'", path.display());
     let handle = OpenOptions::new()
-        .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .access_mode(TRUSTED_DIRECTORY_ACCESS)
+        .share_mode(TRUSTED_DIRECTORY_SHARE)
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)
         .with_context(|| format!("failed to open {subject}"))?;
+    verify_trusted_directory(handle, path, &subject, leaf)
+}
+
+/// Opens the directory `name` directly below the held directory `parent` without following a link, and verifies it as [`open_trusted_directory`] does; `path` is its volume GUID path.
+///
+/// The open is relative to `parent`'s handle, so it never resolves an ancestor again: a held ancestor that turned into a link after its check cannot redirect it.
+fn open_trusted_child_directory(parent: &File, name: &str, path: &Path, leaf: bool) -> anyhow::Result<File> {
+    let subject = format!("machine directory '{}'", path.display());
+    let handle = open_child(parent, name, TRUSTED_DIRECTORY_ACCESS, TRUSTED_DIRECTORY_SHARE, true)
+        .with_context(|| format!("failed to open {subject}"))?;
+    verify_trusted_directory(handle, path, &subject, leaf)
+}
+
+/// Opens the entry `name` directly below the directory `parent`, relative to `parent`'s handle, without following a reparse point at `name`.
+///
+/// `name` is a single component, so no other component is resolved; `directory` requires a directory and otherwise a file.
+fn open_child(parent: &File, name: &str, access: u32, share: u32, directory: bool) -> anyhow::Result<File> {
+    use std::os::windows::io::FromRawHandle as _;
+
+    use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows::Win32::Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, SYNCHRONIZE,
+    };
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    ensure_entry_name(name)?;
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let length = u16::try_from(wide.len() * 2).context("entry name is too long")?;
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(wide.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("the attributes size fits in u32"),
+        RootDirectory: HANDLE(parent.as_raw_handle()),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let kind = if directory {
+        FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let mut handle = HANDLE::default();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `parent` is an open directory handle, `object_name` and `wide` outlive the call, and `handle` and `status_block` are live out variables.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_ACCESS_RIGHTS(access | SYNCHRONIZE.0),
+            &attributes,
+            &mut status_block,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            FILE_SHARE_MODE(share),
+            FILE_OPEN,
+            kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+    };
+    if status.is_err() {
+        bail!("failed to open entry: NTSTATUS {:#010x}", status.0);
+    }
+    // SAFETY: `NtCreateFile` succeeded, so `handle` is an open handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(handle.0) })
+}
+
+/// Verifies that the directory `handle`, opened at `path`, is no link and that only trusted principals own it or can change it, or add entries to it when `leaf`.
+fn verify_trusted_directory(handle: File, path: &Path, subject: &str, leaf: bool) -> anyhow::Result<File> {
+    let subject = subject.to_owned();
     if is_reparse_point(&handle)? {
         bail!("{subject} is a reparse point");
     }
@@ -3505,6 +3603,53 @@ mod tests {
         assert!(!is_unaliased_directory(&folder.join("link").join("app")));
         assert!(!is_unaliased_directory(&folder.join("missing")));
         assert!(!is_unaliased_directory(&folder.join("file")));
+    }
+
+    #[test]
+    fn child_opens_stay_below_their_parent_handle_and_never_follow_a_link() {
+        // oracle: reference NtCreateFile resolves ObjectName relative to RootDirectory, and FILE_OPEN_REPARSE_POINT opens a reparse point itself, https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        std::fs::create_dir(folder.join("child")).unwrap();
+        std::fs::write(folder.join("file"), b"data").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(folder.join("link"))
+            .arg(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success());
+        let parent = OpenOptions::new()
+            .access_mode(TRUSTED_DIRECTORY_ACCESS)
+            .share_mode(TRUSTED_DIRECTORY_SHARE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&folder)
+            .unwrap();
+
+        let child = open_child(
+            &parent,
+            "child",
+            TRUSTED_DIRECTORY_ACCESS,
+            TRUSTED_DIRECTORY_SHARE,
+            true,
+        )
+        .unwrap();
+        assert!(!is_reparse_point(&child).unwrap());
+        assert!(windows_paths_equal(
+            &final_path_from_handle(&child).unwrap(),
+            &folder.join("child")
+        ));
+        let link = open_child(&parent, "link", TRUSTED_DIRECTORY_ACCESS, TRUSTED_DIRECTORY_SHARE, true).unwrap();
+        assert!(is_reparse_point(&link).unwrap());
+        assert!(open_child(&parent, "file", FILE_READ_ATTRIBUTES.0, FILE_SHARE_READ.0, false).is_ok());
+        assert!(open_child(&parent, "file", TRUSTED_DIRECTORY_ACCESS, TRUSTED_DIRECTORY_SHARE, true).is_err());
+        for name in ["..", r"child\..", "missing"] {
+            assert!(
+                open_child(&parent, name, FILE_READ_ATTRIBUTES.0, FILE_SHARE_READ.0, true).is_err(),
+                "{name}"
+            );
+        }
     }
 
     // oracle: regression DGW-509
