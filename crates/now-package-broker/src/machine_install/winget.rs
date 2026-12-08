@@ -123,13 +123,46 @@ fn verify_microsoft_signature(path: &Path, file: &File) -> anyhow::Result<()> {
     };
     let root =
         hex::encode(devolutions_agent_shared::windows::code_signing::certificate_sha1_thumbprint(&root.cert.encoded)?);
-    if !signer.cert.info.subject.contains("Microsoft Corporation")
-        || !MICROSOFT_ROOT_THUMBPRINTS.contains(&root.as_str())
-    {
+    let organization = subject_organization(&signer.cert.encoded)
+        .with_context(|| format!("failed to read the signer of '{}'", path.display()))?;
+    if organization != "Microsoft Corporation" || !MICROSOFT_ROOT_THUMBPRINTS.contains(&root.as_str()) {
         bail!("'{}' is not signed by Microsoft", path.display());
     }
 
     Ok(())
+}
+
+/// Returns the first organization (`O`) attribute of the subject of the DER-encoded certificate `encoded`, or an empty string when it has none.
+fn subject_organization(encoded: &[u8]) -> anyhow::Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        CERT_NAME_ATTR_TYPE, CertCreateCertificateContext, CertFreeCertificateContext, CertGetNameStringW,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING, szOID_ORGANIZATION_NAME,
+    };
+
+    // SAFETY: `encoded` is a live slice for the duration of the call, which copies it.
+    let context = unsafe { CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, encoded) };
+    if context.is_null() {
+        return Err(windows::core::Error::from_win32()).context("failed to decode the signing certificate");
+    }
+    let mut buffer = [0u16; 256];
+    // SAFETY: `context` is a live certificate context, the type parameter is a null-terminated OID string with static lifetime, and `buffer` is a live mutable slice.
+    let length = unsafe {
+        CertGetNameStringW(
+            context,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            Some(szOID_ORGANIZATION_NAME.as_ptr().cast()),
+            Some(&mut buffer),
+        )
+    };
+    // SAFETY: `context` was created above and is not used afterwards.
+    let _ = unsafe { CertFreeCertificateContext(Some(context)) };
+    // The length counts the terminating NUL, and a value longer than the buffer comes back truncated.
+    let length = usize::try_from(length).context("the organization name length overflows")?;
+    if !(1 <= length && length < buffer.len()) {
+        bail!("the signing certificate's organization name is too long");
+    }
+    Ok(String::from_utf16(&buffer[..length - 1])?)
 }
 
 /// Runs [`query_installed_package`] as SYSTEM in a child process, and returns the WinGet local ID of the installed package it reports.
