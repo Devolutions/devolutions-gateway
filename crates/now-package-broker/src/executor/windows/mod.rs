@@ -384,7 +384,7 @@ fn execute_as_current_user(
 /// Session of a plan that runs as LocalSystem, which has no interactive desktop.
 const LOCAL_SYSTEM_SESSION_ID: u32 = 0;
 
-/// How long a LocalSystem plan may take to check its main command and module folders before it is refused.
+/// How long a LocalSystem plan may take to check its main command and module folders, and to open the executable it starts, before it is refused.
 ///
 /// The plan holds its turn while they run, so a check that another process holds up must end.
 /// The module folder checks read the owner and DACL of every entry below each module folder, which took about 0.4 milliseconds per entry with a warm cache, so 30 seconds is enough for about 75,000 entries.

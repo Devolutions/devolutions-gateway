@@ -146,7 +146,22 @@ pub(super) fn create_process(
     // `_exe_guard` keeps the executable opened as the target user pinned (and, when
     // elevation is required, verified) until this function returns, i.e. after the spawned
     // process has finished. The service account only launches the guard's final local path.
-    let (resolved_exe, _exe_guard) = resolve_executable(exe_name, &user_env, requires_elevation)?;
+    let (resolved_exe, _exe_guard) = match job {
+        // A plan with a job is a LocalSystem Chocolatey plan, which holds the turn of such plans, so another process that holds up the open, for example with an oplock on `cmd.exe`, which every user can read, must refuse the plan rather than keep later plans waiting.
+        // UNTESTED: The process creation's own open of the executable isn't held up either, since Windows grants the oplocks that make an open wait only on a file nobody else has open, and the guard stays open until the process exists.
+        // Check that the guard is taken before the process is created and kept until then.
+        Some(_) => {
+            let never_canceled = CancellationToken::new();
+            super::interruptible::run_interruptible(
+                "open-local-system-executable",
+                || format!("opening the executable '{exe_name}' of the LocalSystem Chocolatey run"),
+                cancel.unwrap_or(&never_canceled),
+                super::LOCAL_SYSTEM_CHECK_DEADLINE,
+                |_| resolve_executable(exe_name, &user_env, requires_elevation),
+            )?
+        }
+        None => resolve_executable(exe_name, &user_env, requires_elevation)?,
+    };
 
     info!(
         exe = %resolved_exe.display(),
@@ -1107,6 +1122,56 @@ pub(in crate::executor::windows) mod tests {
         assert_eq!(sink.next_frame().await, Some(EventFrame::Stdout("partial".to_owned())));
         assert_eq!(sink.next_frame().await, None, "no Finish may follow incomplete output");
         drop(retained_write);
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn opening_the_executable_of_a_plan_with_a_job_returns_when_canceled() {
+        use crate::executor::windows::machine_temp::tests::HeldFile;
+
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let exe = temp.path().join("held.exe");
+        std::fs::write(&exe, "planted").expect("plant the executable");
+        let command = vec![exe.display().to_string()];
+        let held = HeldFile::new(&exe);
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
+        let cancel = CancellationToken::new();
+        let spawning = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                let job = PlanJob::create().expect("create the job");
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(false, None),
+                    child_environment(elevated.as_ref()),
+                    None,
+                    Some(&cancel),
+                    Some(&job),
+                )
+                .map(drop)
+            }
+        });
+
+        std::thread::sleep(Duration::from_secs(1));
+        cancel.cancel();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !spawning.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = spawning.is_finished();
+        // Releasing the oplock lets an open that ignores the cancellation go on, so the join below returns either way.
+        drop(held);
+        let outcome = spawning.join().expect("the spawning thread");
+        assert!(
+            finished,
+            "opening an executable held with an oplock kept a canceled plan waiting"
+        );
+        let error = outcome.expect_err("a canceled plan must not start");
+        assert!(error.chain().any(|cause| cause.is::<OperationCanceled>()), "{error:#}");
     }
 
     // oracle: mutant a post-exit drain that ignores a cancellation
