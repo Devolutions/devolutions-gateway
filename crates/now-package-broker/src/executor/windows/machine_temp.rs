@@ -986,7 +986,7 @@ pub(super) mod tests {
     #[test]
     fn a_cleanup_folder_another_process_keeps_open_refuses_the_plan() {
         let temp = tempfile::tempdir().expect("create the temporary folder");
-        let path = temp.path().join(NAME);
+        let path = temp.path().join(CACHE_FOLDER);
         std::fs::create_dir(&path).expect("create the folder");
         let resolved = &resolved_path(&path);
         // Only a handle with read, write or delete access, such as listing the folder, takes part in sharing checks.
@@ -997,14 +997,17 @@ pub(super) mod tests {
             .open(&path)
             .expect("keep the folder open without delete sharing");
 
-        let error = secure(temp.path())
+        let error = secure_cleanup_folders_in(temp.path(), &[CACHE_FOLDER], None, &AtomicBool::new(false))
             .map(drop)
             .expect_err("a folder nobody can clear must refuse the plan");
 
+        let message = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains(&format!("another process keeps '{resolved}' open")),
-            "{error:#}"
+            message.contains(&format!("another process keeps '{resolved}' open")),
+            "{message}"
         );
+        // oracle: mutant advice to clear Chocolatey's cache folder when securing wasn't stopped
+        assert!(!message.contains("clearing that folder"), "{message}");
     }
 
     // oracle: regression DGW-535
@@ -1159,6 +1162,7 @@ pub(super) mod tests {
                 !is_canceled_error(&error),
                 "a plan beyond the waiting plans waited for its turn"
             );
+            assert!(format!("{error:#}").contains("is full"), "{error:#}");
 
             cancel.cancel();
             for waiter in waiters {
@@ -1179,6 +1183,38 @@ pub(super) mod tests {
             "plans that stopped waiting are still counted"
         );
         drop(running);
+    }
+
+    // oracle: mutant a plan that got its turn still counted as waiting
+    #[test]
+    fn a_plan_that_gets_its_turn_is_no_longer_counted_as_waiting() {
+        let turn = Mutex::new(());
+        let waiting = AtomicUsize::new(0);
+        let cancel = CancellationToken::new();
+        let running = turn.lock();
+
+        std::thread::scope(|scope| {
+            // A failing assertion below ends the waiting plan too, so the scope ends and the test fails rather than hangs.
+            let _stop_waiting = cancel.clone().drop_guard();
+            let waiter = scope.spawn(|| wait_for_turn(&turn, &waiting, MAX_WAITING_PLANS, &cancel).map(drop));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while waiting.load(Ordering::Acquire) == 0 {
+                assert!(Instant::now() < deadline, "the plan never waited for its turn");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            drop(running);
+            waiter
+                .join()
+                .expect("the waiting plan")
+                .expect("a plan gets its turn once the running plan ends");
+        });
+
+        assert_eq!(
+            waiting.load(Ordering::Acquire),
+            0,
+            "a plan that got its turn is still counted as waiting"
+        );
     }
 
     // oracle: regression DGW-535
@@ -1330,17 +1366,19 @@ pub(super) mod tests {
         }
     }
 
-    /// Run the bounded securing of the one folder in `names` in a temporary folder where it is a file held with an oplock, canceling after `cancel_after` if given, and return the temporary folder's path and the outcome.
+    /// Run the bounded securing of the one folder in `names` in a temporary folder where it is a file held with an oplock, canceling after `cancel_after` if given.
     ///
+    /// Returns the temporary folder's path, that path as Windows resolves it, and the outcome.
     /// The oplock is released before the securing thread is joined, so a securing that ignores its bounds fails the test instead of hanging it.
     fn secure_held_file(
         names: &'static [&'static str; 1],
         deadline: Duration,
         cancel_after: Option<Duration>,
         within: Duration,
-    ) -> (PathBuf, anyhow::Result<()>) {
+    ) -> (PathBuf, String, anyhow::Result<()>) {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let temp_path = temp.path().to_owned();
+        let resolved_temp = resolved_path(temp.path());
         let path = temp.path().join(names[0]);
         std::fs::write(&path, "planted").expect("plant the file");
         let held = HeldFile::new(&path);
@@ -1366,13 +1404,13 @@ pub(super) mod tests {
             finished,
             "securing a file held with an oplock did not end within {within:?}"
         );
-        (temp_path, outcome)
+        (temp_path, resolved_temp, outcome)
     }
 
     // oracle: regression DGW-535
     #[test]
     fn securing_a_file_held_with_an_oplock_ends_at_the_deadline() {
-        let (temp, outcome) = secure_held_file(&[NAME], Duration::from_secs(1), None, Duration::from_secs(10));
+        let (temp, _, outcome) = secure_held_file(&[NAME], Duration::from_secs(1), None, Duration::from_secs(10));
         let error = outcome.expect_err("securing held up by another process must refuse the plan");
 
         assert!(!is_canceled_error(&error), "{error:#}");
@@ -1387,11 +1425,12 @@ pub(super) mod tests {
     // oracle: regression DGW-537
     #[test]
     fn securing_stopped_at_the_deadline_on_the_cache_folder_says_how_to_recover() {
-        let (temp, outcome) = secure_held_file(&[CACHE_FOLDER], Duration::from_secs(1), None, Duration::from_secs(10));
+        let (_, resolved_temp, outcome) =
+            secure_held_file(&[CACHE_FOLDER], Duration::from_secs(1), None, Duration::from_secs(10));
         let error = outcome.expect_err("securing held up by another process must refuse the plan");
 
         let message = format!("{error:#}");
-        let cache = temp.join(CACHE_FOLDER).display().to_string();
+        let cache = Path::new(&resolved_temp).join(CACHE_FOLDER).display().to_string();
         assert!(
             error.chain().any(|cause| {
                 let cause = cause.to_string();
@@ -1405,7 +1444,7 @@ pub(super) mod tests {
     // oracle: regression DGW-535
     #[test]
     fn securing_a_file_held_with_an_oplock_returns_when_canceled() {
-        let (_, outcome) = secure_held_file(
+        let (_, _, outcome) = secure_held_file(
             &[NAME],
             Duration::from_secs(600),
             Some(Duration::from_millis(300)),
