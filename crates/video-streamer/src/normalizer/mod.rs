@@ -28,10 +28,14 @@ const VPX_EFLAG_FORCE_KF: u32 = 0x0000_0001;
 const WEBM_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 const MAX_WEBM_BLOCK_TIMESTAMP: u64 = 32_767;
 const MAX_CONSECUTIVE_FRAME_SKIPS: u32 = 1;
-const FIRST_FRAME_DURATION_MS: u64 = 30;
-const MAX_FRAME_DURATION_MS: u64 = 1_000;
+const FIRST_FRAME_DURATION: FrameDuration = FrameDuration(30);
+const MIN_FRAME_DURATION: FrameDuration = FrameDuration(1);
+const MAX_FRAME_DURATION: FrameDuration = FrameDuration(1_000);
 // One frame at 30 fps: the first live frame shows right after the picture the viewer joined on.
-const MAX_FIRST_LIVE_FRAME_GAP_MS: u64 = 30;
+const MIN_FIRST_LIVE_FRAME_GAP: RecordedSpan = RecordedSpan(1);
+const MAX_FIRST_LIVE_FRAME_GAP: RecordedSpan = RecordedSpan(30);
+// Lets minor capture jitter keep recorded gaps while cutting stale anchors from held frames.
+const MAX_LIVE_LEAD: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SegmentInfo {
@@ -231,34 +235,51 @@ struct TrackEntryState {
     codec_id: Option<String>,
 }
 
+/// When a frame was recorded, on the recording's own timeline.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct AbsoluteTime(u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CutFrameTimestamp(u64);
+/// How far apart two frames were recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RecordedSpan(u64);
 
+/// When a frame plays, on the viewer's timeline of one output segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct RelativeTime(u64);
 
+/// Duration handed to the VP8 encoder for one output frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FrameDuration(u64);
+
+/// Output timestamp and encoder duration produced for one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlacedFrame {
+    timestamp: RelativeTime,
+    duration: FrameDuration,
+}
+
 impl AbsoluteTime {
-    fn into_cut_frame_timestamp(self) -> CutFrameTimestamp {
-        CutFrameTimestamp(self.0)
-    }
-
-    fn relative_to(self, cut: CutFrameTimestamp) -> RelativeTime {
-        RelativeTime(self.0.saturating_sub(cut.0))
-    }
-
-    fn ms_since(self, earlier: Self) -> u64 {
-        self.0.saturating_sub(earlier.0)
+    fn since(self, earlier: Self) -> RecordedSpan {
+        RecordedSpan(self.0.saturating_sub(earlier.0))
     }
 }
 
 impl RelativeTime {
     const ZERO: Self = Self(0);
 
-    fn after(self, ms: u64) -> Self {
-        Self(self.0.saturating_add(ms))
+    fn after_recorded(self, span: RecordedSpan) -> Self {
+        Self(self.0.saturating_add(span.0))
+    }
+
+    fn after_elapsed(self, elapsed: Duration) -> Self {
+        Self(
+            self.0
+                .saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+
+    fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
     }
 
     fn ms_since(self, earlier: Self) -> u64 {
@@ -274,37 +295,100 @@ impl RelativeTime {
     }
 }
 
+impl FrameDuration {
+    fn as_usize(self) -> usize {
+        usize::try_from(self.0).unwrap_or(usize::MAX)
+    }
+}
+
+/// Ties the recording's timeline to the viewer's: the frame recorded at `cut` plays at `base`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Anchor {
+    cut: AbsoluteTime,
+    base: RelativeTime,
+}
+
+impl Anchor {
+    fn output_of(self, timestamp: AbsoluteTime) -> RelativeTime {
+        self.base.after_recorded(timestamp.since(self.cut))
+    }
+}
+
+/// Monotonic wall-clock ceiling for a live-edge output segment.
+///
+/// Anchored once on the first live frame and never moved backward by late frames or forward by bursts.
+/// This keeps arrival jitter from ratcheting the output timeline slower than the recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveClock {
+    started_at: Instant,
+    started_output: RelativeTime,
+}
+
+impl LiveClock {
+    fn output_at(self, now: Instant) -> RelativeTime {
+        self.started_output
+            .after_elapsed(now.saturating_duration_since(self.started_at))
+    }
+}
+
 /// How a segment's output times follow from the recording's times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SegmentAnchor {
+    /// Keeps every recorded gap from the first frame of this segment.
+    Anchored(Anchor),
     /// A live-edge viewer got the picture that was already on screen when it joined.
     ///
-    /// That picture can be much older than the join: on a still screen its time says when it was drawn, not when
-    /// the viewer arrived. So the cut waits for the first frame recorded after it.
-    AwaitingFirstLiveFrame {
-        preview: AbsoluteTime,
-    },
-    Anchored {
-        cut: CutFrameTimestamp,
-        base: RelativeTime,
-    },
+    /// On a still screen that picture can be much older than the join.
+    /// The cut waits for the first frame recorded after it.
+    AwaitingFirstLiveFrame { preview: AbsoluteTime },
+    /// A live-edge segment after its first live frame.
+    LiveEdge { anchor: Anchor, ceiling: LiveClock },
 }
 
 /// Places the frames of one output segment on the viewer's timeline.
-#[derive(Debug)]
+///
+/// INVARIANT: every placed output timestamp is strictly greater than the previous one.
+#[derive(Debug, Clone, Copy)]
 struct OutputTimeline {
     anchor: SegmentAnchor,
     last_output: Option<RelativeTime>,
+    last_recorded: Option<AbsoluteTime>,
 }
 
 impl OutputTimeline {
-    fn starting_at(first_frame: AbsoluteTime) -> Self {
+    fn opening_with(first_frame: AbsoluteTime, origin: FrameOrigin, start_at: StartAt, now: Instant) -> Self {
+        match (origin, start_at) {
+            (FrameOrigin::LiveEdgePicture, _) => Self::previewing(first_frame),
+            (FrameOrigin::Recorded, StartAt::LiveEdge) => Self::live_edge_from(first_frame, now),
+            (FrameOrigin::Recorded, StartAt::Beginning) => Self::anchored_at(first_frame),
+        }
+    }
+
+    fn anchored_at(first_frame: AbsoluteTime) -> Self {
         Self {
-            anchor: SegmentAnchor::Anchored {
-                cut: first_frame.into_cut_frame_timestamp(),
+            anchor: SegmentAnchor::Anchored(Anchor {
+                cut: first_frame,
                 base: RelativeTime::ZERO,
+            }),
+            last_output: None,
+            last_recorded: None,
+        }
+    }
+
+    fn live_edge_from(first_frame: AbsoluteTime, now: Instant) -> Self {
+        Self {
+            anchor: SegmentAnchor::LiveEdge {
+                anchor: Anchor {
+                    cut: first_frame,
+                    base: RelativeTime::ZERO,
+                },
+                ceiling: LiveClock {
+                    started_at: now,
+                    started_output: RelativeTime::ZERO,
+                },
             },
             last_output: None,
+            last_recorded: None,
         }
     }
 
@@ -312,25 +396,109 @@ impl OutputTimeline {
         Self {
             anchor: SegmentAnchor::AwaitingFirstLiveFrame { preview: picture },
             last_output: None,
+            last_recorded: None,
         }
     }
 
-    fn place(&mut self, timestamp: AbsoluteTime) -> RelativeTime {
-        let output = match (self.anchor, self.last_output) {
-            (SegmentAnchor::Anchored { cut, base }, _) => base.after(timestamp.relative_to(cut).as_u64()),
-            (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => RelativeTime::ZERO,
+    fn place(&mut self, timestamp: AbsoluteTime, now: Instant) -> PlacedFrame {
+        self.place_step(timestamp, now).0
+    }
+
+    /// Places `timestamp` and reports whether this frame cut or re-cut the anchor.
+    fn place_step(&mut self, timestamp: AbsoluteTime, now: Instant) -> (PlacedFrame, bool) {
+        let went_back = self
+            .last_recorded
+            .is_some_and(|last_recorded| timestamp < last_recorded);
+        self.last_recorded = Some(timestamp);
+
+        let (wanted, recut) = match (self.anchor, self.last_output) {
+            (SegmentAnchor::Anchored(_), Some(last_output)) if went_back => {
+                let base = last_output.next();
+                self.anchor = SegmentAnchor::Anchored(Anchor { cut: timestamp, base });
+                (base, true)
+            }
+            (SegmentAnchor::Anchored(anchor), _) => (anchor.output_of(timestamp), false),
+            (SegmentAnchor::AwaitingFirstLiveFrame { .. }, None) => (RelativeTime::ZERO, false),
             (SegmentAnchor::AwaitingFirstLiveFrame { preview }, Some(last_output)) => {
-                let gap = timestamp.ms_since(preview).clamp(1, MAX_FIRST_LIVE_FRAME_GAP_MS);
-                let base = last_output.after(gap);
-                self.anchor = SegmentAnchor::Anchored {
-                    cut: timestamp.into_cut_frame_timestamp(),
-                    base,
+                let gap = timestamp
+                    .since(preview)
+                    .clamp(MIN_FIRST_LIVE_FRAME_GAP, MAX_FIRST_LIVE_FRAME_GAP);
+                let base = last_output.after_recorded(gap);
+                self.anchor = SegmentAnchor::LiveEdge {
+                    anchor: Anchor { cut: timestamp, base },
+                    ceiling: LiveClock {
+                        started_at: now,
+                        started_output: base,
+                    },
                 };
-                base
+                (base, true)
+            }
+            (SegmentAnchor::LiveEdge { ceiling, .. }, Some(last_output)) if went_back => {
+                let base = last_output.next();
+                self.anchor = SegmentAnchor::LiveEdge {
+                    anchor: Anchor { cut: timestamp, base },
+                    ceiling,
+                };
+                (base, true)
+            }
+            (SegmentAnchor::LiveEdge { anchor, ceiling }, _) => {
+                let wanted = anchor.output_of(timestamp);
+                let ceiling_now = ceiling.output_at(now);
+                if ceiling_now.after_elapsed(MAX_LIVE_LEAD) < wanted {
+                    // The previous anchor sat on a held frame (for example a recorder's pending buffer),
+                    // so re-cutting here keeps the viewer from waiting through the old stillness again.
+                    self.anchor = SegmentAnchor::LiveEdge {
+                        anchor: Anchor {
+                            cut: timestamp,
+                            base: ceiling_now,
+                        },
+                        ceiling,
+                    };
+                    (ceiling_now, true)
+                } else {
+                    (wanted, false)
+                }
             }
         };
+
+        let previous_output = self.last_output;
+        let output = match previous_output {
+            Some(last_output) if wanted <= last_output => last_output.next(),
+            _ => wanted,
+        };
         self.last_output = Some(output);
-        output
+
+        // The encoder budgets bits by duration, so idle time before a frame must not count as that frame's length.
+        let duration = previous_output.map_or(FIRST_FRAME_DURATION, |previous| {
+            FrameDuration(output.ms_since(previous)).clamp(MIN_FRAME_DURATION, MAX_FRAME_DURATION)
+        });
+        (
+            PlacedFrame {
+                timestamp: output,
+                duration,
+            },
+            recut,
+        )
+    }
+
+    fn should_skip_encode(
+        &self,
+        timestamp: AbsoluteTime,
+        now: Instant,
+        processing_time: Duration,
+        frames_since_last_encode: u32,
+    ) -> bool {
+        if !(frames_since_last_encode < MAX_CONSECUTIVE_FRAME_SKIPS) {
+            return false;
+        }
+        let mut preview = *self;
+        let (placed, recut) = preview.place_step(timestamp, now);
+        // A frame that anchors or re-cuts the timeline carries a new live edge and must not be dropped.
+        if recut {
+            return false;
+        }
+        let processing_ms = u64::try_from(processing_time.as_millis()).unwrap_or(u64::MAX);
+        placed.timestamp.as_u64() < processing_ms
     }
 }
 
@@ -340,6 +508,11 @@ enum FrameOrigin {
     Recorded,
     /// The picture a live-edge viewer joins on: the last one recorded before it arrived.
     LiveEdgePicture,
+}
+
+enum FrameProcessing {
+    OpenedNewSegment,
+    CodecTime(Duration),
 }
 
 struct PendingFrame {
@@ -372,6 +545,7 @@ struct PendingBlockGroup {
 
 struct ClipNormalizer {
     clip_sequence: u64,
+    start_at: StartAt,
     clip: RecordingClip,
     reader_head: u64,
     decoder: TagDecoder<MatroskaSpec>,
@@ -388,7 +562,6 @@ struct ClipNormalizer {
     output_segment: Option<OutputSegment>,
     next_segment_sequence: u64,
     processing_time: Duration,
-    first_frame_timestamp: Option<AbsoluteTime>,
     frames_since_last_encode: u32,
     sender: mpsc::Sender<anyhow::Result<SegmentEvent>>,
     config: SessionConfig,
@@ -411,6 +584,7 @@ impl ClipNormalizer {
         };
         Ok(Self {
             clip_sequence,
+            start_at,
             clip,
             reader_head,
             decoder: new_decoder(),
@@ -427,7 +601,6 @@ impl ClipNormalizer {
             output_segment: None,
             next_segment_sequence,
             processing_time: Duration::ZERO,
-            first_frame_timestamp: None,
             frames_since_last_encode: 0,
             sender,
             config,
@@ -435,8 +608,22 @@ impl ClipNormalizer {
     }
 
     fn scan_available(&mut self) -> anyhow::Result<()> {
-        let mut process_frame = Self::process_frame;
-        self.scan_available_with(&mut process_frame)
+        // Hold one decoded tag back so adaptive frame skip only ever drops a frame when a newer one is already
+        // queued behind it; the latest available picture is always encoded before returning.
+        let mut pending: Option<PendingFrame> = None;
+        let mut enqueue = |this: &mut Self, frame: PendingFrame| {
+            if let Some(previous) = pending.replace(frame) {
+                this.process_frame_from(previous, FrameOrigin::Recorded, true)?;
+            }
+            Ok(())
+        };
+        self.scan_available_with(&mut enqueue)?;
+        if let Some(last) = pending
+            && !self.sender.is_closed()
+        {
+            self.process_frame_from(last, FrameOrigin::Recorded, false)?;
+        }
+        Ok(())
     }
 
     fn scan_available_with<F>(&mut self, process_frame: &mut F) -> anyhow::Result<()>
@@ -711,19 +898,26 @@ impl ClipNormalizer {
     }
 
     fn process_frame(&mut self, frame: PendingFrame) -> anyhow::Result<()> {
-        self.process_frame_from(frame, FrameOrigin::Recorded)
+        self.process_frame_from(frame, FrameOrigin::Recorded, false)
     }
 
     fn show_live_edge_picture(&mut self, frame: PendingFrame) -> anyhow::Result<()> {
-        self.process_frame_from(frame, FrameOrigin::LiveEdgePicture)
+        self.process_frame_from(frame, FrameOrigin::LiveEdgePicture, false)
     }
 
-    fn process_frame_from(&mut self, frame: PendingFrame, origin: FrameOrigin) -> anyhow::Result<()> {
-        let should_skip_encode = self.should_skip_encode(frame.timestamp);
-        let processing_started = Instant::now();
-        let result = self.process_frame_with_skip(frame, should_skip_encode, origin);
-        self.processing_time += processing_started.elapsed();
-        result
+    fn process_frame_from(&mut self, frame: PendingFrame, origin: FrameOrigin, allow_skip: bool) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let should_skip_encode = allow_skip && self.should_skip_encode(frame.timestamp, now);
+        match self.process_frame_with_skip(frame, should_skip_encode, origin, now)? {
+            FrameProcessing::OpenedNewSegment => {
+                // Segment teardown and encoder setup are one-time costs, not per-frame encode debt.
+                self.processing_time = Duration::ZERO;
+            }
+            FrameProcessing::CodecTime(codec_time) => {
+                self.processing_time += codec_time;
+            }
+        }
+        Ok(())
     }
 
     fn process_frame_with_skip(
@@ -731,12 +925,15 @@ impl ClipNormalizer {
         frame: PendingFrame,
         should_skip_encode: bool,
         origin: FrameOrigin,
-    ) -> anyhow::Result<()> {
+        now: Instant,
+    ) -> anyhow::Result<FrameProcessing> {
+        let decode_started = Instant::now();
         let input_decoder = self
             .input_decoder
             .get_or_insert_with(|| InputDecoder::new(frame.codec, self.config.encoder_threads));
 
         let decoded = input_decoder.decode(&frame.data)?;
+        let decode_time = decode_started.elapsed();
         let dimensions = decoded.dimensions;
         let new_segment = next_segment_info(
             self.output_segment.as_ref().map(|segment| segment.dimensions),
@@ -746,7 +943,7 @@ impl ClipNormalizer {
 
         if new_segment.is_none() && should_skip_encode {
             self.frames_since_last_encode += 1;
-            return Ok(());
+            return Ok(FrameProcessing::CodecTime(decode_time));
         }
         self.frames_since_last_encode = 0;
 
@@ -757,33 +954,35 @@ impl ClipNormalizer {
                 .finish()?;
         }
 
+        let opened_new_segment = new_segment.is_some();
         if let Some(info) = new_segment {
-            let timeline = match origin {
-                FrameOrigin::Recorded => OutputTimeline::starting_at(frame.timestamp),
-                FrameOrigin::LiveEdgePicture => OutputTimeline::previewing(frame.timestamp),
-            };
+            let timeline = OutputTimeline::opening_with(frame.timestamp, origin, self.start_at, now);
             self.output_segment = Some(OutputSegment::new(self.sender.clone(), info, self.config, timeline)?);
             self.next_segment_sequence = self
                 .next_segment_sequence
                 .checked_add(1)
                 .context("segment sequence overflow")?;
         }
-        self.output_segment
+        let encode_time = self
+            .output_segment
             .as_mut()
             .context("output segment is missing")?
-            .encode(&decoded.image, frame.timestamp)?;
+            .encode(&decoded.image, frame.timestamp, now)?;
 
-        Ok(())
+        Ok(if opened_new_segment {
+            FrameProcessing::OpenedNewSegment
+        } else {
+            FrameProcessing::CodecTime(decode_time + encode_time)
+        })
     }
 
-    fn should_skip_encode(&mut self, timestamp: AbsoluteTime) -> bool {
-        let first_timestamp = *self.first_frame_timestamp.get_or_insert(timestamp);
-        let media_advanced_ms = timestamp.ms_since(first_timestamp);
-        let processing_ms = u64::try_from(self.processing_time.as_millis()).unwrap_or(u64::MAX);
-
+    fn should_skip_encode(&self, timestamp: AbsoluteTime, now: Instant) -> bool {
         self.config.adaptive_frame_skip
-            && media_advanced_ms < processing_ms
-            && self.frames_since_last_encode < MAX_CONSECUTIVE_FRAME_SKIPS
+            && self.output_segment.as_ref().is_some_and(|segment| {
+                segment
+                    .timeline
+                    .should_skip_encode(timestamp, now, self.processing_time, self.frames_since_last_encode)
+            })
     }
 
     fn replay_latest_gop_with<F>(&mut self, replay_point: ReplayPoint, process_frame: &mut F) -> anyhow::Result<()>
@@ -1032,30 +1231,28 @@ impl OutputSegment {
         })
     }
 
-    fn encode(&mut self, image: &VpxImage<'_>, timestamp: AbsoluteTime) -> anyhow::Result<()> {
-        let previous_output = self.timeline.last_output;
-        let relative_timestamp = self.timeline.place(timestamp);
-        // The encoder budgets bits by duration, so the idle time before a frame must not count as that frame's length.
-        let duration = previous_output.map_or(FIRST_FRAME_DURATION_MS, |previous| {
-            relative_timestamp.ms_since(previous).clamp(1, MAX_FRAME_DURATION_MS)
-        });
+    fn encode(&mut self, image: &VpxImage<'_>, timestamp: AbsoluteTime, now: Instant) -> anyhow::Result<Duration> {
+        let placed = self.timeline.place(timestamp, now);
 
         let cluster_timestamp_expired = self
             .cluster_timestamp
-            .is_some_and(|cluster_timestamp| MAX_WEBM_BLOCK_TIMESTAMP < relative_timestamp.ms_since(cluster_timestamp));
+            .is_some_and(|cluster_timestamp| MAX_WEBM_BLOCK_TIMESTAMP < placed.timestamp.ms_since(cluster_timestamp));
 
         let flags = if self.cluster_timestamp.is_none() || cluster_timestamp_expired {
             VPX_EFLAG_FORCE_KF
         } else {
             0
         };
+        let encode_started = Instant::now();
         self.encoder.encode_frame(
             image,
-            i64::try_from(relative_timestamp.as_u64()).context("relative timestamp is too large")?,
-            usize::try_from(duration).unwrap_or(usize::MAX),
+            i64::try_from(placed.timestamp.as_u64()).context("relative timestamp is too large")?,
+            placed.duration.as_usize(),
             flags,
         )?;
-        self.write_encoded_frames()
+        let encode_time = encode_started.elapsed();
+        self.write_encoded_frames()?;
+        Ok(encode_time)
     }
 
     fn write_encoded_frames(&mut self) -> anyhow::Result<()> {
