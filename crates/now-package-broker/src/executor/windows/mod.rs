@@ -1037,7 +1037,8 @@ fn elevated_plan_module_folders(
 /// As LocalSystem it takes `TEMP` from the machine environment, `C:\Windows\Temp`, where users can create entries, so a user could swap a download before the run executes it, while the run's temporary folder is in a profile only administrators can write.
 /// The argument also overrides a `cacheLocation` set in Chocolatey's configuration, which could name a shared folder.
 ///
-/// The argument doesn't cover the folders Chocolatey deletes from the machine `TEMP` at the end of a LocalSystem run; `machine_temp` secures those.
+/// The argument covers neither the folders Chocolatey deletes from the machine `TEMP` at the end of a LocalSystem run nor the cache of a Chocolatey run that a package script starts, which gets no such argument and, as LocalSystem, uses `chocolatey` in the machine `TEMP`.
+/// `machine_temp` secures those folders.
 fn elevated_main_command<'a>(
     command: &'a [String],
     elevated: &ElevatedEnvironment,
@@ -2849,6 +2850,7 @@ mod tests {
     /// Runs an elevated Chocolatey plan as LocalSystem from session 0, as the broker does once it has the requester's linked token.
     ///
     /// CI prepares the runner first: it sets `BROKER_E2E_USER_VARIABLE` and a user module folder in the logged-on user's `HKCU\Environment`, shows that a Chocolatey run as that user sees both, and publishes a probe package whose script reports what it sees.
+    /// The probe's script also starts a nested Chocolatey run of a second package, whose script reports the cache folder that run uses.
     /// The plan also kills a process the user runs, while a process of the same name in session 0 must survive.
     // oracle: reference the identity, session and environment the package script of a Chocolatey run reports, and Windows' own process list
     #[test]
@@ -3038,6 +3040,13 @@ mod tests {
                 "{key}{temp} is not in the run's profile"
             );
         }
+        // A nested run gets no `--cache-location`, so it uses the machine `TEMP`'s `chocolatey`, which the broker secures; the CI script checks that folder after the plan.
+        let nested_cache = reported("nested-temp=");
+        assert_eq!(
+            nested_cache.trim_end_matches('\\').to_lowercase(),
+            format!(r"{system_root}\Temp\chocolatey").to_lowercase(),
+            "the nested Chocolatey run doesn't use the machine TEMP's chocolatey folder"
+        );
 
         // A second plan secures the cleanup folders again, and its Chocolatey run, whose cleanup can't delete them, still succeeds.
         let mut command = ctx.command.clone();

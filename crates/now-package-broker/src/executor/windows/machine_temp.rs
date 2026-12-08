@@ -1,9 +1,11 @@
-//! Folders of the machine `TEMP` that Chocolatey deletes when it runs as LocalSystem, secured for the whole of each such run.
+//! Folders of the machine `TEMP` that Chocolatey uses when it runs as LocalSystem, secured for the whole of each such run.
 //!
 //! As LocalSystem, Chocolatey takes its temporary folder from the machine environment, where users can create entries.
 //! At the end of every run it deletes `NuGetScratch` and `x\nuget` there recursively, after clearing the ReadOnly, Hidden and System attributes of every file below them.
 //! A user who created a junction at `x`, or at or below `NuGetScratch`, would have SYSTEM change or delete files anywhere.
-//! Before each run, the broker leaves both folders, `NuGetScratch` and `x`, as folders only administrators can change, and keeps them open until the run ends.
+//! A Chocolatey run that a package script starts gets no `--cache-location`, unlike the plan's own, so it downloads installers into `chocolatey` there and runs them.
+//! A user who could change that folder could swap a download before SYSTEM runs it.
+//! Before each run, the broker leaves the three folders, `NuGetScratch`, `x` and `chocolatey`, as folders only administrators can change, and keeps them open until the run ends.
 //! While they are open, nobody can delete or rename them, so the run's own cleanup fails to delete `NuGetScratch`, which stays for the next run.
 //! It also runs one such plan at a time, since a plan's handles would make another plan's checks fail.
 //!
@@ -71,8 +73,8 @@ unsafe extern "system" {
     ) -> NTSTATUS;
 }
 
-/// The folders of the machine `TEMP` that Chocolatey deletes, or whose child it deletes, as LocalSystem.
-const CLEANUP_FOLDERS: [&str; 2] = ["NuGetScratch", "x"];
+/// The folders of the machine `TEMP` that Chocolatey uses as LocalSystem: the two it deletes, or whose child it deletes, and the download cache of a run without `--cache-location`.
+const CLEANUP_FOLDERS: [&str; 3] = ["NuGetScratch", "x", "chocolatey"];
 
 /// Times a cleanup folder is cleared and created, since another process can take its name in between.
 const CREATE_ATTEMPTS: usize = 3;
@@ -101,23 +103,25 @@ pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::
 ///
 /// Securing touches only a few local folders and normally takes milliseconds.
 /// Taking longer usually means another process is holding up an open, for example with an oplock it doesn't release, and users can create such entries in the machine `TEMP`.
-/// A long walk of what is below the folders, for example many entries under `x`, takes longer too, and `CancelSynchronousIo` can't shorten it.
+/// A long walk of what is below the folders, for example a large download cache in `chocolatey`, takes longer too, and `CancelSynchronousIo` can't shorten it.
 ///
-/// UNTESTED: The walk of what is below `x` stays well within this deadline.
-/// Once `x` is secured, only administrators and SYSTEM can add entries below it, and no broker run writes there, since Chocolatey's NuGet works in the run's own `TEMP`.
-/// A walk that outlasted the deadline would refuse every LocalSystem Chocolatey plan, with an error naming the entry the walk was on.
-/// When changing this deadline, or when a Chocolatey or NuGet version changes where it writes, check that nothing makes `x` grow from run to run.
+/// UNTESTED: The walk of what is below `x` and `chocolatey` stays well within this deadline.
+/// Once they are secured, only administrators and SYSTEM can add entries below them.
+/// No broker run writes below `x`, since Chocolatey's NuGet works in the run's own `TEMP`, but each Chocolatey run that a package script starts downloads into `chocolatey`, which grows with each such run.
+/// A walk that outlasts the deadline refuses every LocalSystem Chocolatey plan, with an error naming the entry the walk was on, until an administrator clears the folder.
+/// When changing this deadline, or when a Chocolatey or NuGet version changes where it writes, check what makes these folders grow from run to run.
 const SECURE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Leave each folder Chocolatey deletes from the machine `TEMP` as a folder only administrators can change, and keep it open until the returned guard is dropped.
+/// Leave each folder Chocolatey uses in the machine `TEMP` as a folder only administrators can change, and keep it open until the returned guard is dropped.
 ///
 /// Nothing is secured when the machine `TEMP` resolves into `run_profile`, the profile folder of the plan whose environment `vars` is.
 /// Securing that is canceled, or passes [`SECURE_DEADLINE`], fails with every handle it opened closed again.
 /// Only waits that `CancelSynchronousIo` interrupts end early, so the time it takes is not a hard limit.
 //
 // FIXME: The broker protects these folders only because Chocolatey, as LocalSystem, deletes `NuGetScratch` and `x\nuget` from the machine `TEMP`, where users can create entries, at the end of every run.
-// Its temporary-path lookup reads the machine `TEMP` from the registry for SYSTEM, whatever the run's own `TEMP` is, and no setting moves these folders.
-// Move the cleanup into a folder private to the run, and drop this protection, once Chocolatey allows it.
+// Its temporary-path lookup reads the machine `TEMP` from the registry for SYSTEM, whatever the run's own `TEMP` is, and no setting moves `NuGetScratch` and `x`.
+// A Chocolatey run that a package script starts also takes its download cache from there, unless Chocolatey's configuration sets `cacheLocation`, since only the plan's own run gets `--cache-location`.
+// Move the cleanup and that cache into folders private to the run, and drop this protection, once Chocolatey allows it.
 pub(super) fn secure_cleanup_folders(
     vars: &HashMap<String, String>,
     run_profile: &Path,
@@ -719,6 +723,28 @@ pub(super) mod tests {
                 "{case}: the planted entry is not in the renamed folder"
             );
             drop(folders);
+        }
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn every_folder_local_system_chocolatey_uses_is_secured() {
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        // Chocolatey deletes `NuGetScratch` and `x\nuget` at the end of a run, and a run that a package script starts downloads into `chocolatey`.
+        let names = ["NuGetScratch", "x", "chocolatey"];
+        for name in names {
+            create_folder(
+                &temp.path().join(name),
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        }
+
+        let _folders = secure_cleanup_folders_in(temp.path(), &CLEANUP_FOLDERS, None, &AtomicBool::new(false))
+            .expect("secure the cleanup folders");
+
+        for name in names {
+            assert_admin_only_folder(&temp.path().join(name));
         }
     }
 

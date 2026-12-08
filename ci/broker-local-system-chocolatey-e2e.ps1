@@ -8,11 +8,13 @@ Prepares the runner, then runs the ignored test `local_system_runs_an_elevated_c
 The preparation sets `BROKER_E2E_USER_VARIABLE` and a user module folder in the runner user's `HKCU\Environment`.
 It limits the runner's machine module folders to administrators, as the broker requires of every folder an elevated Chocolatey run loads modules from.
 It publishes a probe package, whose script reports its identity, session, `TEMP`, that variable and whether that module is available, in a folder source only administrators can write.
+The probe's script also installs a second package through a nested Chocolatey run, whose script reports the cache folder that run uses.
 It then installs the probe as the runner user, which must see the variable and the module, so the test's checks can fail.
 
 As LocalSystem, Chocolatey deletes `NuGetScratch` from the machine `TEMP` at the end of every run, after clearing the attributes of every file below it, through any junction.
 The runner user plants such a junction to a read-only file: a LocalSystem Chocolatey run outside the broker must clear the file's attribute, and the broker's run must leave it.
 The broker's run must also delete the junction rather than rename it, and leave `NuGetScratch` and `x` there as folders only administrators can change; `NuGetScratch` is still there because the broker keeps it open while Chocolatey tries to delete it.
+A nested Chocolatey run as LocalSystem downloads into `chocolatey` there, so the runner user plants that folder for users to change, and the broker's run must leave it as a folder only administrators can change too.
 A second plan of the same broker process must secure the folders again, and its Chocolatey run must still succeed.
 
 Changing machine ACLs and Chocolatey sources is only allowed on a disposable GitHub-hosted runner.
@@ -35,11 +37,13 @@ function Invoke-Checked {
 
 $testName = 'executor::windows::tests::local_system_runs_an_elevated_chocolatey_plan_in_session_0'
 $packageId = 'brokere2eprobe'
+$nestedId = 'brokere2enested'
 $sourceName = 'broker-e2e'
 $userValue = 'set-by-the-requester'
 $work = Join-Path $Env:RUNNER_TEMP 'broker-local-system-chocolatey'
 $userModules = Join-Path $work 'user-modules'
 $probe = Join-Path $work 'probe'
+$nested = Join-Path $work 'nested'
 $packageSource = Join-Path $Env:ProgramData 'broker-e2e-packages'
 # Only SYSTEM and Administrators change these folders, and users read them.
 $adminOnly = @('/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX')
@@ -60,7 +64,7 @@ $testExe = [System.IO.Path]::GetFullPath($testExe)
 $previousVariable = [Environment]::GetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', 'User')
 $previousModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'User')
 try {
-    New-Item -ItemType Directory -Force -Path (Join-Path $userModules 'BrokerE2EMarker'), (Join-Path $probe 'tools') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $userModules 'BrokerE2EMarker'), (Join-Path $probe 'tools'), (Join-Path $nested 'tools') | Out-Null
     Set-Content -Path (Join-Path $userModules 'BrokerE2EMarker\BrokerE2EMarker.psm1') -Value 'function Get-BrokerE2EMarker { "marker" }'
     [Environment]::SetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', $userValue, 'User')
     [Environment]::SetEnvironmentVariable('PSModulePath', $userModules, 'User')
@@ -77,19 +81,26 @@ try {
 
     New-Item -ItemType Directory -Force -Path $packageSource | Out-Null
     Invoke-Checked 'limiting the package source to administrators' { icacls $packageSource @adminOnly /Q }
-    Set-Content -Path (Join-Path $probe "$packageId.nuspec") -Value @(
-        '<?xml version="1.0"?>'
-        '<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">'
-        '  <metadata>'
-        "    <id>$packageId</id>"
-        '    <version>1.0.0</version>'
-        "    <title>$packageId</title>"
-        '    <authors>Devolutions</authors>'
-        '    <description>Reports the identity and environment its install script sees.</description>'
-        '  </metadata>'
-        '  <files><file src="tools\**" target="tools" /></files>'
-        '</package>'
-    )
+    foreach ($package in @(
+            @{ Id = $packageId; Folder = $probe; Description = 'Reports the identity and environment its install script sees.' }
+            @{ Id = $nestedId; Folder = $nested; Description = 'Reports the cache folder of the Chocolatey run that installs it.' }
+        )) {
+        Set-Content -Path (Join-Path $package.Folder "$($package.Id).nuspec") -Value @(
+            '<?xml version="1.0"?>'
+            '<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">'
+            '  <metadata>'
+            "    <id>$($package.Id)</id>"
+            '    <version>1.0.0</version>'
+            "    <title>$($package.Id)</title>"
+            '    <authors>Devolutions</authors>'
+            "    <description>$($package.Description)</description>"
+            '  </metadata>'
+            '  <files><file src="tools\**" target="tools" /></files>'
+            '</package>'
+        )
+    }
+    # Chocolatey sets a package script's `TEMP` to the cache folder of the run.
+    Set-Content -Path (Join-Path $nested 'tools\chocolateyInstall.ps1') -Value 'Write-Host "BROKER_E2E nested-temp=$env:TEMP"'
     Set-Content -Path (Join-Path $probe 'tools\chocolateyInstall.ps1') -Value @(
         'function Write-Report($Key, $Value) { Write-Host "BROKER_E2E $Key=$Value" }'
         'Write-Report identity ([Security.Principal.WindowsIdentity]::GetCurrent().Name)'
@@ -101,12 +112,17 @@ try {
         'New-Item -ItemType File -Path $created -Force | Out-Null'
         'Write-Report created-owner ([IO.File]::GetAccessControl($created).GetOwner([Security.Principal.SecurityIdentifier]).Value)'
         'Remove-Item $created'
+        ('& "$env:ChocolateyInstall\choco.exe" install {0} --source {1} -y --no-progress --force' -f $nestedId, $sourceName)
+        'if ($LASTEXITCODE -ne 0) { throw "the nested Chocolatey run failed with exit code $LASTEXITCODE" }'
         'Update-SessionEnvironment'
         'Write-Report refreshed-user-variable $env:BROKER_E2E_USER_VARIABLE'
         'Write-Report refreshed-temp $env:TEMP'
     )
     Invoke-Checked 'packing the probe package' {
         choco pack (Join-Path $probe "$packageId.nuspec") --output-directory $packageSource
+    }
+    Invoke-Checked 'packing the nested package' {
+        choco pack (Join-Path $nested "$nestedId.nuspec") --output-directory $packageSource
     }
     Invoke-Checked 'registering the probe source' {
         choco source add --name=$sourceName --source=$packageSource --priority=1
@@ -124,7 +140,7 @@ try {
             throw "the control install did not report '$expected', so the LocalSystem checks could not fail"
         }
     }
-    Invoke-Checked 'uninstalling the control install' { choco uninstall $packageId -y --no-progress }
+    Invoke-Checked 'uninstalling the control install' { choco uninstall $packageId $nestedId -y --no-progress }
 
     $machineTemp = [Environment]::ExpandEnvironmentVariables([Environment]::GetEnvironmentVariable('TEMP', 'Machine'))
     $scratch = Join-Path $machineTemp 'NuGetScratch'
@@ -156,6 +172,17 @@ try {
     Set-ScratchJunction
     $renamedBefore = @(Get-ChildItem -LiteralPath $machineTemp -Filter 'NuGetScratch.untrusted-*' -Force -Name)
 
+    # A cache folder users can change, as a user could create before any LocalSystem Chocolatey run.
+    $cache = Join-Path $machineTemp 'chocolatey'
+    $existing = Get-Item -LiteralPath $cache -Force -ErrorAction SilentlyContinue
+    if ($existing.LinkType) {
+        $existing.Delete()
+    } elseif ($existing) {
+        Remove-Item -LiteralPath $cache -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $cache | Out-Null
+    Invoke-Checked 'letting users change the planted cache folder' { icacls $cache /grant '*S-1-5-32-545:(OI)(CI)M' /Q }
+
     # PsExec drops the end of a LocalSystem process's output, so a batch file redirects it on that side.
     # Requiring one passed test keeps a renamed test from matching nothing and passing.
     $outPath = Join-Path $work 'local-system.out'
@@ -186,7 +213,7 @@ try {
         throw 'the LocalSystem plan renamed the junction the runner user planted at NuGetScratch rather than deleting it'
     }
     $administrators = 'S-1-5-18', 'S-1-5-32-544'
-    foreach ($name in 'NuGetScratch', 'x') {
+    foreach ($name in 'NuGetScratch', 'x', 'chocolatey') {
         $folder = Get-Item -LiteralPath (Join-Path $machineTemp $name) -Force -ErrorAction SilentlyContinue
         if (-not $folder) {
             throw "after the LocalSystem plan, the machine TEMP has no $name, so something deleted it while the broker kept it open"
@@ -203,7 +230,7 @@ try {
 } finally {
     [Environment]::SetEnvironmentVariable('BROKER_E2E_USER_VARIABLE', $previousVariable, 'User')
     [Environment]::SetEnvironmentVariable('PSModulePath', $previousModulePath, 'User')
-    choco uninstall $packageId -y --no-progress | Out-Null
+    choco uninstall $packageId $nestedId -y --no-progress | Out-Null
     choco source remove --name=$sourceName | Out-Null
     Remove-Item -Path $packageSource -Recurse -Force -ErrorAction SilentlyContinue
 }
