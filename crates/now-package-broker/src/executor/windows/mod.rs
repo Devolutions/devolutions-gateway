@@ -1037,8 +1037,9 @@ fn elevated_plan_module_folders(
 /// As LocalSystem it takes `TEMP` from the machine environment, `C:\Windows\Temp`, where users can create entries, so a user could swap a download before the run executes it, while the run's temporary folder is in a profile only administrators can write.
 /// The argument also overrides a `cacheLocation` set in Chocolatey's configuration, which could name a shared folder.
 ///
-/// The argument covers neither the folders Chocolatey deletes from the machine `TEMP` at the end of a LocalSystem run nor the cache of a Chocolatey run that a package script starts, which gets no such argument and, as LocalSystem, uses `chocolatey` in the machine `TEMP`.
-/// `machine_temp` secures those folders.
+/// The argument covers neither the folders Chocolatey deletes from the machine `TEMP` at the end of a LocalSystem run nor the cache of a Chocolatey run that a package script starts, which gets no such argument.
+/// As LocalSystem, such a run caches in `chocolatey` in the machine `TEMP`, which `machine_temp` secures with those folders, unless Chocolatey's configuration sets `cacheLocation`.
+/// It uses a configured `cacheLocation` as is, and only administrators can set one, since `verify_elevated_configuration_file` requires the configuration file to be changeable only by administrators.
 fn elevated_main_command<'a>(
     command: &'a [String],
     elevated: &ElevatedEnvironment,
