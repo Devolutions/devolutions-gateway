@@ -74,7 +74,10 @@ unsafe extern "system" {
 }
 
 /// The folders of the machine `TEMP` that Chocolatey uses as LocalSystem: the two it deletes, or whose child it deletes, and the download cache of a run without `--cache-location`.
-const CLEANUP_FOLDERS: [&str; 3] = ["NuGetScratch", "x", "chocolatey"];
+const CLEANUP_FOLDERS: [&str; 3] = ["NuGetScratch", "x", CACHE_FOLDER];
+
+/// The download cache of a LocalSystem Chocolatey run without `--cache-location` or a configured `cacheLocation`.
+const CACHE_FOLDER: &str = "chocolatey";
 
 /// Times a cleanup folder is cleared and created, since another process can take its name in between.
 const CREATE_ATTEMPTS: usize = 3;
@@ -165,9 +168,11 @@ impl Drop for WaitingPlan<'_> {
 /// A long walk of what is below the folders, for example a large download cache in `chocolatey`, takes longer too, and `CancelSynchronousIo` can't shorten it.
 ///
 /// UNTESTED: The walk of what is below `x` and `chocolatey` stays well within this deadline.
-/// Once they are secured, only administrators and SYSTEM can add entries below them.
-/// No broker run writes below `x`, since Chocolatey's NuGet works in the run's own `TEMP`, but each Chocolatey run that a package script starts downloads into `chocolatey`, which grows with each such run.
-/// A walk that outlasts the deadline refuses every LocalSystem Chocolatey plan, with an error naming the entry the walk was on, until an administrator clears the folder.
+/// Once they are secured, only administrators and SYSTEM can add entries below them, and no broker run writes below `x`, since Chocolatey's NuGet works in the run's own `TEMP`.
+/// `chocolatey` grows, though: Chocolatey runs that a plan's package scripts start, and Chocolatey runs as SYSTEM outside the broker that set no `cacheLocation`, such as scheduled tasks and management tools, download into it.
+/// Chocolatey also gives package scripts that folder as their `TEMP`, so installers leave their temporary files there.
+/// A walk that outlasts the deadline refuses every LocalSystem Chocolatey plan, with an error that names the folder and says that clearing it lets plans run again, until an administrator clears it.
+/// DGW-537 tracks recovering without an administrator.
 /// When changing this deadline, or when a Chocolatey or NuGet version changes where it writes, check what makes these folders grow from run to run.
 const SECURE_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -286,7 +291,24 @@ fn secure_cleanup_folders_in(
 
     let mut handles = Vec::with_capacity(names.len());
     for name in names {
-        handles.push(secure_cleanup_folder(&temp_folder, &temp.join(name), name, stop)?);
+        let path = temp.join(name);
+        // Securing that the deadline stopped fails even when the folder's check finished after it, so that the refusal names the folder whose check outlasted it.
+        // UNTESTED: A check of `chocolatey` that finishes only after the deadline, as a walk of a large cache that `CancelSynchronousIo` never caught in an I/O would, still gets the advice to clear the folder.
+        // The tests stop securing with an oplock, whose canceled open fails the check; check that `ensure_not_stopped` still follows each folder's securing.
+        let secured = secure_cleanup_folder(&temp_folder, &path, name, stop)
+            .and_then(|folder| ensure_not_stopped(stop).map(|()| folder))
+            .map_err(|error| {
+                // The cache grows from run to run until its check outlasts the deadline; see `SECURE_DEADLINE`.
+                if *name == CACHE_FOLDER && stop.load(Ordering::SeqCst) {
+                    error.context(format!(
+                        "the check of Chocolatey's cache folder '{}' didn't finish in time; clearing that folder lets elevated Chocolatey operations run again",
+                        path.display()
+                    ))
+                } else {
+                    error
+                }
+            })?;
+        handles.push(secured);
     }
 
     Ok(CleanupFolders { _handles: handles })
@@ -1308,24 +1330,25 @@ pub(super) mod tests {
         }
     }
 
-    /// Run the bounded securing of a temporary folder whose `NAME` is a file held with an oplock, canceling after `cancel_after` if given, and return the folder's path and the outcome.
+    /// Run the bounded securing of the one folder in `names` in a temporary folder where it is a file held with an oplock, canceling after `cancel_after` if given, and return the temporary folder's path and the outcome.
     ///
     /// The oplock is released before the securing thread is joined, so a securing that ignores its bounds fails the test instead of hanging it.
     fn secure_held_file(
+        names: &'static [&'static str; 1],
         deadline: Duration,
         cancel_after: Option<Duration>,
         within: Duration,
     ) -> (PathBuf, anyhow::Result<()>) {
         let temp = tempfile::tempdir().expect("create the temporary folder");
         let temp_path = temp.path().to_owned();
-        let path = temp.path().join(NAME);
+        let path = temp.path().join(names[0]);
         std::fs::write(&path, "planted").expect("plant the file");
         let held = HeldFile::new(&path);
         let cancel = CancellationToken::new();
         let securing = std::thread::spawn({
             let temp = temp.path().to_owned();
             let cancel = cancel.clone();
-            move || secure_cleanup_folders_bounded(&temp, &[NAME], None, &cancel, deadline).map(drop)
+            move || secure_cleanup_folders_bounded(&temp, names, None, &cancel, deadline).map(drop)
         });
 
         if let Some(cancel_after) = cancel_after {
@@ -1349,7 +1372,7 @@ pub(super) mod tests {
     // oracle: regression DGW-535
     #[test]
     fn securing_a_file_held_with_an_oplock_ends_at_the_deadline() {
-        let (temp, outcome) = secure_held_file(Duration::from_secs(1), None, Duration::from_secs(10));
+        let (temp, outcome) = secure_held_file(&[NAME], Duration::from_secs(1), None, Duration::from_secs(10));
         let error = outcome.expect_err("securing held up by another process must refuse the plan");
 
         assert!(!is_canceled_error(&error), "{error:#}");
@@ -1357,12 +1380,33 @@ pub(super) mod tests {
         assert!(message.contains(&temp.display().to_string()), "{message}");
         // The securing thread's own failure stays as the cause of the deadline message.
         assert!(1 < error.chain().count(), "{message}");
+        // oracle: mutant advice to clear a folder other than Chocolatey's cache
+        assert!(!message.contains("clearing that folder"), "{message}");
+    }
+
+    // oracle: regression DGW-537
+    #[test]
+    fn securing_stopped_at_the_deadline_on_the_cache_folder_says_how_to_recover() {
+        let (temp, outcome) = secure_held_file(&[CACHE_FOLDER], Duration::from_secs(1), None, Duration::from_secs(10));
+        let error = outcome.expect_err("securing held up by another process must refuse the plan");
+
+        let message = format!("{error:#}");
+        let cache = temp.join(CACHE_FOLDER).display().to_string();
+        assert!(
+            error.chain().any(|cause| {
+                let cause = cause.to_string();
+                cause.contains(&cache)
+                    && cause.contains("clearing that folder lets elevated Chocolatey operations run again")
+            }),
+            "{message}"
+        );
     }
 
     // oracle: regression DGW-535
     #[test]
     fn securing_a_file_held_with_an_oplock_returns_when_canceled() {
         let (_, outcome) = secure_held_file(
+            &[NAME],
             Duration::from_secs(600),
             Some(Duration::from_millis(300)),
             Duration::from_secs(10),

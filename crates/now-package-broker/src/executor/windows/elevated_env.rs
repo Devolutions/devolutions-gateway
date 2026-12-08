@@ -236,7 +236,7 @@ pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> S
 ///
 /// A LocalSystem plan gets the requester's names too, which keeps its `TEMP` in the run's profile.
 /// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` is neither `SYSTEM` nor the computer account.
-/// SYSTEM's own value, `%USERPROFILE%\AppData\Local\Temp`, then expands into the run's profile.
+/// SYSTEM's own value then expands into the run's profile, as long as it is Windows' default, `%USERPROFILE%\AppData\Local\Temp`, which only administrators and SYSTEM can change.
 /// A refresh leaves the machine's `SYSTEM` in an unset or empty `USERNAME`, so later refreshes skip the user value.
 fn set_account_variables(vars: &mut HashMap<String, String>, account: &anyhow::Result<AccountWithType>) {
     match account {
