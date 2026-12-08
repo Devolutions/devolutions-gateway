@@ -516,6 +516,7 @@ When the Agent service stops during the wait, the Agent stops waiting, and the r
 UniGetUI rejects any other argument member before submitting the request to the Broker.
 The operation type is exactly one of `install`, `update` or `uninstall`.
 Remote writes allow install, update and uninstall for Broker-supported managers when they run unelevated with the target user's token.
+The Agent rejects every remote write for Chocolatey, because Chocolatey does not meet the exit-code condition below.
 An operation runs elevated only when its manager is WinGet and the administrator requests `Machine` execution scope.
 The Agent rejects `Machine` execution scope for other managers.
 When a Broker builder supports an installed-scope selector, it passes the selected row's reported scope to the manager.
@@ -524,7 +525,7 @@ An install may replace an existing installation when the manager cannot prevent 
 The Authority-to-Agent request contains an operation ID, operation type, manager, source, package ID, requested version when applicable, scope, target user UUID, registry epoch and selected row's reported scope when applicable, but no bypass token.
 An install requires a nonempty canonical Broker source name, not the inventory display label.
 An update may name its current execution feed or leave the source empty to use the manager's normal default feed.
-A Chocolatey update fails without installing the package when it is not installed, but may still install the dependencies its new version declares.
+Every Chocolatey update the Broker runs fails without installing the package when it is not installed, but may still install the dependencies its new version declares.
 Uninstall uses no feed and carries an empty source.
 For WinGet update and uninstall, the administrator selects the package by manager and package ID and chooses its execution scope independently of the row's reported scope.
 For other managers, update and uninstall identify the installed package by manager, package ID and the selected inventory row's raw `reported_scope` without proving its original source.
