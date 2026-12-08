@@ -77,6 +77,11 @@ pub(super) struct PlanJob {
 
 impl PlanJob {
     /// Create the job, which ends its processes when it closes.
+    ///
+    /// The job also closes when the broker exits, and the broker runs in the Devolutions Agent service.
+    /// So an install that stops the Agent, such as an upgrade of the Agent's own package, ends the plan's processes when the Agent stops.
+    /// Chocolatey then doesn't record that install, and nothing after it in the same Chocolatey run happens.
+    /// The Agent updates itself through `devolutions-agent-updater`, which runs detached from the Agent so that it outlives the Agent's restart.
     pub(super) fn create() -> anyhow::Result<Self> {
         let deadline = Instant::now() + OperationTracker::operation_timeout();
 
