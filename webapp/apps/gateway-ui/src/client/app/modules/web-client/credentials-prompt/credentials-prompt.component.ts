@@ -1,6 +1,6 @@
 import { ChangeDetectorRef, Component, Input, OnDestroy } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import type { CredentialsRequirement } from '@devolutions/iron-remote-desktop-vnc';
+import type { CredentialsRequirement } from '@devolutions/iron-remote-desktop';
 import { Button } from 'primeng/button';
 import { Dialog } from 'primeng/dialog';
 import { InputText } from 'primeng/inputtext';
