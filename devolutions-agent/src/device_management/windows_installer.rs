@@ -179,6 +179,8 @@ impl Registrations {
 #[cfg(windows)]
 pub(super) struct Profiles {
     directories: Vec<std::path::PathBuf>,
+    /// The SID and profile directory of every account that has one.
+    accounts: Vec<(String, std::path::PathBuf)>,
     /// The profile list the directories were read from.
     listing: Option<Listing>,
 }
@@ -202,20 +204,31 @@ impl Profiles {
         // `ProfilesDirectory` is read after the listing captures the list key's state, so that the final recheck also covers a change to it.
         let listing = Listing::read(list, None)?;
         let mut directories = vec![expand_environment(&listing.key.get_hstring("ProfilesDirectory").ok()?)?];
+        let mut accounts = Vec::new();
         for sid in &listing.names {
             let key = super::ownership::open_without_links(&listing.key, sid, KEY_WOW64_64KEY.0)?;
             // SAFETY: `key` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
             unsafe { trust.verify_key(HKEY(key.as_raw()), "profile key") }.ok()?;
             match key.get_hstring("ProfileImagePath") {
-                Ok(image) => directories.push(expand_environment(&image)?),
+                Ok(image) => {
+                    let directory = expand_environment(&image)?;
+                    directories.push(directory.clone());
+                    accounts.push((sid.clone(), directory));
+                }
                 Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {}
                 Err(_) => return None,
             }
         }
         Some(Self {
             directories,
+            accounts,
             listing: Some(listing),
         })
+    }
+
+    /// Returns the SID and profile directory of every account that has one.
+    pub(super) fn accounts(&self) -> &[(String, std::path::PathBuf)] {
+        &self.accounts
     }
 
     /// Returns whether the profile list is still in the state it was read in, so that no profile added or moved since can have been missed.
@@ -236,7 +249,7 @@ impl Profiles {
 }
 /// Expands environment references the way Windows expands a `REG_EXPAND_SZ` value, from the Agent's environment.
 #[cfg(windows)]
-fn expand_environment(text: &windows_registry::HSTRING) -> Option<std::path::PathBuf> {
+pub(super) fn expand_environment(text: &windows_registry::HSTRING) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     use windows::core::PCWSTR;
 
@@ -433,6 +446,7 @@ mod tests {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
         let profiles = Profiles {
             directories: vec![r"C:\Users".into(), r"D:\Profiles\alice".into()],
+            accounts: Vec::new(),
             listing: None,
         };
 

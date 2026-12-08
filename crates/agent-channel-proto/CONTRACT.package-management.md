@@ -215,10 +215,30 @@ It is evidence for the Agent only, which never forwards it to the Authority.
 WinGet lists no machine entry with the architecture `Arm` on a supported system, and UniGetUI sends no `installedEntry` for one.
 `key` is the uninstall subkey name, verbatim.
 UniGetUI sends `installedEntry` for every WinGet row whose matched installation it knows, including rows linked to a catalog package.
-When `installedEntry` members would make the response exceed the frame size in `CONTRACT.package-management.md §registration`, UniGetUI omits `installedEntry` from every row instead of failing.
+When evidence members would make the response exceed the frame size in `CONTRACT.package-management.md §registration`, UniGetUI omits `installLocation` from every row instead of failing, and then `installedEntry` from every row if the response is still too large.
 The Agent treats an `installedEntry` as absent for that row, without failing the snapshot, when it is not an object, its `kind` is neither `Arp` nor `Msix`, or a member its `kind` requires is missing, not a string, or not one of the values above.
 For `Arp`, `key` must also be 1 to 255 characters with no backslash and no NUL; for `Msix`, both names must be nonempty with no backslash and no NUL.
 Other members are ignored.
+
+An installed-package item may also carry `installLocation`, an absolute local folder the manager reported for the package or derived from the root its listing read, without surrounding quotes.
+That folder may be shared by other packages of the same root.
+UniGetUI sends it on every row of a manager in the table below whose folder it knows, omits it when unknown, never sends it as null, and sends it on no `updates` item.
+It is evidence for the Agent only, which never forwards it to the Authority.
+For the managers below, `installLocation` is the folder that holds the package:
+
+| Manager | `installLocation` |
+| --- | --- |
+| `scoop` | `<root>\apps\<name>`, where `<root>` is the user or global Scoop root |
+| `pip` | the `site-packages` directory that holds the package's `<name>-<version>.dist-info` |
+| `uv` | the tool's environment, `<uv tool dir>\<tool>` |
+| `npm`, `bun` | `<prefix>\node_modules\<name>`, or `<prefix>\node_modules\@<scope>\<name>` for a scoped package |
+| `winps`, `pwsh` | the module's `InstalledLocation`, `...\<name>\<version>` |
+| `chocolatey` | `<ChocolateyInstall>\lib\<id>` |
+| `dotnet-tool` | `<tools root>\.store\<id>\<version>` for a global tool |
+
+For other managers, such as WinGet, the `installer` manager, Cargo (its root's `bin`) and vcpkg (`installed\<triplet>`), the folder is not specific to the package, so the Agent does not use it.
+The Agent treats an `installLocation` that is not a drive-letter path, `<letter>:\...` with no other `:` and no NUL, as absent for that row.
+This is looser than the plain local drive path rule for uninstall entries in §inventory, because the Agent compares the folder's resolved final path rather than the path as written.
 `GetInventorySnapshot` returns scan timestamps as RFC 3339 strings with UTC offset zero, at most nine fractional digits and no leap seconds.
 `installedPackages` lists packages only of managers whose `installedScan` is `Completed`, and `updates` lists updates only of managers whose `updatesCompletedAt` is a string.
 When UniGetUI cannot report its managers and copy their scans as `CONTRACT.package-management.md §inventory` requires, it answers `Failed` or `UnsupportedCommand` without a snapshot.
@@ -294,7 +314,7 @@ The Agent sets `available_version` only from an update whose installed version e
 The Authority does not treat an available version as proof or authorization.
 Every inventory request includes the target user UUID, as do install, update and uninstall requests.
 The ownership `scope` is `USER`, `MACHINE` or `UNKNOWN`.
-The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name, version or installed entry, establishes it alone.
+The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name, version, installed entry or install location, establishes it alone.
 
 The Agent opens every uninstall, Windows Installer registration and `ProfileList` key below without following a registry link at any level of its path; it reads `TSUserEnabled` through the system's own resolution of `CurrentControlSet`, which is itself a link.
 To tell whether two rows name the same installation, the Agent compares registry key names, MSIX package full names and package IDs after full Unicode uppercasing, which treats as one every pair of names the registry treats as one, and a few more, such as `ß` and `SS`.
@@ -337,6 +357,50 @@ A row with an `installedEntry` the Agent considers is classified from it alone:
 - `Arp` with `hive` `User`: `USER` when `key` is a user entry whose `DisplayVersion` equals the row's `version`, whatever the `view`.
 - `Msix`: `USER` when the package `packageFullName`, of family `packageFamilyName`, is registered for the target user, and the version field of `packageFullName` equals the row's `version`; a package an administrator provisioned for every user is registered per user, so it is `USER` too.
 
+A row of a manager in the `installLocation` table is classified from its `installLocation` when it has one.
+The Agent resolves the `installLocation` path with the rights of the user logged on to the endpoint's session, never its own, and requires that user to be the target user and the session to be active or disconnected.
+It resolves the folder's final path, after links and junctions, and reports `UNKNOWN` unless that path and the folder's contents hold the row's package and version:
+
+| Manager | The final path | The folder contains |
+| --- | --- | --- |
+| `scoop` | ends with `apps\<package ID>` | a file `<version>\scoop-manifest.json` or `<version>\manifest.json` |
+| `chocolatey` | ends with `lib\<package ID>` | a file `<package ID>.nuspec` declaring the row's version |
+| `uv` | ends with `<package ID>` | a file `uv-receipt.toml` and a file `Lib\site-packages\<name>-<version>.dist-info\METADATA` recording the package and version |
+| `npm`, `bun` | ends with `node_modules\<package ID>` and holds no other `node_modules` component, where `/` in a scoped package ID `@<scope>/<name>` separates two components | a file `package.json` whose `name` is the package ID and whose `version` is the row's version |
+| `winps`, `pwsh` | ends with `Modules\<package ID>\<version>` | a file `<package ID>.psd1` |
+| `dotnet-tool` | ends with `.store\<package ID>\<version>` | a file `<package ID>\<version>\<package ID>.nuspec` declaring the row's version |
+| `pip` | any | a file `<name>-<version>.dist-info\METADATA` recording the package and version |
+
+For `uv` and `pip`, `<name>` is the package ID lowercased with each run of `-`, `_` and `.` replaced by one `_`, or the package ID with each `-` replaced by `_`.
+A `METADATA` file records the package and version when, among the header lines before its first empty line, exactly one `Name` field and exactly one `Version` field appear, field names comparing ignoring ASCII case.
+The `Name` value must normalize as `<name>` does to the package ID's normalized name, and the trimmed `Version` value must equal the row's version.
+A `.nuspec` file declares the row's version when all of the following hold, reading it after skipping XML comments and processing instructions, and `CDATA` sections outside the `version` element.
+Its elements nest properly and are all closed, a `>` inside a quoted attribute value does not end a tag, and a comment or processing instruction ends only at a terminator after its whole opener.
+It holds exactly one `version` element and no prefixed one, such as `n:version`.
+That element is closed by `</version` with optional whitespace and `>`, holds neither a `CDATA` section nor another element, and its trimmed text equals the row's version.
+A manifest with a document type declaration declares no version.
+Path components compare ignoring ASCII case, and a file read for its content is at most 1 MiB.
+A package ID or version that is empty, `.` or `..`, or contains `\`, `/` (other than the one in a scoped npm or Bun package ID), `:` or NUL is never used, and its row is `UNKNOWN`; the Agent still resolves its folder to tell which installation the row names.
+
+The folder's owner then decides the row's scope, from the profile directories that `ProfileImagePath`, expanded as Windows expands a `REG_EXPAND_SZ` value, names in `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList`.
+The profile directories are those read for trusted machine entries, from the same listing of `ProfileList`, so a change to it during the checks makes every row `UNKNOWN`.
+The Agent compares the folder's final path with each profile directory as written, without resolving the profile directory, because doing so with its own rights could follow a link to a remote share and with the user's rights could follow a drive letter that user redefined; a path is inside a directory when it is that directory or continues it after a `\`, comparing with `CompareStringOrdinal` ignoring case.
+A folder in a profile reached through a link is therefore outside every profile.
+
+- `USER` when the final path is inside the target user's profile directory and outside every other account's profile directory; the Agent checks the folder's contents with the target user's rights, and each entry it checks must resolve to exactly the folder's final path followed by the entry's relative path.
+- `MACHINE` when the final path is outside every profile directory, is in its manager's directory for every user, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced; it opens each directory and file below the volume root relative to the handle of its held parent, so that no ancestor is resolved again, and each must resolve to exactly the volume GUID path it named.
+  No directory on the way may be a link, be owned by a principal other than SYSTEM, the Administrators group, `NT SERVICE\TrustedInstaller` or a Windows process trust label, or grant any other principal a right to delete, rename or re-permission it or to delete its entries; the folder also grants no other principal a right to add entries or write its attributes, since an empty folder whose attributes can be written could become a junction.
+  The Agent checks the folder's contents the same way: each subdirectory it opens below the folder must meet the folder's own rules, including granting no other principal a right to add entries or write its attributes, and each file it checks grants no other principal a right to change it.
+- `UNKNOWN` when the final path is inside another account's profile, even when it is also inside the target user's; when the folder is missing, unreadable or not on a local disk volume; when the Agent cannot act as the target user; or when the `ProfileList` key, one of its subkeys or the `TSUserEnabled` value cannot be read, or the `ProfileList` key or one of its subkeys, reached without a link, is not a trusted key as defined for trusted machine entries.
+
+A manager's directory for every user is, as the Agent's environment expands it, for `scoop` the folder's parent equal to `%SCOOP_GLOBAL%\apps`, or to `%ProgramData%\scoop\apps` when `SCOOP_GLOBAL` is unset; for `chocolatey` the parent equal to `%ChocolateyInstall%\lib`, or to `%ProgramData%\chocolatey\lib` when `ChocolateyInstall` is unset; for `winps` the grandparent equal to `%ProgramFiles%\WindowsPowerShell\Modules` or `%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules`; and for `pwsh` the grandparent equal to one of those or to `%ProgramFiles%\PowerShell\Modules` or `%ProgramFiles%\PowerShell\7\Modules`.
+The other managers have none.
+An application can ship its own copy of any manager's layout without it being a device-wide installation of the package, so a folder outside every profile and outside those directories is `UNKNOWN`.
+
+A row whose folder resolves but is inside another account's profile, or fails the machine checks, is `UNKNOWN` and still names the installation its final path identifies.
+A row whose folder identifies the same installation as another row of its manager, by its final path and, for `pip`, the package's normalized `<name>`, is `UNKNOWN`, whether or not either row's contents check passes.
+When the Agent's checks take longer than 20 seconds, or the checks of four earlier replies are still running, it reports `UNKNOWN` for every row of that reply; it starts no folder lookup for that reply after the 20 seconds, and discards checks that finish after them.
+
 A WinGet row without an `installedEntry` is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that key is a trusted machine entry whose `DisplayName` and `DisplayVersion` equal the row's `name` and `version`, and `USER` when that key is such a trusted per-user product instead.
 That is the ID WinGet gives an uninstall entry under `HKLM` it does not link to a catalog package, including one Windows Installer wrote for a product installed for one user.
 Every other row is `UNKNOWN`, including any row whose evidence disagrees with what the Agent reads.
@@ -348,7 +412,7 @@ A scope proven from an `installedEntry` means that the installation the entry na
 A forged `installedEntry` can therefore name any trusted machine entry with the row's version that no other row of its manager names.
 A row describes the one installation its `installedEntry` names.
 When the same package and version are installed both machine-wide and for the target user, UniGetUI may report one row that names either entry; its scope is that of the entry it names, and it says nothing about the other installation.
-When the Agent cannot read `TSUserEnabled`, no row is `MACHINE`.
+When the Agent cannot read `TSUserEnabled`, no row is `MACHINE`, and no install location proves a scope.
 The Agent reads `TSUserEnabled` again once it has checked every row, and reports `UNKNOWN` for every row unless it is still absent or zero.
 A key whose `SymbolicLinkValue` the Agent cannot query, other than because it is absent, counts as a registry link.
 A key changed by a Remote Desktop user while `TSUserEnabled` was nonzero, or by a session that logged on then and has not logged off, can still prove a row.
