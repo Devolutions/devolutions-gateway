@@ -375,7 +375,7 @@ When the Agent service stops during the wait, the Agent stops waiting, and the r
 UniGetUI rejects any other argument member before submitting the request to the Broker.
 The operation type is exactly one of `install`, `update` or `uninstall`.
 Remote writes allow install, update and uninstall for Broker-supported managers when they run unelevated with the target user's token.
-The Agent rejects every remote write for Chocolatey, because the Broker's Chocolatey launch path maps reboot exit codes to zero, so its exit code cannot establish an outcome.
+The Agent rejects every remote write for Chocolatey, because Chocolatey does not meet the exit-code condition below.
 An operation runs elevated only when its manager is WinGet and the administrator requests `Machine` execution scope.
 The Agent rejects `Machine` execution scope for other managers.
 When a Broker builder supports an installed-scope selector, it passes the selected row's reported scope to the manager.
