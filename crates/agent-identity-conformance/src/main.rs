@@ -529,9 +529,9 @@ fn longest_file_backend_work_dir(key_name_prefix: &str) -> usize {
 
 #[tokio::main]
 async fn main() {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
-        .expect("install rustls ring crypto provider");
+        .expect("install rustls AWS-LC crypto provider");
     if let Err(error) = run().await {
         eprintln!("conformance runner error: {error:#}");
         std::process::exit(1);

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -42,6 +43,7 @@ use windows::core::PCWSTR;
 use crate::dvc::channel::{WinapiSignaledSender, bounded_mpsc_channel, winapi_signaled_mpsc_channel};
 use crate::dvc::encoding::DataEncoding;
 use crate::dvc::io::{DvcInitializationProgress, run_dvc_io};
+use crate::dvc::message_name::now_message_name;
 use crate::dvc::process::{ExecError, ProcessJob, ServerChannelEvent, WinApiProcess, WinApiProcessBuilder};
 use crate::dvc::rdm::RdmMessageProcessor;
 use crate::dvc::window_monitor::{WindowMonitorConfig, run_window_monitor};
@@ -274,8 +276,6 @@ async fn process_messages(
     mut shutdown_signal: ShutdownSignal,
     init_progress: &DvcInitializationProgress,
 ) -> anyhow::Result<()> {
-    let (io_notification_tx, mut task_rx) = mpsc::channel(100);
-
     // Detect pwsh (PowerShell 7+) availability once on DVC start, so that the
     // corresponding capability flag is only advertised when it is actually installed.
     let pwsh_executable = find_pwsh_executable();
@@ -295,7 +295,7 @@ async fn process_messages(
             match message {
                 Some(NowMessage::Channel(NowChannelMessage::Capset(caps))) => caps,
                 Some(message) => {
-                    return Err(anyhow::anyhow!("Unexpected negotiation message: {:?}", message));
+                    return Err(anyhow::anyhow!("Unexpected negotiation message: {}", now_message_name(&message)));
                 }
                 None => {
                     error!(
@@ -348,12 +348,7 @@ async fn process_messages(
     // the agent applies, not the server default that omits the interval.
     dvc_tx.send(downgraded_caps.clone().into()).await?;
 
-    let mut processor = MessageProcessor::new(
-        downgraded_caps,
-        dvc_tx.clone(),
-        io_notification_tx.clone(),
-        pwsh_executable.clone(),
-    );
+    let (mut processor, mut task_rx) = MessageProcessor::new(downgraded_caps, dvc_tx.clone(), pwsh_executable.clone());
 
     init_progress.mark_negotiated();
     info!("DVC negotiation completed");
@@ -394,11 +389,10 @@ async fn process_messages(
                                 _heartbeat = spawn_heartbeat(dvc_tx.clone(), downgraded_caps.heartbeat_interval());
                                 init_progress.set_heartbeats_enabled(heartbeats_enabled(downgraded_caps.heartbeat_interval()));
 
-                                // Dropping the old processor ends its exec sessions and the processes they started.
-                                processor = MessageProcessor::new(
+                                // Each negotiation owns its notifications so old workers cannot address reused IDs.
+                                (processor, task_rx) = MessageProcessor::new(
                                     downgraded_caps.clone(),
                                     dvc_tx.clone(),
-                                    io_notification_tx.clone(),
                                     pwsh_executable.clone(),
                                 );
 
@@ -418,10 +412,23 @@ async fn process_messages(
             task_rx = task_rx.recv() => {
                 match task_rx {
                     Some(notification) => {
+                        let Some(notification) = notification.into_active_event() else {
+                            continue;
+                        };
                         match notification {
-                            ServerChannelEvent::SessionStarted { session_id } => {
+                            ServerChannelEvent::ProcessNotification { .. } => {
+                                unreachable!("process notifications are unwrapped before dispatch");
+                            }
+                            ServerChannelEvent::SessionStarted {
+                                session_id,
+                                no_io_redirection,
+                            } => {
                                 info!(session_id, "Session started");
-                                let message = NowExecStartedMsg::new(session_id);
+                                let message = if no_io_redirection {
+                                    NowExecStartedMsg::new(session_id).with_no_io_redirection()
+                                } else {
+                                    NowExecStartedMsg::new(session_id)
+                                };
                                 dvc_tx.send(message.into()).await?;
                             }
                             ServerChannelEvent::SessionDataOut { session_id, stream, last, data } => {
@@ -441,6 +448,7 @@ async fn process_messages(
                             ServerChannelEvent::SessionExited { session_id, exit_code } => {
                                 info!(session_id, %exit_code, "Session exited");
                                 processor.remove_session(session_id);
+                                processor.pending_sessions.remove(&session_id);
                                 discard_pending_stdin(&mut pending_stdin, session_id);
 
                                 let message = NowExecResultMsg::new_success(session_id, exit_code);
@@ -449,6 +457,7 @@ async fn process_messages(
                             ServerChannelEvent::SessionFailed { session_id, error } => {
                                 error!(session_id, %error, "Session error");
                                 processor.remove_session(session_id);
+                                processor.pending_sessions.remove(&session_id);
                                 discard_pending_stdin(&mut pending_stdin, session_id);
 
                                 handle_exec_error(&dvc_tx, session_id, error).await;
@@ -539,7 +548,8 @@ fn default_server_caps(pwsh_available: bool) -> NowChannelCapsetMsg {
         | NowExecCapsetFlags::STYLE_BATCH
         | NowExecCapsetFlags::STYLE_WINPS
         | NowExecCapsetFlags::IO_REDIRECTION
-        | NowExecCapsetFlags::UNICODE_CONSOLE;
+        | NowExecCapsetFlags::UNICODE_CONSOLE
+        | NowExecCapsetFlags::ELEVATION;
 
     if pwsh_available {
         exec_flags |= NowExecCapsetFlags::STYLE_PWSH;
@@ -624,9 +634,11 @@ struct MessageProcessor {
     capabilities: NowChannelCapsetMsg,
     /// Attached execution sessions of this channel.
     ///
-    /// Ending the channel or renegotiating capabilities drops this processor, which stops their IO and kills them with
-    /// `process_job`; no later channel or negotiation could reach them, because each starts with no sessions.
+    /// Ending the channel or renegotiating capabilities drops this processor, which stops its IO and kills
+    /// non-elevated sessions with `process_job`; elevated sessions may outlive their channel.
     sessions: HashMap<u32, WinApiProcess>,
+    /// Elevated launch requests that are waiting for user consent and have no process handle yet.
+    pending_sessions: HashMap<u32, Arc<AtomicBool>>,
     /// Job of the attached executions and the processes they start; created by the first attached execution.
     ///
     /// Processes left running by an attached execution that already exited are killed with it too.
@@ -644,21 +656,23 @@ impl MessageProcessor {
     pub(crate) fn new(
         capabilities: NowChannelCapsetMsg,
         dvc_tx: WinapiSignaledSender<OwnedNowMessage>,
-        io_notification_tx: Sender<ServerChannelEvent>,
         pwsh_executable: Option<String>,
-    ) -> Self {
+    ) -> (Self, Receiver<ServerChannelEvent>) {
+        let (io_notification_tx, task_rx) = mpsc::channel(100);
         let rdm_handler = RdmMessageProcessor::new(dvc_tx.clone());
-        Self {
+        let processor = Self {
             dvc_tx,
             io_notification_tx,
             capabilities,
             sessions: HashMap::new(),
+            pending_sessions: HashMap::new(),
             process_job: None,
             rdm_handler,
             pwsh_executable,
             window_monitor_shutdown_tx: None,
             window_monitor_handle: None,
-        }
+        };
+        (processor, task_rx)
     }
 
     fn process_job(&mut self) -> Result<&ProcessJob, ExecError> {
@@ -669,12 +683,22 @@ impl MessageProcessor {
     }
 
     async fn ensure_session_id_free(&self, session_id: u32) -> Result<(), ExecError> {
-        if self.sessions.contains_key(&session_id) {
+        if self.sessions.contains_key(&session_id) || self.pending_sessions.contains_key(&session_id) {
             warn!(session_id, "Session ID is in use");
             return Err(ExecError::NowStatus(NowStatusError::new_proto(NowProtoError::InUse)));
         }
 
         warn!(session_id, "Session ID is free for use");
+
+        Ok(())
+    }
+
+    fn ensure_elevation_supported(&self, elevated: bool) -> Result<(), ExecError> {
+        if elevated && !self.capabilities.exec_capset().contains(NowExecCapsetFlags::ELEVATION) {
+            return Err(ExecError::NowStatus(NowStatusError::new_proto(
+                NowProtoError::NotImplemented,
+            )));
+        }
 
         Ok(())
     }
@@ -687,6 +711,39 @@ impl MessageProcessor {
             })
             .await?;
         Ok(())
+    }
+
+    async fn run_detached_exec(
+        &mut self,
+        process: WinApiProcessBuilder,
+        session_id: u32,
+        elevated: bool,
+    ) -> Result<(), ExecError> {
+        let notifications_active =
+            process.run_detached_with_notifications(session_id, self.io_notification_tx.clone())?;
+
+        if elevated {
+            self.pending_sessions.insert(session_id, notifications_active);
+        } else {
+            self.send_detached_process_success(session_id).await?;
+        }
+
+        Ok(())
+    }
+
+    fn run_attached_exec(
+        &mut self,
+        process: WinApiProcessBuilder,
+        session_id: u32,
+        io_redirection: bool,
+        elevated: bool,
+    ) -> Result<WinApiProcess, ExecError> {
+        let io_notification_tx = self.io_notification_tx.clone();
+        let job = if elevated { None } else { Some(self.process_job()?) };
+
+        process
+            .with_io_redirection(io_redirection)
+            .run(session_id, io_notification_tx, job)
     }
 
     pub(crate) async fn process_message(&mut self, message: OwnedNowMessage) -> anyhow::Result<ProcessMessageAction> {
@@ -718,6 +775,18 @@ impl MessageProcessor {
                     }
                 }
             }
+            NowMessage::Exec(NowExecMessage::Shell(exec_msg)) => {
+                let session_id = exec_msg.session_id();
+                let error = match self.ensure_elevation_supported(exec_msg.is_elevated()) {
+                    Err(error) => error,
+                    Ok(()) => ExecError::NowStatus(NowStatusError::new_proto(if exec_msg.is_elevated() {
+                        NowProtoError::ElevationUnavailable
+                    } else {
+                        NowProtoError::NotImplemented
+                    })),
+                };
+                handle_exec_error(&self.dvc_tx, session_id, error).await;
+            }
             NowMessage::Exec(NowExecMessage::Batch(batch_msg)) => {
                 let session_id = batch_msg.session_id();
                 match self.process_exec_batch(batch_msg).await {
@@ -748,6 +817,11 @@ impl MessageProcessor {
             NowMessage::Exec(NowExecMessage::Abort(abort_msg)) => {
                 let session_id = abort_msg.session_id();
 
+                if let Some(active) = self.pending_sessions.remove(&session_id) {
+                    active.store(false, Ordering::Release);
+                    return Ok(ProcessMessageAction::Continue);
+                }
+
                 let process = match self.sessions.get_mut(&session_id) {
                     Some(process) => process,
                     None => {
@@ -756,7 +830,9 @@ impl MessageProcessor {
                     }
                 };
 
-                process.abort_execution(abort_msg.exit_code()).await?;
+                if let Err(error) = process.abort_execution(abort_msg.exit_code()).await {
+                    warn!(session_id, %error, "Failed to enqueue process abort");
+                }
 
                 // We could drop session immediately after abort as client do not expect any further
                 // communication.
@@ -781,7 +857,14 @@ impl MessageProcessor {
                     }
                 };
 
-                process.cancel_execution().await?;
+                if let Err(error) = process.cancel_execution().await {
+                    warn!(session_id, %error, "Failed to enqueue process cancellation");
+                    let message = NowExecCancelRspMsg::new_error(
+                        session_id,
+                        NowStatusError::new_generic(GENERIC_ERROR_CODE_OTHER),
+                    )?;
+                    self.dvc_tx.send(message.into_owned().into()).await?;
+                }
             }
             NowMessage::Exec(NowExecMessage::Data(data_msg)) => {
                 let session_id = data_msg.session_id();
@@ -912,17 +995,27 @@ impl MessageProcessor {
                 }
             }
             _ => {
-                warn!("Unsupported message: {:?}", message);
+                warn!(message_name = now_message_name(&message), "Unsupported message");
             }
         }
 
         Ok(ProcessMessageAction::Continue)
     }
 
-    async fn process_exec_run(&self, params: NowExecRunMsg<'_>) -> Result<(), ExecError> {
+    async fn process_exec_run(&mut self, params: NowExecRunMsg<'_>) -> Result<(), ExecError> {
+        self.ensure_elevation_supported(params.is_elevated())?;
         self.ensure_session_id_free(params.session_id()).await?;
 
         let session_id = params.session_id();
+
+        if params.is_elevated() {
+            let mut run_process = WinApiProcessBuilder::new(params.command()).with_elevated_execution();
+            if let Some(directory) = params.directory() {
+                run_process = run_process.with_current_directory(directory);
+            }
+
+            return self.run_detached_exec(run_process, session_id, true).await;
+        }
 
         // Empty null-terminated string.
         let parameters = WideString::from("");
@@ -965,6 +1058,7 @@ impl MessageProcessor {
     }
 
     async fn process_exec_process(&mut self, exec_msg: NowExecProcessMsg<'_>) -> Result<(), ExecError> {
+        self.ensure_elevation_supported(exec_msg.is_elevated())?;
         self.ensure_session_id_free(exec_msg.session_id()).await?;
 
         // Process exec: no assumptions about encoding by default (raw passthrough).
@@ -985,17 +1079,21 @@ impl MessageProcessor {
             run_process = run_process.with_current_directory(directory);
         }
 
-        if exec_msg.is_detached() {
-            // Detached mode: fire-and-forget, no IO redirection
-            run_process.run_detached(exec_msg.session_id())?;
-            self.send_detached_process_success(exec_msg.session_id()).await?;
-            return Ok(());
+        if exec_msg.is_elevated() {
+            run_process = run_process.with_elevated_execution();
         }
 
-        let process = run_process.with_io_redirection(exec_msg.is_with_io_redirection()).run(
+        if exec_msg.is_detached() {
+            return self
+                .run_detached_exec(run_process, exec_msg.session_id(), exec_msg.is_elevated())
+                .await;
+        }
+
+        let process = self.run_attached_exec(
+            run_process,
             exec_msg.session_id(),
-            self.io_notification_tx.clone(),
-            self.process_job()?,
+            exec_msg.is_with_io_redirection(),
+            exec_msg.is_elevated(),
         )?;
 
         self.sessions.insert(exec_msg.session_id(), process);
@@ -1004,6 +1102,7 @@ impl MessageProcessor {
     }
 
     async fn process_exec_batch(&mut self, batch_msg: NowExecBatchMsg<'_>) -> Result<(), ExecError> {
+        self.ensure_elevation_supported(batch_msg.is_elevated())?;
         self.ensure_session_id_free(batch_msg.session_id()).await?;
 
         let mut script = batch_msg.command().to_owned();
@@ -1024,7 +1123,13 @@ impl MessageProcessor {
         let tmp_file = TmpFileGuard::new("bat")?;
         tmp_file.write_bytes(&file_encoding.encode_str(&script))?;
 
-        let parameters = format!("/Q /C \"{}\"", tmp_file.path_string());
+        let command_kind = batch_command_kind(
+            batch_msg.is_no_exit(),
+            batch_msg.is_with_io_redirection(),
+            batch_msg.is_elevated(),
+            batch_msg.is_detached(),
+        );
+        let parameters = format!("/Q {command_kind} \"{}\"", tmp_file.path_string());
 
         let mut run_batch = WinApiProcessBuilder::new("cmd.exe")
             .with_temp_file(tmp_file)
@@ -1035,16 +1140,21 @@ impl MessageProcessor {
             run_batch = run_batch.with_current_directory(directory);
         }
 
-        if batch_msg.is_detached() {
-            run_batch.run_detached(batch_msg.session_id())?;
-            self.send_detached_process_success(batch_msg.session_id()).await?;
-            return Ok(());
+        if batch_msg.is_elevated() {
+            run_batch = run_batch.with_elevated_execution();
         }
 
-        let process = run_batch.with_io_redirection(batch_msg.is_with_io_redirection()).run(
+        if batch_msg.is_detached() {
+            return self
+                .run_detached_exec(run_batch, batch_msg.session_id(), batch_msg.is_elevated())
+                .await;
+        }
+
+        let process = self.run_attached_exec(
+            run_batch,
             batch_msg.session_id(),
-            self.io_notification_tx.clone(),
-            self.process_job()?,
+            batch_msg.is_with_io_redirection(),
+            batch_msg.is_elevated(),
         )?;
 
         self.sessions.insert(batch_msg.session_id(), process);
@@ -1053,6 +1163,7 @@ impl MessageProcessor {
     }
 
     async fn process_exec_winps(&mut self, winps_msg: NowExecWinPsMsg<'_>) -> Result<(), ExecError> {
+        self.ensure_elevation_supported(winps_msg.is_elevated())?;
         self.ensure_session_id_free(winps_msg.session_id()).await?;
 
         let mut params = Vec::new();
@@ -1079,7 +1190,7 @@ impl MessageProcessor {
             }
             let tmp_file = TmpFileGuard::new("ps1")?;
             tmp_file.write_content_utf8_bom(&script)?;
-            params.push("-Command".to_owned());
+            params.push("-File".to_owned());
             params.push(format!("\"{}\"", tmp_file.path_string()));
             Some(tmp_file)
         };
@@ -1097,19 +1208,22 @@ impl MessageProcessor {
             run_process = run_process.with_current_directory(directory);
         }
 
-        if winps_msg.is_detached() {
-            run_process.run_detached(winps_msg.session_id())?;
-            self.send_detached_process_success(winps_msg.session_id()).await?;
-            return Ok(());
+        if winps_msg.is_elevated() {
+            run_process = run_process.with_elevated_execution();
         }
 
-        let process = run_process
-            .with_io_redirection(winps_msg.is_with_io_redirection())
-            .run(
-                winps_msg.session_id(),
-                self.io_notification_tx.clone(),
-                self.process_job()?,
-            )?;
+        if winps_msg.is_detached() {
+            return self
+                .run_detached_exec(run_process, winps_msg.session_id(), winps_msg.is_elevated())
+                .await;
+        }
+
+        let process = self.run_attached_exec(
+            run_process,
+            winps_msg.session_id(),
+            winps_msg.is_with_io_redirection(),
+            winps_msg.is_elevated(),
+        )?;
 
         self.sessions.insert(winps_msg.session_id(), process);
 
@@ -1117,9 +1231,14 @@ impl MessageProcessor {
     }
 
     async fn process_exec_pwsh(&mut self, pwsh_msg: NowExecPwshMsg<'_>) -> Result<(), ExecError> {
+        self.ensure_elevation_supported(pwsh_msg.is_elevated())?;
         let Some(pwsh_executable) = self.pwsh_executable.clone() else {
             return Err(ExecError::NowStatus(NowStatusError::new_proto(
-                NowProtoError::NotImplemented,
+                if pwsh_msg.is_elevated() {
+                    NowProtoError::ElevationUnavailable
+                } else {
+                    NowProtoError::NotImplemented
+                },
             )));
         };
 
@@ -1127,16 +1246,6 @@ impl MessageProcessor {
 
         let mut params = Vec::new();
         append_pwsh_args(&mut params, &pwsh_msg);
-
-        // Pwsh exec encoding logic (mirrors winps behavior):
-        // - Script file is written as plain UTF-8 (pwsh reads UTF-8 natively, no BOM needed).
-        // - Default IO: transcode OEM ↔ UTF-8 (pwsh still uses OEM encoding for console).
-        // - RAW_ENCODING or UNICODE_CONSOLE: pass through raw bytes (UTF-8 passthrough).
-        let io_encoding = if pwsh_msg.is_unicode_console() || pwsh_msg.is_raw_encoding() {
-            DataEncoding::Raw
-        } else {
-            DataEncoding::from_oem_codepage()
-        };
 
         let tmp_file = if pwsh_msg.is_server_mode() {
             params.push("-s".to_owned());
@@ -1149,7 +1258,7 @@ impl MessageProcessor {
             }
             let tmp_file = TmpFileGuard::new("ps1")?;
             tmp_file.write_content(&script)?;
-            params.push("-Command".to_owned());
+            params.push("-File".to_owned());
             params.push(format!("\"{}\"", tmp_file.path_string()));
             Some(tmp_file)
         };
@@ -1157,7 +1266,7 @@ impl MessageProcessor {
         let params_str = params.join(" ");
         let mut run_process = WinApiProcessBuilder::new(&pwsh_executable)
             .with_command_line(&params_str)
-            .with_encoding(io_encoding)
+            .with_encoding(DataEncoding::Raw)
             .with_env("NO_COLOR", "1");
 
         if let Some(tmp_file) = tmp_file {
@@ -1168,16 +1277,21 @@ impl MessageProcessor {
             run_process = run_process.with_current_directory(directory);
         }
 
-        if pwsh_msg.is_detached() {
-            run_process.run_detached(pwsh_msg.session_id())?;
-            self.send_detached_process_success(pwsh_msg.session_id()).await?;
-            return Ok(());
+        if pwsh_msg.is_elevated() {
+            run_process = run_process.with_elevated_execution();
         }
 
-        let process = run_process.with_io_redirection(pwsh_msg.is_with_io_redirection()).run(
+        if pwsh_msg.is_detached() {
+            return self
+                .run_detached_exec(run_process, pwsh_msg.session_id(), pwsh_msg.is_elevated())
+                .await;
+        }
+
+        let process = self.run_attached_exec(
+            run_process,
             pwsh_msg.session_id(),
-            self.io_notification_tx.clone(),
-            self.process_job()?,
+            pwsh_msg.is_with_io_redirection(),
+            pwsh_msg.is_elevated(),
         )?;
 
         self.sessions.insert(pwsh_msg.session_id(), process);
@@ -1245,6 +1359,14 @@ impl MessageProcessor {
                 error!(%error, "Window monitor task panicked");
             }
         }
+    }
+}
+
+fn batch_command_kind(no_exit: bool, io_redirection: bool, elevated: bool, detached: bool) -> &'static str {
+    if no_exit && (!io_redirection || elevated || detached) {
+        "/K"
+    } else {
+        "/C"
     }
 }
 
@@ -1555,13 +1677,16 @@ mod tests {
     use core::task::Poll;
     use core::time::Duration;
     use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use anyhow::anyhow;
     use devolutions_gateway_task::{ShutdownHandle, ShutdownSignal};
     use futures::poll;
     use now_proto_pdu::{
-        NowChannelCapsetMsg, NowChannelCloseMsg, NowChannelMessage, NowExecCapsetFlags, NowExecMessage,
-        NowExecProcessMsg, NowExecResultMsg, NowMessage, NowSessionCapsetFlags, NowSystemCapsetFlags, OwnedNowMessage,
+        NowChannelCapsetMsg, NowChannelCloseMsg, NowChannelMessage, NowExecCapsetFlags, NowExecDataMsg,
+        NowExecDataStreamKind, NowExecMessage, NowExecProcessMsg, NowExecPwshMsg, NowExecResultMsg, NowExecWinPsMsg,
+        NowMessage, NowSessionCapsetFlags, NowSystemCapsetFlags, OwnedNowExecResultMsg, OwnedNowMessage,
     };
     use tokio::time::Instant;
     use win_api_wrappers::process::Process;
@@ -1569,11 +1694,249 @@ mod tests {
     use windows::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
     use super::{
-        ChannelOutcome, DEFAULT_HEARTBEAT_INTERVAL, MAX_CONSECUTIVE_FAILED_REOPENS, REOPEN_DELAY_CAP,
-        REOPEN_DELAY_FLOOR, heartbeat_timer, process_messages, process_until_io_ends, serve_dvc, spawn_heartbeat,
+        ChannelOutcome, DEFAULT_HEARTBEAT_INTERVAL, MAX_CONSECUTIVE_FAILED_REOPENS, MessageProcessor, REOPEN_DELAY_CAP,
+        REOPEN_DELAY_FLOOR, batch_command_kind, heartbeat_timer, process_messages, process_until_io_ends, serve_dvc,
+        spawn_heartbeat,
     };
     use crate::dvc::channel::{bounded_mpsc_channel, winapi_signaled_mpsc_channel};
     use crate::dvc::io::DvcInitializationProgress;
+    use crate::dvc::process::ServerChannelEvent;
+
+    // oracle: spec about_PowerShell_exe §-File - | <filePath> <args>
+    #[tokio::test]
+    async fn winps_preserves_explicit_script_exit_code() {
+        let request = NowExecWinPsMsg::new(1, "exit 17")
+            .expect("valid script")
+            .set_no_profile()
+            .with_execution_policy("Bypass")
+            .expect("valid policy");
+
+        let (_, _, result) = collect_execution(request.into(), None).await;
+        assert_eq!(result, NowExecResultMsg::new_success(1, 17));
+    }
+
+    // oracle: spec about_Pwsh §-File | -f
+    #[tokio::test]
+    async fn pwsh_preserves_explicit_script_exit_code() {
+        let request = NowExecPwshMsg::new(1, "exit 17")
+            .expect("valid script")
+            .set_no_profile()
+            .with_execution_policy("Bypass")
+            .expect("valid policy");
+
+        let (_, _, result) = collect_execution(request.into(), None).await;
+        assert_eq!(result, NowExecResultMsg::new_success(1, 17));
+    }
+
+    // oracle: spec about_PowerShell_exe §-File - | <filePath> <args>
+    #[tokio::test]
+    async fn winps_reports_terminating_script_error() {
+        let request = NowExecWinPsMsg::new(1, "throw 'test failure'")
+            .expect("valid script")
+            .set_no_profile()
+            .with_execution_policy("Bypass")
+            .expect("valid policy")
+            .with_io_redirection();
+
+        let (_, _, result) = collect_execution(request.into(), None).await;
+        assert_eq!(result, NowExecResultMsg::new_success(1, 1));
+    }
+
+    // oracle: spec about_Pwsh §-File | -f
+    #[tokio::test]
+    async fn pwsh_reports_terminating_script_error() {
+        let request = NowExecPwshMsg::new(1, "throw 'test failure'")
+            .expect("valid script")
+            .set_no_profile()
+            .with_execution_policy("Bypass")
+            .expect("valid policy")
+            .with_io_redirection();
+
+        let (_, _, result) = collect_execution(request.into(), None).await;
+        assert_eq!(result, NowExecResultMsg::new_success(1, 1));
+    }
+
+    // oracle: spec Devolutions/now-libraries@4a24d1e50d1b952ff42525c9f34478abbc82746:protocols/docs/NOW-spec.md §NOW_EXEC_WINPS_MSG
+    #[tokio::test]
+    async fn pwsh_default_streams_preserve_utf8_bytes() {
+        let request = NowExecPwshMsg::new(
+            1,
+            "$inputBytes = [IO.MemoryStream]::new(); \
+             [Console]::OpenStandardInput().CopyTo($inputBytes); \
+             $bytes = [byte[]](0xce, 0xbb, 0xe9, 0x9b, 0xaa) + $inputBytes.ToArray(); \
+             [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length); \
+             [Console]::OpenStandardError().Write($bytes, 0, $bytes.Length)",
+        )
+        .expect("valid script")
+        .set_no_profile()
+        .with_execution_policy("Bypass")
+        .expect("valid policy")
+        .with_io_redirection();
+
+        let (stdout, stderr, result) = collect_execution(request.into(), Some(b"\xe9\x9b\xaa\xce\xbb")).await;
+        assert_eq!(result, NowExecResultMsg::new_success(1, 0));
+        assert_eq!(stdout, b"\xce\xbb\xe9\x9b\xaa\xe9\x9b\xaa\xce\xbb");
+        assert_eq!(stderr, b"\xce\xbb\xe9\x9b\xaa\xe9\x9b\xaa\xce\xbb");
+    }
+
+    async fn collect_execution(
+        request: OwnedNowMessage,
+        stdin: Option<&[u8]>,
+    ) -> (Vec<u8>, Vec<u8>, OwnedNowExecResultMsg) {
+        let (write_tx, mut write_rx) = winapi_signaled_mpsc_channel().expect("create outbound channel");
+        let (read_tx, read_rx) = bounded_mpsc_channel().expect("create inbound channel");
+        let (_shutdown_handle, shutdown_signal) = ShutdownHandle::new();
+        let init_progress = DvcInitializationProgress::default();
+        read_tx
+            .send(NowChannelCapsetMsg::default().into())
+            .await
+            .expect("queue client capset");
+        read_tx.send(request).await.expect("queue execution");
+        if let Some(stdin) = stdin {
+            read_tx
+                .send(
+                    NowExecDataMsg::new(1, NowExecDataStreamKind::Stdin, true, stdin.to_vec())
+                        .expect("valid stdin")
+                        .into(),
+                )
+                .await
+                .expect("queue stdin");
+        }
+
+        let mut processing = Box::pin(process_messages(read_rx, write_tx, shutdown_signal, &init_progress));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                tokio::select! {
+                    result = &mut processing => panic!("processing ended before execution result: {result:?}"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                while let Ok(message) = write_rx.try_recv() {
+                    match message {
+                        NowMessage::Exec(NowExecMessage::Data(data)) => match data.stream_kind().expect("valid stream")
+                        {
+                            NowExecDataStreamKind::Stdout => stdout.extend_from_slice(data.data()),
+                            NowExecDataStreamKind::Stderr => stderr.extend_from_slice(data.data()),
+                            _ => panic!("unexpected output stream"),
+                        },
+                        NowMessage::Exec(NowExecMessage::Result(result)) => return result,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("execution completes");
+
+        read_tx
+            .send(NowChannelCloseMsg::default().into())
+            .await
+            .expect("queue channel close");
+        processing.await.expect("close channel");
+        (stdout, stderr, result)
+    }
+
+    // oracle: spec Devolutions/now-libraries@4a24d1e50d1b952ff42525c9f34478abbc82746:protocols/docs/NOW-spec.md §NOW_EXEC_ABORT_MSG
+    #[tokio::test]
+    async fn aborting_pending_detached_launch_releases_id_and_discards_late_result() {
+        let (write_tx, _write_rx) = winapi_signaled_mpsc_channel().expect("create outbound channel");
+        let (mut processor, mut notifications) = MessageProcessor::new(NowChannelCapsetMsg::default(), write_tx, None);
+        let old_launch = Arc::new(AtomicBool::new(true));
+        processor.pending_sessions.insert(1, Arc::clone(&old_launch));
+
+        processor
+            .process_message(now_proto_pdu::NowExecAbortMsg::new(1, 7).into())
+            .await
+            .expect("abort pending launch");
+        processor
+            .ensure_session_id_free(1)
+            .await
+            .expect("aborted ID is reusable");
+
+        processor.pending_sessions.insert(1, Arc::new(AtomicBool::new(true)));
+        processor
+            .io_notification_tx
+            .send(ServerChannelEvent::ProcessNotification {
+                active: old_launch,
+                event: Box::new(ServerChannelEvent::SessionExited {
+                    session_id: 1,
+                    exit_code: 0,
+                }),
+            })
+            .await
+            .expect("queue late launch result");
+        assert!(
+            notifications
+                .recv()
+                .await
+                .expect("late result")
+                .into_active_event()
+                .is_none()
+        );
+        assert!(
+            processor.pending_sessions.contains_key(&1),
+            "replacement stays reserved"
+        );
+    }
+
+    // oracle: regression #2191 renegotiation must isolate queued and future old-worker events from reused session IDs.
+    #[tokio::test]
+    async fn renegotiation_isolates_worker_notifications() {
+        let (write_tx, _write_rx) = winapi_signaled_mpsc_channel().expect("create outbound channel");
+        let (mut processor, mut notifications) =
+            MessageProcessor::new(NowChannelCapsetMsg::default(), write_tx.clone(), None);
+        let old_sender = processor.io_notification_tx.clone();
+        processor.pending_sessions.insert(1, Arc::new(AtomicBool::new(true)));
+        old_sender
+            .send(ServerChannelEvent::SessionExited {
+                session_id: 1,
+                exit_code: 3,
+            })
+            .await
+            .expect("queue old result");
+        assert!(!notifications.is_empty(), "old result is queued before renegotiation");
+
+        (processor, notifications) = MessageProcessor::new(NowChannelCapsetMsg::default(), write_tx, None);
+        processor.pending_sessions.insert(1, Arc::new(AtomicBool::new(true)));
+        assert!(
+            old_sender
+                .send(ServerChannelEvent::SessionExited {
+                    session_id: 1,
+                    exit_code: 4
+                })
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            notifications.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        processor
+            .io_notification_tx
+            .send(ServerChannelEvent::SessionStarted {
+                session_id: 1,
+                no_io_redirection: true,
+            })
+            .await
+            .expect("send new session event");
+        assert!(matches!(
+            notifications.recv().await,
+            Some(ServerChannelEvent::SessionStarted { session_id: 1, .. })
+        ));
+    }
+
+    // oracle: spec Devolutions/now-libraries@4a24d1e50d1b952ff42525c9f34478abbc82746:protocols/docs/NOW-spec.md §Elevated Execution
+    #[test]
+    fn elevated_batch_no_exit_keeps_console_open_when_redirection_is_unavailable() {
+        assert_eq!(batch_command_kind(true, true, true, false), "/K");
+    }
+
+    // oracle: spec Devolutions/now-libraries@4a24d1e50d1b952ff42525c9f34478abbc82746:protocols/docs/NOW-spec.md §NOW_EXEC_BATCH_MSG
+    #[test]
+    fn detached_batch_no_exit_keeps_console_open_despite_redirection_flag() {
+        assert_eq!(batch_command_kind(true, true, false, true), "/K");
+    }
 
     // oracle: regression #2156 detached Process must leave the channel alive for subsequent execution.
     #[tokio::test]
@@ -1993,14 +2356,17 @@ mod tests {
         let client_caps = NowChannelCapsetMsg::default()
             .with_system_capset(NowSystemCapsetFlags::SHUTDOWN)
             .with_session_capset(NowSessionCapsetFlags::LOCK | NowSessionCapsetFlags::MSGBOX)
-            .with_exec_capset(NowExecCapsetFlags::STYLE_RUN | NowExecCapsetFlags::STYLE_SHELL)
+            .with_exec_capset(
+                NowExecCapsetFlags::STYLE_RUN | NowExecCapsetFlags::STYLE_SHELL | NowExecCapsetFlags::ELEVATION,
+            )
             .with_heartbeat_interval(Duration::from_secs(30))
             .expect("30 s is a valid heartbeat interval");
 
+        // oracle: spec Devolutions/now-libraries@4a24d1e50d1b952ff42525c9f34478abbc82746:protocols/docs/NOW-spec.md §NOW_CHANNEL_CAPSET_MSG
         let expected_caps = NowChannelCapsetMsg::default()
             .with_system_capset(NowSystemCapsetFlags::SHUTDOWN)
             .with_session_capset(NowSessionCapsetFlags::LOCK | NowSessionCapsetFlags::MSGBOX)
-            .with_exec_capset(NowExecCapsetFlags::STYLE_RUN)
+            .with_exec_capset(NowExecCapsetFlags::STYLE_RUN | NowExecCapsetFlags::ELEVATION)
             .with_heartbeat_interval(Duration::from_secs(30))
             .expect("30 s is a valid heartbeat interval");
 

@@ -11,8 +11,8 @@ use std::{ptr, slice};
 use anyhow::{Context, Result, bail};
 use tracing::{error, warn};
 use windows::Win32::Foundation::{
-    E_INVALIDARG, ERROR_INCORRECT_SIZE, ERROR_NO_MORE_FILES, FILETIME, FreeLibrary, HANDLE, HMODULE, HWND, LPARAM,
-    MAX_PATH, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+    E_INVALIDARG, ERROR_INCORRECT_SIZE, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME, FreeLibrary, HANDLE,
+    HMODULE, HWND, LPARAM, MAX_PATH, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Security::{TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
@@ -29,13 +29,15 @@ use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateRemoteThread, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE,
     LPPROC_THREAD_ATTRIBUTE_LIST, LPTHREAD_START_ROUTINE, OpenProcess, OpenProcessToken, PEB, PROCESS_ACCESS_RIGHTS,
     PROCESS_BASIC_INFORMATION, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOEXW, STARTUPINFOW, STARTUPINFOW_FLAGS, TerminateProcess,
     WaitForSingleObject,
 };
-use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, PostThreadMessageW, SHOW_WINDOW_CMD,
 };
@@ -77,39 +79,17 @@ impl Process {
     }
 
     pub fn exe_path(&self) -> Result<PathBuf> {
-        let mut path = Vec::with_capacity(MAX_PATH as usize);
-
-        let mut status;
-        let mut length;
-        loop {
-            length = u32::try_from(path.capacity())?;
-
-            // SAFETY: `path` always has capacity of `length`.
-            status = unsafe {
+        query_image_path(|buffer, length| {
+            // SAFETY: `query_image_path` passes a writable buffer of exactly `*length` UTF-16 units.
+            unsafe {
                 QueryFullProcessImageNameW(
                     self.handle.raw(),
                     PROCESS_NAME_WIN32,
-                    windows::core::PWSTR(path.as_mut_ptr()),
-                    &mut length,
+                    windows::core::PWSTR(buffer.as_mut_ptr()),
+                    length,
                 )
-            };
-
-            // Break if successful or if path is becoming too big.
-            if status.is_ok() || path.capacity() > u16::MAX as usize {
-                break;
             }
-
-            // Double the capacity each time
-            path.reserve(path.capacity());
-        }
-
-        status?;
-
-        // SAFETY: We assume `QueryFullProcessImageNameW` will set `length` to be less than or equal to its input value.
-        // This guarantees the length will fit in the vec's capacity.
-        unsafe { path.set_len(length as usize) };
-
-        Ok(OsString::from_wide(&path).into())
+        })
     }
 
     /// Returns the main image's transfer address and a candidate native path for it.
@@ -316,6 +296,17 @@ impl Process {
         Ok(exit_code)
     }
 
+    pub fn process_id(&self) -> Result<u32> {
+        // SAFETY: The process handle is valid for this call.
+        let process_id = unsafe { GetProcessId(self.handle.raw()) };
+
+        if process_id == 0 {
+            bail!(Error::last_error());
+        }
+
+        Ok(process_id)
+    }
+
     pub fn query_basic_information(&self) -> Result<PROCESS_BASIC_INFORMATION> {
         let mut basic_info = PROCESS_BASIC_INFORMATION::default();
 
@@ -431,19 +422,25 @@ impl HandleWrapper for Process {
 
 pub fn shell_execute(
     path: &Path,
-    command_line: &CommandLine,
+    command_line: &str,
     working_directory: &Path,
     verb: &str,
     show_cmd: SHOW_WINDOW_CMD,
 ) -> Result<Process> {
     let path = WideString::from(path);
-    let command_line = WideString::from(command_line.to_command_line());
-    let working_directory = WideString::from(working_directory);
+    let command_line = WideString::from(command_line);
+    let working_directory = if working_directory.as_os_str().is_empty() {
+        WideString::default()
+    } else {
+        WideString::from(working_directory)
+    };
     let verb = WideString::from(verb);
 
     let mut exec_info = SHELLEXECUTEINFOW {
         cbSize: u32size_of::<SHELLEXECUTEINFOW>(),
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        // UNTESTED: Launch errors must return without modal dialogs while UAC security prompts remain enabled.
+        // Verify both on an interactive Windows desktop when changing these flags.
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpFile: path.as_pcwstr(),
         lpParameters: command_line.as_pcwstr(),
         lpDirectory: working_directory.as_pcwstr(),
@@ -654,7 +651,6 @@ impl Module {
         // SAFETY: No preconditions. Both handle and symbol are valid.
         match unsafe { GetProcAddress(self.handle, symbol.as_pcstr()) } {
             // This cast is intended. See also: https://github.com/rust-lang/rust-clippy/issues/12638
-            #[expect(clippy::fn_to_numeric_cast_any)]
             Some(func) => Ok(func as *const c_void),
             None => Err(windows::core::Error::from_win32()),
         }
@@ -1059,6 +1055,40 @@ fn termination_failure_is_complete(wait: WAIT_EVENT) -> Result<bool> {
     }
 }
 
+/// Runs a `QueryFullProcessImageNameW`-shaped `query` with a larger buffer each time it fails with `ERROR_INSUFFICIENT_BUFFER`.
+///
+/// `query` receives a buffer and `length`, set to the buffer's length in UTF-16 units.
+/// On success it sets `length` to the number of units written, without the terminating nul.
+/// Any other error, or a buffer that reached the longest possible path, ends the lookup with an error.
+fn query_image_path(mut query: impl FnMut(&mut [u16], &mut u32) -> windows::core::Result<()>) -> Result<PathBuf> {
+    // The longest path `QueryFullProcessImageNameW` can return, including the terminating nul.
+    const MAX_IMAGE_PATH_UNITS: usize = 32_768;
+
+    let mut path = vec![0u16; MAX_PATH as usize];
+
+    loop {
+        let mut length = u32::try_from(path.len())?;
+
+        match query(&mut path, &mut length) {
+            Ok(()) => {
+                // On success `length` is the character count without the nul and never exceeds the buffer.
+                let image = path
+                    .get(..length as usize)
+                    .context("image path length exceeds buffer")?;
+                return Ok(OsString::from_wide(image).into());
+            }
+            Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                if !(path.len() < MAX_IMAGE_PATH_UNITS) {
+                    return Err(error).context("process image path exceeds the longest possible path");
+                }
+
+                path.resize((path.len() * 2).min(MAX_IMAGE_PATH_UNITS), 0);
+            }
+            Err(error) => return Err(error).context("query process image path"),
+        }
+    }
+}
+
 /// Get the Windows session ID for a given process ID.
 pub fn process_id_to_session(pid: u32) -> Result<u32> {
     let mut session_id = 0;
@@ -1124,12 +1154,16 @@ pub fn post_message_for_pid(pid: u32, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         )
     }?;
 
+    if windows_enum_ctx.threads.is_empty() {
+        return Err(windows::core::Error::from(windows::Win32::Foundation::ERROR_NOT_FOUND).into());
+    }
+
     // Send message to all threads.
-    if !windows_enum_ctx.threads.is_empty() {
-        for thread in windows_enum_ctx.threads {
-            // SAFETY: No outstanding preconditions.
-            let _ = unsafe { PostThreadMessageW(thread, msg, wparam, lparam) };
-        }
+    windows_enum_ctx.threads.sort_unstable();
+    windows_enum_ctx.threads.dedup();
+    for thread in windows_enum_ctx.threads {
+        // SAFETY: No outstanding preconditions.
+        unsafe { PostThreadMessageW(thread, msg, wparam, lparam) }?;
     }
 
     Ok(())
@@ -1137,9 +1171,152 @@ pub fn post_message_for_pid(pid: u32, msg: u32, wparam: WPARAM, lparam: LPARAM) 
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-    use super::termination_failure_is_complete;
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, MAX_PATH, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::System::Threading::{PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+
+    use super::{Process, query_image_path, termination_failure_is_complete};
+
+    const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// Runs `exe_path` off-thread so a regression to a never-ending lookup fails the test instead of hanging it.
+    fn exe_path_within_timeout(process: Process) -> anyhow::Result<PathBuf> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(process.exe_path());
+        });
+        rx.recv_timeout(LOOKUP_TIMEOUT)
+            .expect("exe_path did not return within the timeout")
+    }
+
+    fn open(child: &Child) -> Process {
+        Process::get_by_pid(child.id(), PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE)
+            .expect("open the child process")
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn exe_path_of_exited_process_fails_instead_of_looping() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "exit", "0"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived process");
+        let process = open(&child);
+        child.wait().expect("wait for the process to exit");
+
+        exe_path_within_timeout(process).expect_err("the process image path of an exited process is unavailable");
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    fn an_image_path_that_never_fits_ends_the_lookup_with_an_error() {
+        let mut lengths = Vec::new();
+
+        let result = query_image_path(|buffer, length| {
+            // oracle: spec QueryFullProcessImageNameW §Parameters
+            assert_eq!(buffer.len(), *length as usize, "the length passed is the buffer's");
+            // Each buffer is larger than the last and none is past the bound, so the lookup ends.
+            assert!(
+                lengths.last().is_none_or(|&last| last < buffer.len()),
+                "each retry offers a larger buffer: {lengths:?}"
+            );
+            // Twice the longest path leaves room for any growth step past it, and still catches a lookup with no upper bound.
+            assert!(buffer.len() <= 2 * 32_768, "the lookup has no upper bound: {lengths:?}");
+            lengths.push(buffer.len());
+            // `from_hresult` builds the error `QueryFullProcessImageNameW` returns without reading the thread's error info, which miri can't do.
+            Err(windows::core::Error::from_hresult(
+                ERROR_INSUFFICIENT_BUFFER.to_hresult(),
+            ))
+        });
+
+        result.expect_err("a path that never fits is an error");
+        // A path can be 32,767 UTF-16 units long, so the last buffer must also hold the terminating nul.
+        // oracle: spec Maximum Path Length Limitation §Maximum Path Length Limitation
+        assert!(
+            lengths.last().is_some_and(|&last| 32_768 <= last),
+            "the last buffer holds the longest path: {lengths:?}"
+        );
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    fn a_failure_other_than_a_short_buffer_ends_the_lookup_at_once() {
+        let mut calls = 0;
+
+        let result = query_image_path(|_, _| {
+            calls += 1;
+            Err(windows::core::Error::from_hresult(ERROR_ACCESS_DENIED.to_hresult()))
+        });
+
+        result.expect_err("a failed query is an error");
+        assert_eq!(calls, 1);
+    }
+
+    // oracle: regression DGW-534
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn exe_path_returns_image_path_longer_than_max_path() {
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let source = PathBuf::from(system_root).join(r"System32\PING.EXE");
+
+        // `canonicalize` returns the verbatim (`\\?\`) form, which lifts the `MAX_PATH` limit.
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .expect("canonicalize the temp folder")
+            .join(format!("exe-path-{}", std::process::id()));
+        let _cleanup = RemoveTree(root.clone());
+
+        let mut dir = root;
+        for _ in 0..6 {
+            dir.push("a".repeat(50));
+        }
+        std::fs::create_dir_all(&dir).expect("create deep folder");
+        let image = dir.join("ping.exe");
+        std::fs::copy(source, &image).expect("copy image into deep folder");
+        assert!((MAX_PATH as usize) < image.as_os_str().len());
+
+        let child = KillOnDrop(
+            Command::new(&image)
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn image with long path"),
+        );
+
+        let path = exe_path_within_timeout(open(&child.0)).expect("query long image path");
+
+        assert!((MAX_PATH as usize) < path.as_os_str().len());
+        assert_eq!(
+            std::fs::canonicalize(&path).expect("canonicalize returned path"),
+            std::fs::canonicalize(&image).expect("canonicalize created image"),
+        );
+
+        /// Removes a folder tree when dropped, so a failing test leaves nothing behind.
+        struct RemoveTree(PathBuf);
+
+        impl Drop for RemoveTree {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Kills and reaps a child when dropped, so its image no longer holds the folder open.
+        struct KillOnDrop(Child);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
 
     /// TerminateProcess may lose a race with normal process exit; a signaled process handle means termination is done.
     // oracle: spec TerminateProcess §Remarks

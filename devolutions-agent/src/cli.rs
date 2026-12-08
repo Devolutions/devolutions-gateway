@@ -13,7 +13,13 @@ use devolutions_agent::AgentServiceEvent;
 use devolutions_agent::config::ConfHandle;
 use devolutions_agent::enrollment::parse_enrollment_jwt;
 
-use crate::service::{DESCRIPTION, DISPLAY_NAME, SERVICE_NAME};
+use crate::service::{DESCRIPTION, DISPLAY_NAME};
+
+/// The launchd label, which must match the LaunchDaemon plist that the macOS package installs.
+#[cfg(target_os = "macos")]
+const CONTROLLER_NAME: &str = "com.devolutions.agent";
+#[cfg(not(target_os = "macos"))]
+const CONTROLLER_NAME: &str = crate::service::SERVICE_NAME;
 
 #[derive(Debug, PartialEq, Eq)]
 struct UpCommand {
@@ -96,8 +102,41 @@ fn parse_up_command_args_with_reader<R: BufRead>(args: &[String], mut stdin_read
     })
 }
 
+/// Runs the WinGet installed-package query that the package broker starts as a child process, and exits.
+///
+/// Standard output carries the WinGet local ID of the installed package, and nothing when none correlates; a failure exits with 1.
+#[cfg(windows)]
+fn run_winget_installed_package_query(args: &[String]) -> ! {
+    use std::io::Write as _;
+
+    let [dll, source, package_id] = args else {
+        eprintln!("[ERROR] Expected a DLL path, a source and a package ID");
+        std::process::exit(2);
+    };
+    match now_package_broker::machine_install::winget::query_installed_package(
+        std::path::Path::new(dll),
+        source,
+        package_id,
+    ) {
+        Ok(local_id) => {
+            let mut stdout = io::stdout().lock();
+            let written = local_id.map_or(Ok(()), |local_id| writeln!(stdout, "{local_id}"));
+            // WinGet's in-process module is not unloaded, so the process exits without running its teardown.
+            std::process::exit(if written.and_then(|()| stdout.flush()).is_ok() {
+                0
+            } else {
+                1
+            });
+        }
+        Err(error) => {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
 pub(crate) fn run() {
-    let mut controller = Controller::new(SERVICE_NAME, DISPLAY_NAME, DESCRIPTION);
+    let mut controller = Controller::new(CONTROLLER_NAME, DISPLAY_NAME, DESCRIPTION);
 
     if let Some(cmd) = env::args().nth(1) {
         match cmd.as_str() {
@@ -165,6 +204,10 @@ pub(crate) fn run() {
                 });
             }
             "identity" => devolutions_agent::identity::cli::run(&mut env::args().skip(2)),
+            #[cfg(windows)]
+            command if command == now_package_broker::machine_install::winget::INSTALLED_PACKAGE_COMMAND => {
+                run_winget_installed_package_query(&env::args().skip(2).collect::<Vec<_>>())
+            }
             "up" => {
                 let args: Vec<String> = env::args().skip(2).collect();
                 let command = match parse_up_command_args(&args) {

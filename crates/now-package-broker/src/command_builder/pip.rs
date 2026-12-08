@@ -3,9 +3,14 @@
 use anyhow::bail;
 use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
+use super::uses_default_source;
+
 /// Build the Pip command line from a validated request.
 ///
 /// The Windows executor resolves `python.exe` from the target user's environment.
+/// When that resolves to a Microsoft Store app execution alias, the executor launches Pip through
+/// a batch script, which cannot carry `!`; a version with an epoch such as `1!2.0` then fails
+/// before Pip runs, while the same request runs through any other `python.exe`.
 pub fn build_pip_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     validate_pip_request(request)?;
 
@@ -52,16 +57,16 @@ pub fn build_pip_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
 }
 
 fn validate_pip_request(request: &PackageRequest) -> anyhow::Result<()> {
-    if request.client.requested_elevation == Elevation::Elevated {
-        bail!("pip elevated operations are not supported by the broker");
-    }
     if request.options.scope == Some(Scope::Machine) {
         bail!("pip machine-scope operations are not supported by the broker");
+    }
+    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+        bail!("pip elevated operations are not supported by the broker");
     }
     if request.source.url.is_some() {
         bail!("pip package sources with urls are not supported by the broker");
     }
-    if !request.source.name.eq_ignore_ascii_case("pip") {
+    if !uses_default_source("pip", request)? && !request.source.name.eq_ignore_ascii_case("pip") {
         bail!("pip package source must be pip");
     }
     validate_distribution_name(&request.package.id.0)?;
@@ -203,6 +208,28 @@ mod tests {
         }
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn empty_source_is_accepted_for_update_and_uninstall_only() {
+        for operation in [Operation::Update, Operation::Uninstall] {
+            let mut request = make_request();
+            request.operation = operation;
+            request.source.name = String::new();
+            build_pip_command(&request).expect("empty source");
+        }
+
+        let mut request = make_request();
+        request.source.name = String::new();
+        build_pip_command(&request).expect_err("install requires a named source");
+
+        for operation in [Operation::Update, Operation::Uninstall] {
+            let mut request = make_request();
+            request.operation = operation;
+            request.source.name = String::new();
+            request.source.url = Some("https://example.test/".to_owned());
+            build_pip_command(&request).expect_err("empty source cannot carry a URL");
+        }
+    }
     #[test]
     fn pip_install_matches_unigetui_semantics() {
         let mut request = make_request();
@@ -271,13 +298,17 @@ mod tests {
     }
 
     #[test]
-    fn pip_rejects_elevated_operations() {
+    fn implicit_user_scope_lowers_requested_elevation() {
+        // oracle: regression Devolutions/devolutions-gateway#2036 discussion_r4379344015.
         let mut request = make_request();
         request.client.requested_elevation = Elevation::Elevated;
+        request.options.scope = None;
 
-        let error = build_pip_command(&request).expect_err("elevated pip should fail");
-
-        assert!(error.to_string().contains("elevated"));
+        assert_eq!(
+            crate::evaluator::effective_execution_elevation(&request),
+            Elevation::Standard
+        );
+        build_pip_command(&request).expect("implicit user scope runs with the standard token");
     }
 
     #[test]

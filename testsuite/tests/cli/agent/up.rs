@@ -95,7 +95,7 @@ async fn up_enrollment_against_real_gateway() {
         .context("start gateway")
         .expect("spawn gateway");
 
-    wait_for_tcp_port(config_handle.http_port())
+    wait_for_tcp_port(&mut gateway, config_handle.http_port())
         .await
         .expect("gateway HTTP port ready");
 

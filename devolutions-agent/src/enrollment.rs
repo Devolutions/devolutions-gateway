@@ -157,7 +157,12 @@ fn generate_key_and_csr(agent_name: &str) -> Result<(String, String)> {
 }
 
 async fn request_enrollment(gateway_url: &str, enrollment_token: &str, csr_pem: &str) -> Result<EnrollResponse> {
-    let client = reqwest::Client::new();
+    // UNTESTED: Windows must fetch missing trusted roots and enforce OS trust.
+    // Check enrollment as SYSTEM against an uncached public root and an untrusted root on a clean Windows VM.
+    let client = reqwest::Client::builder()
+        .tls_backend_rustls()
+        .build()
+        .context("build enrollment HTTP client")?;
     let enroll_url = format!("{}/jet/tunnel/enroll", gateway_url.trim_end_matches('/'));
 
     let response = client

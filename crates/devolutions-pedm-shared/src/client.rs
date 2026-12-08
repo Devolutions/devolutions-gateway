@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
@@ -22,9 +22,6 @@ pub use devolutions_pedm_client_http::models;
 
 #[pin_project]
 struct NamedPipeStream(#[pin] NamedPipeClient);
-
-unsafe impl Sync for NamedPipeStream {}
-unsafe impl Send for NamedPipeStream {}
 
 impl AsyncRead for NamedPipeStream {
     fn poll_read(

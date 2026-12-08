@@ -25,7 +25,13 @@ use crate::config::{ConfHandle, PsuConf, dto, redacted_url};
 use crate::psu_agent::powershell::{PowerShellWorker, app_token_secret_reference_name};
 use crate::psu_agent::process::ProcessRegistry;
 
-#[allow(unused_qualifications, clippy::clone_on_ref_ptr, clippy::similar_names)]
+#[allow(
+    unused_qualifications,
+    clippy::clone_on_ref_ptr,
+    clippy::similar_names,
+    clippy::result_large_err,
+    reason = "generated code"
+)]
 pub mod protocol {
     tonic::include_proto!("devolutions.psu.agent.poc.v1");
 }
@@ -426,7 +432,7 @@ impl PsuAgent {
 }
 
 fn psu_endpoint(server_url: &str, settings: &ConnectionSettings) -> Result<Endpoint, tonic::transport::Error> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // HTTP/2 PINGs detect a silently dropped connection (for example, after a NAT or firewall idle timeout)
     // even when no job is running, and make the pending stream read fail so the agent reconnects. No request timeout

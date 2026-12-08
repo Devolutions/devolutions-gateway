@@ -3,6 +3,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use tempfile::TempDir;
+use test_utils::find_unused_ports;
 use typed_builder::TypedBuilder;
 
 pub struct VerbosityProfile(&'static str);
@@ -96,22 +97,6 @@ pub struct DgwConfig {
     proxy_mode: Option<ProxyMode>,
 }
 
-fn find_unused_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn find_unused_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 impl DgwConfig {
     pub fn init(self) -> anyhow::Result<DgwConfigHandle> {
         DgwConfigHandle::init(self)
@@ -145,8 +130,8 @@ impl DgwConfigHandle {
         let tempdir = tempfile::tempdir().context("create tempdir")?;
         let config_path = tempdir.path().join("gateway.json");
 
-        let tcp_port = tcp_port.unwrap_or_else(find_unused_port);
-        let http_port = http_port.unwrap_or_else(find_unused_port);
+        let tcp_port = tcp_port.unwrap_or_else(|| find_unused_ports(1)[0]);
+        let http_port = http_port.unwrap_or_else(|| find_unused_ports(1)[0]);
 
         let recording_path_json = if let Some(path) = recording_path {
             // Use forward slashes so the JSON value is valid on all platforms.
@@ -160,7 +145,7 @@ impl DgwConfigHandle {
         };
 
         let agent_tunnel_json = if let Some(at_config) = agent_tunnel {
-            let listen_port = at_config.listen_port.unwrap_or_else(find_unused_udp_port);
+            let listen_port = at_config.listen_port.unwrap_or_else(|| find_unused_ports(1)[0]);
             format!(
                 r#",
     "AgentTunnel": {{

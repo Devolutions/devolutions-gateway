@@ -1,5 +1,6 @@
 //! Runtime implementation of the shared NOW package broker server facade.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ use now_policy_api::{
     ExecutionResponseKind, HealthResponse, HealthResponseKind, HealthStatus, ManagerCapability, ManagerName,
     OperationStatus, OperationSubmission, PackageRequest, PolicyManagementResponse, PolicyReplacementRequest,
     PolicyReplacementResponse, PolicyResponse, PolicyResponseKind, PolicyValidationRequest, PolicyValidationResponse,
-    Scope, StatusRequest, StatusResponse, StatusResponseKind, Transport,
+    StatusRequest, StatusResponse, StatusResponseKind, Transport,
 };
 use now_policy_server_template::{
     MAX_POLICY_MANAGEMENT_BODY_BYTES, MAX_REQUEST_BODY_BYTES, PackageBrokerServer, SharedPackageBrokerServer,
@@ -32,21 +33,104 @@ use win_api_wrappers::identity::sid::Sid;
 use crate::auth::PipeClient;
 use crate::command_builder::build_command;
 use crate::evaluator;
-use crate::executor::{CommandExecutor, ExecutionContext};
+use crate::executor::{CommandExecutor, ExecutionContext, MachineInstallation, TokenElevationCheck};
 use crate::operation_tracker::OperationTracker;
 use crate::policy_store::PolicyStore;
+use crate::remote_grant::RemoteGrantStore;
 
 mod connection;
 mod execution;
+mod grant;
+mod pipe_identity;
 mod responses;
 
 pub use connection::serve_connection;
 #[cfg(test)]
 pub(crate) use connection::serve_connection_with_header_timeout;
+pub(crate) use grant::presented_grant;
+pub(crate) use pipe_identity::PipeIdentity;
 use responses::{
     api_version, diagnostics, error_response, filter_manager_capabilities, new_operation_id, parse_rule_id,
     policy_info, policy_validity_failure, request_summary, server_context, supported_manager_capabilities,
 };
+
+/// A live Windows process identity captured from its process token.
+///
+/// See the "Instance discovery and targeting" section of the [package-management contract][contract].
+///
+/// [contract]: https://github.com/Devolutions/devolutions-gateway/blob/68baca143ca85c34141a6464dae190998d1aedb2/crates/agent-channel-proto/CONTRACT.package-management.md#instances
+#[derive(Clone, Debug)]
+pub struct ProcessIdentity {
+    client: PipeClient,
+    signature_verified: bool,
+}
+
+impl ProcessIdentity {
+    /// Captures a process identity and records whether its executable signature is valid.
+    pub fn capture(process_id: u32) -> anyhow::Result<Self> {
+        let client = PipeClient::from_process_id_for_identity(process_id)?;
+        let signature_verified = client.validate_identity_signature().is_ok();
+        client.ensure_process_instance()?;
+        Ok(Self {
+            client,
+            signature_verified,
+        })
+    }
+
+    /// Returns the process ID captured during identity verification.
+    pub fn process_id(&self) -> u32 {
+        self.client.process_id()
+    }
+
+    /// Returns whether the process executable passed signature verification.
+    pub fn signature_verified(&self) -> bool {
+        self.signature_verified
+    }
+
+    /// Returns the executable path captured from the process image.
+    pub fn executable_path(&self) -> &std::path::Path {
+        self.client.executable_path()
+    }
+
+    /// Returns the user SID captured from the process token.
+    pub fn user_sid(&self) -> &Sid {
+        self.client.user_sid()
+    }
+
+    /// Returns whether the process token was elevated when captured.
+    pub fn is_elevated(&self) -> bool {
+        self.client.is_elevated()
+    }
+
+    /// Returns the session ID captured from the process token.
+    pub fn session_id(&self) -> anyhow::Result<u32> {
+        Ok(self.client.session_id())
+    }
+
+    /// Checks that the process belongs to the user logged on to its session.
+    pub fn ensure_logged_on_session(&self) -> anyhow::Result<()> {
+        crate::executor::ensure_session_user(self.session_id()?, self.user_sid())?;
+        self.client.ensure_process_instance()
+    }
+
+    /// Resolves the account name under the captured process token.
+    pub fn display_name(&self) -> anyhow::Result<String> {
+        self.client.display_name()
+    }
+
+    /// Checks that the process instance remains live.
+    pub fn ensure_process_instance(&self) -> anyhow::Result<()> {
+        self.client.ensure_process_instance()
+    }
+
+    /// Checks that the process remains live and its executable signature is valid.
+    pub fn ensure_valid(&self) -> anyhow::Result<()> {
+        if !self.signature_verified {
+            anyhow::bail!("process executable signature is not verified");
+        }
+        self.client.validate_identity_signature()
+    }
+}
 
 // The unit value marks the scope in which an authenticated policy management request is dispatched.
 tokio::task_local! {
@@ -102,6 +186,30 @@ pub struct BrokerState {
     pub tracker: OperationTracker,
     pub skip_signature_validation: bool,
     pub manager_probe_cache: ManagerProbeCache,
+    /// Grants the Agent issues and the grant route consumes; the Agent also reads each grant's outcome here.
+    pub remote_grants: RemoteGrantStore,
+    /// Reads the MSI product code of the installed Devolutions Agent, which no route uninstalls.
+    ///
+    /// `Ok(None)` means that no Agent MSI is installed.
+    /// An error rejects every request that removes a package.
+    pub agent_product_code: fn() -> anyhow::Result<Option<uuid::Uuid>>,
+}
+
+/// Reads the MSI product code of the installed Devolutions Agent from the registry.
+///
+/// `Ok(None)` means that no Agent MSI is installed.
+/// The broker and the Agent's remote package operations both decide with this lookup whether an uninstall names the
+/// installed Agent.
+pub fn read_agent_product_code() -> anyhow::Result<Option<uuid::Uuid>> {
+    // UNTESTED: This reads the Agent's own upgrade code and reports a failed read as an error.
+    // Another product's code, or a failure reported as "not installed", would let a request uninstall the Agent
+    // through an identifier that contains its product code.
+    // The tests inject their own lookup, so none runs this one or checks that its two callers are given it.
+    // Check both properties, and that the broker task's state and the Agent's remote operations still use this
+    // lookup, when changing this.
+    Ok(devolutions_agent_shared::windows::registry::get_product_code(
+        devolutions_agent_shared::windows::AGENT_UPDATE_CODE,
+    )?)
 }
 
 struct EvaluatedRequest {
@@ -113,15 +221,64 @@ struct EvaluatedRequest {
     command: Vec<String>,
 }
 
+/// `Retry-After` value, in seconds, sent with busy replies.
+const BUSY_RETRY_AFTER_SECONDS: &str = "1";
+
+/// Build the busy error answered to clients over a connection limit.
+pub(crate) fn busy_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, BUSY_RETRY_AFTER_SECONDS)],
+        Json(error_response(
+            ErrorCode::BrokerBusy,
+            "package broker is busy; retry later",
+        )),
+    )
+        .into_response()
+}
+
+/// Build the error answered to a client whose identity could not be captured.
+pub(crate) fn unauthenticated_client_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(error_response(
+            ErrorCode::Unauthorized,
+            "pipe client authentication failed",
+        )),
+    )
+        .into_response()
+}
+
 /// Build the axum router for a single authenticated pipe client.
+///
+/// Without a pipe identity the grant route rejects every request because it cannot confirm the client's security context.
+#[cfg(test)]
 pub(crate) fn build_router_for_client(state: Arc<BrokerState>, client: PipeClient) -> axum::Router {
+    build_router(state, client, None)
+}
+
+/// Build the router for a connected pipe, whose identity the grant route confirms per request.
+pub(crate) fn build_router_for_pipe(
+    state: Arc<BrokerState>,
+    client: PipeClient,
+    identity: PipeIdentity,
+) -> axum::Router {
+    build_router(state, client, Some(identity))
+}
+
+fn build_router(state: Arc<BrokerState>, client: PipeClient, identity: Option<PipeIdentity>) -> axum::Router {
     let server: SharedPackageBrokerServer = Arc::new(BrokerConnection {
         state: Arc::clone(&state),
         client: client.clone(),
+        identity,
     });
     axum::Router::from(now_policy_server_template::api_router_from_shared(server))
+        .layer(middleware::from_fn(grant::normalize_grant_request))
         .layer(middleware::from_fn(reject_duplicate_policy_json_members))
-        .layer(middleware::from_fn_with_state(state, authenticate_policy_management))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authenticate_policy_management,
+        ))
         .layer(Extension(client))
 }
 
@@ -386,19 +543,19 @@ fn configured_policy_path(state: &BrokerState) -> PathBuf {
     PathBuf::from(state.policy_store.management_snapshot().configured_path)
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "the shared API contract requires ErrorResponse values"
-)]
-fn require_policy_management_authentication() -> Result<(), ErrorResponse> {
-    POLICY_MANAGEMENT_AUTHENTICATED
-        .try_with(|()| ())
-        .map_err(|_| error_response(ErrorCode::Unauthorized, "pipe client authentication failed"))
+fn require_policy_management_authentication() -> Result<(), Box<ErrorResponse>> {
+    POLICY_MANAGEMENT_AUTHENTICATED.try_with(|()| ()).map_err(|_| {
+        Box::new(error_response(
+            ErrorCode::Unauthorized,
+            "pipe client authentication failed",
+        ))
+    })
 }
 
 struct BrokerConnection {
     state: Arc<BrokerState>,
     client: PipeClient,
+    identity: Option<PipeIdentity>,
 }
 
 #[async_trait]
@@ -419,11 +576,11 @@ impl PackageBrokerServer for BrokerConnection {
                 error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
             })?;
 
-        self.state.policy_response()
+        self.state.policy_response().map_err(|error| *error)
     }
 
     async fn policy_management(&self) -> Result<PolicyManagementResponse, ErrorResponse> {
-        require_policy_management_authentication()?;
+        require_policy_management_authentication().map_err(|error| *error)?;
         Ok(PolicyManagementResponse {
             response_kind: now_policy_api::PolicyManagementResponseKind,
             response_version: api_version(),
@@ -436,7 +593,7 @@ impl PackageBrokerServer for BrokerConnection {
         &self,
         request: PolicyValidationRequest,
     ) -> Result<PolicyValidationResponse, ErrorResponse> {
-        require_policy_management_authentication()?;
+        require_policy_management_authentication().map_err(|error| *error)?;
         Ok(PolicyValidationResponse {
             response_kind: now_policy_api::PolicyValidationResponseKind,
             response_version: api_version(),
@@ -449,7 +606,7 @@ impl PackageBrokerServer for BrokerConnection {
         &self,
         request: PolicyReplacementRequest,
     ) -> Result<PolicyReplacementResponse, ErrorResponse> {
-        require_policy_management_authentication()?;
+        require_policy_management_authentication().map_err(|error| *error)?;
         // The middleware already rejected and recorded any other caller; this keeps the handler
         // safe on its own.
         if !self.client.is_elevated_administrator() {
@@ -462,6 +619,7 @@ impl PackageBrokerServer for BrokerConnection {
             .policy_store
             .replace(request, audit)
             .await
+            .map_err(|error| *error)
             .map(|success| PolicyReplacementResponse {
                 response_kind: now_policy_api::PolicyReplacementResponseKind,
                 response_version: api_version(),
@@ -480,7 +638,7 @@ impl PackageBrokerServer for BrokerConnection {
                 error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
             })?;
 
-        self.state.evaluate(request).await
+        self.state.evaluate(request).await.map_err(|error| *error)
     }
 
     async fn execute(&self, request: PackageRequest) -> Result<ExecutionResponse, ErrorResponse> {
@@ -491,7 +649,20 @@ impl PackageBrokerServer for BrokerConnection {
                 error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
             })?;
 
-        self.state.execute(request, self.client.user_sid()).await
+        self.state
+            .execute(request, self.client.user_sid(), self.client.session_id())
+            .await
+            .map_err(|error| *error)
+    }
+
+    async fn execute_grant(
+        &self,
+        request: PackageRequest,
+        grant: now_policy_api::PackageGrant,
+    ) -> Result<now_policy_api::GrantExecutionResponse, ErrorResponse> {
+        grant::execute_grant(&self.state, &self.client, self.identity.as_ref(), request, grant)
+            .await
+            .map_err(|error| *error)
     }
 
     async fn status(&self, request: StatusRequest) -> Result<StatusResponse, ErrorResponse> {
@@ -503,7 +674,10 @@ impl PackageBrokerServer for BrokerConnection {
             })?;
 
         let owner_key = request.client.owner_key();
-        self.state.status_for_client(request, owner_key).await
+        self.state
+            .status_for_client(request, owner_key)
+            .await
+            .map_err(|error| *error)
     }
 
     async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, ErrorResponse> {
@@ -515,7 +689,10 @@ impl PackageBrokerServer for BrokerConnection {
             })?;
 
         let owner_key = request.client.owner_key();
-        self.state.cancel_for_client(request, owner_key).await
+        self.state
+            .cancel_for_client(request, owner_key)
+            .await
+            .map_err(|error| *error)
     }
 }
 
@@ -524,11 +701,7 @@ impl BrokerState {
         self.policy_store.active_policy()
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "the shared API contract requires ErrorResponse values"
-    )]
-    fn policy_response(&self) -> Result<PolicyResponse, ErrorResponse> {
+    fn policy_response(&self) -> Result<PolicyResponse, Box<ErrorResponse>> {
         let policy = self
             .active_policy_snapshot()
             .ok_or_else(|| error_response(ErrorCode::NotFound, "active policy is unavailable"))?;
@@ -592,7 +765,7 @@ impl BrokerState {
         filter_manager_capabilities(supported_manager_capabilities(), &available)
     }
 
-    async fn evaluate(&self, request: PackageRequest) -> Result<EvaluationResponse, ErrorResponse> {
+    async fn evaluate(&self, request: PackageRequest) -> Result<EvaluationResponse, Box<ErrorResponse>> {
         let request = normalize_request(request);
         let evaluated = self.evaluate_request(&request)?;
 
@@ -611,7 +784,17 @@ impl BrokerState {
         })
     }
 
-    async fn execute(&self, request: PackageRequest, user_sid: &Sid) -> Result<ExecutionResponse, ErrorResponse> {
+    /// Evaluates `request` against the policy and, when it allows it, starts the operation for the user `user_sid`
+    /// in the session `session_id`.
+    ///
+    /// The pipe server calls it after authenticating the client; an in-process caller supplies the user and session itself.
+    /// Follow the operation with `tracker`.
+    pub async fn execute(
+        &self,
+        request: PackageRequest,
+        user_sid: &Sid,
+        session_id: u32,
+    ) -> Result<ExecutionResponse, Box<ErrorResponse>> {
         let request = normalize_request(request);
         let evaluated = self.evaluate_request(&request)?;
         let operation = if evaluated.would_execute {
@@ -629,8 +812,12 @@ impl BrokerState {
                 post_command: request.options.post_operation_command.clone(),
                 effective_user: request.client.effective_user.clone(),
                 user_sid: user_sid.clone(),
+                session_id,
                 elevation: evaluator::effective_execution_elevation(&request),
                 scope: request.options.scope,
+                token_elevation_check: TokenElevationCheck::Unchecked,
+                custom_install_location: evaluator::custom_install_location(&request).map(PathBuf::from),
+                machine_installation: MachineInstallation::required_by(&request),
                 capture_output: request.capture_output,
                 cancel_token: tokio_util::sync::CancellationToken::new(),
                 event_sink: None,
@@ -685,6 +872,7 @@ impl BrokerState {
                     self.tracker.clone(),
                     operation_id.clone(),
                     context,
+                    None,
                 );
             }
             // Query the status after spawning so fast executions are reflected in the response.
@@ -722,14 +910,14 @@ impl BrokerState {
         &self,
         request: StatusRequest,
         owner_key: String,
-    ) -> Result<StatusResponse, ErrorResponse> {
+    ) -> Result<StatusResponse, Box<ErrorResponse>> {
         let operation = if owner_key.is_empty() {
             self.tracker.get(&request.operation_id)
         } else {
             self.tracker.get_for_owner(&request.operation_id, &owner_key)
         };
         let Some(operation) = operation else {
-            return Err(error_response(ErrorCode::NotFound, "operation not found"));
+            return Err(Box::new(error_response(ErrorCode::NotFound, "operation not found")));
         };
 
         Ok(StatusResponse {
@@ -751,9 +939,9 @@ impl BrokerState {
         &self,
         request: CancelRequest,
         owner_key: String,
-    ) -> Result<CancelResponse, ErrorResponse> {
+    ) -> Result<CancelResponse, Box<ErrorResponse>> {
         let Some(operation) = self.tracker.request_cancel(&request.operation_id, &owner_key) else {
-            return Err(error_response(ErrorCode::NotFound, "operation not found"));
+            return Err(Box::new(error_response(ErrorCode::NotFound, "operation not found")));
         };
 
         let message = if operation.status == OperationStatus::Canceling {
@@ -774,43 +962,63 @@ impl BrokerState {
         })
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "the shared API contract requires ErrorResponse values"
-    )]
-    fn evaluate_request(&self, request: &PackageRequest) -> Result<EvaluatedRequest, ErrorResponse> {
+    fn evaluate_request(&self, request: &PackageRequest) -> Result<EvaluatedRequest, Box<ErrorResponse>> {
         if !evaluator::source_name_is_unambiguous_for_manager(request.manager, &request.source.name) {
             warn!(
                 request_id = %request.request_id,
                 "Rejecting request: package source name has ambiguous spelling"
             );
-            return Err(error_response(
+            return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
                 "package source name has unsupported leading, trailing, default-ignorable, or wildcard characters",
-            ));
+            )));
         }
+
+        let execution_elevation = evaluator::effective_execution_elevation(request);
+        if request.client.requested_elevation == Elevation::Elevated && execution_elevation == Elevation::Standard {
+            info!(
+                request_id = %request.request_id,
+                "Running elevated request with the standard token because it targets the user scope"
+            );
+        }
+
+        // SECURITY: The broker never removes the Devolutions Agent, which hosts it. Like the
+        // gates below, this is not bypassable by policy rules, `defaultDecision`, or audit mode.
+        self.reject_agent_uninstall(request)?;
 
         // SECURITY: Pre/post operation commands are raw command strings executed via
         // cmd.exe with the execution token, and the policy schema cannot restrict
         // their content yet. Running them elevated would grant arbitrary elevated
         // code execution and make the package allowlist moot, so they are only
-        // accepted for non-elevated execution (standard elevation and non-machine
-        // scope; machine scope also elevates the execution token).
+        // accepted when the execution token is standard (see
+        // `evaluator::effective_execution_elevation`; machine scope elevates it).
         // This gate is intentionally not bypassable by policy rules, `defaultDecision`,
         // or audit mode; revisit once the policy schema supports a content allowlist.
         let has_pre_post_commands =
             request.options.pre_operation_command.is_some() || request.options.post_operation_command.is_some();
-        let requires_elevation =
-            request.client.requested_elevation == Elevation::Elevated || request.options.scope == Some(Scope::Machine);
-        if has_pre_post_commands && requires_elevation {
+        if has_pre_post_commands && execution_elevation == Elevation::Elevated {
             warn!(
                 request_id = %request.request_id,
                 "Rejecting request: pre/post operation commands are not allowed for elevated execution"
             );
-            return Err(error_response(
+            return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
                 "pre/post operation commands are only allowed for non-elevated execution",
-            ));
+            )));
+        }
+
+        // Kill-before-operation entries are passed to `taskkill /IM`, which accepts wildcards.
+        // Like the gates above, this is not bypassable by audit mode.
+        if evaluator::has_unacceptable_kill_process_name(request) {
+            warn!(
+                request_id = %request.request_id,
+                "Rejecting request: unacceptable kill-before-operation process name"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "kill-before-operation entries must be process names without an extension or ending in .exe, \
+                 without wildcards, path separators, quotes, or control characters",
+            )));
         }
 
         // A custom install location (typed or passed through WinGet custom parameters) must be a
@@ -820,10 +1028,37 @@ impl BrokerState {
                 request_id = %request.request_id,
                 "Rejecting request: unacceptable custom install location"
             );
-            return Err(error_response(
+            return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
                 "custom install location must be a single absolute local drive path without relative segments",
-            ));
+            )));
+        }
+
+        // A scope that custom parameters leave unknown may be machine-wide, or, run elevated, for the user alone.
+        // Like the gates above, this is not bypassable by audit mode.
+        if evaluator::has_unknown_custom_scope(request) {
+            warn!(
+                request_id = %request.request_id,
+                "Rejecting request: custom parameters leave the scope unknown"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                unknown_custom_scope_message(request.manager),
+            )));
+        }
+
+        // A request that acts machine-wide with the standard token, without asking for the machine scope, would
+        // install, update or uninstall for every user without saying so.
+        // Like the gates above, this is not bypassable by audit mode.
+        if evaluator::has_unannounced_machine_scope(request) {
+            warn!(
+                request_id = %request.request_id,
+                "Rejecting request: machine-wide operation without the machine scope"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "an operation that acts machine-wide must request the machine scope",
+            )));
         }
 
         let received_at = Utc::now();
@@ -833,7 +1068,7 @@ impl BrokerState {
 
         if let Some(reason) = policy_validity_failure(&policy, received_at) {
             warn!(%reason, "Rejecting request: policy outside validity window");
-            return Err(error_response(ErrorCode::Forbidden, reason));
+            return Err(Box::new(error_response(ErrorCode::Forbidden, reason)));
         }
 
         trace!(
@@ -891,6 +1126,54 @@ impl BrokerState {
             command,
         })
     }
+
+    /// Rejects a request that uninstalls the Devolutions Agent, which hosts the broker.
+    ///
+    /// Every route that executes a request applies this before it starts or spends anything, so no policy and no
+    /// remote grant can lift it.
+    /// For a remote grant, this realizes the rule of the Agent's device-management [intent].
+    ///
+    /// [intent]: ../../../../devolutions-agent/src/device_management/INTENT.md#device-management-remote-operations
+    fn reject_agent_uninstall(&self, request: &PackageRequest) -> Result<(), Box<ErrorResponse>> {
+        if evaluator::uninstalls_protected_package(request, self.installed_agent_product_code(request)?) {
+            warn!(
+                request_id = %request.request_id,
+                package_id = %request.package.id,
+                "Rejecting request: the package is protected from uninstallation"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "the package broker does not uninstall the Devolutions Agent",
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// MSI product code of the installed Devolutions Agent, for requests that remove a package.
+    ///
+    /// Fails closed: a request that removes a package is rejected when the product code cannot be read.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the shared API contract requires ErrorResponse values"
+    )]
+    fn installed_agent_product_code(&self, request: &PackageRequest) -> Result<Option<uuid::Uuid>, ErrorResponse> {
+        if !evaluator::removes_package(request) {
+            return Ok(None);
+        }
+
+        (self.agent_product_code)().map_err(|error| {
+            warn!(
+                request_id = %request.request_id,
+                error = format!("{error:#}"),
+                "Rejecting request: failed to read the installed Devolutions Agent product code"
+            );
+            error_response(
+                ErrorCode::ValidationFailed,
+                "the package broker cannot verify that the request does not uninstall the Devolutions Agent",
+            )
+        })
+    }
 }
 
 trait ClientOwnerKey {
@@ -917,18 +1200,45 @@ impl PackageRequestClientOwner for PackageRequest {
     }
 }
 
+/// The error for a request whose custom parameters leave the scope unknown.
+///
+/// Only WinGet custom parameters set a scope, so only WinGet requests get advice on its option grammar.
+fn unknown_custom_scope_message(manager: ManagerName) -> &'static str {
+    match manager {
+        ManagerName::Winget => {
+            "custom parameters leave the scope unknown: set the scope either in the request or with one \
+             --scope user or --scope machine placed before the other custom parameters, because an option the \
+             broker does not know, such as --verbose-logs, may take the next element as its value"
+        }
+        _ => "custom parameters leave the scope unknown",
+    }
+}
+
 /// Normalize equivalent request spellings before policy evaluation and command building.
 ///
-/// An empty or whitespace-only custom install location means "not set", so every component
-/// (policy evaluation, the command builders and operation tracking) sees `None`.
+/// An empty custom install location means "not set", so every component (policy evaluation, the command
+/// builders and operation tracking) sees `None`.
+/// A whitespace-only location is kept, so it asks for a custom install location and fails the install
+/// location check.
+/// Kill-before-operation names without an extension get `.exe` appended.
+/// An elevated WinGet update that selects no scope selects the machine scope.
 fn normalize_request(mut request: PackageRequest) -> PackageRequest {
     if request
         .options
         .custom_install_location
         .as_deref()
-        .is_some_and(|location| location.trim().is_empty())
+        .is_some_and(str::is_empty)
     {
         request.options.custom_install_location = None;
+    }
+    for process in &mut request.options.kill_before_operation {
+        if let Cow::Owned(name) = evaluator::normalize_kill_process_name(&process.0) {
+            process.0 = name;
+        }
+    }
+    // An elevated WinGet update acts on a machine-wide installation, so policy rules and WinGet both see the machine scope.
+    if MachineInstallation::required_by(&request).is_some() && evaluator::effective_scope(&request).is_none() {
+        request.options.scope = Some(now_policy_api::Scope::Machine);
     }
     request
 }
@@ -945,6 +1255,7 @@ mod tests {
     use chrono::Utc;
     use now_policy::{PolicyEnforcement, PolicyFormatVersion, PolicyMetadata, ResourceId};
     use now_policy_api as api;
+    use now_policy_api::Scope;
     use tower_service::Service as _;
 
     use super::*;
@@ -1014,6 +1325,8 @@ mod tests {
             tracker: OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
+            remote_grants: RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
         }
     }
 
@@ -1244,6 +1557,7 @@ mod tests {
         let server = BrokerConnection {
             state: shared_state(None),
             client: PipeClient::from_current_process().expect("capture current test process"),
+            identity: None,
         };
         let error = server
             .policy_management()
@@ -1566,6 +1880,82 @@ mod tests {
         }
     }
 
+    // oracle: mutant advertising a custom parameter or an operation that the command builder refuses
+    #[test]
+    fn capabilities_advertise_only_what_the_command_builders_accept() {
+        let capabilities = supported_manager_capabilities();
+        for (manager, source, id, parameter) in [
+            (ManagerName::PowerShell, "PSGallery", "Pester", "-AllowClobber"),
+            (ManagerName::PowerShell7, "PSGallery", "Pester", "-NoClobber"),
+            (ManagerName::Scoop, "main", "7zip", "--no-cache"),
+        ] {
+            let capability = capabilities
+                .iter()
+                .find(|capability| capability.manager == manager)
+                .expect("advertised manager");
+            let mut request = request();
+            // Elevation is checked apart from the advertised operations, and an elevated Windows PowerShell request is always refused.
+            request.client.requested_elevation = Elevation::Standard;
+            request.manager = manager;
+            request.source.name = source.to_owned();
+            request.package.id = api::PackageIdentifier(id.to_owned());
+
+            for operation in [
+                api::Operation::Install,
+                api::Operation::Update,
+                api::Operation::Uninstall,
+            ] {
+                request.operation = operation;
+                assert_eq!(
+                    capability.operations.contains(&operation),
+                    build_command(&request).is_ok(),
+                    "{manager:?} {operation:?}"
+                );
+            }
+
+            request.operation = api::Operation::Install;
+            request.options.custom_parameters = vec![api::CustomParameterString(parameter.to_owned())];
+            assert_eq!(
+                capability.supports_custom_parameters,
+                build_command(&request).is_ok(),
+                "{manager:?} {parameter}"
+            );
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn legacy_update_cannot_bypass_a_source_deny_with_an_empty_source() {
+        use std::collections::BTreeSet;
+
+        let mut policy = permissive_policy();
+        policy.enforcement.audit_mode = Some(false);
+        policy.rules.push(now_policy::PolicyRule {
+            id: ResourceId::from("deny-winget"),
+            enabled: true,
+            priority: 100,
+            decision: now_policy::Decision::Deny,
+            reason: None,
+            match_criteria: now_policy::PolicyMatch {
+                managers: BTreeSet::from([now_policy::ManagerName::Winget]),
+                source_names: BTreeSet::from([now_policy::SourceName::parse("winget").unwrap()]),
+                ..Default::default()
+            },
+            constraints: None,
+        });
+        let state = shared_state(Some(policy));
+        let mut request = request();
+        request.operation = api::Operation::Update;
+        assert!(!state.evaluate_request(&request).unwrap().would_execute);
+
+        request.source.name.clear();
+        assert!(
+            state
+                .evaluate_request(&request)
+                .map_or(true, |evaluated| !evaluated.would_execute)
+        );
+    }
+
     #[test]
     fn elevated_pre_operation_command_is_rejected_even_under_permissive_policy() {
         let mut request = request();
@@ -1605,6 +1995,94 @@ mod tests {
     }
 
     #[test]
+    fn elevated_user_scope_pre_post_commands_are_accepted() {
+        // oracle: mutant Rejecting standard user-scope pre/post commands based on requested elevation.
+        // Explicit user scope runs with the standard token even when elevation is requested.
+        let mut request = request();
+        request.client.requested_elevation = Elevation::Elevated;
+        request.options.scope = Some(Scope::User);
+        request.options.pre_operation_command = Some("echo before".to_owned());
+        request.options.post_operation_command = Some("echo after".to_owned());
+
+        let Ok(evaluated) = state().evaluate_request(&request) else {
+            panic!("expected elevated user-scope pre/post commands to be accepted");
+        };
+        assert!(evaluated.would_execute);
+    }
+
+    #[test]
+    fn unacceptable_kill_process_names_are_rejected_even_under_permissive_policy() {
+        // oracle: mutant Allowing wildcard kill targets under a permissive policy.
+        for name in [
+            "*",
+            "Code*.exe",
+            "C?de.exe",
+            r"C:\Tools\Code.exe",
+            "dir/Code.exe",
+            "\"Code.exe\"",
+            "chrome.bat",
+            "*",
+        ] {
+            let mut request = request();
+            request.options.kill_before_operation = vec![api::ProcessName(name.to_owned())];
+
+            let Err(error) = state().evaluate_request(&normalize_request(request)) else {
+                panic!("expected kill-before-operation entry {name:?} to be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{name:?}");
+        }
+
+        for name in ["Code.exe", "Chrome.EXE"] {
+            let mut request = request();
+            request.options.kill_before_operation = vec![api::ProcessName(name.to_owned())];
+            assert!(
+                state().evaluate_request(&normalize_request(request)).is_ok(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_process_names_without_an_extension_execute_with_exe_appended() {
+        // oracle: mutant Failing to normalize extensionless kill targets before execution.
+        let executor = Arc::new(CapturingExecutor::default());
+        let state = state_with_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+        let mut request = request();
+        request.options.kill_before_operation = vec![
+            api::ProcessName("chrome".to_owned()),
+            api::ProcessName("Code.EXE".to_owned()),
+        ];
+        assert_eq!(
+            normalize_request(request.clone())
+                .options
+                .kill_before_operation
+                .iter()
+                .map(|process| process.0.as_str())
+                .collect::<Vec<_>>(),
+            ["chrome.exe", "Code.EXE"]
+        );
+
+        let operation = submit_operation(&state, &request).await;
+        wait_for_status(&state, &request, &operation.operation_id).await;
+
+        let contexts = executor.contexts.lock().expect("contexts lock");
+        assert_eq!(contexts[0].kill_processes, ["chrome.exe", "Code.EXE"]);
+    }
+
+    #[test]
+    fn agent_uninstall_is_rejected_even_under_permissive_policy() {
+        // oracle: mutant Allowing named Agent removal under a permissive policy.
+        let mut request = request();
+        request.operation = api::Operation::Uninstall;
+        request.package.id = api::PackageIdentifier("Devolutions.Agent".to_owned());
+
+        let Err(error) = state().evaluate_request(&request) else {
+            panic!("expected the Agent uninstall to be rejected");
+        };
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+    }
+
+    #[test]
     fn non_elevated_pre_post_commands_are_accepted() {
         let mut request = request();
         request.client.requested_elevation = Elevation::Standard;
@@ -1631,17 +2109,127 @@ mod tests {
 
     #[test]
     fn empty_install_location_is_treated_as_unset() {
-        for location in ["", "  ", "\t"] {
+        let mut request = request();
+        request.options.custom_install_location = Some(String::new());
+        let request = normalize_request(request);
+        assert_eq!(request.options.custom_install_location, None);
+
+        let Ok(evaluated) = state().evaluate_request(&request) else {
+            panic!("expected an empty install location to be treated as unset");
+        };
+        assert!(evaluated.would_execute);
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §install-location
+    #[test]
+    fn whitespace_only_install_location_fails_the_install_location_check() {
+        for location in ["  ", "\t"] {
             let mut request = request();
             request.options.custom_install_location = Some(location.to_owned());
-            let request = normalize_request(request);
-            assert_eq!(request.options.custom_install_location, None, "{location:?}");
 
-            let Ok(evaluated) = state().evaluate_request(&request) else {
-                panic!("expected install location {location:?} to be treated as unset");
+            let Err(error) = state().evaluate_request(&normalize_request(request)) else {
+                panic!("expected install location {location:?} to be rejected");
             };
-            assert!(evaluated.would_execute, "{location:?}");
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{location:?}");
         }
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §reading
+    #[test]
+    fn machine_wide_operation_without_machine_scope_is_rejected_under_permissive_policy() {
+        let mut chocolatey = request();
+        chocolatey.manager = ManagerName::Chocolatey;
+        chocolatey.source.name = "chocolatey".to_owned();
+        chocolatey.client.requested_elevation = Elevation::Standard;
+
+        let mut winget_machine = request();
+        winget_machine.client.requested_elevation = Elevation::Standard;
+        winget_machine.options.custom_parameters = vec![api::CustomParameterString("--scope=machine".to_owned())];
+
+        let mut winget_conflict = request();
+        winget_conflict.options.scope = Some(Scope::User);
+        winget_conflict.options.custom_parameters = vec![api::CustomParameterString("--scope=user".to_owned())];
+
+        for request in [chocolatey, winget_machine, winget_conflict] {
+            let manager = request.manager;
+            let Err(error) = state().evaluate_request(&normalize_request(request)) else {
+                panic!("expected the {manager:?} request to be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{manager:?}");
+        }
+
+        // Asking for elevation runs the machine-wide operation with the token it needs.
+        let mut request = request();
+        request.manager = ManagerName::Chocolatey;
+        request.source.name = "chocolatey".to_owned();
+        let Ok(evaluated) = state().evaluate_request(&normalize_request(request)) else {
+            panic!("expected an elevated Chocolatey request to be evaluated");
+        };
+        assert!(evaluated.would_execute);
+    }
+
+    // oracle: regression Devolutions/devolutions-gateway#2224 discussion_r4800688011
+    #[test]
+    fn scope_gate_errors_name_only_their_own_cause() {
+        // A machine-wide Chocolatey request has no custom parameters, so its error says nothing about them.
+        let mut chocolatey = request();
+        chocolatey.manager = ManagerName::Chocolatey;
+        chocolatey.source.name = "chocolatey".to_owned();
+        chocolatey.client.requested_elevation = Elevation::Standard;
+        let Err(error) = state().evaluate_request(&normalize_request(chocolatey)) else {
+            panic!("expected the machine-wide Chocolatey request to be rejected");
+        };
+        assert!(error.message.contains("machine scope"), "{}", error.message);
+        assert!(!error.message.contains("custom parameters"), "{}", error.message);
+        assert!(!error.message.contains("--"), "{}", error.message);
+
+        // A WinGet scope that `--verbose-logs` may take as its value gets advice on the WinGet option.
+        let mut winget = request();
+        winget.options.custom_parameters = ["--verbose-logs", "--scope=user"]
+            .map(|value| api::CustomParameterString(value.to_owned()))
+            .to_vec();
+        let Err(error) = state().evaluate_request(&normalize_request(winget)) else {
+            panic!("expected the WinGet request with an unknown scope to be rejected");
+        };
+        assert!(error.message.contains("scope unknown"), "{}", error.message);
+        assert!(error.message.contains("--scope"), "{}", error.message);
+        assert!(!error.message.contains("machine-wide"), "{}", error.message);
+    }
+
+    // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §reading
+    #[test]
+    fn elevated_request_whose_custom_parameters_leave_the_scope_unknown_is_rejected() {
+        let custom = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| api::CustomParameterString((*value).to_owned()))
+                .collect::<Vec<_>>()
+        };
+
+        for (scope, parameters) in [
+            // `--verbose-logs` may take `--scope=user` as its value.
+            (None, &["--verbose-logs", "--scope=user"][..]),
+            (None, &["--scope", "user", "--scope", "machine"]),
+            (Some(Scope::Machine), &["--scope=machine"]),
+        ] {
+            let mut unknown = request();
+            unknown.client.requested_elevation = Elevation::Elevated;
+            unknown.options.scope = scope;
+            unknown.options.custom_parameters = custom(parameters);
+            let Err(error) = state().evaluate_request(&normalize_request(unknown)) else {
+                panic!("expected the elevated request with {scope:?} and {parameters:?} to be rejected");
+            };
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{scope:?} {parameters:?}");
+        }
+
+        // `--scope=machine` after an element that names no option sets the scope.
+        let mut known = request();
+        known.client.requested_elevation = Elevation::Elevated;
+        known.options.custom_parameters = custom(&["--log", "out.txt", "--scope=machine"]);
+        let Ok(evaluated) = state().evaluate_request(&normalize_request(known)) else {
+            panic!("expected the elevated request with the machine scope to be evaluated");
+        };
+        assert!(evaluated.would_execute);
     }
 
     #[test]
@@ -1702,6 +2290,8 @@ mod tests {
             tracker: OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache,
+            remote_grants: RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
         });
         (state, executor)
     }
@@ -1829,6 +2419,210 @@ mod tests {
         }
     }
 
+    /// Executor that records the execution context and completes instantly.
+    #[derive(Default)]
+    struct CapturingExecutor {
+        contexts: std::sync::Mutex<Vec<ExecutionContext>>,
+    }
+
+    #[async_trait]
+    impl CommandExecutor for CapturingExecutor {
+        async fn execute(
+            &self,
+            ctx: &ExecutionContext,
+            _process_started: Option<ProcessStartedCallback>,
+        ) -> anyhow::Result<ExecutionOutput> {
+            self.contexts.lock().expect("contexts lock").push(ctx.clone());
+            Ok(ExecutionOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                started_at: Some(Utc::now()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn elevated_user_scope_request_executes_with_the_standard_token() {
+        // oracle: mutant Keeping elevated execution for an explicitly user-scoped request.
+        let executor = Arc::new(CapturingExecutor::default());
+        let state = state_with_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+        let mut request = request();
+        request.client.requested_elevation = Elevation::Elevated;
+        request.options.scope = Some(Scope::User);
+        request.options.custom_install_location = Some(r"c:\Tools\Contoso".to_owned());
+
+        let operation = submit_operation(&state, &request).await;
+        wait_for_status(&state, &request, &operation.operation_id).await;
+
+        let contexts = executor.contexts.lock().expect("contexts lock");
+        let [context] = contexts.as_slice() else {
+            panic!("expected one execution, got {}", contexts.len());
+        };
+        assert_eq!(context.elevation, Elevation::Standard);
+        assert!(!context.requires_elevation());
+        assert_eq!(
+            context.custom_install_location.as_deref(),
+            Some(std::path::Path::new(r"C:\Tools\Contoso"))
+        );
+    }
+
+    /// Runs `request` through the local-policy route and returns the context the executor received.
+    async fn executed_context(request: &PackageRequest) -> ExecutionContext {
+        let executor = Arc::new(CapturingExecutor::default());
+        let state = state_with_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+        let operation = submit_operation(&state, request).await;
+        wait_for_status(&state, request, &operation.operation_id).await;
+
+        let mut contexts = executor.contexts.lock().expect("contexts lock");
+        assert_eq!(contexts.len(), 1, "expected one execution");
+        contexts.remove(0)
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
+    async fn elevated_winget_update_proves_a_machine_installation_with_machine_scope() {
+        let mut request = request();
+        request.operation = api::Operation::Update;
+
+        let context = executed_context(&request).await;
+
+        assert_eq!(
+            context.machine_installation,
+            Some(MachineInstallation {
+                source: "winget".to_owned(),
+                package_id: "Contoso.Tools".to_owned(),
+            })
+        );
+        assert!(
+            context.command.windows(2).any(|pair| pair == ["--scope", "machine"]),
+            "{:?}",
+            context.command
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
+    async fn elevated_winget_update_without_a_scope_matches_rules_as_machine_scope() {
+        use std::collections::BTreeSet;
+
+        let policy = |default_decision, rule_decision, scope| {
+            let mut policy = permissive_policy();
+            policy.enforcement.audit_mode = Some(false);
+            policy.enforcement.default_decision = default_decision;
+            policy.rules.push(now_policy::PolicyRule {
+                id: ResourceId::from("scope-rule"),
+                enabled: true,
+                priority: 100,
+                decision: rule_decision,
+                reason: None,
+                match_criteria: now_policy::PolicyMatch {
+                    scopes: BTreeSet::from([scope]),
+                    ..Default::default()
+                },
+                constraints: None,
+            });
+            policy
+        };
+        let mut request = request();
+        request.operation = api::Operation::Update;
+
+        for (name, policy) in [
+            (
+                "allow machine",
+                policy(
+                    now_policy::Decision::Deny,
+                    now_policy::Decision::Allow,
+                    now_policy::Scope::Machine,
+                ),
+            ),
+            (
+                "deny user",
+                policy(
+                    now_policy::Decision::Allow,
+                    now_policy::Decision::Deny,
+                    now_policy::Scope::User,
+                ),
+            ),
+        ] {
+            let response = shared_state(Some(policy))
+                .evaluate(request.clone())
+                .await
+                .expect("evaluate");
+            assert_eq!(response.decision.decision, Decision::Allow, "{name}");
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
+    async fn elevated_winget_update_keeps_a_scope_its_custom_parameters_select() {
+        let mut request = request();
+        request.operation = api::Operation::Update;
+        request.options.custom_parameters = vec![api::CustomParameterString("--scope=machine".to_owned())];
+
+        let context = executed_context(&request).await;
+
+        assert!(context.machine_installation.is_some());
+        assert_eq!(
+            context
+                .command
+                .iter()
+                .filter(|argument| argument.starts_with("--scope"))
+                .count(),
+            1,
+            "{:?}",
+            context.command
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[tokio::test]
+    async fn requests_other_than_elevated_winget_updates_prove_nothing() {
+        let update = || {
+            let mut request = request();
+            request.operation = api::Operation::Update;
+            request
+        };
+        let standard = PackageRequest {
+            request_id: api::ResourceId::from("standard"),
+            client: api::ClientContext {
+                requested_elevation: Elevation::Standard,
+                ..update().client
+            },
+            ..update()
+        };
+        let user_scope = PackageRequest {
+            request_id: api::ResourceId::from("user-scope"),
+            options: api::RequestOptions {
+                scope: Some(Scope::User),
+                ..update().options
+            },
+            ..update()
+        };
+        let install = PackageRequest {
+            request_id: api::ResourceId::from("install"),
+            operation: api::Operation::Install,
+            ..update()
+        };
+        let chocolatey = PackageRequest {
+            request_id: api::ResourceId::from("chocolatey"),
+            manager: ManagerName::Chocolatey,
+            package: api::RequestPackage {
+                id: api::PackageIdentifier("contoso".to_owned()),
+                ..update().package
+            },
+            ..update()
+        };
+
+        for (name, request) in [
+            ("standard", standard),
+            ("user scope", user_scope),
+            ("install", install),
+            ("chocolatey", chocolatey),
+        ] {
+            assert_eq!(executed_context(&request).await.machine_installation, None, "{name}");
+        }
+    }
+
     fn state_with_executor(executor: Arc<dyn CommandExecutor>) -> BrokerState {
         BrokerState {
             policy_store: PolicyStore::for_tests(Some(permissive_policy())),
@@ -1837,6 +2631,8 @@ mod tests {
             tracker: OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
+            remote_grants: RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
         }
     }
 
@@ -1861,14 +2657,13 @@ mod tests {
     async fn submit_operation(state: &BrokerState, request: &PackageRequest) -> OperationSubmission {
         // Use the real test-process user SID: the per-operation event pipe ACL only
         // admits the requesting client user (plus SYSTEM/Administrators).
-        let user_sid = win_api_wrappers::process::Process::current_process()
+        let token = win_api_wrappers::process::Process::current_process()
             .token(windows::Win32::Security::TOKEN_QUERY)
-            .expect("open current process token")
-            .sid_and_attributes()
-            .expect("query token user SID")
-            .sid;
+            .expect("open current process token");
+        let user_sid = token.sid_and_attributes().expect("query token user SID").sid;
+        let session_id = token.session_id().expect("query token session ID");
         let response = state
-            .execute(request.clone(), &user_sid)
+            .execute(request.clone(), &user_sid, session_id)
             .await
             .expect("execute request accepted");
         response.operation.expect("operation submitted")

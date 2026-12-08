@@ -61,9 +61,10 @@ impl Pki {
             .distinguished_name
             .push(rcgen::DnType::CommonName, "agent-channel-client test CA");
         let ca = ca_params.self_signed(&ca_key)?;
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
         let leaf_key = rcgen::KeyPair::generate()?;
         let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])?
-            .signed_by(&leaf_key, &ca, &ca_key)?;
+            .signed_by(&leaf_key, &ca_issuer)?;
         Ok(Self {
             ca: ca.der().clone(),
             chain: vec![leaf.der().clone()],
@@ -73,7 +74,7 @@ impl Pki {
 
     pub(super) fn server_config(&self, alpn: &[&[u8]]) -> anyhow::Result<rustls::ServerConfig> {
         let mut config =
-            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
                 .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(self.chain.clone(), PrivateKeyDer::Pkcs8(self.key.clone_key()))?;
@@ -254,6 +255,11 @@ impl ServerStream {
 
     /// Closes the stream with `status` in its trailers.
     pub(super) async fn close(self, status: Status) {
+        self.outbound.send(Err(status)).await.expect("stream closed");
+    }
+
+    /// Ends the response without dropping the unread request stream.
+    pub(super) async fn close_response(&self, status: Status) {
         self.outbound.send(Err(status)).await.expect("stream closed");
     }
 

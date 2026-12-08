@@ -8,7 +8,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::{self, pki_types};
 use x509_cert::der::Decode as _;
 
-static DEFAULT_CIPHER_SUITES: &[rustls::SupportedCipherSuite] = rustls::crypto::ring::DEFAULT_CIPHER_SUITES;
+static DEFAULT_CIPHER_SUITES: &[rustls::SupportedCipherSuite] = rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES;
 
 // rustls doc says:
 //
@@ -211,7 +211,7 @@ pub fn build_server_config(
 }
 
 pub fn install_default_crypto_provider() {
-    if rustls::crypto::ring::default_provider().install_default().is_err() {
+    if rustls::crypto::aws_lc_rs::default_provider().install_default().is_err() {
         let installed_provider = rustls::crypto::CryptoProvider::get_default();
         debug!(?installed_provider, "default crypto provider is already installed");
     }
@@ -1005,7 +1005,7 @@ pub mod sanity {
 
     macro_rules! check_cipher_suite {
         ( $name:ident ) => {{
-            if !crate::tls::DEFAULT_CIPHER_SUITES.contains(&rustls::crypto::ring::cipher_suite::$name) {
+            if !crate::tls::DEFAULT_CIPHER_SUITES.contains(&rustls::crypto::aws_lc_rs::cipher_suite::$name) {
                 anyhow::bail!(concat!(stringify!($name), " cipher suite is missing from default array"));
             }
         }};

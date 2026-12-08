@@ -196,14 +196,12 @@ impl CaManager {
         }))
     }
 
-    /// Reconstruct a `Certificate` object from the stored key pair.
+    /// Build an `rcgen::Issuer` from the stored CA key pair.
     ///
-    /// The reconstructed cert uses the same DN as the original CA, so the
-    /// issuer field in signed certificates will match the on-disk CA cert.
-    fn reconstruct_ca_cert(&self) -> anyhow::Result<rcgen::Certificate> {
-        make_ca_params()
-            .self_signed(&self.ca_key_pair)
-            .context("reconstruct CA certificate for signing")
+    /// Uses the same DN as the original CA so the issuer field in signed
+    /// certificates matches the on-disk CA certificate.
+    fn ca_issuer(&self) -> rcgen::Issuer<'_, &KeyPair> {
+        rcgen::Issuer::new(make_ca_params(), &self.ca_key_pair)
     }
 
     /// Sign an agent's CSR, producing a client certificate.
@@ -243,9 +241,9 @@ impl CaManager {
             time::OffsetDateTime::now_utc() + Duration::from_secs(u64::from(AGENT_CERT_VALIDITY_DAYS) * SECS_PER_DAY);
 
         // Sign with the CA, embedding the public key from the CSR.
-        let ca_cert = self.reconstruct_ca_cert()?;
+        let ca_issuer = self.ca_issuer();
         let agent_cert = agent_params
-            .signed_by(&csr_params.public_key, &ca_cert, &self.ca_key_pair)
+            .signed_by(&csr_params.public_key, &ca_issuer)
             .context("sign agent certificate with CA")?;
 
         info!(%agent_id, %agent_name, "Signed agent CSR and issued client certificate");
@@ -293,10 +291,10 @@ impl CaManager {
         server_params.not_after =
             time::OffsetDateTime::now_utc() + Duration::from_secs(u64::from(SERVER_CERT_VALIDITY_DAYS) * SECS_PER_DAY);
 
-        let ca_cert = self.reconstruct_ca_cert()?;
+        let ca_issuer = self.ca_issuer();
 
         let server_cert = server_params
-            .signed_by(&server_key_pair, &ca_cert, &self.ca_key_pair)
+            .signed_by(&server_key_pair, &ca_issuer)
             .context("sign server certificate with CA")?;
 
         std::fs::write(&cert_path, server_cert.pem()).with_context(|| format!("write server cert to {cert_path}"))?;
@@ -331,8 +329,7 @@ impl CaManager {
     pub fn build_server_tls_config(&self, hostname: &str) -> anyhow::Result<rustls::ServerConfig> {
         use rustls::pki_types::PrivateKeyDer;
 
-        // Ensure rustls crypto provider is installed (ring).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let (server_cert_path, server_key_path) = self.ensure_server_cert(hostname)?;
 

@@ -65,8 +65,8 @@ jobs:
 
           $Jobs = @()
 
-          $Platforms | ForEach-Object {
-              $Runner = switch ($_) { 'windows' { 'windows-2022' } 'linux' { 'ubuntu-22.04' } }
+          $Platforms + 'macos' | ForEach-Object {
+              $Runner = switch ($_) { 'windows' { 'windows-2022' } 'macos' { 'macos-15' } 'linux' { 'ubuntu-22.04' } }
               foreach ($Arch in $Archs) {
                   $Jobs += @{
                       arch = $Arch
@@ -188,8 +188,9 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
@@ -201,14 +202,14 @@ jobs:
       - name: Check clippy
         shell: pwsh
         run: |
-          cargo clippy --workspace --tests -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) {
-              Write-Output "::error::Clippy warnings detected, please run 'cargo clippy --workspace --tests' and fix all warnings"
+              Write-Output "::error::Clippy warnings detected, please run 'cargo clippy --workspace --all-targets' and fix all warnings"
               exit 1
           }
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -342,8 +343,9 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
@@ -424,7 +426,7 @@ jobs:
           AWS_LC_SYS_NO_ASM: true
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -455,7 +457,7 @@ jobs:
           AWS_LC_SYS_NO_ASM: true
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -466,7 +468,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        banned: [aws-lc-rs]
+        banned: [ring]
         target: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
         package: [devolutions-gateway, jetsocat]
 
@@ -479,6 +481,25 @@ jobs:
       - name: Check
         run: ./ci/check-crate-is-not-in-the-tree.ps1 -Package '${{ matrix.package }}' -UnwantedDependency '${{ matrix.banned }}' -Target '${{ matrix.target }}'
         shell: pwsh
+
+  dependency-review:
+    name: Dependency review
+    if: ${{ github.event_name == 'pull_request' }}
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout ${{ github.repository }}
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      - name: Run dependency review
+        uses: actions/dependency-review-action@v5
+        with:
+          fail-on-scopes: runtime, development, unknown
 
   jetsocat:
     name: jetsocat [${{ matrix.os }} ${{ matrix.arch }}]
@@ -505,8 +526,9 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
@@ -539,13 +561,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ runner.os == 'Windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -606,7 +628,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -954,13 +976,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -1073,7 +1095,7 @@ jobs:
           TARGET_OUTPUT_PATH: ${{ steps.load-variables.outputs.target-output-path }}
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1135,6 +1157,18 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.preflight.outputs.ref }}
+
+      # See the jetsocat job: the macos-15 image's ~/.cargo/bin shims are broken.
+      - name: Repair Rust shims (macOS)
+        if: ${{ matrix.os == 'macos' }}
+        run: |
+          set -eux
+          rm -rf "$HOME/.cargo/bin"
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+        shell: bash
 
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
@@ -1247,13 +1281,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -1279,6 +1313,10 @@ jobs:
         run: |
           rustup target add aarch64-pc-windows-msvc
         shell: pwsh
+
+      - name: Configure macOS (intel) runner
+        if: ${{ matrix.os == 'macos' && matrix.arch == 'x64' }}
+        run: rustup target add x86_64-apple-darwin
 
       - name: Add msbuild to PATH
         if: ${{ matrix.os == 'windows' }}
@@ -1376,6 +1414,11 @@ jobs:
           DAGENT_EXECUTABLE: ${{ steps.load-variables.outputs.dagent-executable }}
           TARGET_OUTPUT_PATH: ${{ steps.load-variables.outputs.target-output-path }}
 
+      # The macos-15 runner is arm64, so it can only install the arm64 package.
+      - name: Test macOS package installation
+        if: ${{ matrix.os == 'macos' && matrix.arch == 'arm64' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        run: ./package/AgentMacOS/Test-Package.sh "${{ steps.load-variables.outputs.target-output-path }}/devolutions-agent.pkg"
+        shell: bash
 
       - name: Clean up architecture-agnostic files before upload
         run: |
@@ -1391,7 +1434,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1570,7 +1613,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1619,7 +1662,7 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1751,8 +1794,53 @@ jobs:
             exit $exitCode
           }
 
+      # PsExec runs the test as LocalSystem in session 0, while the runner's user is logged on to another session.
+      # PsExec drops the end of a LocalSystem process's output, so a batch file redirects it on that side.
+      # Requiring one passed test keeps a renamed test from matching nothing and passing.
+      - name: Run cross-session capture test as LocalSystem
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $artifacts = cargo test --locked -p now-package-broker --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $testExe = $artifacts |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $testExe) {
+            throw 'cargo did not report the now-package-broker test executable'
+          }
+          $testExe = [System.IO.Path]::GetFullPath($testExe)
+          $testName = 'executor::windows::process::tests::local_system_captures_a_child_spawned_into_a_user_session'
+          $outPath = Join-Path $env:RUNNER_TEMP 'cross-session-capture.out'
+          $batchPath = Join-Path $env:RUNNER_TEMP 'cross-session-capture.cmd'
+          Set-Content -Path $batchPath -Encoding ascii -Value @(
+            "@`"$testExe`" --ignored --exact $testName > `"$outPath`" 2>&1"
+            '@exit /b %ERRORLEVEL%'
+          )
+          psexec -accepteula -nobanner -s cmd.exe /c $batchPath
+          $exitCode = $LASTEXITCODE
+          if (Test-Path -Path $outPath) {
+            Get-Content -Path $outPath
+          }
+          if ($exitCode -ne 0) {
+            exit $exitCode
+          }
+          if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 1 passed')) {
+            throw 'the cross-session capture test did not run'
+          }
+
+      # Installs the real `devolutions-agent` SCM service; only safe on this disposable hosted runner.
+      - name: Probe standard-user access to the LocalSystem Agent service
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        shell: pwsh
+        run: ./ci/agent-service-standard-user-probe.ps1 -AgentPath ./target/debug/devolutions-agent.exe
+
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
@@ -1777,22 +1865,28 @@ jobs:
         shell: pwsh
 
       - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
+        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
         shell: pwsh
         run: sccache --show-stats
 
   success:
     name: Success
     if: ${{ always() }}
-    needs: [tests, agent-tunnel-e2e, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
+    needs: [tests, agent-tunnel-e2e, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, dependency-review, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
     runs-on: ubuntu-latest
 
     steps:
       - name: Check success
         run: |
-          $results = '${{ toJSON(needs.*.result) }}' | ConvertFrom-Json
-          $succeeded = $($results | Where { $_ -Ne "success" }).Count -Eq 0
-          exit $(if ($succeeded) { 0 } else { 1 })
+          $needs = '${{ toJSON(needs) }}' | ConvertFrom-Json
+          $failed = @($needs.PSObject.Properties | Where-Object {
+            if ($_.Name -Eq 'dependency-review' -And '${{ github.event_name }}' -Ne 'pull_request') {
+              $_.Value.result -Ne 'skipped'
+            } else {
+              $_.Value.result -Ne 'success'
+            }
+          })
+          exit $(if ($failed.Count -Eq 0) { 0 } else { 1 })
         shell: pwsh
 
   upload-git-log:

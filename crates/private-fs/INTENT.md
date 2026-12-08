@@ -14,7 +14,7 @@ It covers files and directories only, not other objects the operating system sec
 - **Account**: a user, a group, or a built-in account such as root, SYSTEM or Administrators.
   *Avoid:* user, principal, trustee.
 - **Owner**: the account that owns a file or directory, in the operating system's sense.
-- **Access**: one kind of access: full, read and write, or add only.
+- **Access**: one kind of access: full, read and write, read only, or add only.
   *Avoid:* permission, right, privilege and mode as general words; `mode` and DACL name only the platform mechanisms.
 - **Supported**: whether a platform can enforce a kind of access.
 - **Private**: a file or directory that satisfies its rule.
@@ -55,6 +55,7 @@ An administrator's override, such as root or the Windows backup and restore priv
 - A directory that another process creates first counts as created only if it passes the rule.
 - A directory whose files were reported written survives a power cut.
 - private-fs refuses a link from the first existing directory of a path down, the part its caller controls.
-- As OpenSSH's StrictModes does, private-fs checks the directories above that one on their resolved path, up to the root, and refuses the path when an account other than the system account, administrators and the accounts its rule allows can rename or replace one of them; being able to add an entry beside it does not count.
+- As OpenSSH's StrictModes does, private-fs checks the directories above that one on their resolved path, up to the root, and refuses the path when an account other than the system account, administrators and the accounts its rule lets own or change what it covers can rename or replace one of them; being able to add an entry beside it does not count.
+  An account the rule gives only read or add-only access is not among them, because the rule doesn't let it replace what it covers.
 - A directory above whose permissions private-fs cannot read fails that check, because the account that owns it could otherwise hide it from the check.
 - private-fs can bring an existing file or directory into line with a rule; each caller decides whether to repair or refuse.

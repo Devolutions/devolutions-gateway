@@ -19,11 +19,12 @@ use now_policy_api::{CancelRequest, ClientContext, PackageRequest, StatusRequest
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tracing::{debug, warn};
 use widestring::U16CString;
-use win_api_wrappers::identity::account::lookup_account_by_name;
+use win_api_wrappers::identity::account::{get_username, lookup_account_by_name};
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::process::Process;
 use win_api_wrappers::token::Token;
 use windows::Win32::Foundation::{GENERIC_READ, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Security::Authentication::Identity::NameSamCompatible;
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY, WinBuiltinAdministratorsSid};
 use windows::Win32::Storage::FileSystem::{FILE_EXECUTE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ};
 use windows::Win32::System::Threading::{
@@ -46,6 +47,7 @@ struct ProcessInstanceIdentity {
 #[derive(Clone, Copy)]
 enum ExecutableSecurityMode {
     Enforce,
+    IdentityOnly,
     #[cfg(test)]
     Skip,
 }
@@ -60,6 +62,8 @@ pub(crate) struct PipeClient {
     executable_security: Option<Arc<RetainedExecutableSecurity>>,
     /// Security identifier of the pipe client process token user, captured at connect.
     user_sid: Sid,
+    /// Session of the pipe client process token, captured at connect.
+    session_id: u32,
     /// Actual connected process token elevation, captured at connect.
     is_elevated: bool,
     /// Enabled built-in Administrators membership, captured at connect.
@@ -70,6 +74,18 @@ pub(crate) struct PipeClient {
 }
 
 impl PipeClient {
+    pub(crate) fn from_process_id_for_identity(process_id: u32) -> anyhow::Result<Self> {
+        let process = Arc::new(
+            Process::get_by_pid(process_id, PROCESS_IDENTITY_ACCESS)
+                .with_context(|| format!("failed to open UniGetUI endpoint owner process {process_id}"))?,
+        );
+        Self::from_process(
+            process_instance_identity(process_id, &process)?,
+            process,
+            ExecutableSecurityMode::IdentityOnly,
+        )
+    }
+
     /// Captures the identity of the process on the other end of a connected pipe instance.
     ///
     /// Retains the process and main-image file handles, then rechecks the reported process ID,
@@ -176,6 +192,7 @@ impl PipeClient {
                     )
                 })?,
             )),
+            ExecutableSecurityMode::IdentityOnly => None,
             #[cfg(test)]
             ExecutableSecurityMode::Skip => None,
         };
@@ -183,6 +200,9 @@ impl PipeClient {
             .sid_and_attributes()
             .with_context(|| format!("failed to query pipe client process {process_id} token user"))?
             .sid;
+        let session_id = token
+            .session_id()
+            .with_context(|| format!("failed to query pipe client process {process_id} token session"))?;
         let is_elevated = token
             .is_elevated()
             .with_context(|| format!("failed to query pipe client process {process_id} token elevation"))?;
@@ -207,6 +227,7 @@ impl PipeClient {
             executable_file: Some(executable_file),
             executable_security,
             user_sid,
+            session_id,
             is_elevated,
             is_administrator,
             impersonation_token: Some(impersonation_token),
@@ -231,12 +252,58 @@ impl PipeClient {
         &self.user_sid
     }
 
+    pub(crate) fn process_id(&self) -> u32 {
+        self.process_id
+    }
+
+    /// Session of the authenticated pipe client, captured at connect.
+    pub(crate) fn session_id(&self) -> u32 {
+        self.session_id
+    }
+
     pub(crate) fn executable_path(&self) -> &Path {
         &self.executable_path
     }
 
+    /// Creation time of the retained process, which tells a process instance from a recycled process ID.
+    pub(crate) fn process_creation_time(&self) -> SystemTime {
+        self.process_creation_time
+    }
+
+    pub(crate) fn display_name(&self) -> anyhow::Result<String> {
+        let token = self
+            .impersonation_token
+            .as_ref()
+            .context("pipe client impersonation token is not retained")?;
+        let _impersonation = token.impersonate().context("failed to impersonate process token")?;
+        Ok(get_username(NameSamCompatible)
+            .context("failed to resolve process account name")?
+            .to_string_lossy())
+    }
+
+    pub(crate) fn ensure_process_instance(&self) -> anyhow::Result<()> {
+        self.validate_process_instance()
+    }
+
+    pub(crate) fn validate_identity_signature(&self) -> anyhow::Result<()> {
+        self.validate_process_instance()?;
+        let process = self.process.as_ref().context("process handle is not retained")?;
+        let executable_file = self
+            .executable_file
+            .as_deref()
+            .context("process executable handle is not retained")?;
+        process.verify_image_file_mapping(executable_file)?;
+        validate_devolutions_authenticode_signature_for_file(&self.executable_path, executable_file)?;
+        process.verify_image_file_mapping(executable_file)?;
+        self.validate_process_instance()
+    }
+
     pub(crate) fn is_elevated_administrator(&self) -> bool {
         self.is_elevated && self.is_administrator
+    }
+
+    pub(crate) fn is_elevated(&self) -> bool {
+        self.is_elevated
     }
 
     pub(crate) fn validate_request(
@@ -388,6 +455,24 @@ impl PipeClient {
             requested_executable_path
         )
     }
+}
+
+/// Looks up the token user of the process on the other end of a connected pipe instance.
+///
+/// This lookup is cheap, so per-user admission can run before [`PipeClient::from_connected_pipe`]
+/// performs the full identity capture.
+pub(crate) fn connected_pipe_client_user_sid(server: &NamedPipeServer) -> anyhow::Result<Sid> {
+    let process_id = connected_pipe_client_process_id(server).context("failed to query pipe client process id")?;
+    let process = Process::get_by_pid(process_id, PROCESS_QUERY_LIMITED_INFORMATION)
+        .with_context(|| format!("failed to open pipe client process {process_id}"))?;
+    let user_sid = process
+        .token(TOKEN_QUERY)
+        .with_context(|| format!("failed to open pipe client process {process_id} token"))?
+        .sid_and_attributes()
+        .with_context(|| format!("failed to query pipe client process {process_id} token user"))?
+        .sid;
+
+    Ok(user_sid)
 }
 
 fn connected_pipe_client_process_id(server: &NamedPipeServer) -> anyhow::Result<u32> {
@@ -551,6 +636,7 @@ mod tests {
             executable_file: None,
             executable_security: None,
             user_sid: system_sid(),
+            session_id: 1,
             is_elevated: true,
             is_administrator: true,
             impersonation_token: None,
@@ -1251,6 +1337,7 @@ mod tests {
             executable_file: Some(Arc::new(executable_file)),
             executable_security: Some(Arc::new(RetainedExecutableSecurity::unchecked_for_tests())),
             user_sid: client_user_sid(),
+            session_id: 1,
             is_elevated: false,
             is_administrator: false,
             impersonation_token: None,
@@ -1276,6 +1363,7 @@ mod tests {
             executable_file: None,
             executable_security: None,
             user_sid: client_user_sid(),
+            session_id: 1,
             is_elevated: false,
             is_administrator: false,
             impersonation_token: None,

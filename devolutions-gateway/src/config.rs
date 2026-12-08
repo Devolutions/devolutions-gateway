@@ -1123,8 +1123,6 @@ fn to_listener_urls(
 pub mod dto {
     use std::collections::HashMap;
 
-    use secrecy::ExposeSecret as _;
-
     use super::*;
 
     /// Source of truth for Gateway configuration
@@ -1741,5 +1739,52 @@ pub mod dto {
                 }),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: spec RFC 5958 §2
+    #[test]
+    fn read_pfx_file_loads_ed25519_pkcs8_v2_key_into_aws_lc_server_config() -> anyhow::Result<()> {
+        use picky::key::EdAlgorithm;
+        use picky::pkcs12::{Pfx, SafeBag, SafeContents};
+        use picky::x509::certificate::CertificateBuilder;
+        use picky::x509::date::UtcDate;
+        use picky::x509::name::DirectoryName;
+
+        crate::tls::install_default_crypto_provider();
+
+        let private_key = PrivateKey::generate_ed(EdAlgorithm::Ed25519, true)?;
+        let cert = CertificateBuilder::new()
+            .validity(
+                UtcDate::ymd(2025, 1, 1).context("valid not_before")?,
+                UtcDate::ymd(2035, 1, 1).context("valid not_after")?,
+            )
+            .self_signed(DirectoryName::new_common_name("localhost"), &private_key)
+            .signature_hash_type(picky::signature::SignatureAlgorithm::Ed25519)
+            .build()?;
+
+        let pfx = Pfx::new_without_mac(vec![SafeContents::new(vec![
+            SafeBag::new_certificate(cert, Vec::new())?,
+            SafeBag::new_key(private_key, Vec::new())?,
+        ])]);
+
+        let dir = tempfile::tempdir()?;
+        let pfx_path = Utf8PathBuf::from_path_buf(dir.path().join("ed25519.pfx"))
+            .map_err(|path| anyhow::anyhow!("non-UTF-8 path {}", path.display()))?;
+        std::fs::write(&pfx_path, pfx.to_der()?)?;
+
+        let (certificates, private_key) = read_pfx_file(&pfx_path, None)?;
+        crate::tls::build_server_config(
+            crate::tls::CertificateSource::External {
+                certificates,
+                private_key,
+            },
+            false,
+        )?;
+        Ok(())
     }
 }

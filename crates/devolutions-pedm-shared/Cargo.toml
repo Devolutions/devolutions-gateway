@@ -7,6 +7,9 @@ authors = ["Devolutions Inc. <infos@devolutions.net>"]
 description = "Shared code for Devolutions PEDM"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = { version = "1.0", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }

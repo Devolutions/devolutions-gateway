@@ -2,6 +2,7 @@
 #![allow(clippy::print_stdout)]
 
 // Used by devolutions-agent library.
+use agent_channel_proto as _;
 use agent_tunnel_proto as _;
 use anyhow as _;
 use async_trait as _;
@@ -19,6 +20,7 @@ use prost_types as _;
 use quinn as _;
 use rand as _;
 use reqwest as _;
+use reqwest_ironrdp as _;
 use serde as _;
 use serde_json as _;
 use tap as _;
@@ -58,6 +60,8 @@ fn agent_service_main(
     _args: Vec<String>,
     _standalone_mode: bool,
 ) -> u8 {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let Ok(conf_handle) = ConfHandle::init() else {
         // At this point, the logger is not yet initialized.
         return BAD_CONFIG_ERR_CODE;

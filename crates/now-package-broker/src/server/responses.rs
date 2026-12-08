@@ -25,6 +25,9 @@ pub(super) fn server_context() -> ServerContext {
 ///
 /// This is the full supported set; the server filters it down to the managers actually
 /// available for the requesting user (see [`crate::server::BrokerState`]).
+///
+/// An elevated operation runs only when the broker runs as `SYSTEM`, whatever the manager;
+/// otherwise the executor refuses it without running the manager.
 pub(super) fn supported_manager_capabilities() -> Vec<ManagerCapability> {
     vec![
         ManagerCapability {
@@ -119,7 +122,7 @@ pub(super) fn supported_manager_capabilities() -> Vec<ManagerCapability> {
             operations: vec![Operation::Install, Operation::Update, Operation::Uninstall],
             scopes: vec![Scope::User, Scope::Machine],
             architectures: vec![Architecture::Neutral],
-            supports_custom_parameters: true,
+            supports_custom_parameters: false,
             supports_custom_install_location: false,
             supports_capture_output: true,
             supports_details: false,
@@ -130,7 +133,7 @@ pub(super) fn supported_manager_capabilities() -> Vec<ManagerCapability> {
             operations: vec![Operation::Install, Operation::Update, Operation::Uninstall],
             scopes: vec![Scope::User, Scope::Machine],
             architectures: vec![Architecture::Neutral],
-            supports_custom_parameters: true,
+            supports_custom_parameters: false,
             supports_custom_install_location: false,
             supports_capture_output: true,
             supports_details: false,
@@ -138,7 +141,7 @@ pub(super) fn supported_manager_capabilities() -> Vec<ManagerCapability> {
         },
         ManagerCapability {
             manager: ManagerName::Scoop,
-            operations: vec![Operation::Install, Operation::Update, Operation::Uninstall],
+            operations: vec![Operation::Install, Operation::Uninstall],
             scopes: vec![Scope::User],
             architectures: vec![Architecture::X86, Architecture::X64, Architecture::Arm64],
             supports_custom_parameters: true,
@@ -188,14 +191,10 @@ pub(super) fn policy_info(policy: &PolicyDocument) -> ResponsePolicyInfo {
     }
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "the shared API contract requires ErrorResponse values"
-)]
 pub(super) fn diagnostics(
     command: &[String],
     include_command_preview: bool,
-) -> Result<Option<OperationDiagnostics>, ErrorResponse> {
+) -> Result<Option<OperationDiagnostics>, Box<ErrorResponse>> {
     if !include_command_preview {
         return Ok(None);
     }
@@ -214,30 +213,22 @@ pub(super) fn diagnostics(
     Ok(Some(OperationDiagnostics { command_preview }))
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "the shared API contract requires ErrorResponse values"
-)]
-pub(super) fn parse_rule_id(rule_id: &str) -> Result<RuleId, ErrorResponse> {
+pub(super) fn parse_rule_id(rule_id: &str) -> Result<RuleId, Box<ErrorResponse>> {
     RuleId::parse(rule_id).map_err(|error| {
-        error_response(
+        Box::new(error_response(
             ErrorCode::InternalError,
             format!("invalid policy rule id in evaluation result: {error}"),
-        )
+        ))
     })
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "the shared API contract requires ErrorResponse values"
-)]
-pub(super) fn new_operation_id() -> Result<ResourceId, ErrorResponse> {
+pub(super) fn new_operation_id() -> Result<ResourceId, Box<ErrorResponse>> {
     let raw = format!("op-{}", uuid::Uuid::new_v4());
     ResourceId::parse(&raw).map_err(|error| {
-        error_response(
+        Box::new(error_response(
             ErrorCode::InternalError,
             format!("failed to generate operation id: {error}"),
-        )
+        ))
     })
 }
 

@@ -194,7 +194,7 @@ pub enum ReadError {
     reason = "on Windows, ProcessMcpClient is large; however that’s fine, it’s not used in a hot loop"
 )]
 enum InnerTransport {
-    Http { url: String, agent: ureq::Agent },
+    Http { url: String, client: reqwest::Client },
     Process(ProcessMcpTransport),
     NamedPipe(NamedPipeMcpTransport),
 }
@@ -203,8 +203,13 @@ impl McpProxy {
     pub async fn init(config: Config) -> anyhow::Result<Self> {
         let transport = match config.transport_mode {
             TransportMode::Http { url, timeout } => {
-                let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-                InnerTransport::Http { url, agent }
+                let client = reqwest::Client::builder()
+                    .tls_backend_rustls()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(timeout)
+                    .build()
+                    .context("build MCP HTTP client")?;
+                InnerTransport::Http { url, client }
             }
             TransportMode::SpawnProcess { command } => {
                 let transport = ProcessMcpTransport::spawn(&command).await?;
@@ -282,7 +287,7 @@ impl McpProxy {
         };
 
         let ret = match &mut self.transport {
-            InnerTransport::Http { url, agent } => {
+            InnerTransport::Http { url, client } => {
                 // HTTP is request/response only - read the response immediately.
 
                 // TODO(DGW-316): The HTTP transport actually support two modes.
@@ -292,7 +297,7 @@ impl McpProxy {
 
                 let response_is_expected = request_id.is_some();
 
-                match send_mcp_request_http(url, agent, message, response_is_expected).await {
+                match send_mcp_request_http(url, client, message, response_is_expected).await {
                     Ok(response) => Ok(response.inspect(|msg| trace!(%msg, "Response from HTTP server"))),
                     Err(error) => {
                         // Because HTTP transport is not connection-based, HTTP errors are (currently) never fatal.
@@ -453,6 +458,10 @@ impl JsonRpcMessage {
             .cloned()
             .unwrap_or_else(|| "2.0".to_owned());
 
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "JSON-RPC ids are integers in practice; the saturating cast is acceptable for echoing them back"
+        )]
         let id = obj.get("id").and_then(|v| v.get::<f64>()).map(|f| *f as i32);
 
         let method = obj.get("method").and_then(|v| v.get::<String>()).cloned();
@@ -644,35 +653,35 @@ impl NamedPipeMcpTransport {
 
 async fn send_mcp_request_http(
     base_url: &str,
-    agent: &ureq::Agent,
+    client: &reqwest::Client,
     request: &str,
     response_is_expected: bool,
 ) -> anyhow::Result<Option<Message>> {
-    let url = base_url.trim_end_matches('/').to_owned();
+    const MAX_RESPONSE_SIZE: usize = 10 * 1024 * 1024;
 
-    let agent = agent.clone();
-    let request = request.to_owned();
+    let mut response = client
+        .post(base_url.trim_end_matches('/'))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(request.to_owned())
+        .send()
+        .await
+        .context("failed to send request to MCP server")?;
 
-    let body_text = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
-        let response = agent
-            .post(&url)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json, text/event-stream")
-            .send_string(&request)
-            .context("failed to send request to MCP server")?;
-
-        let status_code = response.status();
-        let body = response.into_string().context("failed to read response body")?;
-
-        if !success_status_code(status_code) {
-            debug!("MCP server returned error: {status_code}");
-            debug!("Response body: {body}");
-        }
-
-        Ok(body)
-    })
-    .await
-    .context("HTTP request task failed")??;
+    let status_code = response.status();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("failed to read response body")? {
+        anyhow::ensure!(
+            chunk.len() <= MAX_RESPONSE_SIZE - body.len(),
+            "MCP response exceeds {MAX_RESPONSE_SIZE} bytes"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let body_text = String::from_utf8_lossy(&body);
+    if !status_code.is_success() {
+        debug!(%status_code, body = %body_text, "MCP server returned a non-success HTTP status");
+        anyhow::bail!("MCP server returned status code {}", status_code.as_u16());
+    }
 
     if !response_is_expected {
         return Ok(None);
@@ -689,14 +698,10 @@ async fn send_mcp_request_http(
 
         json_data.to_owned()
     } else {
-        body_text
+        body_text.into_owned()
     };
 
-    return Ok(Some(Message::normalize(json_response)));
-
-    fn success_status_code(status: u16) -> bool {
-        (200..300).contains(&status)
-    }
+    Ok(Some(Message::normalize(json_response)))
 }
 
 /// Extract the first `data: ...` JSON line from an SSE body (if present).

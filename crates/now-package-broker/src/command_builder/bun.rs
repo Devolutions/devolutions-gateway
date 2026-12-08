@@ -6,11 +6,14 @@
 //! The broker only supports standard, per-user global Bun operations because
 //! Bun is discovered from the user's PATH and there is no broker-trusted
 //! elevated Bun executable location.
+//! The executor may launch Bun through a batch script, depending on how `bun`
+//! resolves; the builder accepts only registry names and semantic versions, which
+//! contain no batch metacharacter, so that launch never refuses a built command.
 
 use anyhow::bail;
 use now_policy_api::{Architecture, Elevation, Operation, PackageRequest, Scope};
 
-use super::validate_npm_package_name;
+use super::{uses_default_source, validate_npm_package_name};
 
 const BUN_SOURCE_NAME: &str = "Bun";
 const BUN_SOURCE_URL: &str = "https://www.npmjs.com";
@@ -42,20 +45,21 @@ pub fn build_bun_command(request: &PackageRequest) -> anyhow::Result<Vec<String>
 }
 
 fn validate_bun_request(request: &PackageRequest) -> anyhow::Result<()> {
-    if request.client.requested_elevation == Elevation::Elevated {
-        bail!("elevated Bun package operations are not supported by the broker");
-    }
-
     if request.options.scope == Some(Scope::Machine) {
         bail!("machine-scope Bun package operations are not supported by the broker");
     }
 
-    if !request.source.name.eq_ignore_ascii_case(BUN_SOURCE_NAME)
-        || request
-            .source
-            .url
-            .as_ref()
-            .is_some_and(|url| !is_default_bun_source_url(url))
+    if crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated {
+        bail!("elevated Bun package operations are not supported by the broker");
+    }
+
+    if !uses_default_source("Bun", request)?
+        && (!request.source.name.eq_ignore_ascii_case(BUN_SOURCE_NAME)
+            || request
+                .source
+                .url
+                .as_ref()
+                .is_some_and(|url| !is_default_bun_source_url(url)))
     {
         bail!("custom Bun package sources are not supported by the broker");
     }
@@ -147,6 +151,20 @@ mod tests {
 
     use super::*;
 
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §managers
+    #[test]
+    fn batch_metacharacters_are_rejected_before_the_launch_is_chosen() {
+        for metacharacter in crate::command_builder::BATCH_METACHARACTERS {
+            let mut request = make_request();
+            request.package.id = PackageIdentifier::from(format!("left{metacharacter}pad"));
+            build_bun_command(&request).expect_err("id");
+
+            let mut request = make_request();
+            request.package.version = Some(format!("1.0.0-a{metacharacter}b").into());
+            build_bun_command(&request).expect_err("version");
+        }
+    }
+
     fn make_request() -> PackageRequest {
         PackageRequest {
             request_kind: PackageRequestKind,
@@ -191,6 +209,28 @@ mod tests {
         }
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn empty_source_is_accepted_for_update_and_uninstall_only() {
+        for operation in [Operation::Update, Operation::Uninstall] {
+            let mut request = make_request();
+            request.operation = operation;
+            request.source.name = String::new();
+            build_bun_command(&request).expect("empty source");
+        }
+
+        let mut request = make_request();
+        request.source.name = String::new();
+        build_bun_command(&request).expect_err("install requires a named source");
+
+        for operation in [Operation::Update, Operation::Uninstall] {
+            let mut request = make_request();
+            request.operation = operation;
+            request.source.name = String::new();
+            request.source.url = Some("https://example.test/".to_owned());
+            build_bun_command(&request).expect_err("empty source cannot carry a URL");
+        }
+    }
     #[test]
     fn bun_install_uses_add_global_with_version() {
         let request = make_request();
@@ -262,13 +302,17 @@ mod tests {
     }
 
     #[test]
-    fn bun_rejects_elevated_execution() {
+    fn implicit_user_scope_lowers_requested_elevation() {
+        // oracle: regression Devolutions/devolutions-gateway#2036 discussion_r4379344015.
         let mut request = make_request();
         request.client.requested_elevation = Elevation::Elevated;
+        request.options.scope = None;
 
-        let error = build_bun_command(&request).expect_err("elevation should fail");
-
-        assert!(error.to_string().contains("elevated Bun"));
+        assert_eq!(
+            crate::evaluator::effective_execution_elevation(&request),
+            Elevation::Standard
+        );
+        build_bun_command(&request).expect("implicit user scope runs with the standard token");
     }
 
     #[test]
