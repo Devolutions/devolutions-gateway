@@ -1315,29 +1315,48 @@ pub(in crate::executor::windows) mod tests {
         let token = current_process_token();
         let session_id = token.session_id().expect("query token session id");
         let elevated = elevated_environment_for(&token);
-        let spawned = std::thread::spawn(move || {
-            create_process(
-                &token,
-                &command,
-                session_id,
-                OutputCapture::new(true, None),
-                child_environment(elevated.as_ref()),
-                None,
-                None,
-                None,
-            )
+        let cancel = CancellationToken::new();
+        let spawned = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(true, None),
+                    child_environment(elevated.as_ref()),
+                    None,
+                    Some(&cancel),
+                    None,
+                )
+            }
         });
 
         // Nothing below may panic before the release file exists, so a failure cannot leave the child waiting.
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // The wait ends when the child reports its PID, exits, or 5 minutes pass.
+        // PowerShell reported its PID within about 25 seconds in full-suite runs, so 5 minutes is about 12 times that, while still failing inside the CI job's time limit.
+        // With the test and its children capped to 0.1% of the machine's CPU in a job object, the whole test, which includes this wait, took between about 137 and 274 seconds over three runs, so this wait stayed at least about 26 seconds under the bound.
+        let wait_deadline = Instant::now() + Duration::from_secs(5 * 60);
+        let mut timed_out = false;
         let child_pid = loop {
+            // Sampled before the read, so that a child writing its PID and exiting in between is not reported as exiting without one.
+            let finished = spawned.is_finished();
             if let Some(pid) = std::fs::read_to_string(&pid_file)
                 .ok()
                 .and_then(|text| text.trim().parse::<u32>().ok())
             {
                 break Some(pid);
             }
-            if spawned.is_finished() || Instant::now() >= deadline {
+            if finished {
+                break None;
+            }
+            if wait_deadline <= Instant::now() {
+                // Canceling sends the child a console break, and `create_process` terminates it after `CANCEL_GRACE_PERIOD` if it still runs, whether or not the release file exists.
+                // A hung child therefore costs up to the bound plus the grace period.
+                // Sending the break detaches this process from its console (`FreeConsole`) without reattaching it, so a local run from a console may lose its output after a timeout.
+                // Only a run that has already failed pays that cost.
+                cancel.cancel();
+                timed_out = true;
                 break None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1379,9 +1398,19 @@ pub(in crate::executor::windows) mod tests {
         });
 
         std::fs::write(&release_file, b"").expect("release the child");
-        let output = spawned.join().expect("spawn thread").expect("create_process");
+        let created = spawned.join().expect("spawn thread");
+        assert!(
+            !timed_out,
+            "the PowerShell child reported no PID within 5 minutes; create_process returned {created:?}"
+        );
+        let output = created.expect("create_process");
 
-        let child_pid = child_pid.expect("the child never reported its PID");
+        let child_pid = child_pid.unwrap_or_else(|| {
+            panic!(
+                "the child exited with code {} without reporting its PID; captured output: {:?}",
+                output.exit_code, output.stdout
+            )
+        });
         assert_eq!(
             probe,
             Some(Probe::NotHeld),

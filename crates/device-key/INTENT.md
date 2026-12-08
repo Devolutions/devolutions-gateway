@@ -58,6 +58,8 @@ Opening a key that any other account can access fails, so a key created by a les
 - Listing and deleting treat a key that breaks the access rule like any other key: listing returns its name and deleting removes it, so that a caller can clean up a key it cannot open.
 - No leftover copy of a private key survives a later operation in the same key store.
   Another process's work in progress is never taken for a leftover, and the crate removes only files whose names follow its scheme for keys and their temporary and deleted copies, never anything else in the key store; within the key store the caller chose, a name in that scheme counts as the crate's own, whatever its prefix.
+- Operations act only on a key whose stored name equals the requested name exactly; a key whose name differs in case alone is another key.
+  Generating a key fails when an existing key's name differs from it in case alone.
 - An unexpected entry in a key store never makes an operation panic, block, or read without bound: listing skips it, and any other operation skips it or fails promptly, because a key store can be shared with other software.
 - Waiting for another process has a time limit; when it runs out, the operation fails.
 

@@ -77,7 +77,8 @@ impl Kind {
 
 /// The accounts that may own a directory above a base directory, or be able to rename or replace it.
 pub(crate) struct Allowed {
-    /// The effective user ID, when the rule names [`Account::CurrentUser`].
+    /// The effective user ID, when the rule allows [`Account::CurrentUser`] to own, or grants it full or read-write
+    /// access.
     current_user: Option<libc::uid_t>,
 }
 
@@ -772,17 +773,23 @@ fn check_creatable(path: &Utf8Path, rule: &Rule, kind: Kind) -> Result<()> {
 /// Fails when this platform can't enforce a grant of `rule` on an item owned by `owner`, and the grant states no
 /// usable fallback.
 fn check_rule(path: &Utf8Path, rule: &Rule, owner: libc::uid_t, euid: libc::uid_t, kind: Kind) -> Result<()> {
-    let mut owner_access = None;
+    let mut owner_accesses = Vec::new();
     for grant in &rule.grants {
         let uid = account_uid(grant.account, euid);
         let Some(access) = effective_access(path, grant, uid, owner, kind)? else {
             continue;
         };
-        if uid == owner {
-            owner_access = Some(owner_access.map_or(access, |current| broader(current, access)));
+        if uid == Some(owner) {
+            owner_accesses.push(access);
         }
     }
-    if owner == 0 || owner_access == Some(Access::Full) {
+    // Root has every access whatever the mode, so the grants to it need no merging.
+    if owner == 0 {
+        return Ok(());
+    }
+    let owner_access =
+        Access::union(owner_accesses).map_err(|access| Error::unsupported(path, Account::CurrentUser, access))?;
+    if owner_access == Some(Access::Full) {
         return Ok(());
     }
     // The owner keeps full access whatever the rule gives it, which only an owner fallback to full access accepts.
@@ -801,7 +808,7 @@ fn check_rule(path: &Utf8Path, rule: &Rule, owner: libc::uid_t, euid: libc::uid_
 fn effective_access(
     path: &Utf8Path,
     grant: &Grant,
-    uid: libc::uid_t,
+    uid: Option<libc::uid_t>,
     owner: libc::uid_t,
     kind: Kind,
 ) -> Result<Option<Access>> {
@@ -819,30 +826,27 @@ fn effective_access(
 /// Reports whether this platform can give `uid` exactly `access` on an item owned by `owner`.
 ///
 /// Root has every access, so a grant to root needs nothing on disk, and an owner always has full access.
-fn supported(access: Access, uid: libc::uid_t, owner: libc::uid_t, kind: Kind) -> bool {
+/// An account with no user ID, such as [`Account::Users`], gets nothing here.
+fn supported(access: Access, uid: Option<libc::uid_t>, owner: libc::uid_t, kind: Kind) -> bool {
     if access == Access::AddOnly && kind == Kind::File {
         return false;
     }
-    uid == 0 || (uid == owner && access == Access::Full)
-}
-
-fn broader(left: Access, right: Access) -> Access {
-    let rank = |access| match access {
-        Access::AddOnly => 0,
-        Access::ReadWrite => 1,
-        Access::Full => 2,
-    };
-    if rank(left) < rank(right) { right } else { left }
+    uid.is_some_and(|uid| uid == 0 || (uid == owner && access == Access::Full))
 }
 
 fn owner_allowed(rule: &Rule, owner: libc::uid_t, euid: libc::uid_t) -> bool {
-    rule.owners.iter().any(|&account| account_uid(account, euid) == owner)
+    rule.owners
+        .iter()
+        .any(|&account| account_uid(account, euid) == Some(owner))
 }
 
-fn account_uid(account: Account, euid: libc::uid_t) -> libc::uid_t {
+/// Returns the user ID an account maps to, or `None` for [`Account::Users`], a group of every user that no user ID or
+/// permission bit names alone.
+fn account_uid(account: Account, euid: libc::uid_t) -> Option<libc::uid_t> {
     match account {
-        Account::CurrentUser => euid,
-        Account::System | Account::Administrators => 0,
+        Account::CurrentUser => Some(euid),
+        Account::System | Account::Administrators => Some(0),
+        Account::Users => None,
     }
 }
 
@@ -1131,6 +1135,37 @@ mod tests {
             Access::Full,
             Fallback::NoAccess,
         );
+        assert!(check(&rule, 0, USER, Kind::Directory).is_ok());
+    }
+
+    // Mode 0700 or 0600 gives every user but the owner nothing, so a read grant to Users is not enforced.
+    // oracle: mutant a read grant to Users counted as enforced by an owner-only mode
+    #[test]
+    fn a_read_grant_to_users_needs_a_fallback() {
+        let rule = Rule::new()
+            .owner(Account::CurrentUser)
+            .grant(Account::CurrentUser, Access::Full)
+            .grant(Account::Users, Access::Read);
+        assert_eq!(
+            unsupported(check(&rule, USER, USER, Kind::File)),
+            Some((Account::Users, Access::Read))
+        );
+
+        let rule = Rule::new()
+            .owner(Account::CurrentUser)
+            .grant(Account::CurrentUser, Access::Full)
+            .grant_or(Account::Users, Access::Read, Fallback::NoAccess);
+        assert!(check(&rule, USER, USER, Kind::File).is_ok());
+    }
+
+    // Root has every access whatever the rule gives it, so read and add-only grants that both map to root are enforced.
+    // oracle: intent crates/private-fs/INTENT.md §rules
+    #[test]
+    fn read_and_add_only_grants_to_root_on_an_item_root_owns_are_supported() {
+        let rule = Rule::new()
+            .owner(Account::System)
+            .grant(Account::System, Access::Read)
+            .grant(Account::Administrators, Access::AddOnly);
         assert!(check(&rule, 0, USER, Kind::Directory).is_ok());
     }
 

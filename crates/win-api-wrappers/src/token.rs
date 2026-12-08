@@ -487,6 +487,18 @@ impl Token {
         Ok(token_user.user)
     }
 
+    /// Sets the owner that objects created with this token get by default.
+    ///
+    /// Windows accepts only the token's user or one of its groups that has the `SE_GROUP_OWNER` attribute.
+    pub fn set_default_owner(&mut self, owner: &Sid) -> anyhow::Result<()> {
+        self.set_information_raw(
+            Security::TokenOwner,
+            &Security::TOKEN_OWNER {
+                Owner: owner.as_psid_const(),
+            },
+        )
+    }
+
     pub fn session_id(&self) -> anyhow::Result<u32> {
         // SAFETY: The TokenSessionId info class is associated to a u32.
         unsafe {
@@ -632,6 +644,16 @@ impl Token {
         };
 
         Ok(dacl.default_dacl)
+    }
+
+    /// Sets the DACL that objects created with this token get when no inheritable ACE or explicit security descriptor applies.
+    pub fn set_default_dacl(&mut self, dacl: &Acl) -> anyhow::Result<()> {
+        self.set_information_raw(
+            Security::TokenDefaultDacl,
+            &Security::TOKEN_DEFAULT_DACL {
+                DefaultDacl: dacl.as_ptr().cast_mut(),
+            },
+        )
     }
 
     pub fn primary_group(&self) -> anyhow::Result<Sid> {
@@ -957,6 +979,53 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    // oracle: spec Microsoft TOKEN_INFORMATION_CLASS §TokenDefaultDacl, which reads back the DACL SetTokenInformation set
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn default_dacl_reads_back_what_was_set() {
+        let mut token = crate::process::Process::current_process()
+            .token(TOKEN_ALL_ACCESS)
+            .unwrap()
+            .duplicate(TOKEN_ALL_ACCESS, None, SecurityImpersonation, Security::TokenPrimary)
+            .unwrap();
+        let user = token.sid_and_attributes().unwrap().sid;
+        let dacl = Acl::new()
+            .unwrap()
+            .set_entries(&[crate::security::acl::ExplicitAccess {
+                access_permissions: windows::Win32::Foundation::GENERIC_ALL.0,
+                access_mode: Security::Authorization::GRANT_ACCESS,
+                inheritance: Security::NO_INHERITANCE,
+                trustee: crate::security::acl::Trustee::Sid(user.clone()),
+            }])
+            .unwrap();
+
+        token.set_default_dacl(&dacl).unwrap();
+
+        let read_back = token.default_dacl().unwrap().expect("a default DACL");
+        let read_back: &Security::ACL = read_back.as_ref();
+        assert_eq!(read_back.AceCount, 1);
+        let mut ace = ptr::null_mut();
+        // SAFETY: The ACL holds one ACE, and the output pointer is writable.
+        unsafe { Security::GetAce(read_back, 0, &mut ace) }.unwrap();
+        // SAFETY: GetAce returned a live entry that starts with an ACE_HEADER.
+        let header = unsafe { &*ace.cast::<Security::ACE_HEADER>() };
+        assert_eq!(
+            u32::from(header.AceType),
+            windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE
+        );
+        // SAFETY: This is an access-allowed ACE, so Mask exists.
+        let mask = unsafe { (*ace.cast::<Security::ACCESS_ALLOWED_ACE>()).Mask };
+        assert_eq!(mask, windows::Win32::Foundation::GENERIC_ALL.0);
+        // SAFETY: An access-allowed ACE holds a valid SID starting at SidStart, within the entry GetAce returned.
+        let sid_start = unsafe {
+            ace.cast::<u8>()
+                .add(std::mem::offset_of!(Security::ACCESS_ALLOWED_ACE, SidStart))
+        };
+        // SAFETY: `sid_start` points to that SID.
+        let trustee = unsafe { Sid::from_psid(Security::PSID(sid_start.cast())) }.unwrap();
+        assert_eq!(trustee, user);
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)]

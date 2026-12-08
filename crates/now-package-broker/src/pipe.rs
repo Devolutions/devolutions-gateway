@@ -301,7 +301,7 @@ async fn serve_over_limit(
     // It also holds the grant slot, so that the slot stays taken until the capture ends or the grant expires.
     let capture = {
         let grants = Arc::clone(&grants);
-        spawn_interruptible_capture(capture_deadline, move || {
+        spawn_interruptible_capture(capture_deadline, grants.now, move || {
             let _slot = slot;
             (grants.router)(&pipe)
         })
@@ -353,6 +353,8 @@ impl Drop for CaptureFinished {
 
 /// Run blocking `capture` work that ends by `deadline`.
 ///
+/// A capture whose thread starts at or after `deadline`, as `now` reads the time, fails without running.
+/// The cancellation follows the runtime clock instead, which `now` does not cover.
 /// From the deadline on, the synchronous I/O the capture's thread waits on is cancelled until the capture returns.
 /// A file open that another process holds up, for example with an oplock, then fails instead of waiting.
 ///
@@ -361,6 +363,7 @@ impl Drop for CaptureFinished {
 /// Check the waits of `PipeClient::from_connected_pipe` when changing it.
 fn spawn_interruptible_capture<T>(
     deadline: std::time::Instant,
+    now: fn() -> std::time::Instant,
     capture: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> JoinHandle<anyhow::Result<T>>
 where
@@ -394,7 +397,7 @@ where
 
     tokio::task::spawn_blocking(move || {
         let _finished = CaptureFinished(Arc::clone(&state));
-        if deadline <= std::time::Instant::now() {
+        if deadline <= now() {
             anyhow::bail!("identity capture deadline exceeded before it started");
         }
         // SAFETY: No preconditions.
@@ -438,6 +441,9 @@ struct GrantAdmission {
     router: GrantRouterBuilder,
     /// Clients presenting a pending grant whose identity could not be captured.
     rejections: parking_lot::Mutex<LogRateLimit>,
+    /// Reads the time that other claims' expiries are compared against when a slot is claimed, and that the capture start check compares its deadline against.
+    /// The pending lookup compares the presented grant's expiry on the store's own clock, and the cancellation of a capture follows the runtime clock.
+    now: fn() -> std::time::Instant,
 }
 
 impl GrantAdmission {
@@ -452,6 +458,7 @@ impl GrantAdmission {
             pending: Box::new(pending),
             router: Box::new(router),
             rejections: parking_lot::Mutex::new(LogRateLimit::default()),
+            now: std::time::Instant::now,
         }
     }
 
@@ -478,7 +485,7 @@ impl GrantAdmission {
     fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<GrantSlot> {
         let grant = (self.pending)(presented_grant(request)?)?;
         let mut claimed = self.claimed.lock();
-        let now = std::time::Instant::now();
+        let now = (self.now)();
         claimed.retain(|claim| now < claim.expires_at());
         if self.max_connections <= claimed.len() || !claimed.insert(grant) {
             return None;
@@ -2533,25 +2540,33 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_grant_presented_shortly_before_it_expires_is_served() {
+        static PRESENTED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
         let store = crate::remote_grant::RemoteGrantStore::new();
-        let grants = Arc::new(GrantAdmission::new(
-            1,
-            {
-                let store = store.clone();
-                move |grant| store.pending(grant)
-            },
-            |_server| {
-                Ok(axum::Router::new().route(
-                    "/v1/package-operations/execute-grant",
-                    axum::routing::post(|| async { "served" }),
-                ))
-            },
-        ));
+        let issued = store.issue(install_spec(&current_user_sid())).expect("issue grant");
+        let expires_at = store
+            .pending(issued.grant.expose_secret())
+            .expect("pending grant")
+            .expires_at();
+        // The store reads the real clock (`Instant::now`), on which the grant has its whole 60-second lifetime left, so only a delay longer than that expires it in the store's lookup.
+        // The admission reads the time as 1 millisecond before the grant expires, so no delay before the claim or the capture start can expire the grant in the admission's own checks.
+        // Only the claim step, which drops other expired claims, and the capture start check see that time, so a capture deadline earlier than the expiry by 1 millisecond or more fails the test.
+        PRESENTED_AT.get_or_init(|| expires_at - Duration::from_millis(1));
+        let grants = Arc::new(GrantAdmission {
+            now: || *PRESENTED_AT.get().expect("the clock is set"),
+            ..GrantAdmission::new(
+                1,
+                move |grant| store.pending(grant),
+                |_server| {
+                    Ok(axum::Router::new().route(
+                        "/v1/package-operations/execute-grant",
+                        axum::routing::post(|| async { "served" }),
+                    ))
+                },
+            )
+        });
         let (mut client, serving) = connect_over_limit(&unique_pipe_name("grant-last-second"), &grants).await;
 
-        let issued = store
-            .issue_expiring_in(Duration::from_millis(500), install_spec(&current_user_sid()))
-            .expect("issue grant");
         let response = exchange(&mut client, &grant_request(issued.grant.expose_secret())).await;
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -2559,33 +2574,107 @@ mod tests {
         serving.await.expect("serving task");
     }
 
-    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps a blocking thread after its grant expired
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
-        use std::io::Read as _;
-        use std::os::windows::io::FromRawHandle as _;
+    /// Runs a test of a capture whose thread may never end, so that a failure ends the test instead of hanging it.
+    /// Dropping a runtime waits for its blocking threads without limit, as a `#[tokio::test]` runtime does even after a failed assertion.
+    /// So after a failure this runtime is shut down in the background, which leaves a capture thread that never ends behind.
+    fn run_capture_test(test: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build the test's runtime");
+        // UNTESTED: a failed capture test ends without waiting for its capture thread; a capture thread that never ends would otherwise hang the whole test binary.
+        // No test makes a capture thread wait forever, since that thread would stay behind in the test binary.
+        // When changing this, make the capture thread wait forever in a copy and check that the test fails within its wait and the binary goes on and exits.
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(test))) {
+            runtime.shutdown_background();
+            std::panic::resume_unwind(panic);
+        }
+    }
 
-        let mut read = windows::Win32::Foundation::HANDLE::default();
-        let mut write = windows::Win32::Foundation::HANDLE::default();
-        // SAFETY: Both output pointers are valid, and no security attributes are passed.
-        unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
-            .expect("create an anonymous pipe");
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
-        // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
-        let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let capture = spawn_interruptible_capture(deadline, move || {
-            let mut byte = [0u8; 1];
-            reader.read(&mut byte).context("read the pipe")
+    // oracle: mutant starting a capture whose thread begins at its deadline, which runs identity work after the grant expired
+    #[test]
+    fn a_capture_starting_at_its_deadline_is_refused_without_running() {
+        run_capture_test(async {
+            // The deadline is two minutes ahead on the real clock, beyond the minute the test waits for the capture, so a start check that read the real clock instead of `now` would run the capture.
+            // It is a `static` because a plain `fn` cannot capture a value.
+            static DEADLINE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let deadline = *DEADLINE.get_or_init(|| Instant::now() + Duration::from_secs(120));
+            let ran = Arc::new(AtomicBool::new(false));
+
+            let capture = spawn_interruptible_capture(deadline, || *DEADLINE.get().expect("the deadline is set"), {
+                let ran = Arc::clone(&ran);
+                move || {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            // A thread that has not ended after a minute is stuck, not slow: under a 0.1% CPU cap the slowest start seen was over 7 seconds.
+            let result = tokio::time::timeout(Duration::from_secs(60), capture)
+                .await
+                .expect("the capture's thread did not end within a minute")
+                .expect("the capture does not panic");
+
+            assert!(result.is_err(), "a capture starting at its deadline fails: {result:?}");
+            assert!(!ran.load(Ordering::SeqCst), "the capture never ran");
         });
-        let result = tokio::time::timeout(Duration::from_secs(5), capture)
-            .await
-            .expect("the blocked capture ends at its deadline")
-            .expect("the capture does not panic");
+    }
 
-        assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
-        assert!(deadline <= Instant::now());
+    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps a blocking thread after its grant expired
+    #[test]
+    fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
+        run_capture_test(async {
+            use std::io::Read as _;
+            use std::os::windows::io::FromRawHandle as _;
+
+            let mut read = windows::Win32::Foundation::HANDLE::default();
+            let mut write = windows::Win32::Foundation::HANDLE::default();
+            // SAFETY: Both output pointers are valid, and no security attributes are passed.
+            unsafe { windows::Win32::System::Pipes::CreatePipe(&mut read, &mut write, None, 0) }
+                .expect("create an anonymous pipe");
+            // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+            let mut reader = unsafe { std::fs::File::from_raw_handle(read.0) };
+            // SAFETY: `CreatePipe` returned this new handle, which nothing else owns.
+            let _writer = unsafe { std::fs::File::from_raw_handle(write.0) };
+            // The start check reads this frozen time, which is before the deadline, so a late thread start cannot skip the read.
+            // The time is a `static` because a plain `fn` cannot capture a value, so the frozen time is stored where the `fn` can read it.
+            static SPAWNED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let deadline = *SPAWNED_AT.get_or_init(Instant::now) + Duration::from_millis(200);
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let mut capture = spawn_interruptible_capture(
+                deadline,
+                || *SPAWNED_AT.get().expect("the time is frozen"),
+                move || {
+                    started_tx.send(()).expect("the test waits for the read");
+                    let mut byte = [0u8; 1];
+                    reader.read(&mut byte).context("read the pipe")
+                },
+            );
+            // A loaded machine can start the capture's thread late, so the wait for the capture to end starts once it reads.
+            // A thread that has not started after a minute is stuck, not slow: under a 0.1% CPU cap the slowest start seen was over 7 seconds.
+            tokio::time::timeout(Duration::from_secs(60), started)
+                .await
+                .expect("the capture's thread did not start reading within a minute")
+                .expect("the capture ended without reading the pipe");
+            // The capture then gets 50 cancellation intervals, the 5 seconds of an unstalled runtime, counted on this runtime as the task that cancels it counts its rounds.
+            // A stall of the runtime past the deadline then costs one interval instead of expiring a wall-clock timeout together with that task's first round.
+            let mut rounds = tokio::time::interval(CAPTURE_CANCEL_INTERVAL);
+            rounds.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut rounds_left = 50;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut capture => break result.expect("the capture does not panic"),
+                    _ = rounds.tick() => {
+                        assert!(0 < rounds_left, "the blocked capture ends at its deadline");
+                        rounds_left -= 1;
+                    }
+                }
+            };
+
+            assert!(result.is_err(), "the blocked read is cancelled: {result:?}");
+            assert!(deadline <= Instant::now());
+        });
     }
 
     // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends
