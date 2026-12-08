@@ -285,7 +285,12 @@ async fn wrong_token_type() {
     // A valid token, but the route expects a SCOPE token.
     let response = gateway.get_heartbeat(Some(&jrl_token(now(), json!({})))).await;
 
-    response.assert_problem(403, "Forbidden", "wrong_token_type", None);
+    response.assert_problem(
+        403,
+        "Forbidden",
+        "wrong_token_type",
+        Some(r#"Bearer error="insufficient_scope""#),
+    );
 
     gateway.stop().await;
 }

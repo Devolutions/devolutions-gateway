@@ -251,7 +251,8 @@ fn bearer_challenge(error_code: ErrorCode) -> Option<&'static str> {
         | ErrorCode::Revoked
         | ErrorCode::UnexpectedReplay
         | ErrorCode::InvalidToken => Some(r#"Bearer error="invalid_token""#),
-        ErrorCode::InsufficientScope => Some(r#"Bearer error="insufficient_scope""#),
+        // RFC 6750 requires a challenge whenever the token doesn't grant access, and insufficient_scope is its 403 error.
+        ErrorCode::WrongTokenType | ErrorCode::InsufficientScope => Some(r#"Bearer error="insufficient_scope""#),
         ErrorCode::BadRequest
         | ErrorCode::Unauthorized
         | ErrorCode::Forbidden
@@ -263,8 +264,7 @@ fn bearer_challenge(error_code: ErrorCode) -> Option<&'static str> {
         | ErrorCode::BadGateway
         | ErrorCode::ServiceUnavailable
         | ErrorCode::GatewayTimeout
-        | ErrorCode::InsufficientStorage
-        | ErrorCode::WrongTokenType => None,
+        | ErrorCode::InsufficientStorage => None,
     }
 }
 

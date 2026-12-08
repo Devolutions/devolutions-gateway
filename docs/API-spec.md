@@ -533,7 +533,7 @@ Token errors also carry a `WWW-Authenticate` header, as described by [RFC 6750](
 
 - `Bearer` when the token is missing.
 - `Bearer error="invalid_token"` when the token is rejected (status 401).
-- `Bearer error="insufficient_scope"` when the scope of the token doesn't grant access to the route.
+- `Bearer error="insufficient_scope"` when the token is valid but its type or scope doesn't grant access to the route (status 403).
 
 ## OpenAPI
 
