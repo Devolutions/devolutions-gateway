@@ -38,7 +38,7 @@ use anyhow::Context as _;
 use jetsocat::DoctorOutputFormat;
 use jetsocat::listener::ListenerMode;
 use jetsocat::pipe::PipeMode;
-use jetsocat::proxy::{ProxyConfig, ProxyType, detect_proxy};
+use jetsocat::proxy::{ProxyConfig, ProxyType, detect_proxy, detect_proxy_for_url};
 use jmux_proxy::{DestinationUrl, JmuxConfig};
 use seahorse::{App, Command, Context, Flag, FlagType};
 use tokio::runtime;
@@ -704,7 +704,19 @@ impl McpProxyArgs {
         };
 
         let mcp_cfg = match mcp_transport {
-            TransportMode::Http { url } => mcp_proxy::Config::http(url, Some(http_timeout)),
+            TransportMode::Http { url } => {
+                let proxy = if opt_string_flag(c, "socks5")?.is_some()
+                    || opt_string_flag(c, "socks4")?.is_some()
+                    || opt_string_flag(c, "https-proxy")?.is_some()
+                {
+                    common.proxy_cfg.as_ref().map(ProxyConfig::to_reqwest_url)
+                } else if c.bool_flag("no-proxy") {
+                    None
+                } else {
+                    detect_proxy_for_url(&url).map(|proxy| proxy.to_reqwest_url())
+                };
+                mcp_proxy::Config::http(url, Some(http_timeout)).with_proxy(proxy)
+            }
             TransportMode::SpawnProcess { command } => mcp_proxy::Config::spawn_process(command),
             TransportMode::NamedPipe { pipe_path } => mcp_proxy::Config::named_pipe(pipe_path),
         };

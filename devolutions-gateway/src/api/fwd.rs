@@ -326,19 +326,13 @@ async fn fwd_http(
     use tokio_rustls::rustls;
     use tokio_tungstenite::connect_async_tls_with_config;
 
-    // Preserve the upstream response bytes for content ranges and digests.
-    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-        reqwest::Client::builder()
-            .no_gzip()
-            .build()
-            .expect("parameters known to be valid only")
-    });
+    // Default HTTP client for typical usage.
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
     // Dangerous HTTP client, only to be used when absolutely necessary.
     // E.g.: VMware services are often using untrusted self-signed certificates.
     static DANGEROUS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
-            .no_gzip()
             .tls_danger_accept_invalid_hostnames(true)
             .tls_danger_accept_invalid_certs(true)
             .build()

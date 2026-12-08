@@ -72,49 +72,6 @@ async fn spawn_http_server(
     addr
 }
 
-// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/unit.rs, redirect handling
-#[tokio::test]
-async fn http_redirect_does_not_send_referer() -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-
-    let target = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-    let location = format!("http://{}/redirect-target", target.local_addr()?);
-    let source = spawn_http_server(
-        String::new(),
-        "HTTP/1.1 303 See Other",
-        &[("Location", &location)],
-        None,
-    )
-    .await;
-    let mut proxy = McpProxy::init(Config::http(format!("http://{source}/source"), Some(HTTP_TEST_TIMEOUT))).await?;
-    let peer = async {
-        let (socket, _) = target.accept().await?;
-        let mut reader = BufReader::new(socket);
-        let mut has_referer = false;
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
-                break;
-            }
-            has_referer |= line
-                .split_once(':')
-                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("referer"));
-        }
-        reader
-            .get_mut()
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
-            .await?;
-        Ok::<_, std::io::Error>(has_referer)
-    };
-    let (response, has_referer) = tokio::time::timeout(HTTP_TEST_TIMEOUT, async {
-        tokio::join!(proxy.send_message(DUMMY_REQUEST), peer)
-    })
-    .await?;
-    assert!(response.expect("request follows redirect").is_some());
-    assert!(!has_referer?);
-    Ok(())
-}
-
 #[tokio::test]
 async fn http_plain_json_ok() {
     let server_response = r#"{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ping"}]}}"#;
@@ -138,24 +95,71 @@ async fn http_plain_json_ok() {
     assert_eq!(out.as_raw(), server_response);
 }
 
-// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/unit.rs, POST redirect handling
+// oracle: mutant Policy::none() is removed and McpProxy follows HTTP redirects
 #[tokio::test]
-async fn http_does_not_replay_post_on_temporary_redirect() {
-    let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
-    let addr = spawn_http_server(
-        body.to_owned(),
-        "HTTP/1.1 307 Temporary Redirect",
-        &[("Location", "/redirect-target")],
+async fn http_does_not_follow_redirects() -> anyhow::Result<()> {
+    let target = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let location = format!("http://{}/redirect-target", target.local_addr()?);
+    let source = spawn_http_server(String::new(), "HTTP/1.1 302 Found", &[("Location", &location)], None).await;
+    let mut proxy = McpProxy::init(Config::http(format!("http://{source}/source"), Some(HTTP_TEST_TIMEOUT))).await?;
+
+    match proxy.send_message(DUMMY_REQUEST).await {
+        Err(mcp_proxy::SendError::Transient { source, .. }) => {
+            assert!(
+                format!("{source:#}").contains("MCP server returned status code 302"),
+                "{source:#}"
+            );
+        }
+        other => panic!("expected redirect status error, got: {other:?}"),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err(),
+        "redirect target must not receive a connection"
+    );
+    Ok(())
+}
+
+// oracle: mutant Config::with_proxy ignores the configured proxy URL
+#[tokio::test]
+async fn http_routes_through_configured_proxy() -> anyhow::Result<()> {
+    let server_response = r#"{"jsonrpc":"2.0","id":1,"result":{"proxied":true}}"#;
+    let proxy_addr = spawn_http_server(
+        server_response.to_owned(),
+        "HTTP/1.1 200 OK",
+        &[("Content-Type", "application/json")],
         None,
     )
     .await;
 
+    let mut proxy = McpProxy::init(
+        Config::http("http://mcp.invalid/mcp", Some(HTTP_TEST_TIMEOUT))
+            .with_proxy(Some(format!("http://{proxy_addr}"))),
+    )
+    .await?;
+
+    let out = proxy
+        .send_message(DUMMY_REQUEST)
+        .await
+        .expect("request succeeds via proxy")
+        .expect("response present");
+    assert_eq!(out.as_raw(), server_response);
+    Ok(())
+}
+
+// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/response.rs, INTO_STRING_LIMIT
+#[tokio::test]
+async fn http_accepts_ten_mib_response() {
+    let mut body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_owned();
+    body.push_str(&" ".repeat(10 * 1024 * 1024 - body.len()));
+    let addr = spawn_http_server(body, "HTTP/1.1 200 OK", &[("Content-Type", "application/json")], None).await;
     let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
     let out = proxy.send_message(DUMMY_REQUEST).await.unwrap().unwrap();
-    assert_eq!(out.as_raw(), body);
+    assert_eq!(out.as_raw().len(), 10 * 1024 * 1024);
 }
 
 // oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/response.rs, INTO_STRING_LIMIT
@@ -168,10 +172,15 @@ async fn http_rejects_responses_over_ten_mib() {
         .await
         .unwrap();
 
-    assert!(matches!(
-        proxy.send_message(DUMMY_REQUEST).await,
-        Err(mcp_proxy::SendError::Transient { .. })
-    ));
+    match proxy.send_message(DUMMY_REQUEST).await {
+        Err(mcp_proxy::SendError::Transient { source, .. }) => {
+            assert!(
+                format!("{source:#}").contains("MCP response exceeds 10485760 bytes"),
+                "{source:#}"
+            );
+        }
+        other => panic!("expected oversized-response error, got: {other:?}"),
+    }
 }
 
 #[tokio::test]

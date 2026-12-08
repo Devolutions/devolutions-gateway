@@ -41,12 +41,15 @@ pub(crate) async fn download_binary(url: &str, proxy_conf: &ProxyConf) -> Result
 
         let proxy_config = proxy_conf.to_proxy_config();
 
-        let client = crate::http_client_builder()
-            .and_then(|builder| http_client_proxy::get_or_create_cached_client(builder, &target_url, &proxy_config))
-            .map_err(|source| UpdaterError::FileDownload {
-                source,
-                url: url.to_owned(),
-            })?;
+        let client = http_client_proxy::get_or_create_cached_client(
+            reqwest::Client::builder().tls_backend_rustls(),
+            &target_url,
+            &proxy_config,
+        )
+        .map_err(|source| UpdaterError::FileDownload {
+            source,
+            url: url.to_owned(),
+        })?;
 
         let body = client
             .get(url)

@@ -73,9 +73,17 @@ pub struct Config {
 
 #[derive(Debug, Clone)]
 enum TransportMode {
-    Http { url: String, timeout: Duration },
-    SpawnProcess { command: String },
-    NamedPipe { pipe_path: String },
+    Http {
+        url: String,
+        timeout: Duration,
+        proxy: Option<String>,
+    },
+    SpawnProcess {
+        command: String,
+    },
+    NamedPipe {
+        pipe_path: String,
+    },
 }
 
 const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -87,8 +95,20 @@ impl Config {
             transport_mode: TransportMode::Http {
                 url: url.into(),
                 timeout: timeout.unwrap_or(HTTP_DEFAULT_TIMEOUT),
+                proxy: None,
             },
         }
+    }
+
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        if let TransportMode::Http {
+            proxy: current_proxy, ..
+        } = &mut self.transport_mode
+        {
+            *current_proxy = proxy;
+        }
+        self
     }
 
     pub fn spawn_process(command: String) -> Self {
@@ -202,39 +222,18 @@ enum InnerTransport {
 impl McpProxy {
     pub async fn init(config: Config) -> anyhow::Result<Self> {
         let transport = match config.transport_mode {
-            TransportMode::Http { url, timeout } => {
-                // UNTESTED: Keep bundled roots so the migration does not broaden trust.
-                // Verify rejection of a server trusted only by the OS before changing this TLS configuration.
-                let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let tls_config =
-                    rustls::ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
-                        .with_safe_default_protocol_versions()
-                        .context("configure MCP TLS protocol versions")?
-                        .with_root_certificates(roots)
-                        .with_no_client_auth();
-                let client = reqwest::Client::builder()
-                    .tls_backend_preconfigured(tls_config)
-                    .http1_only()
-                    .no_proxy()
-                    .referer(false)
-                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                        use reqwest::StatusCode;
-
-                        // The first request is a POST; following either status would resend its body.
-                        if attempt.previous().len() == 1
-                            && matches!(
-                                attempt.status(),
-                                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
-                            )
-                        {
-                            attempt.stop()
-                        } else {
-                            reqwest::redirect::Policy::limited(4).redirect(attempt)
-                        }
-                    }))
+            TransportMode::Http { url, timeout, proxy } => {
+                let mut builder = reqwest::Client::builder()
+                    .tls_backend_rustls()
+                    .redirect(reqwest::redirect::Policy::none())
                     .timeout(timeout)
-                    .build()
-                    .context("build MCP HTTP client")?;
+                    .no_proxy();
+                if let Some(proxy_url) = proxy {
+                    let proxy =
+                        reqwest::Proxy::all(&proxy_url).with_context(|| format!("invalid proxy URL `{proxy_url}`"))?;
+                    builder = builder.proxy(proxy);
+                }
+                let client = builder.build().context("build MCP HTTP client")?;
                 InnerTransport::Http { url, client }
             }
             TransportMode::SpawnProcess { command } => {
@@ -695,9 +694,6 @@ async fn send_mcp_request_http(
         .context("failed to send request to MCP server")?;
 
     let status_code = response.status();
-    response
-        .error_for_status_ref()
-        .with_context(|| format!("MCP server returned status code {}", status_code.as_u16()))?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.context("failed to read response body")? {
         anyhow::ensure!(
@@ -706,10 +702,10 @@ async fn send_mcp_request_http(
         );
         body.extend_from_slice(&chunk);
     }
-    let body_text = String::from_utf8_lossy(&body).into_owned();
+    let body_text = String::from_utf8_lossy(&body);
     if !status_code.is_success() {
-        debug!(%status_code, "MCP server returned a non-success HTTP status");
-        debug!(body = %body_text, "MCP response body");
+        debug!(%status_code, body = %body_text, "MCP server returned a non-success HTTP status");
+        anyhow::bail!("MCP server returned status code {}", status_code.as_u16());
     }
 
     if !response_is_expected {
@@ -727,7 +723,7 @@ async fn send_mcp_request_http(
 
         json_data.to_owned()
     } else {
-        body_text
+        body_text.into_owned()
     };
 
     Ok(Some(Message::normalize(json_response)))

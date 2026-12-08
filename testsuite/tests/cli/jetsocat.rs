@@ -1350,6 +1350,80 @@ async fn mcp_proxy_terminated_on_broken_pipe() {
     );
 }
 
+// oracle: mutant jetsocat mcp-proxy ignores --https-proxy for HTTP MCP transport
+#[tokio::test]
+async fn mcp_proxy_http_uses_cli_proxy() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use testsuite::mcp_client::McpClient;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let proxy_addr = listener.local_addr()?;
+
+    let proxy_server = async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(&mut stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).await?;
+        anyhow::ensure!(
+            request_line.starts_with("POST http://mcp.invalid/mcp "),
+            "unexpected proxy request line: {request_line}"
+        );
+
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).await?;
+
+        let json = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json}",
+            json.len()
+        );
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await?;
+        anyhow::Ok(())
+    };
+
+    let mut jetsocat_process = jetsocat_tokio_cmd()
+        .args([
+            "mcp-proxy",
+            "stdio",
+            "http://mcp.invalid/mcp",
+            "--https-proxy",
+            &proxy_addr.to_string(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("start jetsocat mcp-proxy")?;
+
+    let stdin = jetsocat_process.stdin.take().context("get stdin")?;
+    let stdout = jetsocat_process.stdout.take().context("get stdout")?;
+    let mut mcp_client = McpClient::new(Box::pin(stdout), Box::pin(stdin));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            async { mcp_client.connect().await.context("connect through HTTP proxy") },
+            proxy_server,
+        )
+    })
+    .await
+    .context("proxied MCP initialize timed out")??;
+    Ok(())
+}
+
 /// SOCKS5 client → SOCKS5 listener → JMUX tunnel → TCP echo server.
 #[rstest]
 #[tokio::test]
