@@ -372,8 +372,7 @@ async fn run_single_connection(
 /// Build the mTLS client config, resolve the gateway endpoint, and perform the
 /// QUIC handshake, returning the live endpoint and connection.
 async fn connect_to_gateway(tunnel_conf: &EnabledTunnelConf) -> anyhow::Result<(quinn::Endpoint, quinn::Connection)> {
-    // Ensure rustls crypto provider is installed (ring).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // -- Build rustls ClientConfig --
 

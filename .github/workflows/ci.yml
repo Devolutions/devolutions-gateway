@@ -468,7 +468,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        banned: [aws-lc-rs]
+        banned: [ring]
         target: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
         package: [devolutions-gateway, jetsocat]
 
@@ -481,6 +481,25 @@ jobs:
       - name: Check
         run: ./ci/check-crate-is-not-in-the-tree.ps1 -Package '${{ matrix.package }}' -UnwantedDependency '${{ matrix.banned }}' -Target '${{ matrix.target }}'
         shell: pwsh
+
+  dependency-review:
+    name: Dependency review
+    if: ${{ github.event_name == 'pull_request' }}
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout ${{ github.repository }}
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      - name: Run dependency review
+        uses: actions/dependency-review-action@v5
+        with:
+          fail-on-scopes: runtime, development, unknown
 
   jetsocat:
     name: jetsocat [${{ matrix.os }} ${{ matrix.arch }}]
@@ -1853,15 +1872,21 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [tests, agent-tunnel-e2e, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
+    needs: [tests, agent-tunnel-e2e, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, dependency-review, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
     runs-on: ubuntu-latest
 
     steps:
       - name: Check success
         run: |
-          $results = '${{ toJSON(needs.*.result) }}' | ConvertFrom-Json
-          $succeeded = $($results | Where { $_ -Ne "success" }).Count -Eq 0
-          exit $(if ($succeeded) { 0 } else { 1 })
+          $needs = '${{ toJSON(needs) }}' | ConvertFrom-Json
+          $failed = @($needs.PSObject.Properties | Where-Object {
+            if ($_.Name -Eq 'dependency-review' -And '${{ github.event_name }}' -Ne 'pull_request') {
+              $_.Value.result -Ne 'skipped'
+            } else {
+              $_.Value.result -Ne 'success'
+            }
+          })
+          exit $(if ($failed.Count -Eq 0) { 0 } else { 1 })
         shell: pwsh
 
   upload-git-log:

@@ -70,7 +70,7 @@ impl Transport {
         let roots = Arc::new(roots);
         let config = |alpn_protocols: Vec<Vec<u8>>| -> anyhow::Result<Arc<rustls::ClientConfig>> {
             let mut config =
-                rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
                     .with_safe_default_protocol_versions()
                     .context("configure TLS versions")?
                     .with_root_certificates(Arc::clone(&roots))

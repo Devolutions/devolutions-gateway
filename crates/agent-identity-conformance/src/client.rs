@@ -44,7 +44,7 @@ impl Target {
         let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(8));
         if let Some(path) = ca_path {
             let pem = std::fs::read(path).context("read trusted root PEM")?;
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+            builder = builder.tls_certs_merge([reqwest::Certificate::from_pem(&pem)?]);
         }
         let authority_id = authority_id
             .map(|id| {

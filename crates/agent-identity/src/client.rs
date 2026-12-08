@@ -244,16 +244,11 @@ impl Client {
             return Ok(client.clone());
         }
         let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            // Disable the bundled WebPKI roots, then restore only the OS roots.
-            .tls_built_in_root_certs(false)
-            .tls_built_in_native_certs(true)
+            .tls_backend_rustls()
+            .tls_certs_merge(self.extra_trusted_roots.iter().cloned())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .no_proxy();
-        for root in &self.extra_trusted_roots {
-            builder = builder.add_root_certificate(root.clone());
-        }
         let proxy = http_client_proxy::try_proxy_for_url(url, &self.proxy, self.system_proxy).map_err(|error| {
             warn!(error = format!("{error:#}"), "Failed to read the system proxy");
             ClientError::local("system proxy unreadable")
@@ -469,10 +464,8 @@ impl Client {
 /// Fails with a transient error for a proxy that reqwest would ignore, connecting directly instead, which identity
 /// requests never do (`crates/agent-identity/INTENT.md`, "Trust and transport").
 ///
-/// Reqwest 0.12.28 reads a proxy URL without a host, such as `proxy.corp:8080` whose scheme is its host name, as an
-/// `http://` URL.
-/// It hands the proxy to hyper-util 0.1.20 `parse_env_uri`, which ignores any scheme other than these, and any proxy
-/// whose text is not an `http::Uri` with a host.
+/// Reqwest reads a proxy URL without a host, such as `proxy.corp:8080`, as an `http://` URL.
+/// The hyper-util matcher ignores unsupported schemes and URIs without a host.
 fn check_proxy_is_usable(proxy: &Url) -> ClientResult<()> {
     let read_as_http;
     let proxy = if proxy.has_host() {
@@ -1173,7 +1166,7 @@ mod tests {
     }
 
     // oracle: intent crates/agent-identity/INTENT.md §Trust and transport
-    // oracle: reference reqwest 0.12.28 `IntoProxy`, which reads a proxy URL without a host as an `http://` URL
+    // oracle: reference reqwest 0.13.5 `IntoProxy`, which reads a proxy URL without a host as an `http://` URL
     #[tokio::test]
     async fn a_manual_proxy_without_a_scheme_carries_the_request_as_an_http_proxy() -> anyhow::Result<()> {
         let authority = CountingListener::start().await?;
