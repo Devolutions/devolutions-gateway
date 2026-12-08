@@ -12,7 +12,8 @@
 //! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation that arrives once the plan's own command has exited and before the plan has released the job, whether or not a Chocolatey run is left.
 //! A cancellation after the plan's own command exited doesn't change the plan's result, which that exit decided.
 //! A plan that ends otherwise waits for the Chocolatey runs left in the job and ends them at the plan's deadline, then clears the kill-on-close limit before it closes the job.
-//! If it still finds Chocolatey runs, or processes still join the job, [`PAST_DEADLINE_LIMIT`] past the deadline, it ends the whole job, so that a leftover that keeps starting Chocolatey runs can't keep it, and the plans waiting for their turn, waiting without limit.
+//! A member whose image path can't be read counts as a Chocolatey run, and a listed process the plan can't open, or can't confirm as a member, makes it list the job again, since a query can fail on a Chocolatey run that is still going, for example one that is exiting or one queried under load.
+//! If it still finds Chocolatey runs or processes it can't inspect, or processes still join the job, [`PAST_DEADLINE_LIMIT`] past the deadline, it ends the whole job, so that a leftover that keeps starting Chocolatey runs can't keep it, and the plans waiting for their turn, waiting without limit.
 //! The plan keeps the result of its own command even when it ends a run, or the whole job, past the deadline, since the operation's result is that of the process the broker launched, and the broker's log records each ending.
 //! Other leftovers keep running, unless the whole job ends, because a package may start an application on purpose, and such an application is not the plan's to end.
 //! A leftover that is not a Chocolatey run, such as a script that starts `choco` later, can still run Chocolatey after the plan released the cleanup folders.
@@ -51,7 +52,7 @@ const WAIT_SLICE_MS: u32 = 100;
 /// How long the plan waits for the Chocolatey runs it terminated at its deadline to exit, before it lists the job again.
 const TERMINATE_WAIT: Duration = Duration::from_secs(5);
 
-/// How long past its deadline the plan may still find Chocolatey runs to end, or processes joining its job, before it ends the whole job.
+/// How long past its deadline the plan may still find Chocolatey runs to end, processes it can't inspect, or processes joining its job, before it ends the whole job.
 ///
 /// A leftover the plan keeps can keep starting Chocolatey runs, and ending each one as the plan finds it would keep the plan waiting without limit.
 const PAST_DEADLINE_LIMIT: Duration = Duration::from_secs(10);
@@ -103,7 +104,7 @@ impl PlanJob {
     ///
     /// The plan waits for the Chocolatey runs left in the job until its deadline, then closes the job and leaves the other processes running.
     /// A Chocolatey run left in the job can still delete the cleanup folders at its end, so the plan, which holds them open, waits for it.
-    /// A run still going at the deadline is ended and logged, and the whole job is ended at once if `cancel` has fired by the time a listing is checked, or if runs are still found, or processes still join the job, [`PAST_DEADLINE_LIMIT`] past the deadline.
+    /// A run still going at the deadline is ended and logged, and the whole job is ended at once if `cancel` has fired by the time a listing is checked, or if runs or processes it can't inspect are still found, or processes still join the job, [`PAST_DEADLINE_LIMIT`] past the deadline.
     /// None of these changes `outcome`: the plan's own processes have ended by then, and an operation ends as the exit of the process the broker launched decides.
     /// A failure to release the job is logged, and doesn't change `outcome` either.
     pub(super) fn release<T>(self, cancel: &CancellationToken, outcome: anyhow::Result<T>) -> anyhow::Result<T> {
@@ -133,7 +134,11 @@ impl PlanJob {
         let mut terminated: Vec<Process> = Vec::new();
 
         loop {
-            let (joined, members) = match list(&self) {
+            let Listing {
+                joined,
+                members,
+                unknown,
+            } = match list(&self) {
                 Ok(listed) => listed,
                 Err(error) => {
                     // Without the listing, the plan can't tell whether a Chocolatey run is left, and the caller releases the cleanup folders next, which a leftover run could then delete.
@@ -152,14 +157,15 @@ impl PlanJob {
             let mut pending: Vec<Process> = Vec::new();
             for process in members
                 .into_iter()
-                .filter(|member| member.is_chocolatey)
+                .filter(|member| member.may_be_chocolatey)
                 .map(|member| member.process)
             {
                 let pid = process.process_id().ok();
                 if pid.is_some() && terminated.iter().any(|seen| seen.process_id().ok() == pid) {
                     continue;
                 }
-                if process.wait(Some(0)).is_ok_and(|status| status == WAIT_TIMEOUT) {
+                // A run is left out only once a wait reports that it exited, so a wait that fails keeps it pending.
+                if !process.wait(Some(0)).is_ok_and(|status| status != WAIT_TIMEOUT) {
                     pending.push(process);
                 }
             }
@@ -171,6 +177,18 @@ impl PlanJob {
                 return Ok(());
             }
             let Some(first) = pending.first() else {
+                // A listed process the release couldn't open, or couldn't confirm as a member, may be a Chocolatey run still going, so the release lists the job again rather than ending.
+                // Its process ID may also belong to a process that exited, and then to another, so the release never waits for or ends it alone, and ends the whole job if it is still unknown at the limit.
+                if !unknown.is_empty() {
+                    if limit <= Instant::now() {
+                        // UNTESTED: The process IDs still unknown at the limit are logged.
+                        // They are what kept the plan waiting until then, and tests don't capture the log.
+                        warn!(pids = ?unknown, "Processes in the plan's job still can't be inspected past its deadline");
+                        return self.end_past_deadline();
+                    }
+                    std::thread::sleep(Duration::from_millis(WAIT_SLICE_MS.into()));
+                    continue;
+                }
                 // A run the listing named may have exited before the release checked it, and may have started another run first, which joined the job after the listing.
                 // So the release ends only after a listing during which no process joined the job.
                 match self.processes_joined() {
@@ -240,7 +258,10 @@ impl PlanJob {
             }
 
             // The wait ends as soon as this run exits, and a nested run it started is found by the next listing.
-            let _ = first.wait(Some(WAIT_SLICE_MS));
+            // A wait that fails returns at once, so the release pauses instead of listing the job again at once.
+            if first.wait(Some(WAIT_SLICE_MS)).is_err() {
+                std::thread::sleep(Duration::from_millis(WAIT_SLICE_MS.into()));
+            }
         }
 
         // Closing the job would end whatever is left in it, so the limit goes first.
@@ -248,12 +269,12 @@ impl PlanJob {
             .context("failed to let the plan's remaining processes outlive its job")
     }
 
-    /// End the whole job, the leftovers the plan keeps included, which still has Chocolatey runs to end, or processes joining it, [`PAST_DEADLINE_LIMIT`] past the plan's deadline.
+    /// End the whole job, the leftovers the plan keeps included, which still has Chocolatey runs to end, processes the plan can't inspect, or processes joining it, [`PAST_DEADLINE_LIMIT`] past the plan's deadline.
     fn end_past_deadline(&self) -> anyhow::Result<()> {
         // UNTESTED: Ending the whole job past the deadline is logged.
         // The plan keeps the result of its own command, so this log is the only record that the job was ended; tests don't capture the log.
         warn!(
-            "Chocolatey runs are still found, or processes still join, in the plan's job past its deadline; ending the whole job, other leftovers included"
+            "Chocolatey runs or processes the plan can't inspect are still found, or processes still join, in the plan's job past its deadline; ending the whole job, other leftovers included"
         );
         self.terminate()?;
         // Every process in the job is ended, so the kill-on-close limit can stay.
@@ -266,38 +287,57 @@ impl PlanJob {
         // A Chocolatey run that joined unlisted and uncounted would delete the cleanup folders after the plan released them, and tests add processes only between listings.
         // When changing this, check that the count is read before `members`.
         let joined = self.processes_joined()?;
-        Ok((joined, self.members()?))
+        let (members, unknown) = self.members()?;
+        Ok(Listing {
+            joined,
+            members,
+            unknown,
+        })
     }
 
-    /// The processes in the job, each opened through a handle that also proves it is in the job.
-    fn members(&self) -> anyhow::Result<Vec<Member>> {
+    /// The processes in the job, each opened through a handle that also proves it is in the job, and the IDs of the listed processes that couldn't be opened or confirmed as members.
+    fn members(&self) -> anyhow::Result<(Vec<Member>, Vec<u32>)> {
         let mut members = Vec::new();
+        let mut unknown = Vec::new();
+        // UNTESTED: Every process the job lists is waited for or ended as a Chocolatey run, or counted as unknown, unless the job reports it as no member or its image path names another program.
+        // A query can fail on a live Chocolatey run, for example one that is exiting or one queried under load, and skipping that run would let the release return while it can still delete the cleanup folders.
+        // Tests can't make these queries fail; when changing this, check that every failure to open a listed process or query it leads to waiting for it, ending it or counting it as unknown, never to skipping it, and that the release keeps a run pending unless a wait reports that it exited.
+        // A failure can repeat at every listing while the release waits, so each is logged at trace level.
         for pid in self.process_ids()? {
-            // A process that exited since the listing can't be opened any more.
-            let Ok(process) = Process::get_by_pid(
+            // A process that exited since the listing can't be opened any more, and neither, briefly, can one that just joined the job.
+            let process = match Process::get_by_pid(
                 pid,
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
-            ) else {
-                continue;
+            ) {
+                Ok(process) => process,
+                Err(error) => {
+                    trace!(
+                        pid,
+                        error = format!("{error:#}"),
+                        "Failed to open a process in the plan's job"
+                    );
+                    unknown.push(pid);
+                    continue;
+                }
             };
             // The listing names a process by its ID, which Windows can give to another process once the first exits; the handle names the process itself.
-            // UNTESTED: This check keeps a process that took a recycled process ID from being treated as a member, and a process whose membership query fails is skipped.
-            // A process outside the job would otherwise be waited for or terminated, and tests can't recycle an ID or make the query fail.
+            // UNTESTED: This check keeps a process that took a recycled process ID from being treated as a member.
+            // A process outside the job would otherwise be waited for or terminated, and tests can't recycle an ID.
             // When changing this, check that only a process the job reports as its member reaches the list.
             match self.contains(&process) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
-                    // A failure can repeat at every listing while the release waits.
                     trace!(
                         pid,
                         error = format!("{error:#}"),
-                        "Failed to query whether a process is in the plan's job; skipping it"
+                        "Failed to query whether a process is in the plan's job"
                     );
+                    unknown.push(pid);
                     continue;
                 }
             }
-            let is_chocolatey = match process.exe_path() {
+            let may_be_chocolatey = match process.exe_path() {
                 Ok(path) => path
                     .file_name()
                     .is_some_and(|name| name.eq_ignore_ascii_case("choco.exe")),
@@ -305,14 +345,17 @@ impl PlanJob {
                     trace!(
                         pid,
                         error = format!("{error:#}"),
-                        "Failed to read the image path of a process in the plan's job"
+                        "Failed to read the image path of a process in the plan's job; counting it as a Chocolatey run"
                     );
-                    false
+                    true
                 }
             };
-            members.push(Member { process, is_chocolatey });
+            members.push(Member {
+                process,
+                may_be_chocolatey,
+            });
         }
-        Ok(members)
+        Ok((members, unknown))
     }
 
     fn contains(&self, process: &Process) -> anyhow::Result<bool> {
@@ -420,14 +463,21 @@ impl PlanJob {
     }
 }
 
-/// A listing of the job: how many processes had joined it when the listing started, then the processes in it.
-type Listing = (u32, Vec<Member>);
+/// A listing of the job.
+struct Listing {
+    /// How many processes had joined the job when the listing started.
+    joined: u32,
+    /// The processes the listing found in the job.
+    members: Vec<Member>,
+    /// The IDs of the listed processes that couldn't be opened, or confirmed as members of the job.
+    unknown: Vec<u32>,
+}
 
 /// A process in the job.
 struct Member {
     process: Process,
-    /// Whether its image file is named `choco.exe`, a Chocolatey run that can still delete the cleanup folders.
-    is_chocolatey: bool,
+    /// Whether it may be a Chocolatey run, which can still delete the cleanup folders: its image file is named `choco.exe`, or its image path can't be read.
+    may_be_chocolatey: bool,
 }
 
 #[cfg(test)]
@@ -445,6 +495,9 @@ mod tests {
 
     /// How long a process that a test leaves running sleeps, if nothing ends it first.
     const SLEEP_SECONDS: u32 = 120;
+
+    /// A process ID that a listing reports as unknown, which no process has, since Windows gives out only multiples of 4.
+    const NO_PROCESS_ID: u32 = u32::MAX;
 
     /// Ends the processes a test started, also when the test fails.
     struct Reaper(Vec<Arc<Process>>);
@@ -667,6 +720,8 @@ mod tests {
         ChocolateyRun,
         /// A process that is not a Chocolatey run, which joins between the count and the listing.
         OtherProcess,
+        /// A process the listing can't inspect, which starts nothing.
+        UninspectableProcess,
     }
 
     /// Start `exe`, a copy of `ping`, for about `seconds` without a window, and add it to `job`.
@@ -712,11 +767,6 @@ mod tests {
         let started = Instant::now();
         let mut joined: Vec<Arc<Process>> = Vec::new();
         let mut join = |job: &PlanJob, exe: &Path| -> anyhow::Result<()> {
-            // A release that never gives up would keep listing, so the test fails instead of hanging.
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "the release was still listing the job 60 seconds after it started"
-            );
             // Spaced out, so that the test starts at most about ten processes a second.
             std::thread::sleep(Duration::from_millis(WAIT_SLICE_MS.into()));
             joined.push(Arc::new(start_in_job(job, exe, SLEEP_SECONDS)?));
@@ -727,15 +777,32 @@ mod tests {
             started + Duration::from_secs(1),
             started + Duration::from_secs(3),
             &CancellationToken::new(),
-            &mut |job| match arrival {
-                Arrival::ChocolateyRun => {
-                    join(job, &choco)?;
-                    job.listing()
-                }
-                Arrival::OtherProcess => {
-                    let count = job.processes_joined()?;
-                    join(job, &ping())?;
-                    Ok((count, job.members()?))
+            &mut |job| {
+                // A release that never gives up would keep listing, so the test fails instead of hanging.
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "the release was still listing the job 60 seconds after it started"
+                );
+                match arrival {
+                    Arrival::ChocolateyRun => {
+                        join(job, &choco)?;
+                        job.listing()
+                    }
+                    Arrival::OtherProcess => {
+                        let count = job.processes_joined()?;
+                        join(job, &ping())?;
+                        let (members, unknown) = job.members()?;
+                        Ok(Listing {
+                            joined: count,
+                            members,
+                            unknown,
+                        })
+                    }
+                    Arrival::UninspectableProcess => {
+                        let mut listing = job.listing()?;
+                        listing.unknown.push(NO_PROCESS_ID);
+                        Ok(listing)
+                    }
                 }
             },
         )
@@ -745,7 +812,7 @@ mod tests {
 
         assert!(
             Duration::from_secs(3) <= elapsed,
-            "the whole job was ended before the limit past the deadline, after {elapsed:?}"
+            "the release returned before the limit past the deadline, after {elapsed:?}"
         );
         assert!(
             exits_within(&kept, 30),
@@ -770,21 +837,55 @@ mod tests {
         assert_a_job_still_busy_past_its_deadline_is_ended(Arrival::OtherProcess);
     }
 
-    // oracle: mutant listing the job again without a pause while processes keep joining it
+    // oracle: regression DGW-535
     #[test]
-    fn a_release_whose_job_keeps_changing_pauses_between_listings() {
+    fn a_job_with_a_process_that_stays_uninspectable_past_its_deadline_is_ended() {
+        // A process the plan can't inspect may be a Chocolatey run, and its process ID may since belong to another process, so only ending the whole job is sure to end it.
+        assert_a_job_still_busy_past_its_deadline_is_ended(Arrival::UninspectableProcess);
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn a_listing_with_a_process_the_release_cannot_inspect_is_followed_by_another() {
         let job = PlanJob::create().expect("create the job");
         let started = Instant::now();
         let mut listings: u32 = 0;
 
-        // A count no job reaches makes every pass see processes that joined during the listing, without starting any.
+        // The job stays empty, so its count stays at 0, and only the first listing finds a process it can't inspect.
+        job.release_listing_with(
+            started + Duration::from_secs(60),
+            started + Duration::from_secs(70),
+            &CancellationToken::new(),
+            &mut |_| {
+                listings += 1;
+                Ok(Listing {
+                    joined: 0,
+                    members: Vec::new(),
+                    unknown: if listings == 1 { vec![NO_PROCESS_ID] } else { Vec::new() },
+                })
+            },
+        )
+        .expect("release the job");
+
+        assert_eq!(
+            listings, 2,
+            "the release didn't list the job again after a listing with a process it couldn't inspect"
+        );
+    }
+
+    /// Release a job whose listings each are `listing()`, with the deadline passed and the limit a second away, and check that the release pauses between listings.
+    fn assert_a_busy_release_pauses_between_listings(listing: fn() -> Listing) {
+        let job = PlanJob::create().expect("create the job");
+        let started = Instant::now();
+        let mut listings: u32 = 0;
+
         job.release_listing_with(
             started,
             started + Duration::from_secs(1),
             &CancellationToken::new(),
             &mut |_| {
                 listings += 1;
-                Ok((u32::MAX, Vec::new()))
+                Ok(listing())
             },
         )
         .expect("release the job");
@@ -794,6 +895,27 @@ mod tests {
             listings <= 1000 / WAIT_SLICE_MS + 5,
             "the release listed the job {listings} times in a second"
         );
+    }
+
+    // oracle: mutant listing the job again without a pause while processes keep joining it
+    #[test]
+    fn a_release_whose_job_keeps_changing_pauses_between_listings() {
+        // A count no job reaches makes every pass see processes that joined during the listing, without starting any.
+        assert_a_busy_release_pauses_between_listings(|| Listing {
+            joined: u32::MAX,
+            members: Vec::new(),
+            unknown: Vec::new(),
+        });
+    }
+
+    // oracle: mutant listing the job again without a pause while a process stays uninspectable
+    #[test]
+    fn a_release_with_a_process_that_stays_uninspectable_pauses_between_listings() {
+        assert_a_busy_release_pauses_between_listings(|| Listing {
+            joined: 0,
+            members: Vec::new(),
+            unknown: vec![NO_PROCESS_ID],
+        });
     }
 
     // oracle: regression DGW-535
@@ -826,6 +948,11 @@ mod tests {
         assert!(
             !is_running(&run),
             "the release ended while a Chocolatey run that joined the job after a listing was still going"
+        );
+        assert_eq!(
+            run.exit_code().expect("query the exit code"),
+            0,
+            "the release ended the Chocolatey run rather than waiting for it"
         );
     }
 
@@ -965,7 +1092,7 @@ mod tests {
                 let _guard = guard;
                 let deadline = Instant::now() + Duration::from_secs(60);
                 loop {
-                    let members = job.members().expect("list the job's processes");
+                    let (members, _) = job.members().expect("list the job's processes");
                     let has = |name: &str| {
                         members
                             .iter()
@@ -1050,7 +1177,7 @@ mod tests {
             output.stdout
         );
         let leftover_running =
-            job.members().expect("list the job's processes").iter().any(|member| {
+            job.members().expect("list the job's processes").0.iter().any(|member| {
                 image_name(&member.process).as_deref() == Some("ping.exe") && is_running(&member.process)
             });
         assert!(
