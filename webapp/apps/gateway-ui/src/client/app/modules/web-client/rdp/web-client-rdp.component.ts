@@ -245,12 +245,19 @@ export class WebClientRdpComponent
     // An `.rdp` file names its KDC proxy URL; the form names a KDC, for which the gateway issues one.
     let kdcProxyUrl = params.kdcProxyUrl;
     if (params.kdcUrl) {
-      const withKdcToken = await firstValueFrom(
-        this.webClientService
-          .fetchKdcToken({ ...params, domain })
-          .pipe(switchMap((updated) => this.webClientService.generateKdcProxyUrl(updated))),
-      );
-      kdcProxyUrl = withKdcToken.kdcProxyUrl;
+      try {
+        const withKdcToken = await firstValueFrom(
+          this.webClientService
+            .fetchKdcToken({ ...params, domain })
+            .pipe(switchMap((updated) => this.webClientService.generateKdcProxyUrl(updated))),
+        );
+        kdcProxyUrl = withKdcToken.kdcProxyUrl;
+      } catch (error: unknown) {
+        // The request fails with an `HttpErrorResponse`, which is not an `Error`, so the RDP client would report only its type.
+        const reason =
+          typeof error === 'object' && error !== null && 'message' in error ? String(error.message) : String(error);
+        throw new Error(`Failed to fetch KDC token: ${reason}`);
+      }
     }
 
     return { username, password: entered.password ?? '', domain: domain || undefined, kdcProxyUrl };
