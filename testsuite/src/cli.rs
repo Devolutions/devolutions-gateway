@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, reason = "test infrastructure can panic on errors")]
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -158,160 +158,70 @@ pub async fn wait_for_tcp_port(process: &mut tokio::process::Child, port: u16) -
     }
 }
 
-/// Spawns `command` and waits until the process binds a localhost TCP port, without connecting to it.
+/// Spawns jetsocat with `args`, which must start exactly one TCP or WebSocket listener, and returns the address it bound.
 ///
-/// Use this instead of [`wait_for_tcp_port`] when the listener accepts only a single connection, such as the
-/// `tcp-listen://` and `ws-listen://` pipes of jetsocat, because a probing connection would consume it.
-/// The probe binds the port itself instead, and `AddrInUse` means the process has claimed it.
-/// A process that binds while the probe holds the port fails with an address-in-use error and exits, so the process is
-/// spawned again when its stderr reports one, up to three attempts.
-/// A JMUX listener does not exit when its bind fails, so use [`spawn_and_wait_for_jmux_listener`] for it instead.
-///
-/// The process's stderr is piped and copied to the test's stderr.
+/// Bind the listener to `127.0.0.1:0`: jetsocat logs the bound address once the listener is bound, which needs no
+/// reserved port and no probe of the listener, whose single-accept pipes a probing connection would consume.
+/// The helper appends `--log-term --color=never` to `args`, so that jetsocat logs to stderr, which is piped.
+/// Every stderr line is forwarded to the test's stderr for as long as the process runs.
 ///
 /// # Errors
-/// Returns an error if the process exits before binding the port, or if the port is not bound within 30 seconds.
-pub async fn spawn_and_wait_for_port_bound(
+/// Returns an error if jetsocat exits or logs an error before its listener is bound, or if it is not bound within 30
+/// seconds.
+pub async fn spawn_jetsocat_listener(
     command: &mut tokio::process::Command,
-    port: u16,
-) -> anyhow::Result<tokio::process::Child> {
-    const MAX_ATTEMPTS: usize = 3;
-
-    command.stderr(std::process::Stdio::piped());
-
-    let mut attempt = 1;
-
-    loop {
-        let mut process = command.spawn().context("spawn the listening process")?;
-        let stderr = process.stderr.take().context("take the process stderr")?;
-        let stderr = tokio::spawn(copy_stderr(stderr));
-
-        let Err(error) = wait_for_port_bound(&mut process, port).await else {
-            return Ok(process);
-        };
-
-        let _ = process.kill().await;
-        let stderr = stderr.await.context("copy the process stderr")?;
-
-        if !(attempt < MAX_ATTEMPTS && reports_addr_in_use(&stderr)) {
-            return Err(error);
-        }
-
-        attempt += 1;
-    }
-
-    async fn copy_stderr(mut stderr: tokio::process::ChildStderr) -> String {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let mut test_stderr = tokio::io::stderr();
-        let mut captured = Vec::new();
-        let mut buf = [0; 1024];
-
-        while let Ok(read @ 1..) = stderr.read(&mut buf).await {
-            let _ = test_stderr.write_all(&buf[..read]).await;
-            captured.extend_from_slice(&buf[..read]);
-        }
-
-        String::from_utf8_lossy(&captured).into_owned()
-    }
-
-    fn reports_addr_in_use(stderr: &str) -> bool {
-        // A Rust I/O error displays the raw OS error code, which std maps to the same kind on every platform.
-        stderr
-            .split("(os error ")
-            .skip(1)
-            .filter_map(|rest| rest.split_once(')')?.0.parse().ok())
-            .any(|code| std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::AddrInUse)
-    }
-}
-
-/// Spawns a jetsocat `jmux-proxy` command and waits until its listener logs `Start listener`.
-///
-/// A JMUX listener binds in a background task, so jetsocat keeps running when that bind fails, and spawning it again
-/// cannot restore a connection that a single-accept JMUX server has already accepted.
-/// The probe of [`spawn_and_wait_for_port_bound`] could make that bind fail, so this waits for the log line instead.
-/// The command must pass `--log-term --color=never`, so that jetsocat logs to stderr, which is piped.
-///
-/// # Errors
-/// Returns an error if the process exits or a listener fails first, or if no listener starts within 30 seconds.
-pub async fn spawn_and_wait_for_jmux_listener(
-    command: &mut tokio::process::Command,
-) -> anyhow::Result<tokio::process::Child> {
+    args: &str,
+) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
     use tokio::io::AsyncBufReadExt as _;
 
-    command.stderr(std::process::Stdio::piped());
+    /// Reads a log line of the form `<timestamp> <LEVEL> <spans>: <target>: <message> <fields>`.
+    fn listener_outcome(line: &str) -> Option<Result<SocketAddr, String>> {
+        let mut words = line.split_whitespace();
 
-    let mut process = command.spawn().context("spawn jetsocat")?;
-    let stderr = process.stderr.take().context("take the process stderr")?;
-    let mut lines = tokio::io::BufReader::new(stderr).lines();
-    let mut logged = String::new();
-
-    let started = tokio::time::timeout(READY_TIMEOUT, async {
-        while let Some(line) = lines.next_line().await? {
-            if line.contains("Start listener") {
-                return Ok(true);
-            }
-
-            logged.push_str(&line);
-            logged.push('\n');
-
-            if line.contains("Task failed") {
-                return Ok(false);
-            }
+        if words.nth(1) == Some("ERROR") {
+            return Some(Err(line.to_owned()));
         }
 
-        // Stderr closed: the process exited.
-        Ok::<_, std::io::Error>(false)
-    })
-    .await;
-
-    match started {
-        Ok(Ok(true)) => {
-            // Keep reading so that jetsocat never blocks on a full pipe.
-            tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-
-            Ok(process)
-        }
-        Ok(Ok(false)) => {
-            let _ = process.kill().await;
-            anyhow::bail!("jetsocat listener did not start; stderr:\n{logged}")
-        }
-        Ok(Err(error)) => {
-            let _ = process.kill().await;
-            Err(anyhow::Error::new(error).context("read jetsocat stderr"))
-        }
-        Err(_) => {
-            let _ = process.kill().await;
-            anyhow::bail!("jetsocat listener did not start within {READY_TIMEOUT:?}; stderr:\n{logged}")
-        }
+        words
+            .find_map(|word| word.strip_prefix("local_addr=")?.parse().ok())
+            .map(Ok)
     }
-}
 
-/// Waits until `process` binds a localhost TCP port, by binding the port itself.
-async fn wait_for_port_bound(process: &mut tokio::process::Child, port: u16) -> anyhow::Result<()> {
-    use std::io::ErrorKind;
+    let mut process = command
+        .env("JETSOCAT_ARGS", format!("{args} --log-term --color=never"))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn jetsocat")?;
+    let stderr = process.stderr.take().context("take the jetsocat stderr")?;
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
 
-    let deadline = Instant::now() + READY_TIMEOUT;
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        let mut bound_tx = Some(bound_tx);
 
-    loop {
-        if let Some(status) = process.try_wait().context("query the process status")? {
-            anyhow::bail!("process exited with {status} before binding port {port}");
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("{line}");
+
+            if let Some(outcome) = listener_outcome(&line)
+                && let Some(bound_tx) = bound_tx.take()
+            {
+                let _ = bound_tx.send(outcome);
+            }
         }
+    });
 
-        match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
-            // The process has not claimed the port yet.
-            // Drop the listener before sleeping: a temporary in a match arm can live across an await point,
-            // which would keep the port bound and prevent the process from claiming it.
-            Ok(listener) => drop(listener),
-            // On Linux this is AddrInUse; on Windows with SO_EXCLUSIVEADDRUSE it is PermissionDenied (WSAEACCES).
-            Err(error) if matches!(error.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => return Ok(()),
-            Err(error) => return Err(anyhow::Error::new(error).context("probe the port")),
+    let error = match tokio::time::timeout(READY_TIMEOUT, bound_rx).await {
+        Ok(Ok(Ok(local_addr))) => return Ok((process, local_addr)),
+        Ok(Ok(Err(line))) => anyhow::anyhow!("jetsocat logged an error before its listener was bound: {line}"),
+        // Stderr closed before the listener was bound, so the process exited.
+        Ok(Err(_)) => {
+            let status = process.wait().await.context("wait for jetsocat")?;
+            anyhow::anyhow!("jetsocat exited with {status} before its listener was bound")
         }
+        Err(_) => anyhow::anyhow!("jetsocat listener was not bound within {READY_TIMEOUT:?}"),
+    };
 
-        if deadline < Instant::now() {
-            anyhow::bail!("port {port} was not bound within {READY_TIMEOUT:?}");
-        }
+    let _ = process.kill().await;
 
-        tokio::time::sleep(READY_POLL_INTERVAL).await;
-    }
+    Err(error)
 }

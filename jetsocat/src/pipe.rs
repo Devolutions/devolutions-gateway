@@ -188,11 +188,15 @@ pub async fn open_pipe(mode: PipeMode, proxy_cfg: Option<ProxyConfig>) -> Result
         PipeMode::TcpListen { bind_addr } => {
             use tokio::net::TcpListener;
 
-            info!(%bind_addr, "Listening for TCP");
-
             let listener = TcpListener::bind(bind_addr)
                 .await
                 .context("failed to bind TCP listener")?;
+            let local_addr = listener
+                .local_addr()
+                .context("failed to read the TCP listener address")?;
+
+            info!(%local_addr, "Listening for TCP");
+
             let (socket, peer_addr) = listener.accept().await.context("TCP listener couldn't accept")?;
 
             info!(%peer_addr, "Accepted peer");
@@ -318,11 +322,15 @@ pub async fn open_pipe(mode: PipeMode, proxy_cfg: Option<ProxyConfig>) -> Result
 
             use crate::utils::websocket_handle;
 
-            info!(%bind_addr, "Listening for WebSocket");
-
             let listener = TcpListener::bind(bind_addr)
                 .await
                 .with_context(|| "Failed to bind TCP listener")?;
+            let local_addr = listener
+                .local_addr()
+                .context("failed to read the TCP listener address")?;
+
+            info!(%local_addr, "Listening for WebSocket");
+
             let (socket, peer_addr) = listener
                 .accept()
                 .await
