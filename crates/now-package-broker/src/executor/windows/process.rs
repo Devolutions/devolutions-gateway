@@ -374,6 +374,7 @@ pub(super) fn create_process(
         stop: &reader_stop,
         sink: event_sink,
         timeout: POST_EXIT_DRAIN_TIMEOUT,
+        cancel,
     });
     let (stdout_tail, stderr_tail) = drain_readers(stdout_reader, stderr_reader, drain);
     let readers_complete =
@@ -632,9 +633,11 @@ struct PostExitDrain<'a> {
     stop: &'a ReaderStop,
     sink: Option<&'a OperationEventSink>,
     timeout: Duration,
+    /// Ends the wait early, so that a plan's job, which a cancellation after the process exited ends, isn't kept running for the rest of `timeout`.
+    cancel: Option<&'a CancellationToken>,
 }
 
-/// Join both readers; with `drain`, first give them `timeout` to reach EOF and otherwise
+/// Join both readers; with `drain`, first give them `timeout` to reach EOF, or until `cancel` fires, and otherwise
 /// mark the output incomplete and stop them.
 ///
 /// Stopping is race-free because polling readers check the request on every iteration
@@ -648,7 +651,8 @@ fn drain_readers(
         let deadline = Instant::now() + drain.timeout;
         let all_finished =
             || stdout.as_ref().is_none_or(|h| h.is_finished()) && stderr.as_ref().is_none_or(|h| h.is_finished());
-        while !all_finished() && Instant::now() < deadline {
+        let canceled = || drain.cancel.is_some_and(CancellationToken::is_cancelled);
+        while !all_finished() && Instant::now() < deadline && !canceled() {
             std::thread::sleep(READER_POLL_INTERVAL);
         }
         if !all_finished() {
@@ -1050,6 +1054,7 @@ pub(in crate::executor::windows) mod tests {
             stop: &stop,
             sink: Some(&sink),
             timeout: Duration::from_secs(5),
+            cancel: None,
         };
         let (stdout, _) = drain_readers(Some(reader), None, Some(drain));
         assert!(stdout.expect("stdout result").complete);
@@ -1085,6 +1090,7 @@ pub(in crate::executor::windows) mod tests {
             stop: &stop,
             sink: Some(&sink),
             timeout: Duration::from_millis(300),
+            cancel: None,
         };
         // The write end stays open, as when a descendant inherited it: the join must
         // still return, with the reader stopped rather than blocked forever.
@@ -1098,6 +1104,36 @@ pub(in crate::executor::windows) mod tests {
 
         assert_eq!(sink.next_frame().await, Some(EventFrame::Stdout("partial".to_owned())));
         assert_eq!(sink.next_frame().await, None, "no Finish may follow incomplete output");
+        drop(retained_write);
+    }
+
+    // oracle: mutant a post-exit drain that ignores a cancellation
+    #[test]
+    fn a_canceled_post_exit_drain_stops_the_readers_at_once() {
+        use std::io::Write as _;
+
+        let stop = ReaderStop::default();
+        let (read, mut retained_write) = Pipe::new_anonymous(None, 0).expect("create pipe");
+        retained_write.write_all(b"partial").expect("write to pipe");
+        let reader = spawn_output_reader(read, None, OutputStream::Stdout, Some(stop.clone()));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let started = Instant::now();
+        // The write end stays open, as when a descendant inherited it, so only the cancellation ends the wait before its timeout.
+        let drain = PostExitDrain {
+            stop: &stop,
+            sink: None,
+            timeout: Duration::from_secs(60),
+            cancel: Some(&cancel),
+        };
+        let (stdout, _) = drain_readers(Some(reader), None, Some(drain));
+
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a canceled drain waited for its timeout"
+        );
+        assert!(!stdout.expect("stdout result").complete);
         drop(retained_write);
     }
 
