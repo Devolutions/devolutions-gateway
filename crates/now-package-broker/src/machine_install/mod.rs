@@ -280,7 +280,7 @@ fn verify_installed_files(
 /// Executables that run a script or module their arguments name, by the start of their file name, compared ignoring ASCII case.
 ///
 /// They run a script and the modules it imports, which they find through their own options, search paths and environment, so the Broker can't tell which files they run.
-const SCRIPT_INTERPRETERS: [&str; 14] = [
+const SCRIPT_INTERPRETERS: [&str; 17] = [
     "python",
     "py.exe",
     "pyw.exe",
@@ -295,6 +295,9 @@ const SCRIPT_INTERPRETERS: [&str; 14] = [
     "bun",
     "deno",
     "lua",
+    "bash",
+    "sh.exe",
+    "zsh",
 ];
 
 /// Returns whether `executable` is one of [`SCRIPT_INTERPRETERS`].
@@ -598,6 +601,8 @@ mod tests {
             r"C:\Program Files\Vendor\PYTHONW.EXE",
             r"C:\Program Files\AutoHotkey\UX\AutoHotkeyUX.exe",
             r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
         ] {
             assert!(is_script_interpreter(executable), "{executable}");
         }
