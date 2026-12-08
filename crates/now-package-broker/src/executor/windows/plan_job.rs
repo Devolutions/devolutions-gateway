@@ -7,7 +7,7 @@
 //!
 //! The job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and without either breakaway flag.
 //! So a descendant that asks to leave, through `CreateProcess` with `CREATE_BREAKAWAY_FROM_JOB`, fails with access denied, unless `SeTcbPrivilege` lets it leave, which is unverified.
-//! Outside a job the flag has no effect, so a package helper or installer that sets it works in other runs and fails in a LocalSystem Chocolatey plan.
+//! Outside a job the flag has no effect, so a package helper or installer that sets it works in other runs and can fail in a LocalSystem Chocolatey plan.
 //!
 //! The whole job is ended by a cancellation while a process of the plan runs, by the operation timeout, and by a cancellation that arrives once the plan's own command has exited and before the plan has released the job, whether or not a Chocolatey run is left.
 //! A cancellation after the plan's own command exited doesn't change the plan's result, which that exit decided.
