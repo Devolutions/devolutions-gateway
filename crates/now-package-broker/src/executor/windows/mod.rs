@@ -725,6 +725,7 @@ fn run_plan(
     ///
     /// UNTESTED: The checks wait on other processes only in synchronous file I/O, which `CancelSynchronousIo` interrupts.
     /// A wait it can't interrupt would keep later LocalSystem plans waiting past the deadline, and only an oplock on the first open of a module folder is tested.
+    /// `CancelSynchronousIo` doesn't always reach such a wait under load, as the ignored test of the executable open in `create_process` shows, so the opens of `choco.exe` and `chocolatey.config` may outlast the deadline too; DGW-538 tracks giving up on a wait that can't be interrupted.
     /// When adding a check to `prepare_verified_elevated_command`, check that whatever it can wait on is synchronous file I/O.
     fn prepare_local_system_command(
         ctx: &ExecutionContext,
