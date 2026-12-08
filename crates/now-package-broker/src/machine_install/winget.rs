@@ -101,7 +101,7 @@ pub(crate) fn verify_app_installer_dll(stopped: &dyn Fn() -> bool, path: &Path, 
     verify_microsoft_signature(path, file)?;
     // The DLL loads its dependencies from its own folder, so none of them may be one a user can change.
     let folder = path.parent().context("WinGet's in-process API has no folder")?;
-    crate::policy_security::verify_elevated_cache_folder_unless(folder, "App Installer package folder", stopped)
+    crate::policy_security::verify_package_folder_unless(folder, "App Installer package folder", stopped)
 }
 
 /// Verifies that `file`, opened from `path`, carries a valid Authenticode signature by Microsoft Corporation, chaining to a Microsoft root.
@@ -143,13 +143,13 @@ pub(crate) fn installed_package_in_child(
     source: &str,
     package_id: &str,
 ) -> anyhow::Result<String> {
-    let Some((success, stdout, stderr)) = run_child(cancel, dll, source, package_id, QUERY_TIMEOUT)? else {
+    let Some((status, stdout, stderr)) = run_child(cancel, dll, source, package_id, QUERY_TIMEOUT)? else {
         bail!(
             "WinGet did not answer within {} seconds; the first time SYSTEM opens WinGet's sources takes several minutes, so try again shortly",
             QUERY_TIMEOUT.as_secs()
         );
     };
-    parse_query_output(success, &stdout, &stderr)
+    parse_query_output(status, &stdout, &stderr)
 }
 
 /// Starts opening WinGet's sources as SYSTEM in the background, now and every [`WARM_UP_INTERVAL`], until `shutdown` is cancelled.
@@ -159,6 +159,8 @@ pub(crate) fn spawn_source_warm_up(shutdown: CancellationToken) -> tokio::task::
     tokio::spawn(async move {
         let mut delay = WARM_UP_DELAY;
         let mut failures = 0;
+        // A failure that repeats, such as App Installer missing on a server, is logged at `warn` once, then at `debug` until it changes.
+        let mut last_failure: Option<String> = None;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -167,24 +169,27 @@ pub(crate) fn spawn_source_warm_up(shutdown: CancellationToken) -> tokio::task::
 
             let cancel = shutdown.clone();
             let warmed = tokio::task::spawn_blocking(move || warm_up(&cancel)).await;
-            failures = match warmed {
-                Ok(Ok(())) => {
+            let failure = match warmed {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) if crate::executor::is_canceled_error(&error) => return,
+                Ok(Err(error)) => Some(format!("{error:#}")),
+                Err(error) => Some(format!("the warm-up task failed: {error}")),
+            };
+            failures = match &failure {
+                None => {
                     debug!("Opened WinGet's sources as SYSTEM");
                     0
                 }
-                Ok(Err(error)) if crate::executor::is_canceled_error(&error) => return,
-                Ok(Err(error)) => {
-                    warn!(
-                        error = format!("{error:#}"),
-                        "Failed to open WinGet's sources as SYSTEM"
-                    );
+                Some(error) if last_failure.as_ref() == Some(error) => {
+                    debug!(%error, "Failed to open WinGet's sources as SYSTEM again");
                     failures + 1
                 }
-                Err(error) => {
-                    warn!(%error, "WinGet source warm-up task failed");
+                Some(error) => {
+                    warn!(%error, "Failed to open WinGet's sources as SYSTEM");
                     failures + 1
                 }
             };
+            last_failure = failure;
             delay = warm_up_delay(failures);
         }
     })
@@ -201,7 +206,7 @@ fn warm_up_delay(failures: usize) -> Duration {
 
 /// Opens WinGet's sources as SYSTEM once, through App Installer's own in-process API.
 // UNTESTED: The DLL is App Installer's, under `WindowsApps`, pinned, administrator-only and signed by Microsoft, like the one a query loads.
-// Another DLL would run its code as SYSTEM; tests cannot run WinGet as SYSTEM.
+// Another DLL would run its code as SYSTEM; tests cannot run WinGet as SYSTEM, so when changing this function, check that it still verifies the DLL with `verify_elevated_executable_security` and `verify_app_installer_dll` before `run_child` loads it.
 fn warm_up(cancel: &CancellationToken) -> anyhow::Result<()> {
     let dll = find_app_installer_dll()?;
     let dll = crate::policy_security::verify_elevated_executable_security(
@@ -213,15 +218,11 @@ fn warm_up(cancel: &CancellationToken) -> anyhow::Result<()> {
     verify_app_installer_dll(&|| cancel.is_cancelled(), dll.path(), dll.file())?;
 
     match run_child(cancel, dll.path(), "", "", WARM_UP_TIMEOUT)? {
-        Some((true, _, _)) => Ok(()),
-        Some((false, _, stderr)) => {
-            let diagnostic: String = String::from_utf8_lossy(&stderr)
-                .trim()
-                .chars()
-                .take(MAX_DIAGNOSTIC_CHARS)
-                .collect();
-            bail!("{diagnostic}")
-        }
+        Some((status, _, _)) if status.success() => Ok(()),
+        Some((status, _, stderr)) => bail!(
+            "the WinGet source warm-up failed with {}",
+            child_failure(status, &stderr)
+        ),
         None => bail!(
             "WinGet did not open its sources within {} minutes",
             WARM_UP_TIMEOUT.as_secs() / 60
@@ -267,12 +268,30 @@ fn app_installer_version(name: &str, architecture: &str) -> Option<[u16; 4]> {
     parts.next().is_none().then_some(version)
 }
 
-/// How a child that ran to completion exited: its success, standard output and standard error.
-type ChildOutput = (bool, Vec<u8>, Vec<u8>);
+/// How a child that ran to completion exited: its exit status, standard output and standard error.
+type ChildOutput = (std::process::ExitStatus, Vec<u8>, Vec<u8>);
+
+/// Describes a child that failed by its exit code, followed by what it wrote to standard error, if anything.
+fn child_failure(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    let code = status.code().map_or_else(
+        || "no exit code".to_owned(),
+        |code| format!("exit code {:#010x}", u32::from_ne_bytes(code.to_ne_bytes())),
+    );
+    let diagnostic: String = String::from_utf8_lossy(stderr)
+        .trim()
+        .chars()
+        .take(MAX_DIAGNOSTIC_CHARS)
+        .collect();
+    if diagnostic.is_empty() {
+        code
+    } else {
+        format!("{code}: {diagnostic}")
+    }
+}
 
 /// Runs the Agent's [`INSTALLED_PACKAGE_COMMAND`] as a child, returning how it exited, or `None` when it runs past `timeout`.
 // UNTESTED: The child inherits the broker's SYSTEM token, and is killed when it runs too long or the operation is cancelled.
-// A child under another token would see a different installed catalog, and one left running could hold the pinned DLL; tests cannot start the Agent as SYSTEM.
+// A child under another token would see a different installed catalog, and one left running could hold the pinned DLL; tests cannot start the Agent as SYSTEM, so when changing this function, check that it never sets a token or user on the command and that every return after the spawn follows a `kill` and `wait` or the child's exit.
 fn run_child(
     cancel: &CancellationToken,
     dll: &Path,
@@ -324,7 +343,7 @@ fn run_child(
     let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
         bail!("the WinGet installed-package query left its output open");
     };
-    Ok(Some((status.success(), stdout, stderr)))
+    Ok(Some((status, stdout, stderr)))
 }
 
 /// Reads one of the child's output pipes on a thread that polls rather than blocks, so it stops when asked even while a process the child started keeps the pipe open.
@@ -405,14 +424,12 @@ impl Drop for PipeReader {
 }
 
 /// Returns the local ID the child reported, failing unless it succeeded and wrote exactly one nonempty line.
-fn parse_query_output(success: bool, stdout: &[u8], stderr: &[u8]) -> anyhow::Result<String> {
-    if !success {
-        let diagnostic: String = String::from_utf8_lossy(stderr)
-            .trim()
-            .chars()
-            .take(MAX_DIAGNOSTIC_CHARS)
-            .collect();
-        bail!("the WinGet installed-package query failed: {diagnostic}");
+fn parse_query_output(status: std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> anyhow::Result<String> {
+    if !status.success() {
+        bail!(
+            "the WinGet installed-package query failed with {}",
+            child_failure(status, stderr)
+        );
     }
 
     let stdout = std::str::from_utf8(stdout).context("the WinGet installed-package query wrote invalid UTF-8")?;
@@ -588,6 +605,8 @@ pub fn query_installed_package(dll: &Path, source: &str, package_id: &str) -> an
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::process::ExitStatusExt as _;
+
     use super::*;
 
     // oracle: reference App Installer's package folder is `Microsoft.DesktopAppInstaller_<major>.<minor>.<build>.<revision>_<architecture>__8wekyb3d8bbwe`, as `Get-AppxPackage Microsoft.DesktopAppInstaller` reports its install location, and package version parts are 16-bit, https://learn.microsoft.com/uwp/schemas/appxpackage/appxmanifestschema/element-identity
@@ -654,24 +673,35 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
     #[test]
     fn query_output_other_than_one_local_id_proves_nothing() {
-        for (name, success, stdout) in [
-            ("failed", false, r"ARP\Machine\X64\Example"),
-            ("not installed", true, ""),
+        let exited = |code: u32| std::process::ExitStatus::from_raw(code);
+        for (name, status, stdout) in [
+            ("failed", exited(1), r"ARP\Machine\X64\Example"),
+            ("not installed", exited(0), ""),
             (
                 "two lines",
-                true,
+                exited(0),
                 "ARP\\Machine\\X64\\Example\nARP\\Machine\\X64\\Other\n",
             ),
-            ("trailing carriage return", true, "ARP\\Machine\\X64\\Example\r\n"),
-            ("leading line", true, "\nARP\\Machine\\X64\\Example\n"),
-            ("cut short", true, "ARP\\Machine\\X64\\Exam"),
+            ("trailing carriage return", exited(0), "ARP\\Machine\\X64\\Example\r\n"),
+            ("leading line", exited(0), "\nARP\\Machine\\X64\\Example\n"),
+            ("cut short", exited(0), "ARP\\Machine\\X64\\Exam"),
         ] {
-            parse_query_output(success, stdout.as_bytes(), b"").expect_err(name);
+            parse_query_output(status, stdout.as_bytes(), b"").expect_err(name);
         }
 
         assert_eq!(
-            parse_query_output(true, b"ARP\\Machine\\X64\\Example\n", b"").expect("one local ID"),
+            parse_query_output(exited(0), b"ARP\\Machine\\X64\\Example\n", b"").expect("one local ID"),
             r"ARP\Machine\X64\Example"
         );
+    }
+
+    // oracle: reference a process ended by an unhandled exception exits with the exception code, such as 0xC0000005 for an access violation, https://learn.microsoft.com/windows/win32/debug/getexceptioncode
+    #[test]
+    fn a_child_that_crashes_without_a_diagnostic_is_reported_by_its_exit_code() {
+        let crashed = std::process::ExitStatus::from_raw(0xC000_0005);
+
+        let error = parse_query_output(crashed, b"", b"").expect_err("a crashed query proves nothing");
+
+        assert!(error.to_string().ends_with("exit code 0xc0000005"), "{error:#}");
     }
 }

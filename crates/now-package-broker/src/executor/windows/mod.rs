@@ -635,7 +635,7 @@ fn run_plan(
 /// That installation must be a machine-wide uninstall entry that only administrators could have written.
 /// Returns the pinned `winget.exe` the proof was made with, which the update must run, with the pinned DLL the query loaded.
 // UNTESTED: The DLL is the one beside the verified `winget.exe`, stays pinned until the child exits, and must be signed by Microsoft.
-// Another DLL would run its code as SYSTEM; tests cannot run WinGet as SYSTEM.
+// Another DLL would run its code as SYSTEM; tests cannot run WinGet as SYSTEM, so when changing this function, check that the DLL path is built from the verified `winget.exe`'s folder and passes `verify_app_installer_dll` while its handle is held across `installed_package_in_child`.
 fn require_machine_installation(
     cancel: &CancellationToken,
     user_env: &UserEnv<'_>,

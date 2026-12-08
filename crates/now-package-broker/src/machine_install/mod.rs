@@ -101,6 +101,8 @@ struct InstalledFiles {
     windows_installer_product: bool,
     /// The install location, as a plain local drive path.
     location: Option<String>,
+    /// Whether an install location is recorded but isn't a plain local drive path in a `REG_SZ` value the Broker can read.
+    unusable_location: bool,
     /// The `UninstallString` and `QuietUninstallString` commands that are present.
     uninstall_commands: Vec<String>,
     /// Whether an uninstall command is present but not a `REG_SZ` value the Broker can read.
@@ -133,38 +135,43 @@ fn read_entry(
             reg_sz(&entry, "DisplayVersion")?,
             installer_product,
             winget_installer_product,
-            reg_sz(&entry, "InstallLocation"),
-            command(&entry, "UninstallString"),
-            command(&entry, "QuietUninstallString"),
+            optional_sz(&entry, "InstallLocation"),
+            optional_sz(&entry, "UninstallString"),
+            optional_sz(&entry, "QuietUninstallString"),
         ))
     };
     // SAFETY: `entry` is an open registry key handle, and `KEY_READ` includes `READ_CONTROL`.
     let check = || unsafe { trust.verify_key(HKEY(entry.as_raw()), "machine uninstall entry") }.is_ok();
     let (name, version, installer_product, winget_installer_product, install_location, uninstall, quiet_uninstall) =
         read_unchanged(read, check)?;
+    // Installers often record an empty install location rather than none.
+    let install_location = install_location.map(|location| location.filter(|location| !location.is_empty()));
+    let readable_location = install_location.clone().flatten();
     // The location is compared as written, so it must also name its directory without a link, junction, mount point or drive alias that could lead into a profile.
     // Only an entry outside Windows Installer needs it, and the check opens every directory on the way.
     let outside_profiles = !installer_product
-        && install_location.as_deref().is_some_and(|location| {
+        && readable_location.as_deref().is_some_and(|location| {
             profiles.is_some_and(|profiles| profiles.exclude(location))
                 && windows_installer::plain_install_location(location)
                     .is_some_and(|location| crate::is_unaliased_directory(std::path::Path::new(location)))
         });
     let owner = windows_installer::read_entry_owner(trust, registrations, key, installer_product, outside_profiles);
+    let location = readable_location
+        .as_deref()
+        .and_then(windows_installer::plain_install_location)
+        .map(str::to_owned);
     let commands = [uninstall, quiet_uninstall];
     let files = InstalledFiles {
         windows_installer_product: winget_installer_product,
-        location: install_location
-            .as_deref()
-            .and_then(windows_installer::plain_install_location)
-            .map(str::to_owned),
+        unusable_location: install_location.is_none() || (readable_location.is_some() && location.is_none()),
+        location,
         unreadable_command: commands.iter().any(Option::is_none),
         uninstall_commands: commands.into_iter().flatten().flatten().collect(),
     };
     return Some((MachineEntry { name, version, owner }, files));
 
     /// Returns `Some(None)` for a missing value, and `None` for one that is present but not a readable `REG_SZ`, such as a `REG_EXPAND_SZ` that WinGet would expand.
-    fn command(key: &windows_registry::Key, name: &str) -> Option<Option<String>> {
+    fn optional_sz(key: &windows_registry::Key, name: &str) -> Option<Option<String>> {
         match key.get_type(name) {
             Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Some(None),
             Ok(Type::String) => reg_sz(key, name).map(Some),
@@ -218,7 +225,7 @@ pub(crate) fn prove_machine_entry(
 /// WinGet uninstalls a Windows Installer product through Windows Installer, which runs the package it cached under the Windows folder; its custom actions can also run files the product installed, so a recorded install location gets the same checks, and a product without one relies on Windows Installer's own protection of what it installed.
 /// Nothing stays pinned, so that the update can replace these files: once only administrators can change a file and the folders leading to it, no one else can replace it afterwards.
 /// `opener` makes the first open of each path, as the requesting user, so that a link the checks would refuse never leads the service account anywhere, such as to a network share.
-// UNTESTED: The install location passes the elevated install-location check and the cache-folder check, which covers every entry below it; each uninstall command runs an absolute executable outside the Windows folder, and that executable and every path in its arguments exist, are reached without a reparse point, pass the elevated checks, and a file outside the install location has its folder's tree checked too.
+// UNTESTED: The install location passes the elevated install-location check and the cache-folder check, which covers every entry below it; each uninstall command runs an absolute executable outside the Windows folder, and that executable and every path in its arguments exist, are reached without a reparse point, pass the elevated checks, and a file outside the install location has its folder checked like an install location.
 // A file a user can change there would run elevated during the update; tests cannot create a machine uninstall entry, so check every command spelling and failure path when changing this function.
 fn verify_installed_files(
     cancel: &tokio_util::sync::CancellationToken,
@@ -228,6 +235,9 @@ fn verify_installed_files(
     use std::path::Path;
 
     let stopped = || cancel.is_cancelled();
+    if files.unusable_location {
+        bail!("the installation records an install location that isn't a plain local drive path the Broker can check");
+    }
     if files.windows_installer_product {
         if let Some(location) = &files.location {
             verify_install_location(&stopped, opener, Path::new(trim_separator(location)))?;
@@ -312,7 +322,7 @@ fn verify_install_location(
 
     let _guard = verify_elevated_install_location(opener, location).with_context(|| {
         format!(
-            "non-administrators can change the install location '{}'",
+            "cannot verify that only administrators can change the install location '{}'",
             location.display()
         )
     })?;
@@ -335,7 +345,7 @@ fn verify_command_path(
         FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    use crate::policy_security::{verify_elevated_cache_folder_unless, verify_elevated_executable_security};
+    use crate::policy_security::verify_elevated_executable_security;
 
     // `.` and `..` components, trailing dots and short names would let a path read as one inside the install location while naming another.
     let path = windows_installer::plain_install_location(path)
@@ -361,7 +371,7 @@ fn verify_command_path(
     let verified = verify_elevated_executable_security(opener, path, true)
         .with_context(|| {
             format!(
-                "non-administrators can change '{}', which an uninstall command names",
+                "cannot verify that only administrators can change '{}', which an uninstall command names",
                 path.display()
             )
         })?
@@ -375,14 +385,14 @@ fn verify_command_path(
             verified.path().display()
         );
     }
-    // A program loads the files beside it, so a file outside the verified install location gets its folder's tree checked, while `verified` keeps the folder chain in place.
+    // A program loads the files beside it, so a file outside the verified install location gets its folder checked like an install location, since the update can remove or rename that folder too.
     if crate::path_within(path, location) {
         return Ok(());
     }
     let folder = path
         .parent()
         .context("a file an uninstall command names has no folder")?;
-    verify_elevated_cache_folder_unless(folder, "folder of a file an uninstall command names", stopped)
+    verify_install_location(stopped, opener, folder)
 }
 
 /// Returns `path` without a trailing separator, which installers often write but a folder's final path doesn't have; a drive root keeps it.
@@ -688,6 +698,25 @@ mod tests {
             )
             .expect_err(local_id);
         }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[test]
+    fn windows_installer_product_recording_an_unusable_install_location_proves_nothing() {
+        let files = InstalledFiles {
+            windows_installer_product: true,
+            location: None,
+            unusable_location: true,
+            uninstall_commands: Vec::new(),
+            unreadable_command: false,
+        };
+
+        verify_installed_files(
+            &tokio_util::sync::CancellationToken::new(),
+            &crate::policy_security::ServiceOpener,
+            &files,
+        )
+        .expect_err("a recorded install location the Broker can't check");
     }
 
     #[test]

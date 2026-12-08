@@ -978,13 +978,36 @@ pub(crate) fn verify_elevated_cache_folder_unless(
     subject: &str,
     stopped: &dyn Fn() -> bool,
 ) -> anyhow::Result<()> {
+    verify_folder_and_contents(path, subject, TrustedWriters::InstallLocation, stopped)
+}
+
+/// Verify a Store package folder that elevated processes only load files from, like [`verify_elevated_cache_folder_unless`], except that its ACEs are judged as an executable's are.
+///
+/// Windows gives the files of Store packages write ACEs for process trust labels, which only protected processes Windows signs hold, and inheritable ACEs matter only in a folder an elevated process writes into.
+// UNTESTED: The folder and its entries are checked with `TrustedWriters::AdminOrTrustedInstaller`.
+// Tests can't create files Windows labels this way, so checking with `InstallLocation` would go unnoticed here and refuse every App Installer package; check the trusted writers against `verify_elevated_executable_security` when changing this function.
+pub(crate) fn verify_package_folder_unless(
+    path: &Path,
+    subject: &str,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    verify_folder_and_contents(path, subject, TrustedWriters::AdminOrTrustedInstaller, stopped)
+}
+
+/// Verify the folder at `path` and every entry below it, trusting `trusted_writers`.
+fn verify_folder_and_contents(
+    path: &Path,
+    subject: &str,
+    trusted_writers: TrustedWriters,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let subject = format!("{subject} '{}'", path.display());
-    let _handle = verify_elevated_folder_itself(path, &subject)?;
+    let _handle = verify_elevated_folder_itself(path, &subject, trusted_writers)?;
 
     // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
     // UNTESTED: The entries of the folder are checked.
     // Tests can't create a folder that passes the checks above and holds an entry users can change, so dropping this call would go unnoticed and let an elevated process read files users replaced; check that the call stays after the folder checks.
-    verify_folder_contents(path, &subject, stopped)
+    verify_folder_contents(path, &subject, trusted_writers, stopped)
 }
 
 /// Verify that only administrators can change the PowerShell module folder at `path` or the modules it holds, or create it when it is missing.
@@ -1020,24 +1043,19 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
         existing.display(),
         path.display()
     );
-    verify_elevated_folder_itself(existing, &subject)?;
+    verify_elevated_folder_itself(existing, &subject, TrustedWriters::InstallLocation)?;
 
     Ok(())
 }
 
 /// Verify the folder at `path`, but not its entries, as [`verify_elevated_cache_folder`] describes, and return the handle it was verified through.
-fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<File> {
+fn verify_elevated_folder_itself(path: &Path, subject: &str, trusted_writers: TrustedWriters) -> anyhow::Result<File> {
     let handle = install_location_pin_options()
         .open(path)
         .with_context(|| format!("failed to open {subject}"))?;
     verify_local_plain_directory(&handle, path, subject)?;
-    verify_handle_security(
-        &handle,
-        subject,
-        TrustedWriters::InstallLocation,
-        INSTALL_LOCATION_TAMPER_MASK,
-    )
-    .with_context(|| format!("{subject} is writable by non-administrators"))?;
+    verify_handle_security(&handle, subject, trusted_writers, INSTALL_LOCATION_TAMPER_MASK)
+        .with_context(|| format!("{subject} is writable by non-administrators"))?;
     retain_ancestor_directories(
         path.parent(),
         TrustedWriters::AdminOrTrustedInstaller,
@@ -1048,10 +1066,15 @@ fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<F
     Ok(handle)
 }
 
-/// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
+/// Verify that no entry below `folder` is a reparse point or can be changed by principals other than `trusted_writers`.
 ///
 /// A folder secured after non-administrators wrote into it, or entries given their own DACL, can still hold files they can change even though the folder itself passes.
-fn verify_folder_contents(folder: &Path, subject: &str, stopped: &dyn Fn() -> bool) -> anyhow::Result<()> {
+fn verify_folder_contents(
+    folder: &Path,
+    subject: &str,
+    trusted_writers: TrustedWriters,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
     options
         .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
@@ -1092,7 +1115,7 @@ fn verify_folder_contents(folder: &Path, subject: &str, stopped: &dyn Fn() -> bo
             } else {
                 WRITE_ACCESS_MASK
             };
-            verify_handle_security(&handle, &entry_subject, TrustedWriters::InstallLocation, tamper_mask)
+            verify_handle_security(&handle, &entry_subject, trusted_writers, tamper_mask)
                 .with_context(|| format!("{entry_subject} is writable by non-administrators"))?;
 
             if is_dir {
@@ -3553,6 +3576,21 @@ mod tests {
             .expect("a Windows folder only administrators and TrustedInstaller can change");
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[test]
+    fn cancellation_stops_a_folder_walk_before_its_entries_are_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        std::fs::write(folder.join("response.dat"), b"cached feed response").unwrap();
+
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| true)
+            .unwrap_err();
+
+        assert!(
+            crate::executor::is_canceled_error(&error),
+            "unexpected error: {error:#}"
+        );
+    }
     // oracle: regression DGW-509
     #[test]
     fn cache_folder_file_a_user_can_change_is_refused() {
@@ -3560,7 +3598,8 @@ mod tests {
         let folder = canonical_dir(temp.path());
         std::fs::write(folder.join("response.dat"), b"cached feed response").unwrap();
 
-        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
@@ -3580,7 +3619,8 @@ mod tests {
         let folder = canonical_dir(temp.path());
         std::fs::create_dir(folder.join("feed")).unwrap();
 
-        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
@@ -3686,7 +3726,8 @@ mod tests {
             .expect("spawn mklink");
         assert!(status.success(), "failed to create the junction");
 
-        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(message.contains("is a reparse point"), "unexpected error: {message}");
@@ -3731,7 +3772,8 @@ mod tests {
         );
 
         // The folder is the test user's, so the entry is refused, but for its DACL rather than as a reparse point.
-        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
