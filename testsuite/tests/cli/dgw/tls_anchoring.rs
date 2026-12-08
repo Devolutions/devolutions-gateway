@@ -48,7 +48,7 @@ async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
         .context("init config")?;
 
     // Start a Devolutions Gateway instance.
-    let process = dgw_tokio_cmd()
+    let mut process = dgw_tokio_cmd()
         .env("DGATEWAY_CONFIG_PATH", config_handle.config_dir())
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
@@ -56,7 +56,7 @@ async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
         .context("failed to start Devolutions Gateway")?;
 
     // Wait until the gateway is accepting connections on the HTTP port.
-    wait_for_tcp_port(config_handle.http_port()).await?;
+    wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
 
     Ok((config_handle, process))
 }

@@ -283,8 +283,9 @@ where
     let listener = TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("couldn’t bind listener to {bind_addr}"))?;
+    let local_addr = listener.local_addr().context("couldn’t read the listener address")?;
 
-    info!("Start listener");
+    info!(%local_addr, "Start listener");
 
     loop {
         match listener.accept().await {
