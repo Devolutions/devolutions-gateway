@@ -39,8 +39,8 @@ fn replay_uses_latest_gop_and_restores_the_same_reader() {
         .expect("replay latest GOP");
 
     // The viewer starts at the live picture: earlier frames of the group are decoded only.
-    assert_eq!(decoded, vec![(90, true)]);
-    assert_eq!(frames, vec![(120, false)]);
+    assert_eq!(decoded, vec![(AbsoluteTime(90), true)]);
+    assert_eq!(frames, vec![(AbsoluteTime(120), false)]);
     assert_eq!(normalizer.reader_head, original_head);
 
     let stats = stats.lock().expect("reader stats lock");
@@ -110,7 +110,7 @@ fn known_size_group_replay_excludes_a_partial_next_group_until_growth() {
             .caught_up_with(&mut decode_frame, &mut process_frame)
             .expect("replay complete group");
     }
-    assert_eq!(frames, vec![(0, true)]);
+    assert_eq!(frames, vec![(AbsoluteTime(0), true)]);
 
     visible.store(data.len(), Ordering::Release);
     let mut process_frame = |_: &mut ClipNormalizer, frame: PendingFrame| {
@@ -120,7 +120,7 @@ fn known_size_group_replay_excludes_a_partial_next_group_until_growth() {
     normalizer
         .scan_available_with(&mut process_frame)
         .expect("consume grown group");
-    assert_eq!(frames, vec![(0, true), (30, true)]);
+    assert_eq!(frames, vec![(AbsoluteTime(0), true), (AbsoluteTime(30), true)]);
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn unknown_size_group_replay_uses_the_following_sibling_as_its_boundary() {
             .caught_up_with(&mut decode_frame, &mut process_frame)
             .expect("replay through the complete boundary");
     }
-    assert_eq!(frames, vec![(0, true)]);
+    assert_eq!(frames, vec![(AbsoluteTime(0), true)]);
 
     visible.store(data.len(), Ordering::Release);
     let mut process_frame = |_: &mut ClipNormalizer, frame: PendingFrame| {
@@ -161,7 +161,7 @@ fn unknown_size_group_replay_uses_the_following_sibling_as_its_boundary() {
     normalizer
         .scan_available_with(&mut process_frame)
         .expect("consume following sibling");
-    assert_eq!(frames, vec![(0, true), (30, true)]);
+    assert_eq!(frames, vec![(AbsoluteTime(0), true), (AbsoluteTime(30), true)]);
 }
 
 #[test]
@@ -191,8 +191,8 @@ fn replay_stops_at_a_completed_frame_inside_a_known_cluster() {
         .caught_up_with(&mut decode_frame, &mut process_frame)
         .expect("replay completed frames without finalizing the document");
 
-    assert_eq!(decoded, vec![(0, true)]);
-    assert_eq!(frames, vec![(30, false)]);
+    assert_eq!(decoded, vec![(AbsoluteTime(0), true)]);
+    assert_eq!(frames, vec![(AbsoluteTime(30), false)]);
 }
 
 #[test]
