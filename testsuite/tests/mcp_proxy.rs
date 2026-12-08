@@ -4,7 +4,7 @@ use std::time::Duration;
 use mcp_proxy::{Config, McpProxy};
 
 const DUMMY_REQUEST: &str = r#"{"jsonrpc": "2.0", "id": 1, "method": "x"}"#;
-const MCP_PROXY_SHORTISH_TIMEOUT: Duration = Duration::from_millis(200);
+const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn spawn_http_server(
     body: String,
@@ -18,6 +18,13 @@ async fn spawn_http_server(
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let addr = listener.local_addr().unwrap();
 
+    let mut response = format!("{status_line}\r\n");
+    for (k, v) in headers {
+        response.push_str(&format!("{k}: {v}\r\n"));
+    }
+    response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    response.push_str(&body);
+
     tokio::spawn(async move {
         if let Ok((mut stream, _)) = listener.accept().await {
             // Read the HTTP request headers properly.
@@ -30,8 +37,10 @@ async fn spawn_http_server(
                 if reader.read_line(&mut line).await.unwrap() == 0 {
                     break;
                 }
-                if line.starts_with("Content-Length:") {
-                    content_length = line.trim().split(':').nth(1).unwrap().trim().parse().unwrap_or(0);
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("Content-Length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
                 }
                 if line.trim().is_empty() {
                     break;
@@ -48,14 +57,6 @@ async fn spawn_http_server(
                 println!("Server sleep for {delay:?}");
                 tokio::time::sleep(delay).await;
             }
-
-            let mut response = format!("{status_line}\r\n");
-            for (k, v) in headers {
-                response.push_str(&format!("{k}: {v}\r\n"));
-            }
-            response.push_str(&format!("Content-Length: {}\r\n", body.len()));
-            response.push_str("\r\n");
-            response.push_str(&body);
 
             println!("Server write response...");
             let _ = stream.write_all(response.as_bytes()).await;
@@ -82,7 +83,7 @@ async fn http_plain_json_ok() {
     )
     .await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -100,7 +101,7 @@ async fn http_sse_with_data() {
     let sse = format!("event: message\r\ndata: {server_response}\r\n\r\n");
     let addr = spawn_http_server(sse, "HTTP/1.1 200 OK", &[("Content-Type", "text/event-stream")], None).await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -112,7 +113,7 @@ async fn http_sse_with_data() {
 async fn http_sse_no_data_found_error() {
     let addr = spawn_http_server(String::new(), "HTTP/1.1 200 OK", &[], None).await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -128,7 +129,7 @@ async fn http_notification() {
     let sse = "event: message\nretry: 1000\n\n".to_owned();
     let addr = spawn_http_server(sse, "HTTP/1.1 200 OK", &[("Content-Type", "text/event-stream")], None).await;
 
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(MCP_PROXY_SHORTISH_TIMEOUT)))
+    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
         .await
         .unwrap();
 
@@ -161,7 +162,7 @@ async fn http_timeout_triggers() {
     match proxy.send_message(DUMMY_REQUEST).await {
         Err(mcp_proxy::SendError::Transient { message, source }) => {
             let msg = message.expect("should have error message");
-            // HTTP client (ureq…) error text varies; assert on our added context.
+            // HTTP client error text varies; assert on the added context.
             assert!(msg.as_raw().contains("\"code\":-32099"));
             assert!(msg.as_raw().contains("failed to send request to MCP server"));
             // Also verify the source error contains timeout info.

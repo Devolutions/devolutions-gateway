@@ -7967,12 +7967,16 @@ mod tests {
     fn chain_verifies_p384_intermediate_and_refuses_other_algorithms() -> anyhow::Result<()> {
         // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
         let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-        let root = ca_params("root")?.self_signed(&root_key)?;
+        let root_params = ca_params("root")?;
+        let root = root_params.self_signed(&root_key)?;
+        let root_issuer = rcgen::Issuer::from_params(&root_params, &root_key);
         let issuer_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
-        let issuer = ca_params("p384 issuer")?.signed_by(&issuer_key, &root, &root_key)?;
+        let issuer_params = ca_params("p384 issuer")?;
+        let issuer = issuer_params.signed_by(&issuer_key, &root_issuer)?;
+        let issuer_signer = rcgen::Issuer::from_params(&issuer_params, &issuer_key);
         let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let leaf =
-            rcgen::CertificateParams::new(vec!["leaf.local".to_owned()])?.signed_by(&leaf_key, &issuer, &issuer_key)?;
+            rcgen::CertificateParams::new(vec!["leaf.local".to_owned()])?.signed_by(&leaf_key, &issuer_signer)?;
         let chain = vec![
             STANDARD.encode(leaf.der()),
             STANDARD.encode(issuer.der()),
@@ -8018,19 +8022,18 @@ mod tests {
         use rcgen::{BasicConstraints, IsCa, KeyUsagePurpose};
 
         let ca = || IsCa::Ca(BasicConstraints::Unconstrained);
-        let chain_with = |root: rcgen::CertificateParams,
-                          intermediate: rcgen::CertificateParams|
+        let chain_with = |root_params: rcgen::CertificateParams,
+                          intermediate_params: rcgen::CertificateParams|
          -> anyhow::Result<(Vec<String>, Value)> {
             let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-            let root = root.self_signed(&root_key)?;
+            let root = root_params.self_signed(&root_key)?;
+            let root_issuer = rcgen::Issuer::from_params(&root_params, &root_key);
             let intermediate_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-            let intermediate = intermediate.signed_by(&intermediate_key, &root, &root_key)?;
+            let intermediate = intermediate_params.signed_by(&intermediate_key, &root_issuer)?;
+            let intermediate_issuer = rcgen::Issuer::from_params(&intermediate_params, &intermediate_key);
             let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-            let leaf = certificate_params("leaf", IsCa::NoCa, Vec::new())?.signed_by(
-                &leaf_key,
-                &intermediate,
-                &intermediate_key,
-            )?;
+            let leaf =
+                certificate_params("leaf", IsCa::NoCa, Vec::new())?.signed_by(&leaf_key, &intermediate_issuer)?;
             let roots = json!({ "roots": [{ "certificate": STANDARD.encode(root.der()) }] });
             Ok((
                 vec![
@@ -8094,7 +8097,8 @@ mod tests {
         let ia5 = |text: &str| -> anyhow::Result<Vec<u8>> { Ok(der::asn1::Ia5String::new(text)?.to_der()?) };
         let conforming = || -> anyhow::Result<rcgen::CustomExtension> { Ok(url_extension(ia5(url)?, false)) };
         let issuer_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-        let issuer = ca_params("issuer")?.self_signed(&issuer_key)?;
+        let issuer_params = ca_params("issuer")?;
+        let issuer_signer = rcgen::Issuer::from_params(&issuer_params, &issuer_key);
         let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
         let leaf = |is_ca: rcgen::IsCa, extensions: Vec<rcgen::CustomExtension>| -> anyhow::Result<Certificate> {
             let mut params = rcgen::CertificateParams::new(vec!["leaf.local".to_owned()])?;
@@ -8104,7 +8108,7 @@ mod tests {
             params.is_ca = is_ca;
             params.custom_extensions = extensions;
             Ok(Certificate::from_der(
-                params.signed_by(&leaf_key, &issuer, &issuer_key)?.der(),
+                params.signed_by(&leaf_key, &issuer_signer)?.der(),
             )?)
         };
         assert_leaf_extensions(&leaf(rcgen::IsCa::NoCa, vec![conforming()?])?, url)

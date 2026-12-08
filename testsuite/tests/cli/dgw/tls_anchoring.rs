@@ -1,10 +1,14 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use rstest::rstest;
 use testsuite::cli::{dgw_tokio_cmd, wait_for_tcp_port};
 use testsuite::dgw_config::{DgwConfig, DgwConfigHandle};
+use tokio::net::TcpListener;
 use tokio::process::Child;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::{NamedGroup, ServerConfig};
 
 #[rstest]
 #[case::self_signed_correct_thumb(true, true, TlsOutcome::Succeeded)]
@@ -36,6 +40,45 @@ async fn test(
         }
     }
 
+    Ok(())
+}
+
+// oracle: reference rustls/rustls@caa8b108a545eebbb9e7425a501660f464389a82:rustls/src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+#[tokio::test]
+async fn forward_tls_prefers_hybrid_key_exchange() -> anyhow::Result<()> {
+    let (listener, acceptor) = bind_dummy_tls_server().await?;
+    let tls_port = listener.local_addr()?.port();
+    let (config_handle, _gateway) = start_gateway().await?;
+    let token = token::build(tls_port, true, true);
+    let http_port = config_handle.http_port();
+    let session_id = token::SESSION_ID;
+    let url = format!("ws://127.0.0.1:{http_port}/jet/fwd/tls/{session_id}?token={token}");
+
+    let (_, stream) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            async {
+                tokio_tungstenite::connect_async(url)
+                    .await
+                    .context("open forwarding WebSocket")
+            },
+            async {
+                let (socket, _) = listener.accept().await.context("accept forwarded connection")?;
+                acceptor
+                    .accept(socket)
+                    .await
+                    .context("complete forwarded TLS handshake")
+            },
+        )
+    })
+    .await
+    .context("forwarded TLS handshake timed out")??;
+
+    let group = stream
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|group| group.name());
+    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
     Ok(())
 }
 
@@ -110,38 +153,9 @@ async fn read_until_tls_done(mut logs: impl tokio::io::AsyncRead + Unpin) -> any
 
 /// Starts a dummy TLS server and returns its port.
 async fn start_dummy_tls_server() -> anyhow::Result<u16> {
-    use std::sync::Arc;
-
     use tokio::io::AsyncWriteExt as _;
-    use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
-    use tokio_rustls::rustls::ServerConfig;
-    use tokio_rustls::rustls::crypto::ring::default_provider;
-    use tokio_rustls::rustls::pki_types::pem::PemObject as _;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    // Install the ring crypto provider if not already installed.
-    let _ = default_provider().install_default();
-
-    let cert_pem = tls::CERT_PEM;
-    let key_pem = tls::KEY_PEM;
-
-    // Parse certificate.
-    let cert = CertificateDer::from_pem_slice(cert_pem.as_bytes()).context("parse certificate")?;
-
-    // Parse private key.
-    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).context("parse private key DER")?;
-
-    // Build TLS config.
-    let tls_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .context("build TLS config")?;
-
-    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
-
-    // Bind to an ephemeral port.
-    let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
+    let (listener, acceptor) = bind_dummy_tls_server().await?;
     let port = listener.local_addr().context("local_addr")?.port();
 
     // We spawn-and-forget the task; the async runtime is dropped at the end of
@@ -165,6 +179,23 @@ async fn start_dummy_tls_server() -> anyhow::Result<u16> {
     });
 
     Ok(port)
+}
+
+async fn bind_dummy_tls_server() -> anyhow::Result<(TcpListener, TlsAcceptor)> {
+    use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+    use tokio_rustls::rustls::pki_types::pem::PemObject as _;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let cert = CertificateDer::from_pem_slice(tls::CERT_PEM.as_bytes()).context("parse certificate")?;
+    let key = PrivateKeyDer::from_pem_slice(tls::KEY_PEM.as_bytes()).context("parse private key DER")?;
+    let tls_config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .context("build TLS config")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
+    Ok((listener, TlsAcceptor::from(Arc::new(tls_config))))
 }
 
 mod tls {

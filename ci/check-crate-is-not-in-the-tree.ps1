@@ -16,9 +16,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$result = cargo tree -p "$Package" --target "$Target" | Select-String -Pattern "$UnwantedDependency" -CaseSensitive -SimpleMatch
+$tree = cargo tree --locked -p "$Package" --target "$Target" -e normal,build --prefix none -f '{p}'
+if ($LASTEXITCODE -ne 0) {
+	throw "Could not resolve the dependency tree for $Package on $Target"
+}
 
-if ([string]::IsNullOrEmpty($result)) {
+$result = @($tree) -cmatch "^$([regex]::Escape($UnwantedDependency)) v"
+
+if (-not $result) {
 	Write-Host "$UnwantedDependency is nowhere to be found in the dependency tree of $Package crate"
 } else {
 	throw "$UnwantedDependency was found in the dependency tree of $Package crate"

@@ -62,7 +62,7 @@ sysinfo = { version = "0.35", default-features = false, features = ["system"] }
 # doctor
 tinyjson = "2.5" # Small JSON library; used to avoid including a bigger one like serde-json
 native-tls = { version = "0.2", optional = true } # Same dependency as tokio-tungstenite
-rustls = { version = "0.23", optional = true, default-features = false, features = ["tls12", "std", "ring", "logging"] } # Same dependency as tokio-tungstenite
+rustls = { version = "0.23.48", optional = true, default-features = false, features = ["tls12", "std", "aws-lc-rs", "logging"] } # Same dependency as tokio-tungstenite
 rustls-native-certs = { version = "0.8", optional = true } # Same dependency as tokio-tungstenite
 openssl-probe = "0.2" # Same dependency as rustls-native-certs
 rustls-pemfile = "2.2" # Same dependency as rustls-native-certs

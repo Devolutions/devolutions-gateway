@@ -666,7 +666,7 @@ async fn check_for_updates(
                 let proxy_config = proxy_conf.to_proxy_config();
 
                 let client = http_client_proxy::get_or_create_cached_client(
-                    io::http_client_builder(),
+                    reqwest::Client::builder().tls_backend_rustls(),
                     &target_url,
                     &proxy_config,
                 )?;

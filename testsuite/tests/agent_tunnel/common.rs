@@ -49,7 +49,7 @@ async fn connect_quinn_client(
 ) -> quinn::Connection {
     use rustls_pemfile::{certs, private_key};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let client_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
         certs(&mut std::io::BufReader::new(client_cert_pem.as_bytes()))

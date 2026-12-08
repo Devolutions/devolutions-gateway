@@ -15,7 +15,7 @@ base64 = "0.23"
 cadeau = { version = "0.5.4", features = ["dlopen"] }
 camino = "1.1"
 png = "0.17"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -30,6 +30,6 @@ webm-iterable = "0.7"
 
 [dev-dependencies]
 # The example builds its own HTTP client, so it needs TLS; Gateway passes one with its own TLS settings.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tempfile = "3.24"
 tokio = { version = "1.52", features = ["io-util", "macros", "net", "rt-multi-thread"] }

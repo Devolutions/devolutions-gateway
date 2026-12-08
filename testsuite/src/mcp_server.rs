@@ -574,10 +574,12 @@ impl McpPeer for HttpPeer {
                 break; // End of headers
             }
 
-            if let Some(value) = header_line.strip_prefix("Content-Length: ") {
-                content_length = value.trim().parse::<usize>().unwrap_or(0);
-            } else if let Some(value) = header_line.strip_prefix("Content-Type: ") {
-                content_type = value.trim().to_owned();
+            if let Some((name, value)) = header_line.split_once(':') {
+                if name.eq_ignore_ascii_case("Content-Length") {
+                    content_length = value.trim().parse::<usize>().unwrap_or(0);
+                } else if name.eq_ignore_ascii_case("Content-Type") {
+                    content_type = value.trim().to_owned();
+                }
             }
         }
 

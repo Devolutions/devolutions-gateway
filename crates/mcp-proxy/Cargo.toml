@@ -18,7 +18,7 @@ test = false
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "macros", "io-util", "process", "fs", "net"] }
-ureq = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 tinyjson = "2"
 anyhow = "1"
 tracing = "0.1"
