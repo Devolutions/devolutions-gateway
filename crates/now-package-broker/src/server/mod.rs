@@ -1033,21 +1033,30 @@ impl BrokerState {
             )));
         }
 
-        // A request that acts machine-wide with the standard token, without asking for the machine scope, would
-        // install, update or uninstall for every user without saying so.
-        // A scope that custom parameters leave unknown may be machine-wide too, or, run as administrator, for
-        // the user alone.
+        // A scope that custom parameters leave unknown may be machine-wide, or, run elevated, for the user alone.
         // Like the gates above, this is not bypassable by audit mode.
-        if evaluator::has_unannounced_or_unknown_scope(request) {
+        if evaluator::has_unknown_custom_scope(request) {
             warn!(
                 request_id = %request.request_id,
-                "Rejecting request: machine-wide operation without the machine scope, or a scope custom parameters leave unknown"
+                "Rejecting request: custom parameters leave the scope unknown"
             );
             return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
-                "an operation that acts machine-wide must request the machine scope, and custom parameters may set \
-                 the scope only when the request leaves it unset, at most once, with a recognized value, and not \
-                 right after an option the broker does not know, such as --verbose-logs, which may take it as a value",
+                unknown_custom_scope_message(request.manager),
+            )));
+        }
+
+        // A request that acts machine-wide with the standard token, without asking for the machine scope, would
+        // install, update or uninstall for every user without saying so.
+        // Like the gates above, this is not bypassable by audit mode.
+        if evaluator::has_unannounced_machine_scope(request) {
+            warn!(
+                request_id = %request.request_id,
+                "Rejecting request: machine-wide operation without the machine scope"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "an operation that acts machine-wide must request the machine scope",
             )));
         }
 
@@ -1187,6 +1196,20 @@ trait PackageRequestClientOwner {
 impl PackageRequestClientOwner for PackageRequest {
     fn client_owner_key(&self) -> String {
         self.client.owner_key()
+    }
+}
+
+/// The error for a request whose custom parameters leave the scope unknown.
+///
+/// Only WinGet custom parameters set a scope, so only WinGet requests get advice on its option grammar.
+fn unknown_custom_scope_message(manager: ManagerName) -> &'static str {
+    match manager {
+        ManagerName::Winget => {
+            "custom parameters leave the scope unknown: set the scope either in the request or with one \
+             --scope user or --scope machine placed before the other custom parameters, because an option the \
+             broker does not know, such as --verbose-logs, may take the next element as its value"
+        }
+        _ => "custom parameters leave the scope unknown",
     }
 }
 
@@ -2137,6 +2160,34 @@ mod tests {
             panic!("expected an elevated Chocolatey request to be evaluated");
         };
         assert!(evaluated.would_execute);
+    }
+
+    // oracle: regression Devolutions/devolutions-gateway#2224 discussion_r4800688011
+    #[test]
+    fn scope_gate_errors_name_only_their_own_cause() {
+        // A machine-wide Chocolatey request has no custom parameters, so its error says nothing about them.
+        let mut chocolatey = request();
+        chocolatey.manager = ManagerName::Chocolatey;
+        chocolatey.source.name = "chocolatey".to_owned();
+        chocolatey.client.requested_elevation = Elevation::Standard;
+        let Err(error) = state().evaluate_request(&normalize_request(chocolatey)) else {
+            panic!("expected the machine-wide Chocolatey request to be rejected");
+        };
+        assert!(error.message.contains("machine scope"), "{}", error.message);
+        assert!(!error.message.contains("custom parameters"), "{}", error.message);
+        assert!(!error.message.contains("--"), "{}", error.message);
+
+        // A WinGet scope that `--verbose-logs` may take as its value gets advice on the WinGet option.
+        let mut winget = request();
+        winget.options.custom_parameters = ["--verbose-logs", "--scope=user"]
+            .map(|value| api::CustomParameterString(value.to_owned()))
+            .to_vec();
+        let Err(error) = state().evaluate_request(&normalize_request(winget)) else {
+            panic!("expected the WinGet request with an unknown scope to be rejected");
+        };
+        assert!(error.message.contains("scope unknown"), "{}", error.message);
+        assert!(error.message.contains("--scope"), "{}", error.message);
+        assert!(!error.message.contains("machine-wide"), "{}", error.message);
     }
 
     // oracle: contract Devolutions/now-libraries@fd4c8f548a3c:policies/CONTRACT.policy.md §reading
