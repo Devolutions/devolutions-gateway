@@ -90,7 +90,7 @@ time = { version = "0.3", features = ["local-offset", "macros", "parsing"] }
 devolutions-pedm = { path = "../crates/devolutions-pedm" }
 notify-debouncer-mini = "0.6"
 now-package-broker = { path = "../crates/now-package-broker" }
-now-policy-api = "0.7.1"
+now-policy-api = "0.8.0"
 private-fs = { path = "../crates/private-fs" }
 sysevent-winevent = { path = "../crates/sysevent-winevent" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "socks"] }
@@ -112,7 +112,6 @@ features = [
     "Win32_Security_Authorization",
     "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Registry",
-    "Win32_System_Environment",
     "Win32_System_RemoteDesktop",
     # Used by `device_management::ownership` to check MSIX package registrations.
     "ApplicationModel",

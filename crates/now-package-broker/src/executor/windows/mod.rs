@@ -10,6 +10,7 @@ use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use devolutions_agent_shared::temp_file::{BATCH_UTF8_PREAMBLE, POWERSHELL_UTF8_ENCODING_PREAMBLE, TmpFileGuard};
 use now_policy_api::ManagerName;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use win_api_wrappers::identity::account::AccountWithType;
 use win_api_wrappers::identity::sid::Sid;
@@ -21,11 +22,11 @@ use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows::Win32::Security::TOKEN_ALL_ACCESS;
 
 use super::{
-    BROKER_SUPPORTED_MANAGERS, CommandExecutor, ElevatedAccount, ExecutionContext, ExecutionOutput, OperationCanceled,
-    ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
+    BROKER_SUPPORTED_MANAGERS, CommandExecutor, ElevatedAccount, ExecutionContext, ExecutionOutput,
+    MachineInstallation, OperationCanceled, ProcessStartedCallback, TokenElevationCheck, is_canceled_error,
 };
 use crate::command_builder::BATCH_METACHARACTERS;
-use crate::policy_security;
+use crate::{machine_install, policy_security};
 
 mod elevated_env;
 mod interruptible;
@@ -39,8 +40,10 @@ mod user_env;
 use elevated_env::ElevatedEnvironment;
 use plan_job::PlanJob;
 use privileges::SharedPrivileges;
+pub(crate) use process::lock_capture_spawns;
 use process::{ChildEnvironment, OutputCapture, create_process};
-use token::{detect_running_as_system, find_user_session, get_elevated_token, user_session_token};
+pub(crate) use token::detect_running_as_system;
+use token::{find_user_session, get_elevated_token, user_session_token};
 use user_env::UserEnv;
 
 pub(crate) fn ensure_session_user(session_id: u32, user_sid: &Sid) -> anyhow::Result<()> {
@@ -57,6 +60,56 @@ pub(crate) fn ensure_session_user(session_id: u32, user_sid: &Sid) -> anyhow::Re
         bail!("process user does not match the logged-on session user");
     }
     Ok(())
+}
+
+/// A token of the user logged on to one session, for looking up paths that user supplied with that user's rights.
+///
+/// Opening such a path as SYSTEM could follow a link the user created to a remote share and authenticate there with the machine account.
+pub struct SessionUser {
+    token: Token,
+}
+
+impl SessionUser {
+    /// Takes the token of the user logged on to session `session_id`, failing unless that user is `user_sid`.
+    ///
+    /// A disconnected session qualifies: its user is still logged on, and their processes still run.
+    pub fn new(session_id: u32, user_sid: &Sid) -> anyhow::Result<Self> {
+        if session_id == 0 {
+            bail!("session 0 has no interactive user");
+        }
+        let _privileges = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("failed to enable SeTcb")?;
+        let sessions = win_api_wrappers::wts::get_sessions().context("failed to enumerate WTS sessions")?;
+        let logged_on = sessions.iter().any(|session| {
+            session.session_id == session_id
+                && matches!(
+                    session.state,
+                    win_api_wrappers::wts::WTSConnectState::Active
+                        | win_api_wrappers::wts::WTSConnectState::Disconnected
+                )
+        });
+        if !logged_on {
+            bail!("session {session_id} has no logged-on user");
+        }
+        let token = Token::for_session(session_id)
+            .with_context(|| format!("failed to query the user token of session {session_id}"))?;
+        let session_user = token
+            .sid_and_attributes()
+            .with_context(|| format!("failed to query the user of session {session_id}"))?
+            .sid;
+        if session_user != *user_sid {
+            bail!("session {session_id} belongs to another user");
+        }
+        Ok(Self {
+            token: crate::impersonation::impersonation_token(&token)?,
+        })
+    }
+
+    /// Runs `f` on the calling thread while impersonating the user.
+    pub fn run(&self, f: &mut dyn FnMut()) -> anyhow::Result<()> {
+        let _impersonation = crate::impersonation::ThreadImpersonation::enter(&self.token)?;
+        f();
+        Ok(())
+    }
 }
 
 /// Windows command executor using `win-api-wrappers` safe abstractions.
@@ -517,6 +570,20 @@ fn run_plan(
         .context("failed to load user environment block")?;
     let user_env = UserEnv::for_user(&vars, token)?;
 
+    // SECURITY: An update rule must neither install a package nor elevate one that its user installed without UAC.
+    // The proof holds for the `winget.exe` and DLL it was made with, which stay pinned until the plan completes.
+    let proven = match &ctx.machine_installation {
+        Some(installation) => {
+            let proven = require_machine_installation(&ctx.cancel_token, &user_env, installation);
+            // A cancellation during the query or the proof takes precedence over their outcome.
+            if ctx.cancel_token.is_cancelled() {
+                return Err(anyhow::Error::new(OperationCanceled));
+            }
+            Some(proven?)
+        }
+        None => None,
+    };
+
     // SECURITY: An elevated install into a folder that non-administrators can write lets them
     // replace what the administrator token installed. The guard keeps the ancestors of the
     // verified folder from being renamed until the plan completes.
@@ -562,6 +629,14 @@ fn run_plan(
         }
         None => None,
     };
+    // The proof holds only for the `winget.exe` it was made with.
+    // UNTESTED: The elevated command runs the pinned `winget.exe` the proof resolved, and `proven` keeps it and the DLL pinned until the plan returns.
+    // Another `winget.exe`, or a file released early, could act on an installation the proof did not cover; tests cannot run WinGet as SYSTEM, so check the comparison and that `proven` lives to the end of `run_plan` when changing either.
+    if let Some(proven) = &proven
+        && elevated_command.as_ref().and_then(PreparedCommand::executable) != Some(proven.winget.path())
+    {
+        bail!("the update would run another winget.exe than the one the machine-wide installation was proven with");
+    }
 
     let cleanup_folders = if let Some(elevated) = &elevated_env
         && ctx.elevated_account == ElevatedAccount::LocalSystem
@@ -761,6 +836,48 @@ fn run_plan(
 /// Such a plan gets the job even when its machine `TEMP` lies in its profile and it holds no folder open: its processes still run in session 0, and canceling the plan or its timeout must end all of them.
 fn plan_job(cleanup_folders: Option<&machine_temp::CleanupFolders>) -> anyhow::Result<Option<PlanJob>> {
     cleanup_folders.map(|_| PlanJob::create()).transpose()
+}
+
+/// Refuses an elevated WinGet update unless an administrator installed the package machine-wide.
+///
+/// App Installer's in-process WinGet API, beside the `winget.exe` that performs the update, names the installed package that the update would act on.
+/// That installation must be a machine-wide uninstall entry that only administrators could have written.
+/// Returns the pinned `winget.exe` the proof was made with, which the update must run, with the pinned DLL the query loaded.
+// UNTESTED: The DLL is the one beside the verified `winget.exe`, stays pinned until the child exits, and must be signed by Microsoft.
+// Another DLL would run its code as SYSTEM; tests cannot run WinGet as SYSTEM, so when changing this function, check that the DLL path is built from the verified `winget.exe`'s folder and passes `verify_app_installer_dll` while its handle is held across `installed_package_in_child`.
+fn require_machine_installation(
+    cancel: &CancellationToken,
+    user_env: &UserEnv<'_>,
+    installation: &MachineInstallation,
+) -> anyhow::Result<ProvenWinget> {
+    let package_id = &installation.package_id;
+    let (_, winget) = resolve_winget_executable(user_env, true)?;
+    let winget = winget.context("winget.exe was not verified")?;
+    let dll = winget
+        .path()
+        .parent()
+        .context("winget.exe has no folder")?
+        .join("WindowsPackageManager.dll");
+    let dll = policy_security::verify_elevated_executable_security(user_env, &dll, true)?
+        .context("WinGet's in-process API was not verified")?;
+    machine_install::winget::verify_app_installer_dll(&|| cancel.is_cancelled(), dll.path(), dll.file())?;
+
+    let local_id =
+        machine_install::winget::installed_package_in_child(cancel, dll.path(), &installation.source, package_id)
+            .with_context(|| format!("cannot tell which installation of '{package_id}' an update would act on"))?;
+    machine_install::prove_machine_entry(cancel, user_env, &local_id).with_context(|| {
+        format!("'{package_id}' ({local_id}) is not a machine-wide installation that only administrators could make")
+    })?;
+
+    info!(%package_id, %local_id, "Proved a machine-wide installation before an elevated update");
+    Ok(ProvenWinget { winget, _dll: dll })
+}
+
+/// The files an elevated WinGet update was proven with, pinned until it is dropped.
+struct ProvenWinget {
+    /// The `winget.exe` the update must run.
+    winget: policy_security::VerifiedExecutable,
+    _dll: policy_security::VerifiedExecutable,
 }
 
 /// Verify that the token running the plan has the elevation the request was evaluated for.
@@ -2170,6 +2287,11 @@ impl PreparedCommand {
     fn args(&self) -> &[String] {
         &self.command
     }
+
+    /// The verified executable the command runs, when it pins one.
+    fn executable(&self) -> Option<&Path> {
+        self._exe_guard.as_ref().map(policy_security::VerifiedExecutable::path)
+    }
 }
 
 /// Runs a manager command as the executor prepares it and returns the process exit code.
@@ -2579,6 +2701,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Unchecked,
             elevated_account: ElevatedAccount::LocalSystem,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -2981,6 +3104,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Unchecked,
             elevated_account: ElevatedAccount::LocalSystem,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: true,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -4066,6 +4190,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Unchecked,
             elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -4134,6 +4259,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Unchecked,
             elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -4168,6 +4294,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Unchecked,
             elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -4203,6 +4330,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Exact,
             elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -4248,6 +4376,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Exact,
             elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -4287,6 +4416,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Unchecked,
             elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,
@@ -4315,6 +4445,7 @@ mod tests {
             token_elevation_check: TokenElevationCheck::Unchecked,
             elevated_account: ElevatedAccount::RequesterLinkedToken,
             custom_install_location: None,
+            machine_installation: None,
             capture_output: false,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             event_sink: None,

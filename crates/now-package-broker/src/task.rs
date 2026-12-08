@@ -90,6 +90,9 @@ impl Task for BrokerTask {
         let shutdown = CancellationToken::new();
         state.tracker.clone().spawn_eviction_task(shutdown.clone());
         let denial_summary_handle = crate::audit::spawn_denial_summary_task(shutdown.clone());
+        // Elevated WinGet updates query WinGet as SYSTEM, which only the service can do.
+        let warm_up_handle = executor::detect_running_as_system()
+            .then(|| crate::machine_install::winget::spawn_source_warm_up(shutdown.clone()));
 
         // Spawn policy watcher task.
         let watcher_shutdown = shutdown.clone();
@@ -146,6 +149,9 @@ impl Task for BrokerTask {
         let _ = registration_handle.await;
         let _ = monitor_handle.await;
         let _ = denial_summary_handle.await;
+        if let Some(warm_up_handle) = warm_up_handle {
+            let _ = warm_up_handle.await;
+        }
         crate::audit::drain();
 
         result

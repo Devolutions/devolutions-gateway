@@ -7,7 +7,7 @@ mod context;
 mod operation;
 #[cfg(any(windows, test))]
 mod operation_journal;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 mod ownership;
 #[cfg(any(windows, test))]
 mod rescan;
@@ -15,8 +15,6 @@ mod rescan;
 mod unigetui;
 #[cfg(any(windows, test))]
 mod user_registry;
-#[cfg(any(windows, test))]
-mod windows_installer;
 
 #[cfg(windows)]
 use std::sync::Arc;
@@ -47,12 +45,23 @@ pub const CAPABILITY: &str = "device_management";
 const MAX_INVENTORY_PART_BYTES: usize = 60_000;
 const MAX_CHANNEL_ENVELOPE_BYTES: usize = 65_536;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Snapshot {
     packages: Vec<InstalledPackage>,
     managers: Vec<PackageManager>,
     sources: Vec<PackageSource>,
 }
+
+/// Longest wait for the ownership checks of one inventory reply.
+#[cfg(windows)]
+const OWNERSHIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Most ownership workers that may run at once, including workers whose request already timed out.
+#[cfg(windows)]
+const MAX_OWNERSHIP_WORKERS: usize = 4;
+
+#[cfg(windows)]
+static OWNERSHIP_WORKERS: Semaphore = Semaphore::const_new(MAX_OWNERSHIP_WORKERS);
 
 /// Maximum number of concurrent workers for each class of device-management request.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
@@ -594,14 +603,31 @@ async fn collect_inventory(
 
     // UNTESTED: Every inventory reply passes through the ownership proof, and a row keeps the unknown scope `parse_snapshot` gave it unless the proof replaces it.
     // Tests reach neither UniGetUI nor the registry here; check that no other path builds an inventory reply when changing this function.
-    let user_sid = endpoint.user_sid().to_string();
-    tokio::task::spawn_blocking(move || {
+    let user_sid = endpoint.user_sid().clone();
+    let session_id = endpoint.session_id();
+    let unproven = snapshot.clone();
+    // UNTESTED: An install folder behind a link to an unresponsive share can stall a worker past the request, so at most `MAX_OWNERSHIP_WORKERS` workers run at once, a worker starts no folder lookup once the timeout has passed, and a reply that finds no worker free or waits too long reports every row as unknown.
+    // Check that a worker keeps its slot until it exits and that the timeout still bounds the request when changing this function.
+    let Ok(slot) = OWNERSHIP_WORKERS.try_acquire() else {
+        warn!("Too many ownership checks are still running; every package reports an unknown scope");
+        return Ok(unproven);
+    };
+    let deadline = std::time::Instant::now() + OWNERSHIP_TIMEOUT;
+    let classified = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         let mut snapshot = snapshot;
-        ownership::classify_device_rows(&user_sid, &mut snapshot.packages, &evidence);
-        snapshot
-    })
-    .await
-    .context("ownership worker failed")
+        ownership::classify_device_rows(&user_sid, session_id, deadline, &mut snapshot.packages, &evidence);
+        // Rows checked after the deadline were skipped, so a later row could have shared an installation with a proven one.
+        (std::time::Instant::now() < deadline).then_some(snapshot)
+    });
+    match tokio::time::timeout(OWNERSHIP_TIMEOUT, classified).await {
+        Ok(Ok(Some(classified))) => Ok(classified),
+        Ok(Ok(None)) | Err(_) => {
+            warn!("Ownership checks timed out; every package reports an unknown scope");
+            Ok(unproven)
+        }
+        Ok(Err(error)) => Err(error).context("ownership worker failed"),
+    }
 }
 
 #[cfg(not(windows))]

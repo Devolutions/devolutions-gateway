@@ -160,6 +160,7 @@ pub(super) async fn execute_grant(
         // A grant binds the requester's elevation, and grants elevate only WinGet operations.
         elevated_account: ElevatedAccount::RequesterLinkedToken,
         custom_install_location: None,
+        machine_installation: None,
         capture_output: true,
         cancel_token: tokio_util::sync::CancellationToken::new(),
         event_sink: None,

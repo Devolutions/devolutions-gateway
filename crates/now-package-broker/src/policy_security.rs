@@ -58,9 +58,10 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo, GETFINALPATHNAMEBYHANDLE_FLAGS, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, READ_CONTROL, VOLUME_NAME_GUID, VOLUME_NAME_NT, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileAttributeTagInfo, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, READ_CONTROL, VOLUME_NAME_GUID, VOLUME_NAME_NT, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{PWSTR, w};
@@ -283,6 +284,32 @@ pub fn is_unaliased_directory(path: &Path) -> bool {
             };
             windows_paths_equal(&resolved, Path::new(&trimmed))
         })
+}
+
+/// Opens the file, or the directory when not `file`, that `relative` names below `directory`, with the caller's rights, and fails unless the system resolves it to exactly that path.
+///
+/// `directory` must be a final path, as [`resolve_directory`] returns, so that a link or junction anywhere below it, swapped in at any time before the open, makes the resolved path differ.
+pub fn open_user_entry(directory: &Path, relative: &[&str], file: bool) -> anyhow::Result<File> {
+    let mut path = directory.to_path_buf();
+    for name in relative {
+        ensure_entry_name(name)?;
+        path.push(name);
+    }
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES.0 | FILE_READ_DATA.0)
+        .share_mode(FILE_SHARE_READ.0);
+    if !file {
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+    }
+    let handle = options.open(&path).context("failed to open entry")?;
+    if !windows_paths_equal(&final_path_from_handle(&handle)?, &path) {
+        bail!("entry resolved outside its directory");
+    }
+    if handle.metadata().context("failed to inspect entry")?.is_file() != file {
+        bail!("entry has another type");
+    }
+    Ok(handle)
 }
 
 /// Compare Windows paths using the operating system's ordinal case folding.
@@ -762,6 +789,11 @@ impl VerifiedExecutable {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The pinned handle, for checks that must read the verified object itself.
+    pub(crate) fn file(&self) -> &File {
+        &self._file
+    }
 }
 
 /// Security guard for an executable file already retained by its caller.
@@ -937,13 +969,45 @@ pub(crate) fn verify_elevated_configuration_file(
 /// Its ancestors may let other principals add entries, as `ProgramData` does, but not rename or delete them.
 /// Every entry it already holds must pass the same owner and DACL check and must not be a reparse point.
 pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow::Result<()> {
+    verify_elevated_cache_folder_unless(path, subject, &|| false)
+}
+
+/// Verify the folder at `path` like [`verify_elevated_cache_folder`], failing with [`crate::executor::OperationCanceled`] as soon as `stopped` returns true between entries.
+pub(crate) fn verify_elevated_cache_folder_unless(
+    path: &Path,
+    subject: &str,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    verify_folder_and_contents(path, subject, TrustedWriters::InstallLocation, stopped)
+}
+
+/// Verify a Store package folder that elevated processes only load files from, like [`verify_elevated_cache_folder_unless`], except that its ACEs are judged as an executable's are.
+///
+/// Windows gives the files of Store packages write ACEs for process trust labels, which only protected processes Windows signs hold, and inheritable ACEs matter only in a folder an elevated process writes into.
+// UNTESTED: The folder and its entries are checked with `TrustedWriters::AdminOrTrustedInstaller`.
+// Tests can't create files Windows labels this way, so checking with `InstallLocation` would go unnoticed here and refuse every App Installer package; check the trusted writers against `verify_elevated_executable_security` when changing this function.
+pub(crate) fn verify_package_folder_unless(
+    path: &Path,
+    subject: &str,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    verify_folder_and_contents(path, subject, TrustedWriters::AdminOrTrustedInstaller, stopped)
+}
+
+/// Verify the folder at `path` and every entry below it, trusting `trusted_writers`.
+fn verify_folder_and_contents(
+    path: &Path,
+    subject: &str,
+    trusted_writers: TrustedWriters,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let subject = format!("{subject} '{}'", path.display());
-    let _handle = verify_elevated_folder_itself(path, &subject)?;
+    let _handle = verify_elevated_folder_itself(path, &subject, trusted_writers)?;
 
     // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
     // UNTESTED: The entries of the folder are checked.
     // Tests can't create a folder that passes the checks above and holds an entry users can change, so dropping this call would go unnoticed and let an elevated process read files users replaced; check that the call stays after the folder checks.
-    verify_folder_contents(path, &subject)
+    verify_folder_contents(path, &subject, trusted_writers, stopped)
 }
 
 /// Verify that only administrators can change the PowerShell module folder at `path` or the modules it holds, or create it when it is missing.
@@ -979,7 +1043,7 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
         existing.display(),
         path.display()
     );
-    verify_elevated_folder_itself(existing, &subject)?;
+    verify_elevated_folder_itself(existing, &subject, TrustedWriters::InstallLocation)?;
 
     Ok(())
 }
@@ -990,18 +1054,19 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
 ///
 /// The machine `TEMP` securing deadline depends on this waiting on other processes only in synchronous file I/O; see `secure_cleanup_folders_in` in `executor/windows/machine_temp.rs`.
 pub(crate) fn verify_admin_only_folder_tree(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
-    verify_admin_only_folder(handle, path, subject)?;
+    verify_admin_only_folder(handle, path, subject, TrustedWriters::InstallLocation)?;
 
     // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
-    verify_folder_contents(path, subject)
+    // Securing stops through `CancelSynchronousIo` rather than between entries, so that a stop at the deadline keeps the check's own error and isn't reported as a cancellation.
+    verify_folder_contents(path, subject, TrustedWriters::InstallLocation, &|| false)
 }
 
 /// Verify the folder at `path`, but not its entries, as [`verify_elevated_cache_folder`] describes, and return the handle it was verified through.
-fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<File> {
+fn verify_elevated_folder_itself(path: &Path, subject: &str, trusted_writers: TrustedWriters) -> anyhow::Result<File> {
     let handle = install_location_pin_options()
         .open(path)
         .with_context(|| format!("failed to open {subject}"))?;
-    verify_admin_only_folder(&handle, path, subject)?;
+    verify_admin_only_folder(&handle, path, subject, trusted_writers)?;
     retain_ancestor_directories(
         path.parent(),
         TrustedWriters::AdminOrTrustedInstaller,
@@ -1012,22 +1077,27 @@ fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<F
     Ok(handle)
 }
 
-/// Verify that the folder `handle`, opened from `path`, is a local folder that only administrators can change, not a reparse point.
-fn verify_admin_only_folder(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
+/// Verify that the folder `handle`, opened from `path`, is a local folder that only `trusted_writers` can change, not a reparse point.
+fn verify_admin_only_folder(
+    handle: &File,
+    path: &Path,
+    subject: &str,
+    trusted_writers: TrustedWriters,
+) -> anyhow::Result<()> {
     verify_local_plain_directory(handle, path, subject)?;
-    verify_handle_security(
-        handle,
-        subject,
-        TrustedWriters::InstallLocation,
-        INSTALL_LOCATION_TAMPER_MASK,
-    )
-    .with_context(|| format!("{subject} is writable by non-administrators"))
+    verify_handle_security(handle, subject, trusted_writers, INSTALL_LOCATION_TAMPER_MASK)
+        .with_context(|| format!("{subject} is writable by non-administrators"))
 }
 
-/// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
+/// Verify that no entry below `folder` is a reparse point or can be changed by principals other than `trusted_writers`.
 ///
 /// A folder secured after non-administrators wrote into it, or entries given their own DACL, can still hold files they can change even though the folder itself passes.
-fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
+fn verify_folder_contents(
+    folder: &Path,
+    subject: &str,
+    trusted_writers: TrustedWriters,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
     options
         .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
@@ -1043,6 +1113,9 @@ fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
             Err(error) => return Err(error).with_context(|| format!("failed to list {directory_subject}")),
         };
         for entry in entries {
+            if stopped() {
+                return Err(anyhow::Error::new(crate::executor::OperationCanceled));
+            }
             let path = entry
                 .with_context(|| format!("failed to list {directory_subject}"))?
                 .path();
@@ -1065,7 +1138,7 @@ fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
             } else {
                 WRITE_ACCESS_MASK
             };
-            verify_handle_security(&handle, &entry_subject, TrustedWriters::InstallLocation, tamper_mask)
+            verify_handle_security(&handle, &entry_subject, trusted_writers, tamper_mask)
                 .with_context(|| format!("{entry_subject} is writable by non-administrators"))?;
 
             if is_dir {
@@ -1145,6 +1218,300 @@ fn install_location_pin_options() -> OpenOptions {
     options
 }
 
+/// A directory opened with the caller's rights, and the final paths the system resolved it to.
+pub struct ResolvedDirectory {
+    /// The final path with its drive letter, after links and junctions.
+    pub path: PathBuf,
+    /// The same final path on the volume's GUID name, which a logon session cannot redefine for another account.
+    pub volume_path: PathBuf,
+}
+
+/// Opens the existing directory `path` with the caller's rights and returns its final paths.
+///
+/// Fails when `path` is not a directory on a local disk volume.
+pub fn resolve_directory(path: &Path) -> anyhow::Result<ResolvedDirectory> {
+    let handle = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .context("failed to open directory")?;
+    verify_local_volume_file(&handle)?;
+    if !handle.metadata().context("failed to inspect directory")?.is_dir() {
+        bail!("not a directory");
+    }
+    let volume_path = final_path_name(HANDLE(handle.as_raw_handle()), VOLUME_GUID_FINAL_PATH_FLAGS)
+        .context("failed to resolve the directory's volume path")?;
+    Ok(ResolvedDirectory {
+        path: final_path_from_handle(&handle)?,
+        volume_path: final_path_from_wide(&volume_path, true),
+    })
+}
+
+/// A directory that only SYSTEM, Administrators, `NT SERVICE\TrustedInstaller` and Windows process trust labels own or can change, held open with its ancestors so that none of them can be renamed or replaced.
+pub struct MachineDirectory {
+    path: PathBuf,
+    /// The directory and its ancestors, root first.
+    handles: Vec<File>,
+}
+
+/// Opens `volume_path` from its volume root, one directory at a time without following a link, and verifies the directory and each ancestor.
+///
+/// `volume_path` must be a `\\?\Volume{GUID}\...` path, as [`resolve_directory`] returns.
+/// Only trusted principals may own a directory on the way or have a right to delete, rename or re-permission it or its entries.
+/// The directory itself must also give no one else a right to add entries.
+pub fn open_machine_directory(volume_path: &Path) -> anyhow::Result<MachineDirectory> {
+    let mut components = volume_path.components();
+    let mut path = PathBuf::new();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Prefix(prefix)), Some(std::path::Component::RootDir))
+            if is_volume_guid_prefix(prefix.kind()) =>
+        {
+            path.push(prefix.as_os_str());
+            path.push(std::path::Component::RootDir);
+        }
+        _ => bail!("not a volume GUID path"),
+    }
+    let names = components
+        .map(|component| match component {
+            std::path::Component::Normal(name) => Ok(name),
+            _ => Err(anyhow::anyhow!("volume path is not normalized")),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut handles = vec![open_trusted_directory(&path, names.is_empty())?];
+    for (index, name) in names.iter().enumerate() {
+        path.push(name);
+        let name = name.to_str().context("volume path is not valid Unicode")?;
+        let parent = handles.last().expect("the volume root is held");
+        handles.push(open_trusted_child_directory(
+            parent,
+            name,
+            &path,
+            index + 1 == names.len(),
+        )?);
+    }
+    Ok(MachineDirectory { path, handles })
+}
+
+impl MachineDirectory {
+    /// Returns whether `relative` names a file, or a directory when not `file`, below this directory, reached without following a link through directories that only trusted principals can add entries to, and that only trusted principals can change.
+    pub fn contains(&self, relative: &[&str], file: bool) -> bool {
+        self.open_below(relative, file, false).is_ok()
+    }
+
+    /// Reads the file `relative` below this directory when [`Self::contains`] accepts it, failing when it is larger than `limit` bytes.
+    pub fn read(&self, relative: &[&str], limit: u64) -> anyhow::Result<Vec<u8>> {
+        use std::io::Read as _;
+
+        let (file, _held) = self.open_below(relative, true, true)?;
+        let mut content = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut content)
+            .context("failed to read file")?;
+        if limit < u64::try_from(content.len()).unwrap_or(u64::MAX) {
+            bail!("file is larger than {limit} bytes");
+        }
+        Ok(content)
+    }
+
+    fn open_below(&self, relative: &[&str], file: bool, read: bool) -> anyhow::Result<(File, Vec<File>)> {
+        let Some((last, directories)) = relative.split_last() else {
+            bail!("no entry named");
+        };
+        let mut path = self.path.clone();
+        let mut held: Vec<File> = Vec::new();
+        for name in directories {
+            ensure_entry_name(name)?;
+            path.push(name);
+            let parent = held
+                .last()
+                .or_else(|| self.handles.last())
+                .expect("the directory is held");
+            let directory = open_trusted_child_directory(parent, name, &path, true)?;
+            held.push(directory);
+        }
+        ensure_entry_name(last)?;
+        path.push(last);
+        let parent = held
+            .last()
+            .or_else(|| self.handles.last())
+            .expect("the directory is held");
+        if !file {
+            return Ok((open_trusted_child_directory(parent, last, &path, true)?, held));
+        }
+
+        let subject = format!("machine file '{}'", path.display());
+        let read_access = if read { FILE_READ_DATA.0 } else { 0 };
+        let handle = open_child(
+            parent,
+            last,
+            FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0 | read_access,
+            FILE_SHARE_READ.0,
+            false,
+        )
+        .with_context(|| format!("failed to open {subject}"))?;
+        if is_reparse_point(&handle)? {
+            bail!("{subject} is a reparse point");
+        }
+        ensure_opened_at(&handle, &path, &subject)?;
+        if !handle.metadata().context("failed to inspect file")?.is_file() {
+            bail!("{subject} is not a file");
+        }
+        verify_handle_security(
+            &handle,
+            &subject,
+            TrustedWriters::AdminOrTrustedInstaller,
+            WRITE_ACCESS_MASK,
+        )?;
+        Ok((handle, held))
+    }
+}
+
+/// Returns whether `prefix` is `\\?\Volume{...}`, a name the mount manager gives the volume, unlike a drive letter that a logon session can redefine.
+fn is_volume_guid_prefix(prefix: std::path::Prefix<'_>) -> bool {
+    let std::path::Prefix::Verbatim(name) = prefix else {
+        return false;
+    };
+    let name = name.to_string_lossy();
+    name.len() == "Volume{00000000-0000-0000-0000-000000000000}".len()
+        && name.is_char_boundary("Volume{".len())
+        && name[.."Volume{".len()].eq_ignore_ascii_case("Volume{")
+        && name.ends_with('}')
+}
+
+/// Access to a held machine directory: listing access, because a share mode only constrains other opens of a handle with data access; without it the directory could still be renamed or deleted.
+const TRUSTED_DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0;
+
+/// Share mode of a held machine directory, which keeps it from being renamed or deleted.
+const TRUSTED_DIRECTORY_SHARE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
+
+/// Opens the directory `path` without following a link, and verifies that only trusted principals own it or can change it, or add entries to it when `leaf`.
+fn open_trusted_directory(path: &Path, leaf: bool) -> anyhow::Result<File> {
+    let subject = format!("machine directory '{}'", path.display());
+    let handle = OpenOptions::new()
+        .access_mode(TRUSTED_DIRECTORY_ACCESS)
+        .share_mode(TRUSTED_DIRECTORY_SHARE)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .with_context(|| format!("failed to open {subject}"))?;
+    verify_trusted_directory(handle, path, &subject, leaf)
+}
+
+/// Opens the directory `name` directly below the held directory `parent` without following a link, and verifies it as [`open_trusted_directory`] does; `path` is its volume GUID path.
+///
+/// The open is relative to `parent`'s handle, so it never resolves an ancestor again: a held ancestor that turned into a link after its check cannot redirect it.
+fn open_trusted_child_directory(parent: &File, name: &str, path: &Path, leaf: bool) -> anyhow::Result<File> {
+    let subject = format!("machine directory '{}'", path.display());
+    let handle = open_child(parent, name, TRUSTED_DIRECTORY_ACCESS, TRUSTED_DIRECTORY_SHARE, true)
+        .with_context(|| format!("failed to open {subject}"))?;
+    verify_trusted_directory(handle, path, &subject, leaf)
+}
+
+/// Opens the entry `name` directly below the directory `parent`, relative to `parent`'s handle, without following a reparse point at `name`.
+///
+/// `name` is a single component, so no other component is resolved; `directory` requires a directory and otherwise a file.
+fn open_child(parent: &File, name: &str, access: u32, share: u32, directory: bool) -> anyhow::Result<File> {
+    use std::os::windows::io::FromRawHandle as _;
+
+    use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows::Win32::Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, SYNCHRONIZE,
+    };
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    ensure_entry_name(name)?;
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let length = u16::try_from(wide.len() * 2).context("entry name is too long")?;
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(wide.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).expect("the attributes size fits in u32"),
+        RootDirectory: HANDLE(parent.as_raw_handle()),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let kind = if directory {
+        FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let mut handle = HANDLE::default();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `parent` is an open directory handle, `object_name` and `wide` outlive the call, and `handle` and `status_block` are live out variables.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_ACCESS_RIGHTS(access | SYNCHRONIZE.0),
+            &attributes,
+            &mut status_block,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            FILE_SHARE_MODE(share),
+            FILE_OPEN,
+            kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+    };
+    if status.is_err() {
+        bail!("failed to open entry: NTSTATUS {:#010x}", status.0);
+    }
+    // SAFETY: `NtCreateFile` succeeded, so `handle` is an open handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(handle.0) })
+}
+
+/// Verifies that the directory `handle`, opened at `path`, is no link and that only trusted principals own it or can change it, or add entries to it when `leaf`.
+fn verify_trusted_directory(handle: File, path: &Path, subject: &str, leaf: bool) -> anyhow::Result<File> {
+    let subject = subject.to_owned();
+    if is_reparse_point(&handle)? {
+        bail!("{subject} is a reparse point");
+    }
+    ensure_opened_at(&handle, path, &subject)?;
+    if !handle.metadata().context("failed to inspect directory")?.is_dir() {
+        bail!("{subject} is not a directory");
+    }
+    // UNTESTED: A leaf whose attributes an untrusted principal can write is rejected, because an empty directory could be turned into a junction after this check.
+    // Every ancestor holds the next directory, which no untrusted principal can delete, so only a leaf can be empty.
+    // Tests cannot create directories that administrators own; keep FILE_WRITE_ATTRIBUTES in the leaf mask when changing this function.
+    let mask = if leaf {
+        PARENT_DIRECTORY_TAMPER_MASK | FILE_WRITE_ATTRIBUTES.0
+    } else {
+        DIRECTORY_TAMPER_MASK
+    };
+    verify_handle_security(&handle, &subject, TrustedWriters::AdminOrTrustedInstaller, mask)?;
+    Ok(handle)
+}
+
+/// Fails unless `handle` is the object the volume GUID path `path` names.
+///
+/// Only the last component of an open is kept from following a link, so a directory on the way that became a junction after it was checked would lead the open elsewhere; the object reached then has another final path.
+// UNTESTED: Tests cannot turn a directory that administrators own into a junction between two opens; keep this check after every open below a held directory.
+fn ensure_opened_at(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
+    let opened = final_path_name(HANDLE(handle.as_raw_handle()), VOLUME_GUID_FINAL_PATH_FLAGS)
+        .with_context(|| format!("failed to resolve {subject}"))?;
+    if !windows_paths_equal(&final_path_from_wide(&opened, true), path) {
+        bail!("{subject} resolved to another path");
+    }
+    Ok(())
+}
+
+/// Fails unless `name` names an entry of the directory it is joined to, and nothing else.
+fn ensure_entry_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '/', ':', '\0']) {
+        bail!("invalid entry name");
+    }
+    Ok(())
+}
 /// Verify that an elevated operation may install into `location`.
 ///
 /// The nearest existing folder, which is `location` itself when it exists, is opened through
@@ -2691,6 +3058,54 @@ mod tests {
     }
 
     #[test]
+    fn path_within_compares_whole_components_with_ordinal_case_folding() {
+        // oracle: reference CompareStringOrdinal with bIgnoreCase maps each UTF-16 unit to one uppercase unit, so `ß` never equals `SS`, https://learn.microsoft.com/windows/win32/api/stringapiset/nf-stringapiset-comparestringordinal
+        let profile = Path::new(r"C:\Users\alice");
+
+        assert!(path_within(Path::new(r"C:\Users\alice"), profile));
+        assert!(path_within(Path::new(r"c:\USERS\Alice\scoop\apps\git"), profile));
+        assert!(path_within(
+            Path::new(r"C:\Users\alice\x"),
+            Path::new(r"C:\Users\alice\")
+        ));
+        assert!(!path_within(Path::new(r"C:\Users\alice2\x"), profile));
+        assert!(!path_within(Path::new(r"C:\Users"), profile));
+        assert!(!path_within(
+            Path::new(r"C:\Users\STRASSE\x"),
+            Path::new(r"C:\Users\Straße")
+        ));
+        assert!(path_within(
+            Path::new(r"C:\Users\ÉLODIE\x"),
+            Path::new(r"C:\Users\élodie")
+        ));
+    }
+
+    #[test]
+    fn user_entry_must_resolve_to_the_path_it_names() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let root = tempfile::tempdir().expect("create directory");
+        let outside = tempfile::tempdir().expect("create directory");
+        std::fs::create_dir(root.path().join("real")).expect("create directory");
+        std::fs::write(root.path().join("real").join("manifest.json"), b"{}").expect("write file");
+        std::fs::write(outside.path().join("manifest.json"), b"{}").expect("write file");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(root.path().join("link"))
+            .arg(outside.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success());
+        let directory = resolve_directory(root.path()).expect("resolve directory").path;
+
+        assert!(open_user_entry(&directory, &["real", "manifest.json"], true).is_ok());
+        assert!(open_user_entry(&directory, &["real"], false).is_ok());
+        assert!(open_user_entry(&directory, &["link", "manifest.json"], true).is_err());
+        assert!(open_user_entry(&directory, &["real"], true).is_err());
+        assert!(open_user_entry(&directory, &["..", "manifest.json"], true).is_err());
+    }
+
+    #[test]
     fn app_exec_aliases_are_classified_and_non_winget_aliases_are_not_launched_directly() {
         let root = tempfile::tempdir().expect("create alias directory");
         let app = root.path().join("python.exe");
@@ -3218,6 +3633,21 @@ mod tests {
             .expect("a Windows folder only administrators and TrustedInstaller can change");
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §local-elevated-updates
+    #[test]
+    fn cancellation_stops_a_folder_walk_before_its_entries_are_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        std::fs::write(folder.join("response.dat"), b"cached feed response").unwrap();
+
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| true)
+            .unwrap_err();
+
+        assert!(
+            crate::executor::is_canceled_error(&error),
+            "unexpected error: {error:#}"
+        );
+    }
     // oracle: regression DGW-509
     #[test]
     fn cache_folder_file_a_user_can_change_is_refused() {
@@ -3225,7 +3655,8 @@ mod tests {
         let folder = canonical_dir(temp.path());
         std::fs::write(folder.join("response.dat"), b"cached feed response").unwrap();
 
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
@@ -3245,7 +3676,8 @@ mod tests {
         let folder = canonical_dir(temp.path());
         std::fs::create_dir(folder.join("feed")).unwrap();
 
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
@@ -3287,6 +3719,53 @@ mod tests {
         assert!(!is_unaliased_directory(&folder.join("file")));
     }
 
+    #[test]
+    fn child_opens_stay_below_their_parent_handle_and_never_follow_a_link() {
+        // oracle: reference NtCreateFile resolves ObjectName relative to RootDirectory, and FILE_OPEN_REPARSE_POINT opens a reparse point itself, https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntcreatefile
+        let temp = tempfile::tempdir().unwrap();
+        let folder = canonical_dir(temp.path());
+        std::fs::create_dir(folder.join("child")).unwrap();
+        std::fs::write(folder.join("file"), b"data").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(folder.join("link"))
+            .arg(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned()))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success());
+        let parent = OpenOptions::new()
+            .access_mode(TRUSTED_DIRECTORY_ACCESS)
+            .share_mode(TRUSTED_DIRECTORY_SHARE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&folder)
+            .unwrap();
+
+        let child = open_child(
+            &parent,
+            "child",
+            TRUSTED_DIRECTORY_ACCESS,
+            TRUSTED_DIRECTORY_SHARE,
+            true,
+        )
+        .unwrap();
+        assert!(!is_reparse_point(&child).unwrap());
+        assert!(windows_paths_equal(
+            &final_path_from_handle(&child).unwrap(),
+            &folder.join("child")
+        ));
+        let link = open_child(&parent, "link", TRUSTED_DIRECTORY_ACCESS, TRUSTED_DIRECTORY_SHARE, true).unwrap();
+        assert!(is_reparse_point(&link).unwrap());
+        assert!(open_child(&parent, "file", FILE_READ_ATTRIBUTES.0, FILE_SHARE_READ.0, false).is_ok());
+        assert!(open_child(&parent, "file", TRUSTED_DIRECTORY_ACCESS, TRUSTED_DIRECTORY_SHARE, true).is_err());
+        for name in ["..", r"child\..", "missing"] {
+            assert!(
+                open_child(&parent, name, FILE_READ_ATTRIBUTES.0, FILE_SHARE_READ.0, true).is_err(),
+                "{name}"
+            );
+        }
+    }
+
     // oracle: regression DGW-509
     #[test]
     fn cache_folder_entry_that_is_a_reparse_point_is_refused() {
@@ -3304,7 +3783,8 @@ mod tests {
             .expect("spawn mklink");
         assert!(status.success(), "failed to create the junction");
 
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(message.contains("is a reparse point"), "unexpected error: {message}");
@@ -3349,7 +3829,8 @@ mod tests {
         );
 
         // The folder is the test user's, so the entry is refused, but for its DACL rather than as a reparse point.
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", TrustedWriters::InstallLocation, &|| false)
+            .unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
@@ -3706,5 +4187,68 @@ mod tests {
             "final path must be in plain Win32 form: {}",
             guard.path().display()
         );
+    }
+
+    fn system32_volume_path() -> PathBuf {
+        let system32 = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap()
+            .join("System32");
+        resolve_directory(&system32).unwrap().volume_path
+    }
+
+    #[test]
+    fn resolving_a_missing_path_or_a_file_fails() {
+        // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+
+        assert!(resolve_directory(&dir.path().join("missing")).is_err());
+        assert!(resolve_directory(&file).is_err());
+        let resolved = resolve_directory(dir.path()).unwrap();
+        assert!(
+            resolved.volume_path.to_string_lossy().starts_with(r"\\?\Volume{"),
+            "{}",
+            resolved.volume_path.display()
+        );
+    }
+
+    // oracle: reference the DACLs Windows gives `%SystemRoot%\System32` and a user's temporary directory
+    #[test]
+    fn system32_is_a_machine_directory_but_a_user_directory_is_not() {
+        assert!(open_machine_directory(&system32_volume_path()).is_ok());
+        let system32 = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap()
+            .join("System32");
+        assert!(
+            open_machine_directory(&system32).is_err(),
+            "a drive-letter path is not a volume GUID path"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = resolve_directory(dir.path()).unwrap();
+        assert!(open_machine_directory(&resolved.volume_path).is_err());
+        assert!(
+            open_machine_directory(&resolved.path).is_err(),
+            "a drive-letter path is not a volume path"
+        );
+    }
+
+    // oracle: reference the DACLs Windows gives `%SystemRoot%\System32` and the files it holds
+    #[test]
+    fn machine_directory_entries_are_checked_by_kind_name_and_size() {
+        let system32 = open_machine_directory(&system32_volume_path()).unwrap();
+
+        assert!(system32.contains(&["kernel32.dll"], true));
+        assert!(!system32.contains(&["kernel32.dll"], false));
+        assert!(system32.contains(&["drivers"], false));
+        assert!(!system32.contains(&["drivers"], true));
+        assert!(!system32.contains(&["missing.dll"], true));
+        assert!(!system32.contains(&["..", "System32", "kernel32.dll"], true));
+        assert!(!system32.contains(&[r"drivers\etc"], false));
+        assert!(system32.read(&["kernel32.dll"], 16).is_err());
+        assert!(system32.read(&["drivers", "etc", "hosts"], 1 << 20).is_ok());
     }
 }

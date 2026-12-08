@@ -729,7 +729,7 @@ async fn enrolled_agent_forwards_domain_only_route_and_reconnects() {
         .init()
         .expect("initialize gateway config");
     let mut gateway = start_gateway(config.config_dir());
-    wait_for_tcp_port(config.http_port())
+    wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("gateway http port ready");
 
@@ -793,7 +793,7 @@ async fn enrolled_agent_forwards_domain_only_route_and_reconnects() {
     gateway.kill().await.expect("stop gateway");
     gateway.wait().await.expect("wait for gateway shutdown");
     gateway = start_gateway(config.config_dir());
-    wait_for_tcp_port(config.http_port())
+    wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("restarted gateway http port ready");
     wait_for_round_trip(
@@ -818,7 +818,7 @@ async fn enrolled_agent_forwards_domain_only_route_and_reconnects() {
     gateway.kill().await.expect("stop gateway after Agent deletion");
     gateway.wait().await.expect("wait for gateway shutdown");
     gateway = start_gateway(config.config_dir());
-    wait_for_tcp_port(config.http_port())
+    wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("gateway http port ready after Agent deletion");
     assert_agent_stays_rejected(
@@ -863,7 +863,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         .init()
         .expect("initialize gateway config");
     let mut gateway = start_gateway(config.config_dir());
-    wait_for_tcp_port(config.http_port())
+    wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("gateway http port ready");
 
@@ -944,7 +944,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
     gateway.kill().await.expect("stop gateway");
     gateway.wait().await.expect("wait for gateway shutdown");
     gateway = start_gateway(config.config_dir());
-    wait_for_tcp_port(config.http_port())
+    wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("restarted gateway http port ready");
     wait_for_registered_agent(

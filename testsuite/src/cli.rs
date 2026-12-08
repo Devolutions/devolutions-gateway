@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, reason = "test infrastructure can panic on errors")]
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
@@ -80,7 +82,7 @@ pub async fn start_dgw(config_handle: &crate::dgw_config::DgwConfigHandle) -> an
         .spawn()
         .context("start Devolutions Gateway")?;
 
-    if let Err(error) = wait_for_tcp_port(config_handle.http_port()).await {
+    if let Err(error) = wait_for_tcp_port(&mut process, config_handle.http_port()).await {
         let _ = process.kill().await;
         let _ = process.wait().await;
         return Err(error).context("wait for Devolutions Gateway HTTP listener");
@@ -122,74 +124,104 @@ pub fn assert_stderr_eq(output: &assert_cmd::assert::Assert, expected: expect_te
     expected.assert_eq(stderr);
 }
 
-/// Waits for a TCP port on localhost to become ready (accepting connections).
+// Devolutions Gateway creates and migrates its SQLite databases before binding its listeners.
+// On a busy machine, their writes and fsyncs alone have delayed a debug build's listeners by more than 10 seconds.
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Waits until `process` accepts connections on a localhost TCP port.
 ///
-/// This is useful for tests that spawn a server process and need to wait for it to be ready
-/// before sending requests. Polls every 50ms until the connection succeeds or 10 seconds elapse.
+/// Polls every 50ms for up to 30 seconds.
 ///
 /// # Errors
-/// Returns an error if the port is not ready within the timeout.
-pub async fn wait_for_tcp_port(port: u16) -> anyhow::Result<()> {
-    use std::net::Ipv4Addr;
-    use std::time::{Duration, Instant};
-
-    let timeout = Duration::from_secs(10);
-    let poll_interval = Duration::from_millis(50);
-    let start = Instant::now();
+/// Returns an error if the process exits first, or if the port is not ready within the timeout.
+pub async fn wait_for_tcp_port(process: &mut tokio::process::Child, port: u16) -> anyhow::Result<()> {
+    let deadline = Instant::now() + READY_TIMEOUT;
 
     loop {
-        if start.elapsed() > timeout {
-            anyhow::bail!("port {port} did not become ready within {timeout:?}");
+        if let Some(status) = process.try_wait().context("query the process status")? {
+            anyhow::bail!("process exited with {status} before port {port} became ready");
         }
 
-        match tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
-            Ok(_) => return Ok(()),
-            Err(_) => tokio::time::sleep(poll_interval).await,
+        if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_ok()
+        {
+            return Ok(());
         }
+
+        if deadline < Instant::now() {
+            anyhow::bail!("port {port} did not become ready within {READY_TIMEOUT:?}");
+        }
+
+        tokio::time::sleep(READY_POLL_INTERVAL).await;
     }
 }
 
-/// Waits until a TCP port on localhost is bound by another process, without connecting to it.
+/// Spawns jetsocat with `args`, which must start exactly one TCP or WebSocket listener, and returns the address it bound.
 ///
-/// Use this instead of [`wait_for_tcp_port`] when the target listener accepts only a single
-/// connection (e.g. `tcp-listen://` or `ws-listen://` in jetsocat). Connecting to such a
-/// listener would consume its one accept slot. Instead, this function attempts to bind the same
-/// port itself; `AddrInUse` means the target process has already claimed it.
-///
-/// Polls every 50ms until the port is seen as bound or 10 seconds elapse.
+/// Bind the listener to `127.0.0.1:0`: jetsocat logs the bound address once the listener is bound, which needs no
+/// reserved port and no probe of the listener, whose single-accept pipes a probing connection would consume.
+/// The helper appends `--log-term --color=never` to `args`, so that jetsocat logs to stderr, which is piped.
+/// Every stderr line is forwarded to the test's stderr for as long as the process runs.
 ///
 /// # Errors
-/// Returns an error if the port is not bound within the timeout.
-pub async fn wait_for_port_bound(port: u16) -> anyhow::Result<()> {
-    use std::io::ErrorKind;
-    use std::net::{Ipv4Addr, SocketAddr};
-    use std::time::{Duration, Instant};
+/// Returns an error if jetsocat exits or logs an error before its listener is bound, or if it is not bound within 30
+/// seconds.
+pub async fn spawn_jetsocat_listener(
+    command: &mut tokio::process::Command,
+    args: &str,
+) -> anyhow::Result<(tokio::process::Child, SocketAddr)> {
+    use tokio::io::AsyncBufReadExt as _;
 
-    let timeout = Duration::from_secs(10);
-    let poll_interval = Duration::from_millis(50);
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let start = Instant::now();
+    /// Reads a log line of the form `<timestamp> <LEVEL> <spans>: <target>: <message> <fields>`.
+    fn listener_outcome(line: &str) -> Option<Result<SocketAddr, String>> {
+        let mut words = line.split_whitespace();
 
-    loop {
-        if start.elapsed() > timeout {
-            anyhow::bail!("port {port} was not bound within {timeout:?}");
+        if words.nth(1) == Some("ERROR") {
+            return Some(Err(line.to_owned()));
         }
 
-        match tokio::net::TcpListener::bind(addr).await {
-            // We managed to bind it ourselves — the target hasn't claimed it yet.
-            // Explicitly drop before awaiting: in async/await state machines, temporaries in
-            // match arms can be kept alive across the await point, which would leave the port
-            // bound while we sleep and prevent the target from claiming it.
-            Ok(listener) => {
-                drop(listener);
-                tokio::time::sleep(poll_interval).await;
-            }
-            // Someone else owns the port — the target process is ready.
-            // On Linux this is AddrInUse; on Windows with SO_EXCLUSIVEADDRUSE it is
-            // PermissionDenied (WSAEACCES).
-            Err(e) if matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied) => return Ok(()),
-            // Any other error is unexpected; surface it.
-            Err(e) => return Err(e.into()),
-        }
+        words
+            .find_map(|word| word.strip_prefix("local_addr=")?.parse().ok())
+            .map(Ok)
     }
+
+    let mut process = command
+        .env("JETSOCAT_ARGS", format!("{args} --log-term --color=never"))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("spawn jetsocat")?;
+    let stderr = process.stderr.take().context("take the jetsocat stderr")?;
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        let mut bound_tx = Some(bound_tx);
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("{line}");
+
+            if let Some(outcome) = listener_outcome(&line)
+                && let Some(bound_tx) = bound_tx.take()
+            {
+                let _ = bound_tx.send(outcome);
+            }
+        }
+    });
+
+    let error = match tokio::time::timeout(READY_TIMEOUT, bound_rx).await {
+        Ok(Ok(Ok(local_addr))) => return Ok((process, local_addr)),
+        Ok(Ok(Err(line))) => anyhow::anyhow!("jetsocat logged an error before its listener was bound: {line}"),
+        // Stderr closed before the listener was bound, so the process exited.
+        Ok(Err(_)) => {
+            let status = process.wait().await.context("wait for jetsocat")?;
+            anyhow::anyhow!("jetsocat exited with {status} before its listener was bound")
+        }
+        Err(_) => anyhow::anyhow!("jetsocat listener was not bound within {READY_TIMEOUT:?}"),
+    };
+
+    let _ = process.kill().await;
+
+    Err(error)
 }
