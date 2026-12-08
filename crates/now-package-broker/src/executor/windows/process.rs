@@ -370,11 +370,14 @@ pub(super) fn create_process(
     };
 
     // Join the reader threads on every outcome so they are never left detached.
+    // UNTESTED: Only a process that exited on its own lets a cancellation end the drain early, so that a plan's job, which the cancellation ends right after, doesn't keep running for the rest of the drain.
+    // On a cancellation or a timeout, the process, or the plan's job, is already ended, so the readers reach EOF unless a descendant outside a job keeps a write end, and ending the drain at once would drop output still in the pipes.
+    // No test checks which outcomes pass the cancellation on; when changing this, check both a cancellation after the exit and one that stops the process.
     let drain = bounded_drain.then_some(PostExitDrain {
         stop: &reader_stop,
         sink: event_sink,
         timeout: POST_EXIT_DRAIN_TIMEOUT,
-        cancel,
+        cancel: cancel.filter(|_| matches!(outcome, WaitOutcome::Exited)),
     });
     let (stdout_tail, stderr_tail) = drain_readers(stdout_reader, stderr_reader, drain);
     let readers_complete =
@@ -637,8 +640,7 @@ struct PostExitDrain<'a> {
     cancel: Option<&'a CancellationToken>,
 }
 
-/// Join both readers; with `drain`, first give them `timeout` to reach EOF, or until `cancel` fires, and otherwise
-/// mark the output incomplete and stop them.
+/// Join both readers; with `drain`, first give them `timeout` to reach EOF, or until `cancel` fires, and otherwise mark the output incomplete and stop them.
 ///
 /// Stopping is race-free because polling readers check the request on every iteration
 /// instead of blocking inside `ReadFile`, so the joins below always return.
