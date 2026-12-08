@@ -7,7 +7,7 @@
 //! A user who could change that folder could swap a download before SYSTEM runs it.
 //! Before each run, the broker leaves the three folders, `NuGetScratch`, `x` and `chocolatey`, as folders only administrators can change, and keeps them open until the run ends.
 //! While they are open, nobody can delete or rename them, so the run's own cleanup fails to delete `NuGetScratch`, which stays for the next run.
-//! It also runs one such plan at a time, since a plan's handles would make another plan's checks fail.
+//! It also runs one such plan at a time, since a plan's handles would make another plan's checks fail, and refuses a plan that would wait behind [`MAX_WAITING_PLANS`] others.
 //!
 //! The broker trusts the machine `TEMP` folder itself, which administrators choose: users can't rename or replace `C:\Windows\Temp`.
 
@@ -17,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -82,20 +82,79 @@ const CREATE_ATTEMPTS: usize = 3;
 /// How often a plan waiting for another checks whether it was canceled.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How many LocalSystem Chocolatey plans may wait for their turn at once.
+///
+/// A waiting plan keeps a thread of the runtime's blocking pool, which has 512 threads by default.
+/// 32 is well above what a local client submits at once, and far below the size of that pool.
+const MAX_WAITING_PLANS: usize = 32;
+
 /// Held for the whole of a LocalSystem Chocolatey plan.
 static LOCAL_SYSTEM_CHOCOLATEY_PLAN: Mutex<()> = parking_lot::const_mutex(());
 
+/// How many LocalSystem Chocolatey plans wait for their turn.
+static WAITING_PLANS: AtomicUsize = AtomicUsize::new(0);
+
 /// Wait until no other LocalSystem Chocolatey plan of the broker runs, unless `cancel_token` fires first.
 ///
+/// A plan that would wait while [`MAX_WAITING_PLANS`] plans already wait is refused at once.
 /// Chocolatey's own global mutex covers only its startup and its configuration writes, not the run that ends with its cleanup.
 pub(super) fn wait_for_other_plans(cancel_token: &CancellationToken) -> anyhow::Result<MutexGuard<'static, ()>> {
+    wait_for_turn(
+        &LOCAL_SYSTEM_CHOCOLATEY_PLAN,
+        &WAITING_PLANS,
+        MAX_WAITING_PLANS,
+        cancel_token,
+    )
+}
+
+/// Take `turn` once it is free, unless `cancel_token` fires first, counting the plan in `waiting` while it waits.
+///
+/// A plan that would wait while `max_waiting` plans already wait is refused at once.
+fn wait_for_turn<'turn>(
+    turn: &'turn Mutex<()>,
+    waiting: &AtomicUsize,
+    max_waiting: usize,
+    cancel_token: &CancellationToken,
+) -> anyhow::Result<MutexGuard<'turn, ()>> {
+    if cancel_token.is_cancelled() {
+        return Err(anyhow::Error::new(OperationCanceled));
+    }
+    if let Some(guard) = turn.try_lock() {
+        return Ok(guard);
+    }
+    let _waiting = WaitingPlan::count(waiting, max_waiting)?;
     loop {
         if cancel_token.is_cancelled() {
             return Err(anyhow::Error::new(OperationCanceled));
         }
-        if let Some(guard) = LOCAL_SYSTEM_CHOCOLATEY_PLAN.try_lock_for(CANCEL_POLL_INTERVAL) {
+        if let Some(guard) = turn.try_lock_for(CANCEL_POLL_INTERVAL) {
             return Ok(guard);
         }
+    }
+}
+
+/// A plan counted as waiting for its turn until it is dropped.
+struct WaitingPlan<'count>(&'count AtomicUsize);
+
+impl<'count> WaitingPlan<'count> {
+    /// Count one more waiting plan in `waiting`, unless `max_waiting` plans already wait.
+    fn count(waiting: &'count AtomicUsize, max_waiting: usize) -> anyhow::Result<Self> {
+        waiting
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < max_waiting).then_some(count + 1)
+            })
+            .map_err(|count| {
+                anyhow::anyhow!(
+                    "the queue of elevated Chocolatey operations is full: {count} already wait for their turn"
+                )
+            })?;
+        Ok(Self(waiting))
+    }
+}
+
+impl Drop for WaitingPlan<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1034,6 +1093,70 @@ pub(super) mod tests {
         assert!(stopped, "a canceled plan kept waiting for the running one");
         let error = waited.expect_err("a canceled plan must not start");
         assert!(is_canceled_error(&error), "{error:#}");
+    }
+
+    // oracle: mutant no bound on the plans waiting for their turn, or a plan refused before that many wait
+    #[test]
+    fn a_plan_that_would_wait_behind_the_most_waiting_plans_is_refused() {
+        let turn = Mutex::new(());
+        let waiting = AtomicUsize::new(0);
+        let cancel = CancellationToken::new();
+        let running = turn.lock();
+
+        std::thread::scope(|scope| {
+            // A failing assertion below ends the waiting plans too, so the scope ends and the test fails rather than hangs.
+            let _stop_waiting = cancel.clone().drop_guard();
+            let waiters: Vec<_> = (0..MAX_WAITING_PLANS)
+                .map(|_| scope.spawn(|| wait_for_turn(&turn, &waiting, MAX_WAITING_PLANS, &cancel).map(drop)))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while waiting.load(Ordering::Acquire) < MAX_WAITING_PLANS {
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} plans wait for their turn",
+                    waiting.load(Ordering::Acquire)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            // A plan that waits instead of being refused returns once this token fires, so the test fails rather than hangs.
+            let late = CancellationToken::new();
+            let (refused, stop) = std::sync::mpsc::channel::<()>();
+            scope.spawn({
+                let late = late.clone();
+                move || {
+                    let _ = stop.recv_timeout(Duration::from_secs(10));
+                    late.cancel();
+                }
+            });
+            let error = wait_for_turn(&turn, &waiting, MAX_WAITING_PLANS, &late)
+                .map(drop)
+                .expect_err("a plan got the turn another plan holds");
+            drop(refused);
+            assert!(
+                !is_canceled_error(&error),
+                "a plan beyond the waiting plans waited for its turn"
+            );
+
+            cancel.cancel();
+            for waiter in waiters {
+                let error = waiter
+                    .join()
+                    .expect("the waiting plan")
+                    .expect_err("a waiting plan got the turn another plan holds");
+                assert!(
+                    is_canceled_error(&error),
+                    "a plan within the waiting plans was refused: {error:#}"
+                );
+            }
+        });
+
+        assert_eq!(
+            waiting.load(Ordering::Acquire),
+            0,
+            "plans that stopped waiting are still counted"
+        );
+        drop(running);
     }
 
     // oracle: regression DGW-535
