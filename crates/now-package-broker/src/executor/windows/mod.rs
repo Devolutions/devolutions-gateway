@@ -3041,6 +3041,7 @@ mod tests {
             );
         }
         // A nested run gets no `--cache-location`, so it uses the machine `TEMP`'s `chocolatey`, which the broker secures; the CI script checks that folder after the plan.
+        // oracle: regression DGW-535
         let nested_cache = reported("nested-temp=");
         assert_eq!(
             nested_cache.trim_end_matches('\\').to_lowercase(),
