@@ -334,6 +334,8 @@ fn chocolatey_temp_folder(temp: RegistryString, vars: &HashMap<String, String>) 
 /// Leave the entry `name` of `temp_folder`, at `path`, as a folder only administrators can change, keeping the folder there if only they can change it and every entry below it, and return a handle to it.
 ///
 /// Anything else is cleared first: a reparse point is deleted through its own handle, so the deletion never follows it, and any other entry is renamed aside, so nothing below it is opened.
+///
+/// Keeping a folder relies on nobody else still holding a handle that can change it or an entry below it, which a non-administrator can't arrange, since they can't make Administrators or SYSTEM own what they create and the broker never hardens an entry in place; an administrator who hardens a tree in place while a user holds a handle into it chooses to trust that user.
 fn secure_cleanup_folder(temp_folder: &File, path: &Path, name: &str, stop: &AtomicBool) -> anyhow::Result<File> {
     let descriptor = OwnedSecurityDescriptor::from_sddl(ADMIN_ONLY_DIRECTORY_DACL)
         .context("failed to build the cleanup folder security descriptor")?;
