@@ -789,6 +789,11 @@ impl VerifiedExecutable {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The pinned handle, for checks that must read the verified object itself.
+    pub(crate) fn file(&self) -> &File {
+        &self._file
+    }
 }
 
 /// Security guard for an executable file already retained by its caller.
@@ -964,13 +969,22 @@ pub(crate) fn verify_elevated_configuration_file(
 /// Its ancestors may let other principals add entries, as `ProgramData` does, but not rename or delete them.
 /// Every entry it already holds must pass the same owner and DACL check and must not be a reparse point.
 pub(crate) fn verify_elevated_cache_folder(path: &Path, subject: &str) -> anyhow::Result<()> {
+    verify_elevated_cache_folder_unless(path, subject, &|| false)
+}
+
+/// Verify the folder at `path` like [`verify_elevated_cache_folder`], failing with [`crate::executor::OperationCanceled`] as soon as `stopped` returns true between entries.
+pub(crate) fn verify_elevated_cache_folder_unless(
+    path: &Path,
+    subject: &str,
+    stopped: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
     let subject = format!("{subject} '{}'", path.display());
     let _handle = verify_elevated_folder_itself(path, &subject)?;
 
     // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
     // UNTESTED: The entries of the folder are checked.
     // Tests can't create a folder that passes the checks above and holds an entry users can change, so dropping this call would go unnoticed and let an elevated process read files users replaced; check that the call stays after the folder checks.
-    verify_folder_contents(path, &subject)
+    verify_folder_contents(path, &subject, stopped)
 }
 
 /// Verify that only administrators can change the PowerShell module folder at `path` or the modules it holds, or create it when it is missing.
@@ -1037,7 +1051,7 @@ fn verify_elevated_folder_itself(path: &Path, subject: &str) -> anyhow::Result<F
 /// Verify that no entry below `folder` is a reparse point or can be changed by principals other than SYSTEM, Administrators and TrustedInstaller.
 ///
 /// A folder secured after non-administrators wrote into it, or entries given their own DACL, can still hold files they can change even though the folder itself passes.
-fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
+fn verify_folder_contents(folder: &Path, subject: &str, stopped: &dyn Fn() -> bool) -> anyhow::Result<()> {
     let mut options = OpenOptions::new();
     options
         .access_mode(FILE_READ_ATTRIBUTES.0 | READ_CONTROL.0)
@@ -1053,6 +1067,9 @@ fn verify_folder_contents(folder: &Path, subject: &str) -> anyhow::Result<()> {
             Err(error) => return Err(error).with_context(|| format!("failed to list {directory_subject}")),
         };
         for entry in entries {
+            if stopped() {
+                return Err(anyhow::Error::new(crate::executor::OperationCanceled));
+            }
             let path = entry
                 .with_context(|| format!("failed to list {directory_subject}"))?
                 .path();
@@ -3543,7 +3560,7 @@ mod tests {
         let folder = canonical_dir(temp.path());
         std::fs::write(folder.join("response.dat"), b"cached feed response").unwrap();
 
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
@@ -3563,7 +3580,7 @@ mod tests {
         let folder = canonical_dir(temp.path());
         std::fs::create_dir(folder.join("feed")).unwrap();
 
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
 
         let message = format!("{error:#}");
         assert!(
@@ -3669,7 +3686,7 @@ mod tests {
             .expect("spawn mklink");
         assert!(status.success(), "failed to create the junction");
 
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
 
         let message = format!("{error:#}");
         assert!(message.contains("is a reparse point"), "unexpected error: {message}");
@@ -3714,7 +3731,7 @@ mod tests {
         );
 
         // The folder is the test user's, so the entry is refused, but for its DACL rather than as a reparse point.
-        let error = verify_folder_contents(&folder, "test cache folder").unwrap_err();
+        let error = verify_folder_contents(&folder, "test cache folder", &|| false).unwrap_err();
 
         let message = format!("{error:#}");
         assert!(

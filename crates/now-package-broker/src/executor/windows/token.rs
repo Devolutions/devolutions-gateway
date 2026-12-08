@@ -17,7 +17,7 @@ use windows::Win32::Security::{
 /// Detect whether the current process is running under the SYSTEM account.
 ///
 /// Compares the process token SID against S-1-5-18 (LocalSystem).
-pub(super) fn detect_running_as_system() -> bool {
+pub(crate) fn detect_running_as_system() -> bool {
     let Ok(token) = Process::current_process().token(TOKEN_QUERY) else {
         return false;
     };

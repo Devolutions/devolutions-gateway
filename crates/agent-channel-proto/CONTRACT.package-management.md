@@ -735,6 +735,53 @@ An unrecoverable record in an existing journal is `UNKNOWN`, and any UniGetUI re
 Local broker policy is bypassed only for a valid DVLS-authorized operation; local policy continues to govern user self-service operations.
 The exact requested-version semantics for each operation are provisional as described in `CONTRACT.package-management.md §provisional-decisions`.
 
+<a id="local-elevated-updates"></a>
+## Local-policy elevated updates
+
+Local policy can allow elevated WinGet updates without naming packages, so the Broker proves before each one that an administrator installed the package machine-wide.
+The rule applies to a request on the local-policy route whose manager is WinGet, whose operation is `Update` and that runs elevated; audit mode does not lift it.
+Remote grants follow `CONTRACT.package-management.md §operations` instead.
+When such a request selects no scope, neither typed nor through custom parameters, the Broker treats it as a request for the machine scope, both when it matches policy rules and in the `--scope machine` it passes to WinGet.
+
+Before the update starts, the Broker asks WinGet which installed package the update would act on.
+It takes `WindowsPackageManager.dll` from the folder of the `winget.exe` it resolved for the update, so the query correlates packages as that `winget.exe` does.
+The DLL must be `WindowsPackageManager.dll` directly in an App Installer package folder, `Microsoft.DesktopAppInstaller_<version>_<architecture>__8wekyb3d8bbwe` for the machine's architecture, and one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, with a valid Authenticode signature by Microsoft Corporation that chains to Microsoft Root Certificate Authority 2010 or 2011, in a folder every entry of which is one only those principals can change and is no reparse point, since the DLL loads its dependencies from it, and the Broker keeps it and that `winget.exe` pinned until the update ends; the update must run that `winget.exe`.
+A child process running as SYSTEM checks the DLL again, loads it and asks WinGet's in-process API for the installed version of the catalog package whose ID equals the request's, including case, in the request's source as WinGet has it configured for SYSTEM, among machine-scope installations.
+The query accepts the source's agreements, as the update does with `--accept-source-agreements`.
+The query reads the sources as SYSTEM last stored them and never waits for WinGet to update them.
+The child writes only the WinGet local ID of that installed version followed by a line feed, and nothing when no installed package correlates; a local ID containing a carriage return or line feed, output that doesn't end in its line feed, and output the Broker can't read whole each fail the query.
+The query fails when the DLL lacks the in-process exports, when the child exits with a failure, writes anything else or runs longer than 60 seconds, or when the operation is cancelled.
+What the Broker checks is that installed version, as WinGet running as SYSTEM correlates it, in the registry view its local ID names.
+The local ID must be `ARP\Machine\<architecture>\<key>`, and the key must meet every condition `CONTRACT.package-management.md §inventory` sets for a `MACHINE` row, including those on its security, `TSUserEnabled`, its Windows Installer registration, its install location and profiles, and reading its values again after the ownership check, except the conditions that compare it with the row's name and version or with other rows.
+An update can run the previous version's uninstaller or files in its folder, so the Broker also checks these files before the update starts.
+When the key's `WindowsInstaller` value is a nonzero `REG_DWORD`, WinGet uninstalls it through Windows Installer, which runs the package it cached under the Windows folder; its custom actions can also run files the product installed, so a recorded `InstallLocation` that is a plain local drive path must pass the first check below, and a product that records none relies on Windows Installer's own protection of what it installed.
+Any other key must pass every check below:
+
+- `InstallLocation`, without a trailing `\` except at a drive root, must name a folder that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, reached without a reparse point, whose ancestors no one else can rename or delete, whose parent gives no one else the right to create an entry in the root's place, and every entry below which passes the same owner and DACL check and is no reparse point.
+- `UninstallString` and `QuietUninstallString`, when present, must be `REG_SZ` values, and a present value of another type fails.
+  Each must name its executable by an absolute local drive path: the text between an opening double quote and the next one, or, without a quote, the text before the first space.
+  Either must end in `.exe`, since WinGet starts the command through `ShellExecuteExW`, which would open a shortcut's target or a document's handler instead.
+  Its arguments end at spaces outside double quotes, and a command with an unbalanced double quote fails.
+  An argument names a path when it contains a drive letter followed by `:\` that starts the argument or follows a character other than an ASCII letter or digit, and the path runs to the end of the argument; an argument containing `:/`, `\\` or any other `:\` fails, as does one whose text before that path, or whole text when it names none, holds a `\`, a `:`, or a `/` other than its first character.
+  That executable must not be in the Windows folder, which holds the interpreters and loaders that run whatever their arguments name.
+  Its file name must not start, ignoring ASCII case, with `python`, `py.exe`, `pyw.exe`, `pwsh`, `powershell`, `node`, `perl`, `ruby`, `java`, `php`, `autohotkey`, `bun`, `deno` or `lua`, since such an interpreter runs a script and the modules it imports through options, search paths and environment the Broker can't check.
+  It, and every path in the command's arguments, must be a plain local drive path as `CONTRACT.package-management.md §inventory` defines one for `InstallLocation`, must exist and must be reached without a reparse point; a file must be one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, in folders no one else can rename, and a file or folder outside the install location must have its folder, or itself, pass the check on every entry below `InstallLocation`.
+
+The Broker pins none of these files, so the update can replace them, and once only administrators can change a file and the folders leading to it, no one else can replace it afterwards, except through a handle opened while someone else could still write it.
+The Broker first opens each of these paths as the requesting user, and keeps the verified folders leading to it in place while it checks below them, so a link it would refuse never leads the Broker's own account anywhere, such as to a network share.
+A cancellation during these checks stops them, and the operation reports the cancellation.
+Otherwise the operation fails before anything runs, including when WinGet finds no installed package, or the installation is MSIX, in a user profile or unproven.
+The proof rests on the installed entry itself, so WinGet may correlate it with the catalog package by product code or by name and publisher.
+
+The proof has four limits.
+When several installations correlate with one catalog package, WinGet reports only the highest installed version, so the Broker proves only that one.
+SYSTEM sees machine-wide installations and its own profile, not the requesting user's, so the `winget.exe` running as that user may correlate the package differently; `--scope machine` keeps the update away from installations in the user's profile.
+A session that logged on while `TSUserEnabled` was nonzero keeps `TERMINAL SERVER USER` in its token until it logs off, so until then it can still write machine uninstall entries that pass the proof; only an administrator can turn that legacy mode on.
+SYSTEM keeps its own WinGet sources, and opening them for the first time needs the network and can take several minutes.
+The Broker therefore opens them as SYSTEM in the same kind of child process 30 seconds after it starts and every hour after that, each source on its own so that one that fails doesn't keep the others from opening, letting WinGet update those that are out of date, with a 15-minute limit.
+After a failed attempt, it tries again after 1, 2, 5 and 15 minutes, then hourly.
+An update that arrives before the sources exist fails after the 60-second limit, with a message to try again shortly.
+
 <a id="broker-grant-response"></a>
 ## Broker grant response
 

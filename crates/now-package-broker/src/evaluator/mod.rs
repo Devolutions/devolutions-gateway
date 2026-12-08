@@ -366,6 +366,11 @@ pub(crate) fn is_powershell_manager(manager: now_policy_api::ManagerName) -> boo
     )
 }
 
+/// Installation scope that `request` selects, typed or through custom parameters, or `None` when the manager decides.
+pub(crate) fn effective_scope(request: &PackageRequest) -> Option<Scope> {
+    matching::effective_scope(request)
+}
+
 /// Elevation of the token that executes `request`.
 ///
 /// Policy matching, request validation, command building and the executor all use this value,
