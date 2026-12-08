@@ -38,7 +38,7 @@ ipnetwork = "0.20"
 # Crypto / PKI
 picky = { version = "7.0.0-rc.25", default-features = false, features = ["x509", "time_conversion"] }
 picky-asn1-x509 = "0.15"
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 sha2 = "0.10"
 hex = "0.4"

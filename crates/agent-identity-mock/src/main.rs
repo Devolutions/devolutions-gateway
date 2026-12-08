@@ -92,6 +92,7 @@ fn tls_config(ip: IpAddr) -> anyhow::Result<(tokio_rustls::rustls::ServerConfig,
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Mock TLS Root");
     let ca_cert = ca_params.self_signed(&ca_key).context("self-sign TLS CA")?;
+    let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
     let server_key = rcgen::KeyPair::generate().context("generate TLS server key")?;
     let mut server_params =
@@ -101,7 +102,7 @@ fn tls_config(ip: IpAddr) -> anyhow::Result<(tokio_rustls::rustls::ServerConfig,
         .distinguished_name
         .push(rcgen::DnType::CommonName, "localhost");
     let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
+        .signed_by(&server_key, &ca_issuer)
         .context("sign TLS server certificate")?;
 
     let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());

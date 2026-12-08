@@ -39,7 +39,7 @@ prost = "0.13"
 prost-types = "0.13"
 quinn = { version = "0.11", default-features = false, features = ["bloom", "log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs"] }
 rand = "0.8" # FIXME(@CBenoit): maybe we don't need this crate
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "socks", "json"] }
 # Keep HTTPS and SOCKS enabled for IronRDP's Reqwest 0.12 network client.
 reqwest-ironrdp = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-native-roots-no-provider", "socks"] }

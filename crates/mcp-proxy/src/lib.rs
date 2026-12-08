@@ -73,17 +73,9 @@ pub struct Config {
 
 #[derive(Debug, Clone)]
 enum TransportMode {
-    Http {
-        url: String,
-        timeout: Duration,
-        proxy: Option<String>,
-    },
-    SpawnProcess {
-        command: String,
-    },
-    NamedPipe {
-        pipe_path: String,
-    },
+    Http { url: String, timeout: Duration },
+    SpawnProcess { command: String },
+    NamedPipe { pipe_path: String },
 }
 
 const HTTP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -95,20 +87,8 @@ impl Config {
             transport_mode: TransportMode::Http {
                 url: url.into(),
                 timeout: timeout.unwrap_or(HTTP_DEFAULT_TIMEOUT),
-                proxy: None,
             },
         }
-    }
-
-    #[must_use]
-    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
-        if let TransportMode::Http {
-            proxy: current_proxy, ..
-        } = &mut self.transport_mode
-        {
-            *current_proxy = proxy;
-        }
-        self
     }
 
     pub fn spawn_process(command: String) -> Self {
@@ -222,18 +202,13 @@ enum InnerTransport {
 impl McpProxy {
     pub async fn init(config: Config) -> anyhow::Result<Self> {
         let transport = match config.transport_mode {
-            TransportMode::Http { url, timeout, proxy } => {
-                let mut builder = reqwest::Client::builder()
+            TransportMode::Http { url, timeout } => {
+                let client = reqwest::Client::builder()
                     .tls_backend_rustls()
                     .redirect(reqwest::redirect::Policy::none())
                     .timeout(timeout)
-                    .no_proxy();
-                if let Some(proxy_url) = proxy {
-                    let proxy =
-                        reqwest::Proxy::all(&proxy_url).with_context(|| format!("invalid proxy URL `{proxy_url}`"))?;
-                    builder = builder.proxy(proxy);
-                }
-                let client = builder.build().context("build MCP HTTP client")?;
+                    .build()
+                    .context("build MCP HTTP client")?;
                 InnerTransport::Http { url, client }
             }
             TransportMode::SpawnProcess { command } => {

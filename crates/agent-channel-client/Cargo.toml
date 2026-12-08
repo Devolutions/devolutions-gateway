@@ -36,7 +36,7 @@ uuid = { version = "1", features = ["v4"] }
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server", "service", "tokio"] }
 p256 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rstest = "0.25"
 serde_json = "1"
 signature = "3"

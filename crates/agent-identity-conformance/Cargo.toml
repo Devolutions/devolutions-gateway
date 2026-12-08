@@ -35,7 +35,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 x509-cert = { version = "0.3", features = ["builder"] }
 
 [dev-dependencies]
-rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

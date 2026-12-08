@@ -61,9 +61,10 @@ impl Pki {
             .distinguished_name
             .push(rcgen::DnType::CommonName, "agent-channel-client test CA");
         let ca = ca_params.self_signed(&ca_key)?;
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
         let leaf_key = rcgen::KeyPair::generate()?;
         let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])?
-            .signed_by(&leaf_key, &ca, &ca_key)?;
+            .signed_by(&leaf_key, &ca_issuer)?;
         Ok(Self {
             ca: ca.der().clone(),
             chain: vec![leaf.der().clone()],

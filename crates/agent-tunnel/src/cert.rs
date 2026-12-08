@@ -196,14 +196,12 @@ impl CaManager {
         }))
     }
 
-    /// Reconstruct a `Certificate` object from the stored key pair.
+    /// Build an `rcgen::Issuer` from the stored CA key pair.
     ///
-    /// The reconstructed cert uses the same DN as the original CA, so the
-    /// issuer field in signed certificates will match the on-disk CA cert.
-    fn reconstruct_ca_cert(&self) -> anyhow::Result<rcgen::Certificate> {
-        make_ca_params()
-            .self_signed(&self.ca_key_pair)
-            .context("reconstruct CA certificate for signing")
+    /// Uses the same DN as the original CA so the issuer field in signed
+    /// certificates matches the on-disk CA certificate.
+    fn ca_issuer(&self) -> rcgen::Issuer<'_, &KeyPair> {
+        rcgen::Issuer::new(make_ca_params(), &self.ca_key_pair)
     }
 
     /// Sign an agent's CSR, producing a client certificate.
@@ -218,7 +216,8 @@ impl CaManager {
         agent_hostname: Option<&str>,
     ) -> anyhow::Result<SignedAgentCert> {
         // Parse and verify the CSR (signature check included).
-        let csr_public_key = parse_csr_public_key(csr_pem).context("invalid CSR")?;
+        let csr_params = rcgen::CertificateSigningRequestParams::from_pem(csr_pem)
+            .map_err(|e| anyhow::anyhow!("invalid CSR: {e}"))?;
 
         // Build our own cert params (we control CN, SAN, EKU, validity — not the CSR).
         let mut agent_params = CertificateParams::default();
@@ -242,9 +241,9 @@ impl CaManager {
             time::OffsetDateTime::now_utc() + Duration::from_secs(u64::from(AGENT_CERT_VALIDITY_DAYS) * SECS_PER_DAY);
 
         // Sign with the CA, embedding the public key from the CSR.
-        let ca_cert = self.reconstruct_ca_cert()?;
+        let ca_issuer = self.ca_issuer();
         let agent_cert = agent_params
-            .signed_by(&csr_public_key, &ca_cert, &self.ca_key_pair)
+            .signed_by(&csr_params.public_key, &ca_issuer)
             .context("sign agent certificate with CA")?;
 
         info!(%agent_id, %agent_name, "Signed agent CSR and issued client certificate");
@@ -292,10 +291,10 @@ impl CaManager {
         server_params.not_after =
             time::OffsetDateTime::now_utc() + Duration::from_secs(u64::from(SERVER_CERT_VALIDITY_DAYS) * SECS_PER_DAY);
 
-        let ca_cert = self.reconstruct_ca_cert()?;
+        let ca_issuer = self.ca_issuer();
 
         let server_cert = server_params
-            .signed_by(&server_key_pair, &ca_cert, &self.ca_key_pair)
+            .signed_by(&server_key_pair, &ca_issuer)
             .context("sign server certificate with CA")?;
 
         std::fs::write(&cert_path, server_cert.pem()).with_context(|| format!("write server cert to {cert_path}"))?;
@@ -516,61 +515,6 @@ fn check_server_cert(cert_path: &Utf8Path, key_path: &Utf8Path, hostname: &str) 
     }
 
     ServerCertStatus::Valid
-}
-
-struct CsrPublicKey {
-    der_bytes: Vec<u8>,
-    algorithm: &'static rcgen::SignatureAlgorithm,
-}
-
-impl rcgen::PublicKeyData for CsrPublicKey {
-    fn der_bytes(&self) -> &[u8] {
-        &self.der_bytes
-    }
-
-    fn algorithm(&self) -> &rcgen::SignatureAlgorithm {
-        self.algorithm
-    }
-}
-
-fn parse_csr_public_key(csr_pem: &str) -> anyhow::Result<CsrPublicKey> {
-    use picky::x509::csr::Csr;
-    use picky_asn1_x509::{AlgorithmIdentifierParameters, PublicKey as SpkiPublicKey, oids};
-
-    let csr = Csr::from_pem_str(csr_pem).context("parse CSR")?;
-    csr.verify().context("verify CSR signature")?;
-
-    let public_key = csr.public_key();
-    let spki: &picky_asn1_x509::SubjectPublicKeyInfo = public_key.as_ref();
-    let (der_bytes, algorithm) = match &spki.subject_public_key {
-        SpkiPublicKey::Ec(bit_string) => {
-            let AlgorithmIdentifierParameters::Ec(ec_params) = spki.algorithm.parameters() else {
-                bail!("missing EC curve parameters in CSR public key");
-            };
-            let curve_oid: String = ec_params.curve_oid().into();
-            let algorithm = match curve_oid.as_str() {
-                oids::SECP256R1 => &rcgen::PKCS_ECDSA_P256_SHA256,
-                oids::SECP384R1 => &rcgen::PKCS_ECDSA_P384_SHA384,
-                oids::SECP521R1 => &rcgen::PKCS_ECDSA_P521_SHA512,
-                _ => bail!("unsupported EC curve `{curve_oid}` in CSR public key"),
-            };
-            (bit_string.0.payload_view().to_vec(), algorithm)
-        }
-        SpkiPublicKey::Ed(bit_string) => {
-            if !spki.algorithm.is_a(oids::ed25519()) {
-                let alg_oid: String = spki.algorithm.oid().into();
-                bail!("unsupported Edwards key algorithm `{alg_oid}` in CSR public key");
-            }
-            (bit_string.0.payload_view().to_vec(), &rcgen::PKCS_ED25519)
-        }
-        SpkiPublicKey::Rsa(_) => (
-            public_key.to_pkcs1().context("encode RSA public key from CSR")?,
-            &rcgen::PKCS_RSA_SHA256,
-        ),
-        SpkiPublicKey::Mldsa(_) => bail!("unsupported ML-DSA key in CSR"),
-    };
-
-    Ok(CsrPublicKey { der_bytes, algorithm })
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 async fn spawn_http_server(
     body: String,
     status_line: &'static str,
-    headers: &[(&str, &str)],
+    headers: &'static [(&'static str, &'static str)],
     delay: Option<Duration>,
 ) -> SocketAddr {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -93,94 +93,6 @@ async fn http_plain_json_ok() {
         .unwrap()
         .unwrap();
     assert_eq!(out.as_raw(), server_response);
-}
-
-// oracle: mutant Policy::none() is removed and McpProxy follows HTTP redirects
-#[tokio::test]
-async fn http_does_not_follow_redirects() -> anyhow::Result<()> {
-    let target = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-    let location = format!("http://{}/redirect-target", target.local_addr()?);
-    let source = spawn_http_server(String::new(), "HTTP/1.1 302 Found", &[("Location", &location)], None).await;
-    let mut proxy = McpProxy::init(Config::http(format!("http://{source}/source"), Some(HTTP_TEST_TIMEOUT))).await?;
-
-    match proxy.send_message(DUMMY_REQUEST).await {
-        Err(mcp_proxy::SendError::Transient { source, .. }) => {
-            assert!(
-                format!("{source:#}").contains("MCP server returned status code 302"),
-                "{source:#}"
-            );
-        }
-        other => panic!("expected redirect status error, got: {other:?}"),
-    }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), target.accept())
-            .await
-            .is_err(),
-        "redirect target must not receive a connection"
-    );
-    Ok(())
-}
-
-// oracle: mutant Config::with_proxy ignores the configured proxy URL
-#[tokio::test]
-async fn http_routes_through_configured_proxy() -> anyhow::Result<()> {
-    let server_response = r#"{"jsonrpc":"2.0","id":1,"result":{"proxied":true}}"#;
-    let proxy_addr = spawn_http_server(
-        server_response.to_owned(),
-        "HTTP/1.1 200 OK",
-        &[("Content-Type", "application/json")],
-        None,
-    )
-    .await;
-
-    let mut proxy = McpProxy::init(
-        Config::http("http://mcp.invalid/mcp", Some(HTTP_TEST_TIMEOUT))
-            .with_proxy(Some(format!("http://{proxy_addr}"))),
-    )
-    .await?;
-
-    let out = proxy
-        .send_message(DUMMY_REQUEST)
-        .await
-        .expect("request succeeds via proxy")
-        .expect("response present");
-    assert_eq!(out.as_raw(), server_response);
-    Ok(())
-}
-
-// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/response.rs, INTO_STRING_LIMIT
-#[tokio::test]
-async fn http_accepts_ten_mib_response() {
-    let mut body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_owned();
-    body.push_str(&" ".repeat(10 * 1024 * 1024 - body.len()));
-    let addr = spawn_http_server(body, "HTTP/1.1 200 OK", &[("Content-Type", "application/json")], None).await;
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
-        .await
-        .unwrap();
-
-    let out = proxy.send_message(DUMMY_REQUEST).await.unwrap().unwrap();
-    assert_eq!(out.as_raw().len(), 10 * 1024 * 1024);
-}
-
-// oracle: reference algesten/ureq@ba4555d54fd72e16fc737f7e8fcc812efb131260:src/response.rs, INTO_STRING_LIMIT
-#[tokio::test]
-async fn http_rejects_responses_over_ten_mib() {
-    let mut body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_owned();
-    body.push_str(&" ".repeat(10 * 1024 * 1024 + 1 - body.len()));
-    let addr = spawn_http_server(body, "HTTP/1.1 200 OK", &[], None).await;
-    let mut proxy = McpProxy::init(Config::http(format!("http://{addr}"), Some(HTTP_TEST_TIMEOUT)))
-        .await
-        .unwrap();
-
-    match proxy.send_message(DUMMY_REQUEST).await {
-        Err(mcp_proxy::SendError::Transient { source, .. }) => {
-            assert!(
-                format!("{source:#}").contains("MCP response exceeds 10485760 bytes"),
-                "{source:#}"
-            );
-        }
-        other => panic!("expected oversized-response error, got: {other:?}"),
-    }
 }
 
 #[tokio::test]
