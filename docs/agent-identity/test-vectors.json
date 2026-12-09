@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Shared test vectors for docs/agent-identity/CONTRACT.agent-identity.md. Timestamps are Unix seconds. Signatures are ECDSA P-384 / SHA-384, raw 96-byte r||s with each half left-padded to 48 bytes, generated with RFC 6979 deterministic nonces. Keys are test-only.",
+  "description": "Shared test vectors for docs/agent-identity/CONTRACT.agent-identity.md. Timestamps are Unix seconds. Signatures are ECDSA P-384 / SHA-384, raw 96-byte r||s with each half left-padded to 48 bytes, generated with RFC 6979 deterministic nonces. Keys are test-only. Each test key derives from a UTF-8 seed: a P-384 key is d = SHA-384(seed) mod n and a P-256 key d = SHA-256(seed) mod n, with the seed `agent-identity test vector key.<name>` for `keys`, `agent-identity test vector root` for the root, `agent-identity test vector csr.<name>` for each csr entry (csr.rsa_key derives its RSA key as verify_vectors.py's rsa_test_key states), and `agent-identity test vector p256-signer` for the P-256 key whose 64-byte signatures the `p256_signature` cases carry; that P-256 public key is BCL8zf57CPNIN30Bb+Xz3sL2GFy76cGjdl9hQuBJOFjHrackuSnFO/7DcErvwjSU1u+YV5O1C4a15Un0IOg3Ecw= (SEC 1, uncompressed).",
   "evaluation": "For http_signature.cases, a verifier holding the `registered` certificates, an empty nonce store and clock `now` returns `expected` (`ok` or a §5.4 error code) for a request to `endpoint` (renew, connect, confirm or check-in) with the case's `method`. `sequences` run their steps in order against one nonce store. Certificate validity follows the §6 table and §8.2 (renew grace), §5.5 and §5.6 (confirm and check-in: pending or current, unexpired, no grace) and §6 step 4; a certificate is unexpired while `now ≤ notAfter` (§6). In negative cases, `signature_base` is the base that was originally signed, not what a verifier recomputes from the altered request. Key-reuse rules depend on server state and are covered by the conformance suite, not by these vectors. For csr entries, `expected` is the outcome of the §4 CSR checks (key, self-signature, signature algorithm), `ok` or `invalid_request`, and `expected_at` gives the outcome per endpoint, `ok` or a §5.4 error code: `enroll` with a valid token whose `u` is the entry's `enrollment_url`, or any valid token when it has none, and `renew` signed by an identity that holds no certificate for the CSR's key.",
   "keys": [
     {
@@ -148,6 +148,16 @@
       "enrollment_url": "https://example.test/dvls",
       "csr": "MIIBFzCBnQIBADASMRAwDgYDVQQDDAdpZ25vcmVkMEYwEAYHKoZIzj0CAQYFK4EEACIDMgAC9JnpGaSmQhEdQ0co44kK0TYuhdVIS9T/W4K9lv4Pl9WePH9mW6He9CMxSfAWrRZ9oDwwOgYJKoZIhvcNAQkOMS0wKzApBgorBgEEAYH9WQEBBBsWGWh0dHBzOi8vZXhhbXBsZS50ZXN0L2R2bHMwCgYIKoZIzj0EAwMDaQAwZgIxANgKoWEOC3XHMlOg+cjP83bgC/BAy+3jDYFZ1sH6iQUvOXiYapREIccyje70SLiQDwIxAORLBSFpAUYg+N6Pj/Two7KmKCM4FTIjbOqyXXoqyYJOjnwAkbU65j2ktYV6mwKvAA==",
       "public_key_sec1": "AvSZ6RmkpkIRHUNHKOOJCtE2LoXVSEvU/1uCvZb+D5fVnjx/Zluh3vQjMUnwFq0WfQ==",
+      "expected": "invalid_request",
+      "expected_at": {
+        "enroll": "invalid_request",
+        "renew": "invalid_request"
+      }
+    },
+    "rsa_key": {
+      "description": "`valid`'s layout for an RSA 2048-bit key (rsaEncryption), self-signed with sha384WithRSAEncryption (PKCS #1 v1.5), the signature algorithm an RSA key forces, so its key and its signature algorithm fail (§4); its key derives from its seed by verify_vectors.py's rsa_test_key",
+      "enrollment_url": "https://example.test/dvls",
+      "csr": "MIICkzCCAXsCAQAwEjEQMA4GA1UEAwwHaWdub3JlZDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAPuFGOdwC7icLUYDTkIvnwnvR/5C61YhIhdutmu5n0eZNVyUXr1fYgDvasD3eZ9aLyOt/Mc77pXhoVVFwjLYj7+DgRM/lvhB4fI9k7ucb4fFEGIMt6TIDfQJJh2QfBj1QcFunc9ZHBEF0gwaC9TZdd5BpoFNDbXYn69xAwAgZ3ver4Z0WgtSKK1JPcvckk1APuyAdPS9d/vi9a24ANP+NTXCZonkaMWNdKmfFTuXA1jy/3B/BJJCwlDK2G42OFEUXQJNK2uEZ24n/OuTL+H5CGKBMsYBvf6sL5NTaBjogSuiQiryWMyTgsyU93SuVLXhPqAIG89pH8s8ZCGz8zeA0aUCAwEAAaA8MDoGCSqGSIb3DQEJDjEtMCswKQYKKwYBBAGB/VkBAQQbFhlodHRwczovL2V4YW1wbGUudGVzdC9kdmxzMA0GCSqGSIb3DQEBDAUAA4IBAQBGurCoKShtylRRK18WB1R7dejbLR/bYegwvnxlPQimKTZoaRB06JraZuNvemqJAXoJnraZlXwejpNM9Xc/y4ZNjtz6DsYMQGkjbVxGBu0bsNZ/nUrVYiLLrYsjF8n3nPne97WZm1rN6wwM23PuzEW0j1m0kpXA+ep+yhcwS04RmIh7y8Mw3xE2gF6pAp2TKgVFnM6/ujmHXQkTXiuey9g1HV6xYQwxKBY68xEHv4F1WzOI2oUesB/Rnb7ycnJqUMdF/UmzSJu+NSEf3L7BSjS96shqfScEljQEmWp1cDjaMGowafIgM1S6bd3Dzxzuh56cHBkoXl4is6osFejJSdlv",
       "expected": "invalid_request",
       "expected_at": {
         "enroll": "invalid_request",
@@ -1231,6 +1241,36 @@
         "body": "{\"csr\":\"MIIBGzCBogIBADASMRAwDgYDVQQDDAdpZ25vcmVkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEio5mhP4rzvshAj6VklFZ0KB+eHpGvGzqeJza12EWy8C2KP+R00yFaRA674hjj4zHg3VrupbW2pumc11iCunU4XT+GUmfM7e+mQHjdOWuISmbTThAd6XjFgrBsZ8wuV0MoBEwDwYJKoZIhvcNAQkOMQIwADAKBggqhkjOPQQDAwNoADBlAjEA8bE2qUgoYTP+Fb8t7hEQ+A1/Wo9xAOzbQP6wczrPE5UXvcDd+6YDfcZqcc6VKomRAjAM3YI/YQXHylvQ28VmNGUnFs6OYqF7feQdoyVGR3JpP2p+MSD2ry7OC2wQXbZ1swg=\",\"metadata\":{\"hostname\":\"vector-host\",\"os_name\":\"Linux\"}}"
       },
       {
+        "name": "signature_leading_zero_removed",
+        "description": "`valid_renew_r_zero_padded_low_byte`'s signature with the leading 0x00 of r removed: 95 bytes, as a signer that does not left-pad r sends, differing from that accepted case in length only (step 5)",
+        "endpoint": "renew",
+        "method": "POST",
+        "now": 1790000000,
+        "headers": {
+          "content-digest": "sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:",
+          "signature-input": "sig=(\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"ST9D7cDomDaGWY0CWA3dQA\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
+          "signature": "sig=:NZyBonCzY/4gjlOwiGaVDeXWfi7LIkRIkbBAnlc8r53n7LuXz1jT44KOVeNpQ9/c6oM/1k5lm1VoPF8VcQiGBlPuYZKpQ3UGgfBfIECCsOp+Km5xfva5HUJvUsuP6F4=:"
+        },
+        "signature_base": "\"@method\": POST\n\"content-digest\": sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:\n\"@signature-params\": (\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"ST9D7cDomDaGWY0CWA3dQA\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
+        "expected": "signature_invalid",
+        "body": "{\"csr\":\"MIIBGzCBogIBADASMRAwDgYDVQQDDAdpZ25vcmVkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEio5mhP4rzvshAj6VklFZ0KB+eHpGvGzqeJza12EWy8C2KP+R00yFaRA674hjj4zHg3VrupbW2pumc11iCunU4XT+GUmfM7e+mQHjdOWuISmbTThAd6XjFgrBsZ8wuV0MoBEwDwYJKoZIhvcNAQkOMQIwADAKBggqhkjOPQQDAwNoADBlAjEA8bE2qUgoYTP+Fb8t7hEQ+A1/Wo9xAOzbQP6wczrPE5UXvcDd+6YDfcZqcc6VKomRAjAM3YI/YQXHylvQ28VmNGUnFs6OYqF7feQdoyVGR3JpP2p+MSD2ry7OC2wQXbZ1swg=\",\"metadata\":{\"hostname\":\"vector-host\",\"os_name\":\"Linux\"}}"
+      },
+      {
+        "name": "signature_trailing_byte",
+        "description": "`valid_renew`'s signature followed by one 0x00 byte: 97 bytes, differing from that accepted case in length only (step 5)",
+        "endpoint": "renew",
+        "method": "POST",
+        "now": 1790000000,
+        "headers": {
+          "content-digest": "sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:",
+          "signature-input": "sig=(\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
+          "signature": "sig=:nsBHy5uI5k5o8QDX+SG3rPGBoJrDED11B0oyUOGppQgv71d7bzmEc3FJsiC7YsG09r9U8hXcMBHAldxapZxpzr3zwL29lTYFHyW+2m4N6wJRhDbfnmQgist3V90cVChcAA==:"
+        },
+        "signature_base": "\"@method\": POST\n\"content-digest\": sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:\n\"@signature-params\": (\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
+        "expected": "signature_invalid",
+        "body": "{\"csr\":\"MIIBGzCBogIBADASMRAwDgYDVQQDDAdpZ25vcmVkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEio5mhP4rzvshAj6VklFZ0KB+eHpGvGzqeJza12EWy8C2KP+R00yFaRA674hjj4zHg3VrupbW2pumc11iCunU4XT+GUmfM7e+mQHjdOWuISmbTThAd6XjFgrBsZ8wuV0MoBEwDwYJKoZIhvcNAQkOMQIwADAKBggqhkjOPQQDAwNoADBlAjEA8bE2qUgoYTP+Fb8t7hEQ+A1/Wo9xAOzbQP6wczrPE5UXvcDd+6YDfcZqcc6VKomRAjAM3YI/YQXHylvQ28VmNGUnFs6OYqF7feQdoyVGR3JpP2p+MSD2ry7OC2wQXbZ1swg=\",\"metadata\":{\"hostname\":\"vector-host\",\"os_name\":\"Linux\"}}"
+      },
+      {
         "name": "invalid_extra_parameter_renew",
         "description": "Correctly signed renew with an extra valued parameter (step 1)",
         "endpoint": "renew",
@@ -1580,6 +1620,21 @@
         },
         "signature_base": "\"@method\": POST\n\"@signature-params\": (\"@method\");created=1790000000;expires=1790000060;nonce=\"HJXeu-sR5mahMYI-s0P80Q\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"connect\"",
         "expected": "ok"
+      },
+      {
+        "name": "valid_renew_r_zero_padded_low_byte",
+        "description": "Valid renew whose signature's r is zero-padded and its second byte, 0x35, is below 0x80: r < 2^375, so a minimal two's-complement encoding of r (a DER INTEGER, a Java BigInteger) is 47 bytes as well and still needs the left padding (the nonce is the first of base64url(SHA-256(\"agent-identity test vector zero-padded nonce <i>\")[:16]) that gives this, i = 270)",
+        "endpoint": "renew",
+        "method": "POST",
+        "now": 1790000000,
+        "headers": {
+          "content-digest": "sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:",
+          "signature-input": "sig=(\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"ST9D7cDomDaGWY0CWA3dQA\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
+          "signature": "sig=:ADWcgaJws2P+II5TsIhmlQ3l1n4uyyJESJGwQJ5XPK+d5+y7l89Y0+OCjlXjaUPf3OqDP9ZOZZtVaDxfFXEIhgZT7mGSqUN1BoHwXyBAgrDqfipucX72uR1Cb1LLj+he:"
+        },
+        "signature_base": "\"@method\": POST\n\"content-digest\": sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:\n\"@signature-params\": (\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"ST9D7cDomDaGWY0CWA3dQA\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
+        "expected": "ok",
+        "body": "{\"csr\":\"MIIBGzCBogIBADASMRAwDgYDVQQDDAdpZ25vcmVkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEio5mhP4rzvshAj6VklFZ0KB+eHpGvGzqeJza12EWy8C2KP+R00yFaRA674hjj4zHg3VrupbW2pumc11iCunU4XT+GUmfM7e+mQHjdOWuISmbTThAd6XjFgrBsZ8wuV0MoBEwDwYJKoZIhvcNAQkOMQIwADAKBggqhkjOPQQDAwNoADBlAjEA8bE2qUgoYTP+Fb8t7hEQ+A1/Wo9xAOzbQP6wczrPE5UXvcDd+6YDfcZqcc6VKomRAjAM3YI/YQXHylvQ28VmNGUnFs6OYqF7feQdoyVGR3JpP2p+MSD2ry7OC2wQXbZ1swg=\",\"metadata\":{\"hostname\":\"vector-host\",\"os_name\":\"Linux\"}}"
       }
     ],
     "sequences": [
@@ -1622,7 +1677,7 @@
     ]
   },
   "channel_proof": {
-    "description": "CONTRACT.agent-identity.md §7.3 step 3; `connect_case` is the opening request whose nonce is bound",
+    "description": "CONTRACT.agent-identity.md §7.3 step 3; `connect_case` is the opening request whose nonce is bound; a case with a `challenge` and `message_hex` of its own is a proof over that challenge instead",
     "device": "device-a",
     "public_key_sec1": "BFiioFJbSKq28a8kZlwoEMCl0Eu/rkRIxVQe87aZuHImSV2wSyfjK7IcOzHF7HpkM5UItmOQLXSeqWhaJtSlm7ktdbBNNwvjWeq4pxZAB/fk9v84pTXQLCofGy/DIRSEmw==",
     "challenge": "Kuh+KNSTvWfxK0KPCBt6xx2cKKvS6+WLnUAuRlt9dFY=",
@@ -1634,6 +1689,14 @@
         "name": "valid",
         "description": "Proof over domain || 0x00 || challenge || nonce; its r is zero-padded: r < 2^376, so its 48-byte half begins with 0x00 (the challenge is the first SHA-256(\"agent-identity test vector channel challenge <i>\") that gives this, i = 16)",
         "proof": "AOdGopDcKOymBtBzarEYYfkj/s7XU98NV4QhSpuGLL2rQ5XA0HokYIIj4V/U5DwECS7VvA8FHxvY7Wtvat0qbbjFCUAf3bF7+ApggIwDvIkB37WLDPAV6HZ7xSDABNzP",
+        "expected_valid": true
+      },
+      {
+        "name": "valid_r_zero_padded_low_byte",
+        "description": "Proof over domain || 0x00 || its own challenge || nonce; its r is zero-padded and its second byte, 0x42, is below 0x80: r < 2^375, so a minimal two's-complement encoding of r (a DER INTEGER, a Java BigInteger) is 47 bytes as well and still needs the left padding (the challenge is the first SHA-256(\"agent-identity test vector channel challenge <i>\") that gives this, i = 1586)",
+        "challenge": "H14oL3B8DOD7BgFd3gx6ZxanSdNUz3JrPf9epwOzc9Q=",
+        "message_hex": "6465766f6c7574696f6e732d6167656e742d6964656e746974792f76312f6368616e6e656c2d70726f6f66001f5e282f707c0ce0fb06015dde0c7a6716a749d354cf726b3dff5ea703b373d445424553457851564668635947526f62484230654877",
+        "proof": "AEKAJDruYSETQfonrBrSs3AbhVUZK3CM0B5sBXxMJ8Gm5n2SowYQM6hNO0Hqqh3VbNXjZfS2C1GD0E5zK89TA73g9DBbk+zIuSGmMf4+HN+RXgBqLrjqoozl/Vx5voTq",
         "expected_valid": true
       },
       {
@@ -1679,10 +1742,42 @@
         "expected_valid": false
       },
       {
+        "name": "leading_zero_removed",
+        "description": "`valid`'s proof with the leading 0x00 of r removed: 95 bytes, as a signer that does not left-pad r sends, differing from `valid` in length only",
+        "proof": "50aikNwo7KYG0HNqsRhh+SP+ztdT3w1XhCFKm4YsvatDlcDQeiRggiPhX9TkPAQJLtW8DwUfG9jta29q3SptuMUJQB/dsXv4CmCAjAO8iQHftYsM8BXodnvFIMAE3M8=",
+        "expected_valid": false
+      },
+      {
+        "name": "trailing_byte",
+        "description": "`valid`'s proof followed by one 0x00 byte: 97 bytes, differing from `valid` in length only",
+        "proof": "AOdGopDcKOymBtBzarEYYfkj/s7XU98NV4QhSpuGLL2rQ5XA0HokYIIj4V/U5DwECS7VvA8FHxvY7Wtvat0qbbjFCUAf3bF7+ApggIwDvIkB37WLDPAV6HZ7xSDABNzPAA==",
+        "expected_valid": false
+      },
+      {
         "name": "empty",
         "description": "Empty proof",
         "proof": "",
         "expected_valid": false
+      }
+    ]
+  },
+  "rfc6979_a_2_6": {
+    "description": "RFC 6979 Appendix A.2.6 (ECDSA, 384 bits, prime field: NIST P-384) known answers with SHA-384: private key x, public key (Ux, Uy), and the deterministic r and s for each message, hex as the RFC prints them; `signature` is r||s, the section 6 encoding",
+    "x": "6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D896D5724E4C70A825F872C9EA60D2EDF5",
+    "ux": "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13",
+    "uy": "8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720",
+    "cases": [
+      {
+        "message": "sample",
+        "r": "94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46",
+        "s": "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8",
+        "signature": "lO27kqXsuKrUc25WxpGRaz+IFAZmzp+nPWTE6pWtEzyBpkgVLkSs+W423R6A+r5Gme9K6xXxeM6h/kDbJgMTjxMOdAoZYkUmIDtjUdCjqU+jKcFFeG5nnnuCxxo4YorI"
+      },
+      {
+        "message": "test",
+        "r": "8203B63D3C853E8D77227FB377BCF7B7B772E97892A80F36AB775D509D7A5FEB0542A7F0812998DA8F1DD3CA3CF023DB",
+        "s": "DDD0760448D42D8A43AF45AF836FCE4DE8BE06B485E9B61B827C2F13173923E06A739F040649A667BF3B828246BAA5A5",
+        "signature": "ggO2PTyFPo13In+zd7z3t7dy6XiSqA82q3ddUJ16X+sFQqfwgSmY2o8d08o88CPb3dB2BEjULYpDr0Wvg2/OTei+BrSF6bYbgnwvExc5I+Bqc58EBkmmZ787goJGuqWl"
       }
     ]
   }
