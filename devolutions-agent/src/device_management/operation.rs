@@ -4181,6 +4181,7 @@ mod tests {
             };
             assert!(!result.success);
             assert!(!result.error.is_empty());
+            // oracle: mutant recorded failure diagnostics grow past the bounded error limit
             assert!(result.error.len() <= MAX_ERROR_BYTES);
         }
         Ok(())
