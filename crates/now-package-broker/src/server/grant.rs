@@ -235,7 +235,7 @@ fn check_request(request: &PackageRequest) -> Result<(), (ErrorCode, &'static st
     if !evaluator::source_name_is_unambiguous_for_manager(request.manager, &request.source.name) {
         return Err((
             ErrorCode::ValidationFailed,
-            "package source name has unsupported leading, trailing, default-ignorable, or wildcard characters",
+            crate::remote_grant::AMBIGUOUS_SOURCE_NAME_ERROR,
         ));
     }
 

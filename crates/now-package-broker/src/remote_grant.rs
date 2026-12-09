@@ -45,6 +45,81 @@ impl fmt::Debug for RemoteGrant {
     }
 }
 
+/// The Broker request fields a grant binds, before a target SID or request ID is attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRequest {
+    pub operation: Operation,
+    pub manager: ManagerName,
+    /// Broker `Source.Name`, compared exactly without Unicode normalization; empty selects the default or no feed.
+    pub source_name: String,
+    /// Authority-authorized `Source.Url`, compared exactly; `None` authorizes no URL.
+    /// Whether a manager honors or safely handles it is for the integration to decide.
+    pub source_url: Option<String>,
+    pub package_id: PackageIdentifier,
+    /// Exact requested version, or `None` when no version is requested.
+    pub version: Option<VersionString>,
+    pub scope: Option<Scope>,
+    pub requested_elevation: Elevation,
+    /// Fixed `Options.NoUpgrade` value the request must carry.
+    ///
+    /// The Agent sets it for WinGet installs so an install cannot upgrade an existing package.
+    pub no_upgrade: bool,
+}
+
+impl GrantRequest {
+    /// Validates the exact [`PackageRequest`] a grant for these fields authorizes against the Broker's source-name and
+    /// remote-grant command rules; see the "Package operations" section of [`CONTRACT.package-management.md`][contract].
+    ///
+    /// [contract]: ../../../agent-channel-proto/CONTRACT.package-management.md#operations
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !source_fits(self) {
+            anyhow::bail!("{}", IssueError::InvalidSource);
+        }
+        let request = canonical_request(self, &Uuid::nil());
+        if !crate::evaluator::source_name_is_unambiguous_for_manager(request.manager, &request.source.name) {
+            anyhow::bail!(AMBIGUOUS_SOURCE_NAME_ERROR);
+        }
+        if request.client.requested_elevation == Elevation::Elevated {
+            if request.options.scope != Some(Scope::Machine) {
+                anyhow::bail!("a user-scope operation cannot be elevated");
+            }
+            if request.manager != ManagerName::Winget {
+                anyhow::bail!("elevated execution is supported only for WinGet");
+            }
+        }
+        crate::command_builder::build_remote_grant_command(&request).map(|_| ())
+    }
+
+    /// Attaches `target_sid` so [`RemoteGrantStore::issue`] can mint a grant for these fields.
+    pub fn into_spec(self, target_sid: Sid) -> GrantSpec {
+        GrantSpec {
+            operation: self.operation,
+            manager: self.manager,
+            source_name: self.source_name,
+            source_url: self.source_url,
+            package_id: self.package_id,
+            version: self.version,
+            scope: self.scope,
+            requested_elevation: self.requested_elevation,
+            target_sid,
+            no_upgrade: self.no_upgrade,
+        }
+    }
+}
+
+pub(crate) const AMBIGUOUS_SOURCE_NAME_ERROR: &str =
+    "package source name has unsupported leading, trailing, default-ignorable, or wildcard characters";
+
+/// Whether `spec`'s source name and URL fit its operation: an install needs a source name, an uninstall has no
+/// source, and an update with an empty name has no URL.
+fn source_fits(spec: &GrantRequest) -> bool {
+    match spec.operation {
+        Operation::Install => !spec.source_name.is_empty(),
+        Operation::Update => !spec.source_name.is_empty() || spec.source_url.is_none(),
+        Operation::Uninstall => spec.source_name.is_empty() && spec.source_url.is_none(),
+    }
+}
+
 /// The authority fields a grant is bound to.
 #[derive(Debug, Clone)]
 pub struct GrantSpec {
@@ -66,6 +141,22 @@ pub struct GrantSpec {
     ///
     /// The Agent sets it for WinGet installs so an install cannot upgrade an existing package.
     pub no_upgrade: bool,
+}
+
+impl GrantSpec {
+    fn request(&self) -> GrantRequest {
+        GrantRequest {
+            operation: self.operation,
+            manager: self.manager,
+            source_name: self.source_name.clone(),
+            source_url: self.source_url.clone(),
+            package_id: self.package_id.clone(),
+            version: self.version.clone(),
+            scope: self.scope,
+            requested_elevation: self.requested_elevation,
+            no_upgrade: self.no_upgrade,
+        }
+    }
 }
 
 /// A newly issued grant and the broker request ID it is bound to.
@@ -346,18 +437,13 @@ impl RemoteGrantStore {
     }
 
     fn issue_at(&self, now: Instant, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
-        // An empty name authorizes the manager's default feed (update) or no feed at all (uninstall); never an install.
-        let source_fits = match spec.operation {
-            Operation::Install => !spec.source_name.is_empty(),
-            Operation::Update => !spec.source_name.is_empty() || spec.source_url.is_none(),
-            Operation::Uninstall => spec.source_name.is_empty() && spec.source_url.is_none(),
-        };
-        if !source_fits {
+        let grant_request = spec.request();
+        if !source_fits(&grant_request) {
             return Err(IssueError::InvalidSource);
         }
 
         let request_id = Uuid::new_v4();
-        let request = comparable(&canonical_request(&spec, &request_id)).ok_or(IssueError::Unserializable)?;
+        let request = comparable(&canonical_request(&grant_request, &request_id)).ok_or(IssueError::Unserializable)?;
 
         let mut secret = [0u8; 32];
         secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -438,7 +524,7 @@ impl RemoteGrantStore {
 /// so a new field gets an explicit decision rather than silently authorizing any value.
 /// UNTESTED: this exhaustiveness is checked only by the compiler, so on a `now-policy-api` upgrade
 /// give each new field a fixed safe value here or bind it in the grant.
-fn canonical_request(spec: &GrantSpec, request_id: &Uuid) -> PackageRequest {
+fn canonical_request(spec: &GrantRequest, request_id: &Uuid) -> PackageRequest {
     PackageRequest {
         request_kind: api::PackageRequestKind,
         request_version: api::API_VERSION_STR.into(),
@@ -1282,5 +1368,96 @@ mod tests {
             "a late update must not resurrect an evicted record"
         );
         assert_eq!(store.outcome(&first.grant, &first.request_id), OutcomeSummary::Unknown);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn grant_request_validation_rejects_chocolatey_source_types() {
+        let mut request = GrantRequest {
+            operation: Operation::Install,
+            manager: ManagerName::Chocolatey,
+            source_name: "community".to_owned(),
+            source_url: None,
+            package_id: PackageIdentifier("git".to_owned()),
+            version: None,
+            scope: Some(Scope::Machine),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        request.validate().expect("configured Chocolatey source is valid");
+
+        for source_name in ["python", "123"] {
+            request.source_name = source_name.to_owned();
+            let error = request.validate().expect_err("Chocolatey source type must be rejected");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "Chocolatey package source name '{source_name}' selects a Chocolatey source type, not a configured source"
+                )
+            );
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn grant_request_validation_rejects_ambiguous_sources_and_unsupported_versions() {
+        let powershell = GrantRequest {
+            operation: Operation::Install,
+            manager: ManagerName::PowerShell,
+            source_name: "PSGallery".to_owned(),
+            source_url: None,
+            package_id: PackageIdentifier("Pester".to_owned()),
+            version: None,
+            scope: Some(Scope::User),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        powershell.validate().expect("exact PowerShell repository is valid");
+        for source_name in [" PSGallery ", "PS*", "PS\u{00AD}Gallery"] {
+            GrantRequest {
+                source_name: source_name.to_owned(),
+                ..powershell.clone()
+            }
+            .validate()
+            .expect_err("ambiguous source name must be rejected");
+        }
+
+        let scoop_update = GrantRequest {
+            operation: Operation::Update,
+            manager: ManagerName::Scoop,
+            source_name: String::new(),
+            source_url: None,
+            package_id: PackageIdentifier("7zip".to_owned()),
+            version: None,
+            scope: Some(Scope::User),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        scoop_update.validate().expect("unversioned Scoop update is valid");
+        GrantRequest {
+            version: Some(VersionString("26.05".to_owned())),
+            ..scoop_update
+        }
+        .validate()
+        .expect_err("versioned Scoop update must be rejected");
+
+        let vcpkg_install = GrantRequest {
+            operation: Operation::Install,
+            manager: ManagerName::Vcpkg,
+            source_name: "x64-windows".to_owned(),
+            source_url: None,
+            package_id: PackageIdentifier("zlib".to_owned()),
+            version: None,
+            scope: Some(Scope::User),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        vcpkg_install.validate().expect("unversioned vcpkg install is valid");
+        GrantRequest {
+            version: Some(VersionString("1.3.1".to_owned())),
+            ..vcpkg_install
+        }
+        .validate()
+        .expect_err("versioned vcpkg install must be rejected");
     }
 }

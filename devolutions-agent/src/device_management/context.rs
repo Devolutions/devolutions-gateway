@@ -186,6 +186,11 @@ impl DeviceManagementContext {
 
 #[cfg(all(test, windows))]
 impl DeviceManagementContext {
+    pub(super) fn with_journal_for_test(mut self, journal: Arc<OperationJournal>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
     pub(crate) fn with_full_journal_for_test(mut self, data_dir: &Utf8Path) -> anyhow::Result<Self> {
         let mut journal = OperationJournal::open(data_dir)?;
         journal.exhaust_index_for_test();
