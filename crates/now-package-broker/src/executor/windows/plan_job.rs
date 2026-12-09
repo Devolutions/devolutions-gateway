@@ -215,7 +215,8 @@ impl PlanJob {
                 return self.end_past_deadline();
             }
             if deadline <= Instant::now() {
-                let mut failed = false;
+                // The runs that refused termination, with the error of each.
+                let mut refused = Vec::new();
                 for process in &pending {
                     // UNTESTED: Each run ended at the deadline is logged with its process ID and image path.
                     // The plan keeps the result of its own command, so this log is the only record that a run was ended; tests don't capture the log.
@@ -229,22 +230,8 @@ impl PlanJob {
                         image, "Terminating a leftover Chocolatey run still going at the plan's deadline"
                     );
                     if let Err(error) = process.terminate(TERMINATED_EXIT_CODE) {
-                        // A run that exited since the check can't be terminated any more, which is no failure.
-                        // UNTESTED: A run that exits between the check and its termination doesn't count as a failed termination, which would end the whole job.
-                        // Tests can't make a run exit at that point; when changing this, check that the code here reads whether the run has exited, not the termination's error.
-                        if process.wait(Some(0)).is_ok_and(|status| status != WAIT_TIMEOUT) {
-                            continue;
-                        }
-                        warn!(%error, "Failed to terminate a leftover Chocolatey run");
-                        failed = true;
+                        refused.push((process, error));
                     }
-                }
-                if failed {
-                    // UNTESTED: A failed termination of a run that is still going at the deadline ends the whole job.
-                    // A run that stays alive would be found again at every listing, and would delete the cleanup folders after the plan released them.
-                    // Tests can't make a termination fail; when changing this, check that the job is ended and the loop stops.
-                    self.terminate()?;
-                    break;
                 }
 
                 // A run that just ended may have started another, which the next listing finds.
@@ -253,6 +240,27 @@ impl PlanJob {
                     let remaining = until.saturating_duration_since(Instant::now());
                     let _ = process.wait(Some(u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX)));
                 }
+
+                // Windows refuses to terminate a process that is already exiting, and a wait reports it exited only once it has, which a loaded machine delays.
+                // A member that is exiting is pending as a Chocolatey run whatever its image once its image path can't be read any more, which happens before the exit ends.
+                // So a refusal is a failure only if the run is still going after the wait; ending the whole job at the refusal would end the leftovers that should keep running.
+                let mut failed = false;
+                for (process, error) in refused {
+                    if !process.wait(Some(0)).is_ok_and(|status| status != WAIT_TIMEOUT) {
+                        warn!(
+                            pid = process.process_id().ok(),
+                            %error,
+                            "Failed to terminate a leftover Chocolatey run"
+                        );
+                        failed = true;
+                    }
+                }
+                if failed {
+                    // A run that stays alive would be found again at every listing, and would delete the cleanup folders after the plan released them.
+                    self.terminate()?;
+                    break;
+                }
+
                 terminated.extend(pending);
                 continue;
             }
@@ -710,6 +718,84 @@ mod tests {
         assert!(
             !exits_within(&other, 2),
             "a leftover that is not a Chocolatey run was ended"
+        );
+    }
+
+    /// Release a job that holds a leftover the plan keeps, with its deadline passed, and whose first listing also finds a Chocolatey run that refuses termination, which the test ends `end_run_after` that listing if given; return the leftover.
+    ///
+    /// The run refuses termination because the release gets no right to terminate it, as Windows refuses to terminate a process that is already exiting.
+    fn release_with_a_run_that_refuses_termination(
+        reaper: &mut Reaper,
+        end_run_after: Option<Duration>,
+    ) -> Arc<Process> {
+        let job = PlanJob::create().expect("create the job");
+        let kept = reaper.push(start_in_job(&job, &ping(), SLEEP_SECONDS).expect("start the leftover the plan keeps"));
+        let started = Instant::now();
+        let mut run: Option<Arc<Process>> = None;
+
+        job.release_listing_with(
+            started,
+            started + Duration::from_secs(60),
+            &CancellationToken::new(),
+            &mut |job| {
+                let mut listing = job.listing()?;
+                if run.is_none() {
+                    // Started at the first listing, so that the run is still going when the release checks it.
+                    let child = std::process::Command::new(ping())
+                        .args(["-n", &SLEEP_SECONDS.to_string(), "127.0.0.1"])
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .context("start the run")?;
+                    let started_run = run.insert(reaper.adopt(child.id()));
+                    if let Some(delay) = end_run_after {
+                        // Ended by the test rather than on its own, so that a slow start of the run can't keep it going past the release's wait.
+                        let started_run = Arc::clone(started_run);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(delay);
+                            let _ = started_run.terminate(TERMINATED_EXIT_CODE);
+                        });
+                    }
+                    listing.members.push(Member {
+                        process: Process::get_by_pid(
+                            started_run.process_id()?,
+                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                        )?,
+                        may_be_chocolatey: true,
+                    });
+                }
+                Ok(listing)
+            },
+        )
+        .expect("release the job");
+
+        kept
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn a_leftover_chocolatey_run_that_refuses_termination_then_exits_leaves_the_other_leftovers_running() {
+        let mut reaper = Reaper(Vec::new());
+
+        // The run stands for one that Windows is still ending at the deadline, which refuses termination and exits shortly after.
+        // A second is well within the release's wait for the runs it terminated.
+        let kept = release_with_a_run_that_refuses_termination(&mut reaper, Some(Duration::from_secs(1)));
+
+        assert!(
+            !exits_within(&kept, 2),
+            "a leftover that is not a Chocolatey run was ended because a run that was exiting refused termination"
+        );
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    fn a_leftover_chocolatey_run_that_refuses_termination_and_keeps_running_ends_the_whole_job() {
+        let mut reaper = Reaper(Vec::new());
+
+        let kept = release_with_a_run_that_refuses_termination(&mut reaper, None);
+
+        assert!(
+            exits_within(&kept, 30),
+            "a Chocolatey run that refused termination kept running, and the release left the job's other processes running"
         );
     }
 
