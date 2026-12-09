@@ -4,6 +4,9 @@ name: Nightly production build
 # whose link-time optimization and stripping can fail where release succeeds.
 # Building production every night shows such a failure within a day rather than at release time.
 # The run saves no cache, and ci.yml uploads no prerelease for a scheduled run.
+# UNTESTED: only the schedule starts this workflow, so no pull request runs it; when changing it, or the conditions in
+# ci.yml that read the event name, check on the next nightly run that it built production, saved no cache entry,
+# skipped the prerelease upload and, on a failure, notified Slack.
 
 on:
   schedule:
