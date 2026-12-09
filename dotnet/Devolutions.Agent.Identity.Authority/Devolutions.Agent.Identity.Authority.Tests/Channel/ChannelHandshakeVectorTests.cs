@@ -10,6 +10,7 @@ public class ChannelHandshakeVectorTests
 
     // Step 4: a proof that does not verify closes the stream with signature_invalid.
     // Each failing case changes the key, one part of the signed bytes, or the encoding of the proof.
+    // A case with a challenge of its own proves over that challenge, so the stream sends it.
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §channel-sequence
     // oracle: reference docs/agent-identity/test-vectors.json channel_proof
     [Theory]
@@ -17,7 +18,7 @@ public class ChannelHandshakeVectorTests
     public async Task CaseMatchesItsExpectedValidity(string name)
     {
         ChannelProofCaseVector vector = Vectors.Case(name);
-        ChannelOpening opening = await VectorChannel.OpenAsync();
+        ChannelOpening opening = await VectorChannel.OpenAsync(challenge: vector.Challenge);
 
         ChannelHandshakeResult result =
             await opening.VerifyHelloAsync(VectorChannel.HelloMessage(opening, vector.Proof));
@@ -36,5 +37,20 @@ public class ChannelHandshakeVectorTests
         byte[] input = ChannelProof.BuildInput(Vectors.Challenge, Vectors.ConnectNonce);
 
         Assert.Equal(Convert.ToHexStringLower(Vectors.Message), Convert.ToHexStringLower(input));
+    }
+
+    // The same for a case that proves over a challenge of its own.
+    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §channel-sequence
+    // oracle: reference docs/agent-identity/test-vectors.json channel_proof.cases
+    [Theory]
+    [MemberData(nameof(VectorData.ChannelProofCaseWithOwnChallengeNames), MemberType = typeof(VectorData))]
+    public void ProofInputOverItsOwnChallengeIsTheCaseMessage(string name)
+    {
+        ChannelProofCaseVector vector = Vectors.Case(name);
+        byte[] message = Assert.IsType<byte[]>(vector.Message);
+
+        byte[] input = ChannelProof.BuildInput(vector.Challenge, Vectors.ConnectNonce);
+
+        Assert.Equal(Convert.ToHexStringLower(message), Convert.ToHexStringLower(input));
     }
 }

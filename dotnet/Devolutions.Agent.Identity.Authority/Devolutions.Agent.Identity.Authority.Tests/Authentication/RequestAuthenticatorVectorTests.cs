@@ -10,6 +10,31 @@ namespace Devolutions.Agent.Identity.Authority.Tests;
 /// </summary>
 public class RequestAuthenticatorVectorTests
 {
+    // RFC 6979 Appendix A.2.6: the P-384 public key, and the r and s of each message under SHA-384.
+    private const string Rfc6979Ux =
+        "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13";
+
+    private const string Rfc6979Uy =
+        "8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720";
+
+    private const string Rfc6979SampleR =
+        "94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46";
+
+    private const string Rfc6979SampleS =
+        "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8";
+
+    private const string Rfc6979TestR =
+        "8203B63D3C853E8D77227FB377BCF7B7B772E97892A80F36AB775D509D7A5FEB0542A7F0812998DA8F1DD3CA3CF023DB";
+
+    private const string Rfc6979TestS =
+        "DDD0760448D42D8A43AF45AF836FCE4DE8BE06B485E9B61B827C2F13173923E06A739F040649A667BF3B828246BAA5A5";
+
+    private static readonly Dictionary<string, (string R, string S)> Rfc6979Signatures = new()
+    {
+        ["sample"] = (Rfc6979SampleR, Rfc6979SampleS),
+        ["test"] = (Rfc6979TestR, Rfc6979TestS),
+    };
+
     private static HttpSignatureVectors Vectors => TestVectors.Instance.HttpSignature;
 
     public static TheoryData<string> OkCaseNames =>
@@ -85,27 +110,11 @@ public class RequestAuthenticatorVectorTests
     // project, so the primitive fails it if it hashes with another algorithm or reads another signature layout.
     // oracle: spec RFC 6979 §A.2.6
     [Theory]
-    [InlineData(
-        "sample",
-        "94EDBB92A5ECB8AAD4736E56C691916B3F88140666CE9FA73D64C4EA95AD133C81A648152E44ACF96E36DD1E80FABE46",
-        "99EF4AEB15F178CEA1FE40DB2603138F130E740A19624526203B6351D0A3A94FA329C145786E679E7B82C71A38628AC8")]
-    [InlineData(
-        "test",
-        "8203B63D3C853E8D77227FB377BCF7B7B772E97892A80F36AB775D509D7A5FEB0542A7F0812998DA8F1DD3CA3CF023DB",
-        "DDD0760448D42D8A43AF45AF836FCE4DE8BE06B485E9B61B827C2F13173923E06A739F040649A667BF3B828246BAA5A5")]
+    [InlineData("sample", Rfc6979SampleR, Rfc6979SampleS)]
+    [InlineData("test", Rfc6979TestR, Rfc6979TestS)]
     public void Rfc6979P384Sha384SignatureVerifies(string message, string r, string s)
     {
-        using ECDsa publicKey = ECDsa.Create(new ECParameters
-        {
-            Curve = ECCurve.NamedCurves.nistP384,
-            Q = new ECPoint
-            {
-                X = Convert.FromHexString(
-                    "EC3A4E415B4E19A4568618029F427FA5DA9A8BC4AE92E02E06AAE5286B300C64DEF8F0EA9055866064A254515480BC13"),
-                Y = Convert.FromHexString(
-                    "8015D9B72D7D57244EA8EF9AC0C621896708A59367F9DFB9F54CA84B3F1C9DB1288B231C3AE0D4FE7344FD2533264720"),
-            },
-        });
+        using ECDsa publicKey = Rfc6979PublicKey(Rfc6979Ux, Rfc6979Uy);
 
         bool valid = EcdsaP384Signature.Verify(
             publicKey,
@@ -113,6 +122,27 @@ public class RequestAuthenticatorVectorTests
             Convert.FromHexString(r + s));
 
         Assert.True(valid);
+    }
+
+    // The shared file's copy of RFC 6979 Appendix A.2.6 is the RFC's: its key, and for each message its r and s,
+    // whose r‖s is its signature, which verifies.
+    // oracle: spec RFC 6979 §A.2.6
+    // oracle: reference docs/agent-identity/test-vectors.json rfc6979_a_2_6
+    [Theory]
+    [MemberData(nameof(VectorData.Rfc6979Messages), MemberType = typeof(VectorData))]
+    public void Rfc6979VectorHoldsTheRfcValues(string message)
+    {
+        Rfc6979Vector vector = TestVectors.Instance.Rfc6979A26;
+        Rfc6979CaseVector signature = vector.Case(message);
+        using ECDsa publicKey = Rfc6979PublicKey(vector.Ux, vector.Uy);
+
+        bool valid = EcdsaP384Signature.Verify(publicKey, Encoding.UTF8.GetBytes(message), signature.Signature);
+
+        Assert.True(valid);
+        Assert.Equal(Rfc6979Ux, vector.Ux);
+        Assert.Equal(Rfc6979Uy, vector.Uy);
+        Assert.Equal(Rfc6979Signatures[message], (signature.R, signature.S));
+        Assert.Equal(Convert.FromHexString(signature.R + signature.S), signature.Signature);
     }
 
     // Nonces are committed only after the signature verifies, so garbage requests cannot burn nonces.
@@ -212,6 +242,15 @@ public class RequestAuthenticatorVectorTests
         // A renewal acts only for an identity that a renew request proved, so the identity carries its operation.
         // oracle: intent dotnet/Devolutions.Agent.Identity.Authority/INTENT.md §Authenticated identity
         Assert.Equal(VectorAuthority.Operation(vector.Endpoint), identity.Operation);
+    }
+
+    private static ECDsa Rfc6979PublicKey(string ux, string uy)
+    {
+        return ECDsa.Create(new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP384,
+            Q = new ECPoint { X = Convert.FromHexString(ux), Y = Convert.FromHexString(uy) },
+        });
     }
 
     // A parameter value, quoted or not, read from the header text by this test rather than by the library.
