@@ -647,6 +647,7 @@ async fn enrolled_agent_forwards_domain_only_route_and_reconnects() {
     wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("gateway http port ready");
+    eprintln!("TIMING gateway build and start: {:?}", timing_start.elapsed());
 
     let agent_config = tempfile::tempdir().expect("create agent config directory");
     let enrollment_claims = EnrollmentTokenClaims {
@@ -757,7 +758,9 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         .parent()
         .expect("testsuite should have a repository parent")
         .to_owned();
+    let timing_start = Instant::now();
     let docker = DockerEnvironment::create(&repo_root).expect("create Docker environment");
+    eprintln!("TIMING docker environment: {:?}", timing_start.elapsed());
     let provisioner_key = PrivateKey::generate_rsa(2048).expect("generate provisioner key");
     let public_key_data = format!(
         "m{}",
