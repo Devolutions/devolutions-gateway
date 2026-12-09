@@ -647,7 +647,6 @@ async fn enrolled_agent_forwards_domain_only_route_and_reconnects() {
     wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("gateway http port ready");
-    eprintln!("TIMING gateway build and start: {:?}", timing_start.elapsed());
 
     let agent_config = tempfile::tempdir().expect("create agent config directory");
     let enrollment_claims = EnrollmentTokenClaims {
@@ -784,6 +783,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
     wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("gateway http port ready");
+    eprintln!("TIMING gateway build and start: {:?}", timing_start.elapsed());
 
     docker
         .start_target(&docker.dns_agent_ip)
