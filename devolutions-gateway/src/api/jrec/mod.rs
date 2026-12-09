@@ -33,7 +33,7 @@ use crate::api::heartbeat::recording_storage_health;
 use crate::artifacts::JrecArtifacts;
 use crate::extract::{JrecToken, RecordingDeleteScope, RecordingsReadScope};
 use crate::http::{HttpError, HttpErrorBuilder};
-use crate::recording::{PushEnd, PushOutcome, RecordingMessageSender};
+use crate::recording::{PUSH_PROTOCOL_V2, PushEnd, PushOutcome, PushProtocolVersion, RecordingMessageSender};
 use crate::token::{JrecTokenClaims, RecordingFileType, RecordingOperation};
 
 /// Read chunk size when streaming a finished session ZIP from the temp file.
@@ -135,12 +135,21 @@ async fn jrec_push(
             .msg("recording storage below minimum free-space threshold"));
     }
 
+    // The upgrade response echoes the subprotocol only for V2, so V2 producers can tell which version they got.
+    let ws = ws.protocols([PUSH_PROTOCOL_V2]);
+    let protocol = if ws.selected_protocol().is_some() {
+        PushProtocolVersion::V2
+    } else {
+        PushProtocolVersion::V1
+    };
+
     let response = ws.on_upgrade(move |ws| {
         handle_jrec_push(
             ws,
             recordings,
             shutdown_signal,
             claims,
+            protocol,
             query.file_type,
             session_id,
             source_addr,
@@ -157,6 +166,7 @@ async fn handle_jrec_push(
     recordings: RecordingMessageSender,
     shutdown_signal: ShutdownSignal,
     claims: JrecTokenClaims,
+    protocol: PushProtocolVersion,
     file_type: RecordingFileType,
     session_id: Uuid,
     source_addr: SocketAddr,
@@ -174,6 +184,7 @@ async fn handle_jrec_push(
 
     let result = crate::recording::ClientPush::builder()
         .client_stream(stream)
+        .protocol(protocol)
         .push_end(move || match received_close.code() {
             Some(RECORDING_ENDED_CLOSE_CODE) => PushEnd::RecordingEnded,
             _ => PushEnd::MayReconnect,
@@ -998,8 +1009,8 @@ async fn shadow_recording(
     }
 
     // One subscription answers both whether the recording runs and what it contains, so the two can’t disagree.
-    let stream_state = match recordings.subscribe_to_stream(id).await {
-        Ok(Some(stream_state)) => stream_state,
+    let (stream_state, viewers) = match recordings.subscribe_to_stream(id).await {
+        Ok(Some(subscription)) => subscription,
         Ok(None) => return reject_shadow(ws, ShadowCloseCode::StreamingEnded),
         Err(error) => {
             warn!(%id, error = format!("{error:#}"), "Shadow recording rejected: recording manager unavailable");
@@ -1012,7 +1023,7 @@ async fn shadow_recording(
         return reject_shadow(ws, ShadowCloseCode::InternalError);
     }
 
-    crate::streaming::stream_recording(ws, shutdown_signal, stream_state, id).await
+    crate::streaming::stream_recording(ws, shutdown_signal, stream_state, viewers, id).await
 }
 
 #[cfg(test)]
