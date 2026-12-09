@@ -7,7 +7,7 @@
     RootModule = 'DevolutionsGateway.psm1'
 
     # Version number of this module.
-    ModuleVersion = '2026.3.3'
+    ModuleVersion = '2027.1.0'
 
     # Supported PSEditions
     CompatiblePSEditions = 'Desktop', 'Core'

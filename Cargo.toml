@@ -19,7 +19,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "2026.3.3"
+version = "2027.1.0"
 
 [profile.profiling]
 inherits = "release"
