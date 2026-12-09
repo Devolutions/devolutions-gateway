@@ -758,12 +758,7 @@ mod tests {
     ) -> Arc<Process> {
         let job = PlanJob::create().expect("create the job");
         let kept = reaper.push(start_in_job(&job, &ping(), SLEEP_SECONDS).expect("start the leftover the plan keeps"));
-        let child = std::process::Command::new(ping())
-            .args(["-n", &SLEEP_SECONDS.to_string(), "127.0.0.1"])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("start the run");
-        let run = reaper.adopt(child.id());
+        let run = reaper.push(start_in_job(&job, &ping(), SLEEP_SECONDS).expect("start the run"));
         let (logged, termination_logs) = std::sync::mpsc::channel();
         // The run is ended once the release has tried to terminate it, which follows the log at once, rather than at a time the release may not have reached.
         let ender = end_run_after.map(|delay| {
