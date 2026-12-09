@@ -1030,8 +1030,11 @@ impl State {
     ) -> Result<EnrollOutcome, ApiError> {
         let token_id = self.token_id(secret).ok_or_else(ApiError::token_invalid)?;
 
-        let csr = check_csr(csr_der)
-            .ok_or_else(|| ApiError::invalid_request("invalid CSR: P-384 key and valid self-signature required"))?;
+        let csr = check_csr(csr_der).ok_or_else(|| {
+            ApiError::invalid_request(
+                "invalid CSR: uncompressed secp384r1 key and valid ecdsa-with-SHA384 self-signature required",
+            )
+        })?;
         name_eval::validate_metadata(&metadata).map_err(ApiError::invalid_request)?;
         // The agent removes trailing slashes from a token's `u` (§2) and names the result.
         let enrollment_url = base_url.trim_end_matches('/');
@@ -1213,7 +1216,11 @@ impl State {
         let identity_id = auth.identity_id();
 
         let csr_key = check_csr(csr_der)
-            .ok_or_else(|| ApiError::invalid_request("invalid CSR: P-384 key and valid self-signature required"))?
+            .ok_or_else(|| {
+                ApiError::invalid_request(
+                    "invalid CSR: uncompressed secp384r1 key and valid ecdsa-with-SHA384 self-signature required",
+                )
+            })?
             .public_key;
         name_eval::validate_metadata(&metadata).map_err(ApiError::invalid_request)?;
 

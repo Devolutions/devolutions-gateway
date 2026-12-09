@@ -23,6 +23,7 @@ struct Vectors {
     http_signature: SignatureSection,
     channel_proof: ChannelProofSection,
     csr: CsrSection,
+    rfc6979_a_2_6: Rfc6979Section,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +74,8 @@ struct ChannelProofSection {
 #[derive(Deserialize)]
 struct ProofCase {
     name: String,
+    /// The case's own challenge, which replaces the section's.
+    challenge: Option<String>,
     proof: String,
     expected_valid: bool,
 }
@@ -89,8 +92,26 @@ struct CsrCase {
     /// The outcome of the CSR checks the oracle makes; the per-endpoint outcomes in `expected_at` are checked against
     /// the mock's state.
     expected: String,
-    public_key_sec1: String,
+    /// Absent for a key that has no SEC1 encoding, such as an RSA key.
+    public_key_sec1: Option<String>,
     enrollment_url: Option<String>,
+}
+
+/// RFC 6979 Appendix A.2.6 known answers, in the RFC's hexadecimal.
+#[derive(Deserialize)]
+struct Rfc6979Section {
+    ux: String,
+    uy: String,
+    cases: Vec<Rfc6979Case>,
+}
+
+#[derive(Deserialize)]
+struct Rfc6979Case {
+    message: String,
+    r: String,
+    s: String,
+    /// `r‖s` in `base64`, as CONTRACT.agent-identity.md §6 encodes a signature.
+    signature: String,
 }
 
 fn endpoint_of(name: &str) -> Endpoint {
@@ -297,8 +318,10 @@ fn channel_proof_cases() {
     let section = &vectors.channel_proof;
     let key = VerifyingKey::from_sec1_bytes(&STANDARD.decode(&section.public_key_sec1).expect("valid sec1"))
         .expect("valid key");
-    let challenge = STANDARD.decode(&section.challenge).expect("valid challenge");
     for case in &section.cases {
+        let challenge = STANDARD
+            .decode(case.challenge.as_ref().unwrap_or(&section.challenge))
+            .expect("valid challenge");
         let proof = STANDARD.decode(&case.proof).expect("valid proof base64");
         let actual = verify_channel_proof(&key, &challenge, &section.connect_nonce, &proof);
         assert_eq!(actual, case.expected_valid, "proof case {}", case.name);
@@ -316,7 +339,9 @@ fn csr_cases() {
         let outcome = if checked.is_some() { "ok" } else { "invalid_request" };
         assert_eq!(outcome, case.expected, "csr case {name}");
         if let Some(checked) = checked {
-            let expected_key = STANDARD.decode(&case.public_key_sec1).expect("valid sec1");
+            let expected_key = STANDARD
+                .decode(case.public_key_sec1.as_ref().expect("an accepted CSR has a SEC1 key"))
+                .expect("valid sec1");
             assert_eq!(
                 checked.public_key.to_sec1_bytes().as_ref(),
                 expected_key.as_slice(),
@@ -341,28 +366,36 @@ fn malformed_nonce_and_keyid_are_rejected() {
         .iter()
         .find(|case| case.name == "valid_renew")
         .expect("valid_renew exists");
-    for (original, replacement) in [
-        ("AAECAwQFBgcICQoLDA0ODw", "AAECAwQFBgcICQoLDA0ODw=="),
-        ("AAECAwQFBgcICQoLDA0ODw", "AAECAwQFBgcICQoLDA0OD"),
-        ("AAECAwQFBgcICQoLDA0ODw", "AAECAwQFBgcICQoLDA0OD!"),
-        (
-            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8",
-            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8=",
-        ),
-        (
-            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8",
-            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw",
-        ),
+    let input = &valid.headers["signature-input"];
+    let keyid = vectors
+        .http_signature
+        .registered
+        .iter()
+        .map(|registered| registered.keyid.as_str())
+        .find(|keyid| input.contains(&format!(";keyid=\"{keyid}\"")))
+        .expect("valid_renew names a registered keyid");
+    let nonce = input
+        .split(';')
+        .find_map(|param| param.strip_prefix("nonce=\"")?.strip_suffix('"'))
+        .expect("valid_renew has a nonce");
+    let without_last_char = |value: &str| value[..value.len() - 1].to_owned();
+    for (param, value, malformed) in [
+        ("nonce", nonce, format!("{nonce}==")),
+        ("nonce", nonce, without_last_char(nonce)),
+        ("nonce", nonce, format!("{}!", without_last_char(nonce))),
+        ("keyid", keyid, format!("{keyid}=")),
+        ("keyid", keyid, without_last_char(keyid)),
     ] {
         let mut case = valid.clone();
         case.expected = "signature_invalid".to_owned();
         case.now = 1_790_001_000;
         *case.headers.get_mut("signature-input").expect("signature-input") =
-            case.headers["signature-input"].replace(original, replacement);
+            input.replace(&format!(";{param}=\"{value}\""), &format!(";{param}=\"{malformed}\""));
+        assert_ne!(case.headers["signature-input"], *input, "{param} replaced");
         assert_eq!(
             run_case(&registry, &mut NonceStore::default(), &case),
             "signature_invalid",
-            "malformed parameter: {replacement}"
+            "malformed {param}: {malformed}"
         );
     }
 }
@@ -389,4 +422,38 @@ fn duplicate_signature_parameter_is_rejected() {
         run_case(&registry, &mut NonceStore::default(), &case),
         "signature_invalid"
     );
+}
+
+/// RFC 6979 §A.2.6 gives, for NIST P-384 with SHA-384, the public key `(Ux, Uy)` and the signature `(r, s)` of each
+/// message; CONTRACT.agent-identity.md §6 encodes the signature as `r‖s`, each half 48 bytes.
+// oracle: spec RFC 6979 §A.2.6
+// oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §signatures
+#[test]
+fn rfc6979_a_2_6_known_answers_verify() {
+    let vectors: Vectors = serde_json::from_str(VECTORS).expect("vectors parse");
+    let section = &vectors.rfc6979_a_2_6;
+    let point = [vec![0x04], hex(&section.ux), hex(&section.uy)].concat();
+    let key = VerifyingKey::from_sec1_bytes(&point).expect("valid P-384 point");
+    assert!(!section.cases.is_empty(), "RFC 6979 cases are missing");
+    for case in &section.cases {
+        let signature = STANDARD.decode(&case.signature).expect("signature base64");
+        assert_eq!(
+            signature,
+            [hex(&case.r), hex(&case.s)].concat(),
+            "{} encoding",
+            case.message
+        );
+        assert!(
+            verify_raw_signature(&key, case.message.as_bytes(), &signature),
+            "{} verifies",
+            case.message
+        );
+    }
+
+    fn hex(digits: &str) -> Vec<u8> {
+        (0..digits.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).expect("hexadecimal digits"))
+            .collect()
+    }
 }
