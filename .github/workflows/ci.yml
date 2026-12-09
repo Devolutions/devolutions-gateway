@@ -728,7 +728,7 @@ jobs:
             $Path = Join-Path $Env:RUNNER_TEMP ([IO.Path]::GetFileName($Url))
             for ($Attempt = 1; $true; $Attempt++) {
               try {
-                Invoke-WebRequest -Uri $Url -OutFile $Path
+                Invoke-WebRequest -Uri $Url -OutFile $Path -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
                 break
               } catch {
                 if ($Attempt -ge 3) { throw }
@@ -1172,7 +1172,7 @@ jobs:
             $Path = Join-Path $Env:RUNNER_TEMP ([IO.Path]::GetFileName($Url))
             for ($Attempt = 1; $true; $Attempt++) {
               try {
-                Invoke-WebRequest -Uri $Url -OutFile $Path
+                Invoke-WebRequest -Uri $Url -OutFile $Path -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
                 break
               } catch {
                 if ($Attempt -ge 3) { throw }
@@ -1538,7 +1538,7 @@ jobs:
             $Path = Join-Path $Env:RUNNER_TEMP ([IO.Path]::GetFileName($Url))
             for ($Attempt = 1; $true; $Attempt++) {
               try {
-                Invoke-WebRequest -Uri $Url -OutFile $Path
+                Invoke-WebRequest -Uri $Url -OutFile $Path -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
                 break
               } catch {
                 if ($Attempt -ge 3) { throw }
