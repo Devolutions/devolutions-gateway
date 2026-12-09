@@ -58,7 +58,7 @@ Non-2xx agent-facing responses carry `{ "error", "message", "server_time" }` wit
 An unexpected failure, such as issuing from an expired root or a handler panic, is `500 unavailable`.
 Enrollment, renewal and check-in require a `metadata` object, which may be empty.
 A body that repeats a member name at any depth, holds more than 64 nested objects and arrays, counting the top-level object, or holds a string that is not valid Unicode, such as an escaped lone surrogate, is `invalid_request` (§1).
-So is a `csr` that is not canonical `base64` or a CSR key that is not an uncompressed P-256 point (§1, §4).
+So is a `csr` that is not canonical `base64` or a CSR key that is not an uncompressed point on the named curve `secp384r1`, or a CSR signature algorithm other than `ecdsa-with-SHA384` (§1, §4).
 A token authenticates by its secret alone, in its canonical `base64url` form only: the bag is never checked, and another encoding of the same secret bytes is `token_invalid` (§2).
 The mock keeps SHA-256 of the 32 bytes the secret encodes, never the secret (§2).
 Metadata is limited to 16 KiB in aggregate, and agent-facing request bodies are limited to 64 KiB.
@@ -180,15 +180,14 @@ The old root's signing key is discarded when rotation starts.
 ## Signature oracle
 
 `src/oracle/` is a test-only verifier of CONTRACT.agent-identity.md §4, §6 and §7.3, written independently of the agent's RFC 9421 library and implementation and not intended for production use.
-For signed requests it checks, in order, (1) strict syntax, parameters, algorithm and covered components, (2) endpoint tag, (3) signature window, (4) certificate registration, status, revocation and validity, (5) renew/check-in content digest and P-256 signature, then (6) replay nonce insertion only after verification.
-For channels it verifies the P-256 proof over the §7.3 domain separator, zero byte, challenge and connect nonce; the channel service owns the handshake and state updates.
-For CSRs it checks the PKCS#10 structure, P-256 subject key, required signature algorithm and self-signature over the request info as received, and reads the enrollment URL extension from an `extensionRequest`, as no URL unless it is requested exactly once as an `IA5String` and every attribute, value and extension list around it can be framed with one-byte tags and definite lengths of at most 4 length bytes, while ignoring the subject and every other attribute or requested extension, whose contents need not be canonical DER (§4).
-The RFC 9421 Appendix B.2.4 vector exercises its raw P-256 verifier without widening the request profile.
+For signed requests it checks, in order, (1) strict syntax, parameters, algorithm and covered components, (2) endpoint tag, (3) signature window, (4) certificate registration, status, revocation and validity, (5) renew/check-in content digest and 96-byte `r‖s` P-384 / SHA-384 signature, then (6) replay nonce insertion only after verification.
+For channels it verifies the 96-byte P-384 / SHA-384 proof over the §7.3 domain separator, zero byte, challenge and connect nonce; the channel service owns the handshake and state updates.
+For CSRs it checks the PKCS#10 structure, P-384 subject key, `ecdsa-with-SHA384` signature algorithm and self-signature over the request info as received, and reads the enrollment URL extension from an `extensionRequest`, as no URL unless it is requested exactly once as an `IA5String` and every attribute, value and extension list around it can be framed with one-byte tags and definite lengths of at most 4 length bytes, while ignoring the subject and every other attribute or requested extension, whose contents need not be canonical DER (§4).
 Its crate-local runtime API is `verify_request`, `verify_channel_proof`, `check_csr`, `content_digest_header`, `Endpoint`, `Rejection`, `RegisteredCert`, `CertStatus`, `NonceStore`, `AuthenticatedIdentity` and `ENROLLMENT_URL_EXTENSION`, the OID the CA also issues the extension under.
-Vector tests also use the test-only `verify_raw_signature` entry to check the RFC example and the positive fixtures' exact signed bases.
+Vector tests also use the test-only `verify_raw_signature` entry to check the positive fixtures' exact signed bases.
 Callers supply the certificate lookup, nonce store and current Unix time; the oracle performs no I/O or asynchronous work.
-The oracle depends only on `p256`, `sha2`, `base64`, `uuid`, `x509-cert` and `der` outside the standard library, and never on other mock modules or workspace crates.
-X.509 and DER supply CSR structure types; P-256 performs signature verification.
+The oracle depends only on `p384`, `sha2`, `base64`, `uuid`, `x509-cert` and `der` outside the standard library, and never on other mock modules or workspace crates.
+X.509 and DER supply CSR structure types; P-384 performs signature verification.
 
 ## Tests
 

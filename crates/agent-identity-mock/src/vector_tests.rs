@@ -7,8 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use p256::ecdsa::VerifyingKey;
-use p256::pkcs8::DecodePublicKey as _;
+use p384::ecdsa::VerifyingKey;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -24,7 +23,6 @@ struct Vectors {
     http_signature: SignatureSection,
     channel_proof: ChannelProofSection,
     csr: CsrSection,
-    rfc9421_b_2_4: Rfc9421Case,
 }
 
 #[derive(Deserialize)]
@@ -93,14 +91,6 @@ struct CsrCase {
     expected: String,
     public_key_sec1: String,
     enrollment_url: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Rfc9421Case {
-    public_key_spki: String,
-    signature_base: String,
-    signature: String,
-    expected_valid: bool,
 }
 
 fn endpoint_of(name: &str) -> Endpoint {
@@ -340,19 +330,6 @@ fn csr_cases() {
     }
 }
 
-// oracle: spec RFC 9421 §B.2.4
-#[test]
-fn rfc9421_b_2_4() {
-    // The RFC response example checks the raw P-256 primitive, not the §6 request policy.
-    let vectors: Vectors = serde_json::from_str(VECTORS).expect("vectors parse");
-    let case = &vectors.rfc9421_b_2_4;
-    let spki = STANDARD.decode(&case.public_key_spki).expect("valid spki base64");
-    let key = VerifyingKey::from_public_key_der(&spki).expect("valid spki");
-    let sig_bytes = STANDARD.decode(&case.signature).expect("valid signature base64");
-    let actual = verify_raw_signature(&key, case.signature_base.as_bytes(), &sig_bytes);
-    assert_eq!(actual, case.expected_valid, "rfc9421_b_2_4");
-}
-
 // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §signatures
 #[test]
 fn malformed_nonce_and_keyid_are_rejected() {
@@ -369,12 +346,12 @@ fn malformed_nonce_and_keyid_are_rejected() {
         ("AAECAwQFBgcICQoLDA0ODw", "AAECAwQFBgcICQoLDA0OD"),
         ("AAECAwQFBgcICQoLDA0ODw", "AAECAwQFBgcICQoLDA0OD!"),
         (
-            "9T7LbsyWVkALFgAtl2E5ESBgMfMDbKbr_RT36B9OM7w",
-            "9T7LbsyWVkALFgAtl2E5ESBgMfMDbKbr_RT36B9OM7w=",
+            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8",
+            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8=",
         ),
         (
-            "9T7LbsyWVkALFgAtl2E5ESBgMfMDbKbr_RT36B9OM7w",
-            "9T7LbsyWVkALFgAtl2E5ESBgMfMDbKbr_RT36B9OM7",
+            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8",
+            "FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw",
         ),
     ] {
         let mut case = valid.clone();

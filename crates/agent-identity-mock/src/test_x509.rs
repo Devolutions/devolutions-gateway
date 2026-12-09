@@ -3,15 +3,15 @@
 
 use der::asn1::Ia5String;
 use der::{Decode as _, Encode as _};
-use p256::ecdsa::{DerSignature, SigningKey};
+use p384::ecdsa::{DerSignature, SigningKey};
 use x509_cert::builder::{Builder as _, RequestBuilder};
 use x509_cert::name::Name;
 
 use crate::oracle::ENROLLMENT_URL_EXTENSION;
 
-/// Returns the P-256 key whose scalar repeats `seed`, which is from 1 to 254.
+/// Returns the P-384 key whose scalar repeats `seed`, which is from 1 to 254.
 pub(crate) fn key(seed: u8) -> SigningKey {
-    SigningKey::from_slice(&[seed; 32]).expect("valid P-256 scalar")
+    SigningKey::from_slice(&[seed; 48]).expect("valid P-384 scalar")
 }
 
 /// Returns a CSR for `key` with an empty subject and an `extensionRequest` holding only the enrollment URL extension

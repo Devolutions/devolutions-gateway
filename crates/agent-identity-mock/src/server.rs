@@ -215,8 +215,8 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use http_body_util::{BodyExt as _, Full};
-    use p256::ecdsa::signature::Signer as _;
-    use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+    use p384::ecdsa::signature::Signer as _;
+    use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
     use rstest::rstest;
     use serde_json::{Map, Value, json};
     use sha2::Digest as _;
@@ -718,7 +718,7 @@ mod tests {
         let now = app.now();
         let nonce = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
         let params = format!(
-            "(\"@method\" \"content-digest\");created={now};expires={};nonce=\"{nonce}\";keyid=\"{keyid}\";alg=\"ecdsa-p256-sha256\";tag=\"renew\"",
+            "(\"@method\" \"content-digest\");created={now};expires={};nonce=\"{nonce}\";keyid=\"{keyid}\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
             now + 60,
         );
         let signature: Signature = key.try_sign(

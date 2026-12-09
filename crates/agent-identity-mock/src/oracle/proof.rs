@@ -1,13 +1,13 @@
 //! CONTRACT.agent-identity.md §7.3 channel proof verification.
 
-use p256::ecdsa::VerifyingKey;
+use p384::ecdsa::VerifyingKey;
 
-use super::verify_p256_signature;
+use super::verify_p384_signature;
 
 /// Domain separator of the channel proof.
 const PROOF_DOMAIN: &[u8] = b"devolutions-agent-identity/v1/channel-proof";
 
-/// Verifies `proof` (raw 64-byte `r‖s` ECDSA P-256 / SHA-256) over
+/// Verifies `proof` (raw 96-byte `r‖s` ECDSA P-384 / SHA-384) over
 /// `PROOF_DOMAIN ‖ 0x00 ‖ challenge ‖ connect_nonce (UTF-8)` with `public_key`.
 pub(crate) fn verify_channel_proof(
     public_key: &VerifyingKey,
@@ -20,5 +20,5 @@ pub(crate) fn verify_channel_proof(
     message.push(0x00);
     message.extend_from_slice(challenge);
     message.extend_from_slice(connect_nonce.as_bytes());
-    verify_p256_signature(public_key, &message, proof)
+    verify_p384_signature(public_key, &message, proof)
 }

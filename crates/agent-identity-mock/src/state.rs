@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use p256::ecdsa::VerifyingKey;
+use p384::ecdsa::VerifyingKey;
 use rand::RngExt as _;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -1031,7 +1031,7 @@ impl State {
         let token_id = self.token_id(secret).ok_or_else(ApiError::token_invalid)?;
 
         let csr = check_csr(csr_der)
-            .ok_or_else(|| ApiError::invalid_request("invalid CSR: P-256 key and valid self-signature required"))?;
+            .ok_or_else(|| ApiError::invalid_request("invalid CSR: P-384 key and valid self-signature required"))?;
         name_eval::validate_metadata(&metadata).map_err(ApiError::invalid_request)?;
         // The agent removes trailing slashes from a token's `u` (§2) and names the result.
         let enrollment_url = base_url.trim_end_matches('/');
@@ -1213,7 +1213,7 @@ impl State {
         let identity_id = auth.identity_id();
 
         let csr_key = check_csr(csr_der)
-            .ok_or_else(|| ApiError::invalid_request("invalid CSR: P-256 key and valid self-signature required"))?
+            .ok_or_else(|| ApiError::invalid_request("invalid CSR: P-384 key and valid self-signature required"))?
             .public_key;
         name_eval::validate_metadata(&metadata).map_err(ApiError::invalid_request)?;
 
@@ -1680,9 +1680,9 @@ impl State {
         now: i64,
         lifetime_secs: i64,
     ) -> (Uuid, mpsc::UnboundedReceiver<StreamPush>) {
-        use p256::elliptic_curve::Generate as _;
+        use p384::elliptic_curve::Generate as _;
 
-        let public_key = *p256::ecdsa::SigningKey::generate_from_rng(&mut rand::rng()).verifying_key();
+        let public_key = *p384::ecdsa::SigningKey::generate_from_rng(&mut rand::rng()).verifying_key();
         let issuer = self.issuing_root().thumbprint.clone();
         let identity_id = Uuid::new_v4();
         let token_id = Uuid::new_v4();
