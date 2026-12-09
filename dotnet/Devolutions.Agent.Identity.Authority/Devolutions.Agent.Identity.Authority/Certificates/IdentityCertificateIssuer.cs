@@ -150,7 +150,7 @@ public static class IdentityCertificateIssuer
         }
 
         // The rule covers the issuer certificate itself, so its own signature counts too.
-        if (!SignatureAlgorithmIdentifier(issuerCertificate).Span.SequenceEqual(EcdsaWithSha384Identifier))
+        if (!IsSignedWithEcdsaWithSha384(issuerCertificate))
         {
             throw new ArgumentException(
                 "The issuer certificate is not signed with ecdsa-with-SHA384 without parameters.",
@@ -240,14 +240,25 @@ public static class IdentityCertificateIssuer
             NewSerialNumber(random));
     }
 
-    // RFC 5280 §4.1: Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm AlgorithmIdentifier, ... }.
+    // RFC 5280 §4.1: Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm AlgorithmIdentifier, ... }
+    // and TBSCertificate ::= SEQUENCE { [0] EXPLICIT version OPTIONAL, serialNumber, signature AlgorithmIdentifier,
+    // ... }, two fields that §4.1.1.2 requires equal; both must be the DER ecdsa-with-SHA384 identifier.
     // BER reads any encoding the platform loaded; a non-DER identifier then fails the comparison with DER bytes.
-    private static ReadOnlyMemory<byte> SignatureAlgorithmIdentifier(X509Certificate2 certificate)
+    private static bool IsSignedWithEcdsaWithSha384(X509Certificate2 certificate)
     {
         AsnReader fields = new AsnReader(certificate.RawData, AsnEncodingRules.BER).ReadSequence();
-        _ = fields.ReadEncodedValue();
+        AsnReader tbsCertificate = fields.ReadSequence();
+        if (tbsCertificate.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
+        {
+            _ = tbsCertificate.ReadEncodedValue();
+        }
 
-        return fields.ReadEncodedValue();
+        _ = tbsCertificate.ReadEncodedValue();
+        ReadOnlyMemory<byte> signature = tbsCertificate.ReadEncodedValue();
+        ReadOnlyMemory<byte> signatureAlgorithm = fields.ReadEncodedValue();
+
+        return signature.Span.SequenceEqual(EcdsaWithSha384Identifier)
+            && signatureAlgorithm.Span.SequenceEqual(EcdsaWithSha384Identifier);
     }
 
     private static bool IsP384Key(PublicKey key)

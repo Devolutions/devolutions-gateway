@@ -544,6 +544,21 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
                 X509SignatureGenerator.CreateForECDsa(key),
                 key);
         },
+        // Only the signature field of the TBSCertificate carries NULL parameters; signatureAlgorithm after it is
+        // exact and the root is signed over SHA-384 by its own key. RFC 5280 §4.1.1.2 requires the two fields equal.
+        // oracle: spec RFC 5280 §4.1.1.2
+        // oracle: spec RFC 5758 §3.2
+        ["a P-384 root whose TBSCertificate signature identifier alone carries NULL parameters"] = () =>
+        {
+            ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+            using X509Certificate2 nullParameters = ProfileRoot(
+                new CertificateRequest(RootName, key, HashAlgorithmName.SHA384),
+                signer: new EcdsaWithSha384NullParametersGenerator(key));
+            return new OwnedRootSigner(
+                WithExactSignatureAlgorithm(nullParameters, key),
+                X509SignatureGenerator.CreateForECDsa(key),
+                key);
+        },
         // Its signer holds another key than its certificate's, so the certificates it signs do not chain to it.
         // oracle: spec RFC 5280 §6.1
         ["a P-384 certificate whose signer holds another P-384 key"] = () =>
@@ -816,6 +831,26 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         }
 
         return request.Create(request.SubjectName, signer, Now.AddDays(-1), Now.AddYears(10), [0x01]);
+    }
+
+    // Re-signs the TBSCertificate of a certificate unchanged and follows it with signatureAlgorithm set to the DER
+    // ecdsa-with-SHA384 identifier (RFC 5758 §3.2), whatever the TBSCertificate's own signature field says.
+    // RFC 5280 §4.1: Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue BIT STRING }.
+    private static X509Certificate2 WithExactSignatureAlgorithm(X509Certificate2 certificate, ECDsa key)
+    {
+        AsnReader fields = new AsnReader(certificate.RawData, AsnEncodingRules.DER).ReadSequence();
+        byte[] tbsCertificate = fields.ReadEncodedValue().ToArray();
+
+        AsnWriter writer = new(AsnEncodingRules.DER);
+        using (writer.PushSequence())
+        {
+            writer.WriteEncodedValue(tbsCertificate);
+            writer.WriteEncodedValue([0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]);
+            writer.WriteBitString(
+                key.SignData(tbsCertificate, HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence));
+        }
+
+        return X509CertificateLoader.LoadCertificate(writer.Encode());
     }
 
     private static OwnedRootSigner EcdsaProfileRoot(ECCurve curve, X509Extension[]? extensions = null)
