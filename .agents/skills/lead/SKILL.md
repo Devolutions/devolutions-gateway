@@ -43,3 +43,4 @@ Check each acceptance criterion against evidence you produced, byte-compare appr
 Open the pull request per the repository's conventions, and put the acceptance evidence, deviations from the brief, and open questions in a comment, because a body that becomes the squash commit carries rationale, not process; run `review-feedback-loop` once findings arrive.
 Report per `references/templates.md`: head SHA and CI run let the reader verify instead of trust, and every non-success job is named, because a summary count hides the one that matters.
 Merging is the human's: report, mark the status waiting, and stop rather than polling.
+
