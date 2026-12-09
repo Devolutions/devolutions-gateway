@@ -242,6 +242,8 @@ jobs:
           $Enabled = if ("${{ inputs.rust-cache }}" -eq "false") { "false" } else { "true" }
           # Pull requests restore the entries that pushes to master save, and save none of their own,
           # so the repository holds one entry per cached job rather than one per pull request and job.
+          # UNTESTED: no pull request run saves, so nothing checks that a push to master does; when changing this step or the
+          # cache keys, check after the next push to master that the cached jobs saved their entries.
           $Save = if ($Enabled -eq "true" -and "${{ github.event_name }}" -eq "push") { "true" } else { "false" }
           echo "enabled=$Enabled" >> $Env:GITHUB_OUTPUT
           echo "save=$Save" >> $Env:GITHUB_OUTPUT
