@@ -15,6 +15,11 @@ on:
         default: true
   workflow_call:
     inputs:
+      dispatch:
+        description: Marker to indicate that the workflow was dispatched via workflow_call
+        type: string
+        required: false
+        default: workflow_call
       ref:
         description: The commit SHA to build
         required: false
@@ -28,14 +33,14 @@ on:
 # A new push to a pull request cancels that pull request's run still in progress, since only the latest commit's result counts.
 # Every other run gets a group of its own, so it never waits on or cancels another:
 # each push to master uploads its own prerelease, and a manual or called run is asked for on purpose.
-# A called workflow sees its caller's `github` context, so the workflow name tells this workflow's own pull request runs apart from a caller triggered by a pull request.
+# A called workflow sees its caller's `github` context, so only the `dispatch` input tells this workflow's own pull request runs apart from a call by a workflow a pull request triggered.
 # The literal prefix keeps the group distinct from any group a caller sets, which would otherwise deadlock the call.
 # UNTESTED: no run checks that a push to master, a manual run or a call from another workflow gets a group of its own;
 # a shared group would queue or cancel prerelease uploads and release builds.
 # When changing the group, check that every event other than this workflow's own pull_request yields the run ID.
 concurrency:
-  group: ci-${{ github.workflow == 'CI' && github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.workflow == 'CI' && github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && !inputs.dispatch && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.dispatch }}
 
 jobs:
   preflight:
@@ -152,11 +157,13 @@ jobs:
           }
 
           $DocsOnly = 'false'
-          if ('${{ github.event_name }}' -Eq 'pull_request' -And -Not '${{ inputs.ref }}') {
+          if ('${{ github.event_name }}' -Eq 'pull_request' -And -Not '${{ inputs.dispatch }}') {
             # Without renames, a file moved into the documentation still lists its old path.
             $Files = @(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
             if ($LASTEXITCODE -ne 0) {
               Write-Host "::warning::Listing the pull request's changed files failed; running every job"
+              # The step ends with `exit $LASTEXITCODE`, which would otherwise fail preflight instead of running every job.
+              $global:LASTEXITCODE = 0
             } elseif ($Files.Count -eq 0) {
               Write-Host 'The pull request changes no file; running every job'
             } else {
@@ -1176,7 +1183,7 @@ jobs:
   devolutions-gateway-merge:
     name: devolutions gateway merge artifacts
     # Keep fork builds eligible when the webapp job is skipped, but never merge partial Gateway artifacts.
-    if: ${{ always() && needs.devolutions-gateway.result == 'success' }}
+    if: ${{ !cancelled() && needs.devolutions-gateway.result == 'success' }}
     needs: [preflight, devolutions-gateway]
     runs-on: ubuntu-latest
 
