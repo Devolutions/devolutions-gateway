@@ -628,3 +628,4 @@ curl -X POST "https://gateway.example.com/jet/traffic/ack" \
 - Claimed events are locked for the specified lease duration
 - If not acknowledged before lease expiry, events become available for reclaiming
 - Events are permanently deleted after acknowledgment (no retention)
+
