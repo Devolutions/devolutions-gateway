@@ -103,7 +103,7 @@ public class RenewalRulesTests
     [Fact]
     public async Task IssuePendingCertificateCarriesTheSpkiSha256OfTheCsrKey()
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
         CertificateSigningRequest csr = TestEnrollmentUrl.Csr(key, "https://host/dvls");
         AuthenticatedIdentity renewing = await TestIdentity.AuthenticateAsync(AgentOperation.Renew);
 

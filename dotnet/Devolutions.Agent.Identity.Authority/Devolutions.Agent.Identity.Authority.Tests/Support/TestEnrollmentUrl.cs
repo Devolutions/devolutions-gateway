@@ -143,7 +143,7 @@ internal static class TestEnrollmentUrl
     /// </summary>
     public static CertificateSigningRequest Csr(string url)
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
         return Csr(key, url);
     }
 
@@ -162,7 +162,7 @@ internal static class TestEnrollmentUrl
     /// </summary>
     public static CertificateSigningRequest CsrWithoutEnrollmentUrl()
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
         CsrValidationResult result = CertificateSigningRequest.Validate(TestCsr.For(key));
         Assert.True(result.Succeeded, result.FailureDetail);
         return result.Csr;

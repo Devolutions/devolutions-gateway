@@ -34,7 +34,7 @@ The host provides these dependencies, with the guarantees the library relies on:
   `retainUntil` falls 60 s after the last instant at which the signature could be accepted again, a margin for the time the call takes, so a store whose calls complete in under 60 s may discard the pair once `retainUntil` has passed.
 - `IRootSigner` holds the root that issues new certificates and a `SignatureGenerator` over its private key.
   Its `Certificate` must have a Subject Key Identifier extension, which becomes the Authority Key Identifier of each issued certificate; without one, `IdentityCertificateIssuer.Issue` throws `ArgumentException`.
-  The root must also fit the chain profile (CONTRACT.agent-identity.md [§4]): a P-256 or P-384 key, basicConstraints with `cA` set, key usage with `keyCertSign`, and a `SignatureGenerator` that signs with `ecdsa-with-SHA256` for a P-256 key or `ecdsa-with-SHA384` for a P-384 key; otherwise `Issue` throws `ArgumentException`.
+  The root must also fit the chain profile (CONTRACT.agent-identity.md [§4]): a P-384 key, basicConstraints with `cA` set, key usage with `keyCertSign`, and a `SignatureGenerator` that signs with `ecdsa-with-SHA384`; otherwise `Issue` throws `ArgumentException`.
   Once a root rotation starts, it holds the new root (CONTRACT.agent-identity.md [§8.3]).
 - `TimeProvider` is the authority's clock, usually `TimeProvider.System`, which decides signature freshness, certificate validity and handshake deadlines.
   Take the `now` of `EnrollmentRules.Decide` and the `serverTime` of every error from the same clock, since the agent corrects its own clock from `server_time`.

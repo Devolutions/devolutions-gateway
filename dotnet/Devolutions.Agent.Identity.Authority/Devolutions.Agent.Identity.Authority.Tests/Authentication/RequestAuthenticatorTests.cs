@@ -81,9 +81,9 @@ public class RequestAuthenticatorTests
         ["when grace ends"] = () => DeviceACertificate.NotAfter + DeviceALifetime,
     };
 
-    private static readonly Dictionary<string, Func<byte[]>> RegisteredBytesOtherThanAP256Certificate = new()
+    private static readonly Dictionary<string, Func<byte[]>> RegisteredBytesOtherThanAP384Certificate = new()
     {
-        ["a P-384 certificate"] = SelfSignedP384Certificate,
+        ["a P-256 certificate"] = SelfSignedP256Certificate,
         ["an RSA certificate"] = SelfSignedRsaCertificate,
         ["bytes that are not a certificate"] = () => [0x30, 0x00],
     };
@@ -108,8 +108,8 @@ public class RequestAuthenticatorTests
 
     public static TheoryData<string> OversizedRequestNames => new(OversizedRequests.Keys);
 
-    public static TheoryData<string> RegisteredBytesOtherThanAP256CertificateNames =>
-        new(RegisteredBytesOtherThanAP256Certificate.Keys);
+    public static TheoryData<string> RegisteredBytesOtherThanAP384CertificateNames =>
+        new(RegisteredBytesOtherThanAP384Certificate.Keys);
 
     private static KeyVector DeviceA => TestVectors.Instance.Key("device-a");
 
@@ -415,7 +415,7 @@ public class RequestAuthenticatorTests
         key.ImportPkcs8PrivateKey(request.Key.PrivateKeyPkcs8, out _);
         byte[] signature = key.SignData(
             [],
-            HashAlgorithmName.SHA256,
+            HashAlgorithmName.SHA384,
             DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
 
         string outcome = await authority.OutcomeAsync(
@@ -479,7 +479,7 @@ public class RequestAuthenticatorTests
             () => authority.Authenticator.AuthenticateAsync(AgentOperation.Renew, request).AsTask());
     }
 
-    // CONTRACT.agent-identity.md §4: the authority issues P-256 leaves only,
+    // CONTRACT.agent-identity.md §4: the authority issues P-384 leaves only,
     // so any other registered bytes are a host bug.
     // CONTRACT.agent-identity.md §5.4: identity_unknown is terminal for the agent, so a host bug must not draw it.
     // The keyid is the thumbprint of those bytes, so the registry answers with what it was asked for.
@@ -488,10 +488,10 @@ public class RequestAuthenticatorTests
     // oracle: spec Framework Design Guidelines §Exception Throwing
     // oracle: spec Framework Design Guidelines §Using Standard Exception Types
     [Theory]
-    [MemberData(nameof(RegisteredBytesOtherThanAP256CertificateNames))]
-    public async Task RegistryReturningSomethingOtherThanAP256CertificateThrows(string registered)
+    [MemberData(nameof(RegisteredBytesOtherThanAP384CertificateNames))]
+    public async Task RegistryReturningSomethingOtherThanAP384CertificateThrows(string registered)
     {
-        byte[] der = RegisteredBytesOtherThanAP256Certificate[registered]();
+        byte[] der = RegisteredBytesOtherThanAP384Certificate[registered]();
         string thumbprint = Base64Forms.Base64Url(SHA256.HashData(der));
         TestAuthority authority = new(Now);
         authority.Registry.Register(
@@ -505,10 +505,10 @@ public class RequestAuthenticatorTests
             () => authority.Authenticator.AuthenticateAsync(AgentOperation.Renew, request).AsTask());
     }
 
-    private static byte[] SelfSignedP384Certificate()
+    private static byte[] SelfSignedP256Certificate()
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
-        CertificateRequest request = new("CN=P-384", key, HashAlgorithmName.SHA384);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        CertificateRequest request = new("CN=P-256", key, HashAlgorithmName.SHA256);
         using X509Certificate2 certificate = request.CreateSelfSigned(Now.AddDays(-1), Now.AddDays(1));
         return certificate.RawData;
     }

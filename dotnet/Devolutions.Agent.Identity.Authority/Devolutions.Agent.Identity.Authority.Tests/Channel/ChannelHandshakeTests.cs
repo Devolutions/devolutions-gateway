@@ -295,7 +295,7 @@ public class ChannelHandshakeTests
         }
     }
 
-    // A raw 64-byte signature over the right bytes, by the key of device-b.
+    // A raw 96-byte signature over the right bytes, by the key of device-b.
     private static byte[] OtherKeyProof => TestVectors.Instance.ChannelProof.Case("wrong_key").Proof;
 
     private static KeyVector DeviceA => TestVectors.Instance.Key("device-a");

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -79,23 +78,6 @@ public class RequestAuthenticatorVectorTests
             failureDetail);
         Assert.True(fields.TryBuildSignatureBase(vector.Method, out byte[]? signatureBase));
         Assert.Equal(Encoding.UTF8.GetBytes(vector.SignatureBase), signatureBase);
-    }
-
-    // RFC 9421 Appendix B.2.4 is the RFC's own ecdsa-p256-sha256 example,
-    // so it fails a primitive that hashes with another algorithm or reads another signature format.
-    // oracle: spec RFC 9421 §B.2.4
-    // oracle: spec RFC 9421 §B.1.3
-    [Fact]
-    public void Rfc9421B24VerifiesWithTheLibraryPrimitive()
-    {
-        Rfc9421Vector vector = TestVectors.Instance.Rfc9421B24;
-        using ECDsa publicKey = ECDsa.Create();
-        publicKey.ImportSubjectPublicKeyInfo(vector.PublicKeySpki, out _);
-        byte[] signatureBase = Encoding.UTF8.GetBytes(vector.SignatureBase);
-
-        bool valid = EcdsaP256Signature.Verify(publicKey, signatureBase, vector.Signature);
-
-        Assert.Equal(vector.ExpectedValid, valid);
     }
 
     // Nonces are committed only after the signature verifies, so garbage requests cannot burn nonces.

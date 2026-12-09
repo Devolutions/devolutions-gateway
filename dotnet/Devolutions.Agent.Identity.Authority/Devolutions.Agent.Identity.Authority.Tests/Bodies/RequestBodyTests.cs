@@ -372,7 +372,7 @@ public abstract class CsrRequestBodyTests : RequestBodyTests
     {
         CsrVector vector = TestVectors.Instance.Csr["valid"];
         Assert.NotNull(vector.PublicKeySec1);
-        byte[] expected = [.. CertificateSigningRequestTests.P256SubjectPublicKeyInfoPrefix, .. vector.PublicKeySec1];
+        byte[] expected = [.. CertificateSigningRequestTests.P384SubjectPublicKeyInfoPrefix, .. vector.PublicKeySec1];
 
         CertificateSigningRequest csr = AssertValid(ParseText(Body(ValidMetadata, ""))).Csr!;
 
@@ -499,7 +499,7 @@ public abstract class CsrRequestBodyTests : RequestBodyTests
     // Each attempt signs another subject, so that the search does not rely on random signatures.
     private static string CanonicalCsr(int octetsInFinalQuantum)
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
 
         for (int attempt = 0; attempt < 64; attempt++)
         {

@@ -22,8 +22,7 @@ public sealed record TestVectors(
     RootVector Root,
     IReadOnlyDictionary<string, CsrVector> Csr,
     HttpSignatureVectors HttpSignature,
-    ChannelProofVectors ChannelProof,
-    [property: JsonPropertyName("rfc9421_b_2_4")] Rfc9421Vector Rfc9421B24)
+    ChannelProofVectors ChannelProof)
 {
     private const int SupportedVersion = 1;
 
@@ -168,13 +167,6 @@ public sealed record ChannelProofVectors(
 }
 
 public sealed record ChannelProofCaseVector(string Name, string Description, byte[] Proof, bool ExpectedValid);
-
-public sealed record Rfc9421Vector(
-    string Description,
-    byte[] PublicKeySpki,
-    string SignatureBase,
-    byte[] Signature,
-    bool ExpectedValid);
 
 internal sealed class UnixSecondsConverter : JsonConverter<DateTimeOffset>
 {

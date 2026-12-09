@@ -77,8 +77,8 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
             IssuedKeyMatch.ForIdentity(identityId, false, false, CertificateStatus.Current),
     };
 
-    private readonly ECDsa _rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-    private readonly ECDsa _agentKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    private readonly ECDsa _rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+    private readonly ECDsa _agentKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
     private readonly RandomNumberGenerator _random = RandomNumberGenerator.Create();
     private readonly X509Certificate2 _root;
 
@@ -108,7 +108,7 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         _random.Dispose();
     }
 
-    // The certificate is for the P-256 key of the CSR.
+    // The certificate is for the P-384 key of the CSR.
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     [Fact]
     public void CertifiesTheKeyOfTheCsr()
@@ -381,7 +381,7 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
     [Fact]
     public void IgnoresTheSubjectAndExtensionsOfTheCsr()
     {
-        CertificateRequest request = new("CN=Administrator, O=Another Identity", _agentKey, HashAlgorithmName.SHA256);
+        CertificateRequest request = new("CN=Administrator, O=Another Identity", _agentKey, HashAlgorithmName.SHA384);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
         request.CertificateExtensions.Add(
             new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
@@ -435,9 +435,9 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         Assert.Throws<ArgumentException>(() => Issue(root: root));
     }
 
-    // Every certificate in a chain is signed with ecdsa-with-SHA256 by a P-256 key or with ecdsa-with-SHA384 by a P-384
-    // key, never with RSA, and every CA certificate, the root included, carries basicConstraints with cA set and key
-    // usage with keyCertSign, so the library issues nothing under a root that breaks one of these.
+    // Every certificate in a chain is signed with ecdsa-with-SHA384 by a P-384 key, and every CA certificate, the root
+    // included, carries basicConstraints with cA set and key usage with keyCertSign,
+    // so the library issues nothing under a root that breaks one of these.
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     // oracle: spec Framework Design Guidelines §Validating Arguments
     [Theory]
@@ -460,22 +460,14 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
 
     public static TheoryData<string> IssuersOutsideTheChainProfileNames => new(IssuersOutsideTheChainProfile.Keys);
 
-    private static Dictionary<string, ECCurve> Curves => new()
-    {
-        ["P-256"] = ECCurve.NamedCurves.nistP256,
-        ["P-384"] = ECCurve.NamedCurves.nistP384,
-    };
-
-    // A root of each allowed curve signs the certificate with the signature algorithm of its curve,
-    // and the certificate chains to it: ecdsa-with-SHA256 for P-256 and ecdsa-with-SHA384 for P-384 (RFC 5758 §3.2).
+    // A P-384 root signs the certificate with ecdsa-with-SHA384, 1.2.840.10045.4.3.3 (RFC 5758 §3.2),
+    // and the certificate chains to it.
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     // oracle: spec RFC 5758 §3.2
-    [Theory]
-    [InlineData("P-256", "1.2.840.10045.4.3.2")]
-    [InlineData("P-384", "1.2.840.10045.4.3.3")]
-    public void SignsWithTheAlgorithmOfTheIssuerCurve(string curve, string signatureAlgorithm)
+    [Fact]
+    public void SignsWithEcdsaWithSha384()
     {
-        using OwnedRootSigner root = EcdsaProfileRoot(Curves[curve]);
+        using OwnedRootSigner root = EcdsaProfileRoot(ECCurve.NamedCurves.nistP384);
 
         using X509Certificate2 leaf = IdentityCertificateIssuer.Issue(
             _creating,
@@ -485,7 +477,7 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
             new FixedTimeProvider(Now),
             _random);
 
-        Assert.Equal(signatureAlgorithm, leaf.SignatureAlgorithm.Value);
+        Assert.Equal("1.2.840.10045.4.3.3", leaf.SignatureAlgorithm.Value);
         using X509Chain chain = new();
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.Add(root.Certificate);
@@ -505,13 +497,15 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
                 X509SignatureGenerator.CreateForRSA(key, RSASignaturePadding.Pkcs1),
                 key);
         },
+        // A P-256 root that signs with ecdsa-with-SHA384 still breaks the profile, which allows P-384 keys alone.
+        ["a P-256 key"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP256),
         ["a P-521 key"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP521),
-        ["a P-256 certificate whose signer is RSA"] = () =>
+        ["a P-384 certificate whose signer is RSA"] = () =>
         {
-            ECDsa certificateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            ECDsa certificateKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
             RSA key = RSA.Create(2048);
             X509Certificate2 certificate =
-                ProfileRoot(new CertificateRequest(RootName, certificateKey, HashAlgorithmName.SHA256));
+                ProfileRoot(new CertificateRequest(RootName, certificateKey, HashAlgorithmName.SHA384));
             certificateKey.Dispose();
             return new OwnedRootSigner(
                 certificate,
@@ -520,22 +514,22 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         },
         // Its signer holds another key than its certificate's, so the certificates it signs do not chain to it.
         // oracle: spec RFC 5280 §6.1
-        ["a P-256 certificate whose signer holds another P-256 key"] = () =>
+        ["a P-384 certificate whose signer holds another P-384 key"] = () =>
         {
-            ECDsa certificateKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-            ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            ECDsa certificateKey = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+            ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
             X509Certificate2 certificate =
-                ProfileRoot(new CertificateRequest(RootName, certificateKey, HashAlgorithmName.SHA256));
+                ProfileRoot(new CertificateRequest(RootName, certificateKey, HashAlgorithmName.SHA384));
             certificateKey.Dispose();
             return new OwnedRootSigner(certificate, X509SignatureGenerator.CreateForECDsa(key), key);
         },
-        ["no basicConstraints"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP256, [CaKeyUsage()]),
+        ["no basicConstraints"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP384, [CaKeyUsage()]),
         ["basicConstraints without cA"] = () => EcdsaProfileRoot(
-            ECCurve.NamedCurves.nistP256,
+            ECCurve.NamedCurves.nistP384,
             [new X509BasicConstraintsExtension(false, false, 0, true), CaKeyUsage()]),
-        ["no key usage"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP256, [CaBasicConstraints()]),
+        ["no key usage"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP384, [CaBasicConstraints()]),
         ["key usage without keyCertSign"] = () => EcdsaProfileRoot(
-            ECCurve.NamedCurves.nistP256,
+            ECCurve.NamedCurves.nistP384,
             [
                 CaBasicConstraints(),
                 new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.CrlSign, true),
@@ -727,7 +721,7 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         DateTimeOffset notAfter,
         bool withSubjectKeyIdentifier = true)
     {
-        CertificateRequest request = new("CN=Test Agent Identity Root", _rootKey, HashAlgorithmName.SHA256);
+        CertificateRequest request = new("CN=Test Agent Identity Root", _rootKey, HashAlgorithmName.SHA384);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
         request.CertificateExtensions.Add(
             new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
@@ -788,7 +782,7 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         ECDsa key = ECDsa.Create(curve);
 
         return new OwnedRootSigner(
-            ProfileRoot(new CertificateRequest(RootName, key, HashAlgorithmName.SHA256), extensions),
+            ProfileRoot(new CertificateRequest(RootName, key, HashAlgorithmName.SHA384), extensions),
             X509SignatureGenerator.CreateForECDsa(key),
             key);
     }
