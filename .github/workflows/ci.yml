@@ -710,7 +710,7 @@ jobs:
         if: ${{ runner.os == 'Windows' }}
         run: |
           # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
-          # The retry is inline because this job may check out an older commit that lacks any shared helper.
+          # The helpers are inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
@@ -720,11 +720,40 @@ jobs:
             }
           }
 
-          # NASM is required by aws-lc-rs (used as rustls crypto backend)
-          Install-ChocoPackage nasm
+          # Downloads a file and refuses it unless its SHA-256 matches.
+          # A failure falls back to Chocolatey, so a download outage costs no more than Chocolatey alone.
+          # UNTESTED: no run takes the Chocolatey fallback, which runs only when a download fails or its checksum differs.
+          # When changing a fallback, check it on a branch with a wrong checksum.
+          function Get-PinnedFile([string] $Url, [string] $Sha256) {
+            $Path = Join-Path $Env:RUNNER_TEMP ([IO.Path]::GetFileName($Url))
+            for ($Attempt = 1; $true; $Attempt++) {
+              try {
+                Invoke-WebRequest -Uri $Url -OutFile $Path
+                break
+              } catch {
+                if ($Attempt -ge 3) { throw }
+                Write-Warning "Downloading $Url failed on attempt ${Attempt}: $_"
+                Start-Sleep -Seconds (10 * $Attempt)
+              }
+            }
+            $Actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+            if ($Actual -ne $Sha256) { throw "$Url has SHA-256 $Actual instead of $Sha256" }
+            $Path
+          }
 
-          # We need to add the NASM binary folder to the PATH manually.
-          Write-Output "$Env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # NASM is required by aws-lc-rs (used as rustls crypto backend)
+          # The archive holds the same nasm.exe as the installer that the Chocolatey package runs.
+          $NasmPath = Join-Path $Env:RUNNER_TEMP 'nasm'
+          try {
+            $Nasm = Get-PinnedFile 'https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip' '161D0BFAFF53C2F9E9F3E69FD0672323EBABAFD1268976A5CEC11BE92A19AEE7'
+            Expand-Archive -LiteralPath $Nasm -DestinationPath $NasmPath
+            $NasmPath = Join-Path $NasmPath 'nasm-3.02'
+          } catch {
+            Write-Warning "Installing NASM with Chocolatey instead: $_"
+            Install-ChocoPackage nasm
+            $NasmPath = "$Env:ProgramFiles\NASM"
+          }
+          Write-Output $NasmPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
           # libclang / LLVM is a requirement for AWS LC.
           # https://aws.github.io/aws-lc-rs/requirements/windows.html#libclang--llvm
@@ -1125,7 +1154,7 @@ jobs:
         if: ${{ matrix.os == 'windows' }}
         run: |
           # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
-          # The retry is inline because this job may check out an older commit that lacks any shared helper.
+          # The helpers are inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
@@ -1135,18 +1164,79 @@ jobs:
             }
           }
 
-          # https://github.com/actions/runner-images/issues/9667
-          choco uninstall wixtoolset
-          Install-ChocoPackage wixtoolset --version 3.14.0 --allow-downgrade --force
+          # Downloads a file and refuses it unless its SHA-256 matches.
+          # A failure falls back to Chocolatey, so a download outage costs no more than Chocolatey alone.
+          # UNTESTED: no run takes the Chocolatey fallback, which runs only when a download fails or its checksum differs.
+          # When changing a fallback, check it on a branch with a wrong checksum.
+          function Get-PinnedFile([string] $Url, [string] $Sha256) {
+            $Path = Join-Path $Env:RUNNER_TEMP ([IO.Path]::GetFileName($Url))
+            for ($Attempt = 1; $true; $Attempt++) {
+              try {
+                Invoke-WebRequest -Uri $Url -OutFile $Path
+                break
+              } catch {
+                if ($Attempt -ge 3) { throw }
+                Write-Warning "Downloading $Url failed on attempt ${Attempt}: $_"
+                Start-Sleep -Seconds (10 * $Attempt)
+              }
+            }
+            $Actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+            if ($Actual -ne $Sha256) { throw "$Url has SHA-256 $Actual instead of $Sha256" }
+            $Path
+          }
 
-          # WiX is installed on Windows runners but not in the PATH
-          Write-Output "C:\Program Files (x86)\WiX Toolset v3.14\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # WiX 3.14.1, which the image ships, builds MSIs whose managed custom actions fail at install time:
+          # https://github.com/actions/runner-images/issues/9667
+          # The release's archives hold the same files as its installer, which the Chocolatey package runs.
+          # The binaries archive lacks the stock sdk\wixui\WixUI_<language>.wxl files, which WixSharp merges into the installer's
+          # dialog text and silently replaces with its own English text when missing; the debug archive holds them.
+          # UNTESTED: no run compares the archives with that installer; before changing a URL or checksum, check that the
+          # files WixSharp uses (bin, sdk and sdk\wixui) are byte-identical to the ones the installer lays down.
+          # WixSharp takes WIXSHARP_WIXDIR before the image's installation, and looks for the SDK in ..\sdk, then in sdk.
+          $WixBinPath = Join-Path $Env:RUNNER_TEMP 'wix314' 'bin'
+          try {
+            $Binaries = Get-PinnedFile 'https://github.com/wixtoolset/wix3/releases/download/wix314rtm/wix314-binaries.zip' '13F067F38969FAF163D93A804B48EA0576790A202C8F10291F2000F0E356E934'
+            Expand-Archive -LiteralPath $Binaries -DestinationPath $WixBinPath
+            $WixUiPath = New-Item -ItemType Directory (Join-Path $WixBinPath 'sdk' 'wixui')
+            $Debug = Get-PinnedFile 'https://github.com/wixtoolset/wix3/releases/download/wix314rtm/wix314-debug.zip' '5A73FAEDFC2CBD398DD2D0A08062898A27EDA330605C0FAE6909131507179585'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $DebugArchive = [IO.Compression.ZipFile]::OpenRead($Debug)
+            try {
+              foreach ($Entry in $DebugArchive.Entries | Where-Object FullName -like 'src/ext/UIExtension/wixlib/WixUI_*.wxl') {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, (Join-Path $WixUiPath $Entry.Name))
+              }
+            } finally {
+              $DebugArchive.Dispose()
+            }
+          } catch {
+            Write-Warning "Installing WiX 3.14.0 with Chocolatey instead: $_"
+            choco uninstall wixtoolset
+            Install-ChocoPackage wixtoolset --version 3.14.0 --allow-downgrade --force
+            $WixBinPath = 'C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          }
+          $WixSdkPath = (Join-Path $WixBinPath '..' 'sdk'), (Join-Path $WixBinPath 'sdk') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          foreach ($Tool in (Join-Path $WixBinPath 'candle.exe'), (Join-Path $WixBinPath 'light.exe'), (Join-Path $WixSdkPath 'x86' 'sfxca.dll'), (Join-Path $WixSdkPath 'x64' 'sfxca.dll')) {
+            $Version = (Get-Item -LiteralPath $Tool).VersionInfo.FileVersion
+            Write-Output "$Tool $Version"
+            if ($Version -ne '3.14.0.8606') { throw "$Tool is version $Version, not WiX 3.14.0" }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $WixSdkPath 'wixui' 'WixUI_en-us.wxl'))) { throw "$WixSdkPath has no wixui\WixUI_en-us.wxl" }
+          Write-Output "WIXSHARP_WIXDIR=$WixBinPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output $WixBinPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
           # NASM is required by aws-lc-rs (used as rustls crypto backend)
-          Install-ChocoPackage nasm
-
-          # We need to add the NASM binary folder to the PATH manually.
-          Write-Output "$Env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # The archive holds the same nasm.exe as the installer that the Chocolatey package runs.
+          $NasmPath = Join-Path $Env:RUNNER_TEMP 'nasm'
+          try {
+            $Nasm = Get-PinnedFile 'https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip' '161D0BFAFF53C2F9E9F3E69FD0672323EBABAFD1268976A5CEC11BE92A19AEE7'
+            Expand-Archive -LiteralPath $Nasm -DestinationPath $NasmPath
+            $NasmPath = Join-Path $NasmPath 'nasm-3.02'
+          } catch {
+            Write-Warning "Installing NASM with Chocolatey instead: $_"
+            Install-ChocoPackage nasm
+            $NasmPath = "$Env:ProgramFiles\NASM"
+          }
+          Write-Output $NasmPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         shell: pwsh
 
       - name: Find mc.exe
@@ -1430,7 +1520,7 @@ jobs:
         if: ${{ matrix.os == 'windows' }}
         run: |
           # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
-          # The retry is inline because this job may check out an older commit that lacks any shared helper.
+          # The helpers are inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
@@ -1440,21 +1530,82 @@ jobs:
             }
           }
 
+          # Downloads a file and refuses it unless its SHA-256 matches.
+          # A failure falls back to Chocolatey, so a download outage costs no more than Chocolatey alone.
+          # UNTESTED: no run takes the Chocolatey fallback, which runs only when a download fails or its checksum differs.
+          # When changing a fallback, check it on a branch with a wrong checksum.
+          function Get-PinnedFile([string] $Url, [string] $Sha256) {
+            $Path = Join-Path $Env:RUNNER_TEMP ([IO.Path]::GetFileName($Url))
+            for ($Attempt = 1; $true; $Attempt++) {
+              try {
+                Invoke-WebRequest -Uri $Url -OutFile $Path
+                break
+              } catch {
+                if ($Attempt -ge 3) { throw }
+                Write-Warning "Downloading $Url failed on attempt ${Attempt}: $_"
+                Start-Sleep -Seconds (10 * $Attempt)
+              }
+            }
+            $Actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+            if ($Actual -ne $Sha256) { throw "$Url has SHA-256 $Actual instead of $Sha256" }
+            $Path
+          }
+
+          # WiX 3.14.1, which the image ships, builds MSIs whose managed custom actions fail at install time:
           # https://github.com/actions/runner-images/issues/9667
-          choco uninstall wixtoolset
-          Install-ChocoPackage wixtoolset --version 3.14.0 --allow-downgrade --force
+          # The release's archives hold the same files as its installer, which the Chocolatey package runs.
+          # The binaries archive lacks the stock sdk\wixui\WixUI_<language>.wxl files, which WixSharp merges into the installer's
+          # dialog text and silently replaces with its own English text when missing; the debug archive holds them.
+          # UNTESTED: no run compares the archives with that installer; before changing a URL or checksum, check that the
+          # files WixSharp uses (bin, sdk and sdk\wixui) are byte-identical to the ones the installer lays down.
+          # WixSharp takes WIXSHARP_WIXDIR before the image's installation, and looks for the SDK in ..\sdk, then in sdk.
+          $WixBinPath = Join-Path $Env:RUNNER_TEMP 'wix314' 'bin'
+          try {
+            $Binaries = Get-PinnedFile 'https://github.com/wixtoolset/wix3/releases/download/wix314rtm/wix314-binaries.zip' '13F067F38969FAF163D93A804B48EA0576790A202C8F10291F2000F0E356E934'
+            Expand-Archive -LiteralPath $Binaries -DestinationPath $WixBinPath
+            $WixUiPath = New-Item -ItemType Directory (Join-Path $WixBinPath 'sdk' 'wixui')
+            $Debug = Get-PinnedFile 'https://github.com/wixtoolset/wix3/releases/download/wix314rtm/wix314-debug.zip' '5A73FAEDFC2CBD398DD2D0A08062898A27EDA330605C0FAE6909131507179585'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $DebugArchive = [IO.Compression.ZipFile]::OpenRead($Debug)
+            try {
+              foreach ($Entry in $DebugArchive.Entries | Where-Object FullName -like 'src/ext/UIExtension/wixlib/WixUI_*.wxl') {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, (Join-Path $WixUiPath $Entry.Name))
+              }
+            } finally {
+              $DebugArchive.Dispose()
+            }
+          } catch {
+            Write-Warning "Installing WiX 3.14.0 with Chocolatey instead: $_"
+            choco uninstall wixtoolset
+            Install-ChocoPackage wixtoolset --version 3.14.0 --allow-downgrade --force
+            $WixBinPath = 'C:\Program Files (x86)\WiX Toolset v3.14\bin'
+          }
+          $WixSdkPath = (Join-Path $WixBinPath '..' 'sdk'), (Join-Path $WixBinPath 'sdk') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          foreach ($Tool in (Join-Path $WixBinPath 'candle.exe'), (Join-Path $WixBinPath 'light.exe'), (Join-Path $WixSdkPath 'x86' 'sfxca.dll'), (Join-Path $WixSdkPath 'x64' 'sfxca.dll')) {
+            $Version = (Get-Item -LiteralPath $Tool).VersionInfo.FileVersion
+            Write-Output "$Tool $Version"
+            if ($Version -ne '3.14.0.8606') { throw "$Tool is version $Version, not WiX 3.14.0" }
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $WixSdkPath 'wixui' 'WixUI_en-us.wxl'))) { throw "$WixSdkPath has no wixui\WixUI_en-us.wxl" }
+          Write-Output "WIXSHARP_WIXDIR=$WixBinPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output $WixBinPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
           # Devolutions PEDM needs MakeAppx.exe
           Write-Output "C:\Program Files (x86)\Windows Kits\10\bin\10.0.17763.0\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-          # WiX is installed on Windows runners but not in the PATH
-          Write-Output "C:\Program Files (x86)\WiX Toolset v3.14\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
           # NASM is required by aws-lc-rs (used as rustls crypto backend)
-          Install-ChocoPackage nasm
-
-          # We need to add the NASM binary folder to the PATH manually.
-          Write-Output "$Env:ProgramFiles\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          # The archive holds the same nasm.exe as the installer that the Chocolatey package runs.
+          $NasmPath = Join-Path $Env:RUNNER_TEMP 'nasm'
+          try {
+            $Nasm = Get-PinnedFile 'https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip' '161D0BFAFF53C2F9E9F3E69FD0672323EBABAFD1268976A5CEC11BE92A19AEE7'
+            Expand-Archive -LiteralPath $Nasm -DestinationPath $NasmPath
+            $NasmPath = Join-Path $NasmPath 'nasm-3.02'
+          } catch {
+            Write-Warning "Installing NASM with Chocolatey instead: $_"
+            Install-ChocoPackage nasm
+            $NasmPath = "$Env:ProgramFiles\NASM"
+          }
+          Write-Output $NasmPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Configure Windows (arm) runner
         if: ${{ runner.os == 'Windows' && matrix.arch == 'arm64' }}
