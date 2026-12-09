@@ -277,7 +277,12 @@ async fn ended_with_ok(inbound: &mut Streaming<ServerMessage>, headers: &Metadat
 /// Builds the `Hello` that answers a challenge ([CONTRACT.agent-identity.md §7.3 "Sequence"][contract], step 3).
 ///
 /// [contract]: ../../../docs/agent-identity/CONTRACT.agent-identity.md#73-sequence
-fn hello(target: &Target, challenge_id: &str, challenge: &[u8], nonce: &str) -> Result<AgentMessage, Closure> {
+pub(crate) fn hello(
+    target: &Target,
+    challenge_id: &str,
+    challenge: &[u8],
+    nonce: &str,
+) -> Result<AgentMessage, Closure> {
     let proof = target
         .key
         .try_sign(&channel_proof_input(challenge, nonce))

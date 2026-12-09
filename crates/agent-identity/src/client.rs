@@ -15,8 +15,8 @@ use der::asn1::Ia5StringRef;
 use der::{Decode as _, Encode as _};
 use device_key::DeviceKey;
 use http_client_proxy::{ProxyConfig, SystemProxySettings};
-use p256::ecdsa::VerifyingKey;
-use p256::pkcs8::EncodePublicKey as _;
+use p384::ecdsa::VerifyingKey;
+use p384::pkcs8::EncodePublicKey as _;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, Error as _};
@@ -717,7 +717,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use der::asn1::{OctetString, Utf8StringRef};
     use http_client_proxy::{AutomaticConfiguration, ManualProxyConfig};
-    use p256::ecdsa::{DerSignature, Signature, SigningKey};
+    use p384::ecdsa::{DerSignature, Signature, SigningKey};
     use rstest::rstest;
     use spki::SubjectPublicKeyInfoOwned;
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -778,8 +778,8 @@ mod tests {
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     #[test]
     fn leaf_validity_reads_the_first_certificate_of_the_chain() -> anyhow::Result<()> {
-        let leaf = self_signed_leaf(&SigningKey::from_slice(&[7u8; 32])?, 1_800_000_000, 1_800_086_400)?;
-        let issuer = self_signed_leaf(&SigningKey::from_slice(&[8u8; 32])?, 1_700_000_000, 1_900_000_000)?;
+        let leaf = self_signed_leaf(&SigningKey::from_slice(&[7u8; 48])?, 1_800_000_000, 1_800_086_400)?;
+        let issuer = self_signed_leaf(&SigningKey::from_slice(&[8u8; 48])?, 1_700_000_000, 1_900_000_000)?;
         assert_eq!(
             leaf_validity(&[leaf, issuer])?,
             (
@@ -793,10 +793,10 @@ mod tests {
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §errors
     #[test]
     fn enrollment_leaf_must_match_the_pending_key() -> anyhow::Result<()> {
-        let key = SigningKey::from_slice(&[7u8; 32])?;
+        let key = SigningKey::from_slice(&[7u8; 48])?;
         let leaf = self_signed_leaf(&key, 1_800_000_000, 1_800_086_400)?;
         assert!(validate_certificate_chain(std::slice::from_ref(&leaf), key.verifying_key()).is_ok());
-        let other_key = SigningKey::from_slice(&[8u8; 32])?;
+        let other_key = SigningKey::from_slice(&[8u8; 48])?;
         assert_eq!(
             validate_certificate_chain(std::slice::from_ref(&leaf), other_key.verifying_key()),
             Err(ClientError::invalid_response("leaf key mismatch"))
@@ -830,12 +830,12 @@ mod tests {
     /// An enrollment chain whose leaf carries `extensions`.
     fn enrollment_chain(extensions: Vec<Extension>) -> anyhow::Result<Vec<String>> {
         let leaf = leaf_with_extensions(
-            &SigningKey::from_slice(&[7u8; 32])?,
+            &SigningKey::from_slice(&[7u8; 48])?,
             1_800_000_000,
             1_800_086_400,
             extensions,
         )?;
-        let root = self_signed_leaf(&SigningKey::from_slice(&[8u8; 32])?, 1_700_000_000, 1_900_000_000)?;
+        let root = self_signed_leaf(&SigningKey::from_slice(&[8u8; 48])?, 1_700_000_000, 1_900_000_000)?;
         Ok(vec![leaf, root])
     }
 
@@ -1289,7 +1289,7 @@ mod tests {
 
         /// Sends this request to `base_url` with `client`, and returns its error.
         async fn send_with_to(self, client: Client, base_url: &str) -> anyhow::Result<Option<ClientError>> {
-            let key = TestKey(SigningKey::from_slice(&[7u8; 32])?);
+            let key = TestKey(SigningKey::from_slice(&[7u8; 48])?);
             let error = match self {
                 Self::Enroll => {
                     let bag = URL_SAFE_NO_PAD.encode(format!(r#"{{"u":"{base_url}"}}"#));

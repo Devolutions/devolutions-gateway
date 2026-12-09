@@ -13,8 +13,8 @@ use anyhow::anyhow;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::pkcs8::DecodePrivateKey as _;
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p384::pkcs8::DecodePrivateKey as _;
 use rstest::rstest;
 use signature::Verifier as _;
 use time::OffsetDateTime;
@@ -228,7 +228,7 @@ async fn answers_the_challenge_with_a_hello_proving_the_device_key() -> anyhow::
     proven.push(0x00);
     proven.extend_from_slice(&challenge);
     proven.extend_from_slice(stream.nonce.as_bytes());
-    assert_eq!(hello.proof.len(), 64, "raw r||s");
+    assert_eq!(hello.proof.len(), 48 /* r */ + 48 /* s */, "raw r||s");
     identity
         .key
         .public_key()
@@ -249,6 +249,49 @@ fn channel_proof_input_matches_the_shared_vector() -> anyhow::Result<()> {
     let challenge = STANDARD.decode(field("challenge")?)?;
     let input = stream::channel_proof_input(&challenge, field("connect_nonce")?);
     assert_eq!(hex(&input), field("message_hex")?);
+    Ok(())
+}
+
+// A proof half below 2^376 keeps its leading zero bytes, so the proof stays 96 bytes and verifies.
+// oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
+#[rstest]
+#[case::r_zero_padded("valid")]
+#[case::r_zero_padded_low_byte("valid_r_zero_padded_low_byte")]
+fn hello_proof_keeps_a_zero_padded_half_as_vectored(#[case] name: &str) -> anyhow::Result<()> {
+    let vectors = vectors()?;
+    let vector = &vectors["channel_proof"];
+    let case = vector["cases"]
+        .as_array()
+        .and_then(|cases| cases.iter().find(|case| case["name"] == name))
+        .ok_or_else(|| anyhow!("missing channel proof case {name}"))?;
+    // A case with its own challenge and message is a proof over that challenge instead of the shared one.
+    let field = |key: &str| {
+        case[key]
+            .as_str()
+            .or_else(|| vector[key].as_str())
+            .ok_or_else(|| anyhow!("missing vector field {key}"))
+    };
+    let identity = Identity::from_vectors(field("device")?)?;
+    let challenge = STANDARD.decode(field("challenge")?)?;
+    assert_eq!(
+        hex(&stream::channel_proof_input(&challenge, field("connect_nonce")?)),
+        field("message_hex")?
+    );
+
+    let message = stream::hello(
+        &identity.target(&Url::parse("https://example.test/dvls")?),
+        "challenge-id",
+        &challenge,
+        field("connect_nonce")?,
+    )
+    .map_err(|closure| anyhow!("{closure:?}"))?;
+
+    let Some(agent_message::Payload::Hello(hello)) = message.payload else {
+        panic!("expected Hello, got {message:?}");
+    };
+    // oracle: spec RFC 6979 §3.2
+    // The test key signs deterministically, as the vectors' generator did, so the proof bytes match.
+    assert_eq!(STANDARD.encode(&hello.proof), field("proof")?);
     Ok(())
 }
 
