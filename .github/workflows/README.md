@@ -25,9 +25,11 @@ Use the [Create New Release](create-new-release.yml) to run a full build and tes
 
 It's possible to run the individual workflows and generate a release manually.
 
-- Execute the [CI](#ci) workflow (either manually via the GitHub web UI or `gh`, or by creating or merging a pull request)
+- Execute the [CI](#ci) workflow manually with the `production` Rust profile, from a commit on `master` (either via the GitHub web UI or `gh`). For example:
 
-:warning: *For releases, the CI workflow should be run from a commit on `master`. This ensures the binaries are built with the proper optimizations*
+`gh workflow run ci.yml --ref master -f rust-profile=production`
+
+:warning: *Pull requests and pushes to `master` build the `release` profile, and the Package and Release workflows refuse their artifacts.*
 - Find the run ID of the [CI](#ci) workflow run containing the artifacts you wish to release. You can use the GitHub web UI, or `gh` (e.g. `gh run list`)
 - Run the [Package](#package) workflow, providing the run ID obtained in the previous step (either using the GitHub web UI, or `gh`. For example:
 
@@ -40,6 +42,8 @@ It's possible to run the individual workflows and generate a release manually.
 ### CI
 
 The "CI" workflow builds, tests and packages `devolutions-gateway` and builds `jetsocat`, for supported platforms. The workflow is run automatically for pull requests and merges, or may be run manually.
+Its `rust-profile` input selects the Cargo profile of the product builds: `release`, the default, which pull requests and pushes to `master` use, or `production`, which releases need.
+A nightly run builds `production` on `master`, so that a failure only that profile shows is caught before a release.
 
 The build artifacts are **not** code-signed and not suitable for distribution.
 
@@ -47,7 +51,7 @@ The build artifacts are **not** code-signed and not suitable for distribution.
 
 The "Package" workflow downloads the artifacts from a [CI](#ci) workflow run, codesigning and repackaging them as appropriate. The workflow should be run manually, and will require approval.
 
-The workflow will display a notice if `run` was not built from the main branch. Artifacts from the main branch are built with specific optimizations and are suitable for distribution.
+The workflow will display a notice if `run` was not built from the main branch, and fails unless `run` built the `production` profile, which is the only one suitable for distribution.
 
 ##### Parameters
 
