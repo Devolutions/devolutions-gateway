@@ -56,7 +56,7 @@ This document provides a list of notable changes introduced in Devolutions Gatew
   After remuxing a WebM recording, Gateway re-encodes it with only the frames whose picture changed, and keeps the result when it is smaller.
   Idle recordings shrink to a few percent of their size.
 
-- _dgw_: list and retrieve retained log files ([#2185](https://github.com/Devolutions/devolutions-gateway/issues/2185)) ([3a21b56297](https://github.com/Devolutions/devolutions-gateway/commit/3a21b56297c36a9b38c06ff11a72c39d7f6dcafc))
+- _dgw_: list and retrieve retained log files ([#2185](https://github.com/Devolutions/devolutions-gateway/issues/2185)) ([3a21b56297](https://github.com/Devolutions/devolutions-gateway/commit/3a21b56297c36a9b38c06ff11a72c39d7f6dcafc)) ([DGW-555](https://devolutions.atlassian.net/browse/DGW-555)) ([DVLS-15665](https://devolutions.atlassian.net/browse/DVLS-15665))
 
   `GET /jet/diagnostics/logs/files` lists the retained Gateway log files, and `GET /jet/diagnostics/logs/files/{name}` retrieves one.
   Both require the `gateway.diagnostics.read` scope.
