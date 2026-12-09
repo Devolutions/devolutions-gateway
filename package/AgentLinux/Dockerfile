@@ -60,8 +60,12 @@ RUN apt-get update \
 
 # multi-pwsh lists PowerShell releases through the GitHub API, whose anonymous rate limit is shared by every build on a host.
 # An optional `github_token` build secret authenticates that call without storing the token in a layer.
+# Without the secret, GITHUB_TOKEN stays unset, as before the secret existed.
+# UNTESTED: CI always passes the secret, while the release workflow and BuildAndPublishContainer.ps1 build without it.
+# A build without the secret that failed here would break publishing only.
+# When changing this step, build the `runtime-base` target once without the secret.
 RUN --mount=type=secret,id=github_token \
-    export GITHUB_TOKEN="$(cat /run/secrets/github_token 2>/dev/null || true)" \
+    if [ -s /run/secrets/github_token ]; then export GITHUB_TOKEN="$(cat /run/secrets/github_token)"; fi \
     && useradd --system --create-home --home-dir /var/lib/devolutions-agent --shell /usr/sbin/nologin devolutions-agent \
     && mkdir -p "${DAGENT_CONFIG_PATH}" \
     && runuser -u devolutions-agent -- env HOME="${HOME}" multi-pwsh install "${MULTI_PWSH_POWERSHELL_VERSION}" \
