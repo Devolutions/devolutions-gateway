@@ -331,6 +331,7 @@ impl UserRegistry {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::{Duration, Instant};
 
     use camino::Utf8PathBuf;
 
@@ -383,6 +384,32 @@ mod tests {
         UserRegistry::open_for_test(dir)
     }
 
+    /// Opens the registry in `dir` after the previous registry on it was dropped.
+    ///
+    /// On Unix, the lock outlives the drop while another thread of the test process is between `fork` and `exec`,
+    /// because the child holds a copy of the descriptor until `exec` closes it.
+    /// So a lock conflict is retried for a short time, and a lock still held after that is returned as the error.
+    fn reopen(dir: &Utf8Path) -> anyhow::Result<UserRegistry> {
+        const PATIENCE: Duration = Duration::from_secs(5);
+        const POLL: Duration = Duration::from_millis(10);
+
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match open(dir) {
+                Err(error) if is_lock_conflict(&error) && Instant::now() < deadline => std::thread::sleep(POLL),
+                result => return result,
+            }
+        }
+    }
+
+    /// Tells whether `error` reports a lock held by another registry, which only Unix reports as `WouldBlock`.
+    fn is_lock_conflict(error: &anyhow::Error) -> bool {
+        error
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §instances
     // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-discovery
     #[test]
@@ -418,7 +445,7 @@ mod tests {
         let epoch = first.epoch();
         drop(first);
 
-        let second = open(&dir).expect("reopen registry");
+        let second = reopen(&dir).expect("reopen registry");
 
         assert_eq!(second.epoch(), epoch);
         assert_eq!(second.get_or_create(&sid(ALICE)).expect("alice again"), alice);
@@ -464,7 +491,7 @@ mod tests {
         assert_eq!(content.len(), target);
         fs::write(dir.join(STORE_NAME), content)?;
 
-        let registry = open(&dir)?;
+        let registry = reopen(&dir)?;
         let added_user = sid(&padded_sid(1_000_000, MAX_SID_LEN));
         let issued_id = registry.get_or_create(&added_user)?;
         let full_store = fs::read(dir.join(STORE_NAME))?;
@@ -488,7 +515,7 @@ mod tests {
         fs::remove_file(dir.join(TEMP_NAME))?;
         drop(registry);
 
-        let reopened = open(&dir)?;
+        let reopened = reopen(&dir)?;
         assert_eq!(reopened.epoch(), epoch);
         assert_eq!(reopened.get_or_create(&added_user)?, issued_id);
         assert_eq!(reopened.resolve(issued_id), Some(added_user));
@@ -525,7 +552,7 @@ mod tests {
         drop(first);
         fs::remove_file(dir.join(STORE_NAME)).expect("remove store");
 
-        let second = open(&dir).expect("reopen registry");
+        let second = reopen(&dir).expect("reopen registry");
 
         assert_ne!(second.epoch(), epoch);
         assert_eq!(second.resolve(alice), None);
@@ -556,7 +583,8 @@ mod tests {
             drop(open(&dir).expect("open registry"));
             fs::write(dir.join(STORE_NAME), &content).expect("corrupt store");
 
-            assert!(open(&dir).is_err(), "accepted {content:?}");
+            let error = reopen(&dir).err().unwrap_or_else(|| panic!("accepted {content:?}"));
+            assert!(!is_lock_conflict(&error), "lock still held: {error:#}");
             assert_eq!(fs::read_to_string(dir.join(STORE_NAME)).expect("read store"), content);
         }
     }
@@ -568,7 +596,7 @@ mod tests {
         drop(open(&dir).expect("open registry"));
         fs::write(dir.join(STORE_NAME), format!("{{\"sid\":\"{ALICE}\"")).expect("corrupt store");
 
-        let Err(error) = open(&dir) else {
+        let Err(error) = reopen(&dir) else {
             panic!("opened a corrupt store");
         };
 
@@ -591,7 +619,7 @@ mod tests {
         drop(open(&dir).expect("open registry"));
         fs::write(dir.join(TEMP_NAME), "abandoned").expect("write temporary");
 
-        let registry = open(&dir).expect("reopen registry");
+        let registry = reopen(&dir).expect("reopen registry");
         assert!(!dir.join(TEMP_NAME).exists());
         registry.get_or_create(&sid(ALICE)).expect("alice");
 
@@ -616,6 +644,48 @@ mod tests {
         let on_disk: StoreFile =
             serde_json::from_slice(&fs::read(dir.join(STORE_NAME)).expect("read store")).expect("parse store");
         assert_eq!(on_disk.users.len(), 1);
+    }
+
+    // The lock lasts until every duplicate of the descriptor is closed.
+    // oracle: spec flock(2) §DESCRIPTION
+    #[cfg(unix)]
+    #[test]
+    fn reopen_waits_for_a_child_that_still_holds_the_lock() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+
+        let dir = registry_dir();
+        let registry = open(&dir).expect("open registry");
+        let (mut forked, forked_tx) = std::io::pipe().expect("forked pipe");
+        let (exec_gate, mut gate) = std::io::pipe().expect("gate pipe");
+        let (forked_fd, gate_fd) = (forked_tx.as_raw_fd(), exec_gate.as_raw_fd());
+
+        // The child stops between fork and exec, so it holds a copy of the lock's descriptor until the gate opens.
+        std::thread::spawn(move || {
+            let hook = move || {
+                let mut byte = 0u8;
+                // SAFETY: `byte` is one writable byte, and `write` is async-signal-safe.
+                unsafe { libc::write(forked_fd, (&raw const byte).cast(), 1) };
+                // SAFETY: `byte` is one writable byte, and `read` is async-signal-safe.
+                unsafe { libc::read(gate_fd, (&raw mut byte).cast(), 1) };
+                Ok(())
+            };
+            let mut command = Command::new("true");
+            // SAFETY: The hook only calls `write` and `read`, which are async-signal-safe.
+            unsafe { command.pre_exec(hook) };
+            command.status().expect("run child")
+        });
+        forked.read_exact(&mut [0]).expect("child forked");
+
+        drop(registry);
+        assert!(
+            is_lock_conflict(&open(&dir).err().expect("the child holds the lock")),
+            "the child holding a copy keeps the lock"
+        );
+
+        gate.write_all(&[0]).expect("open gate");
+        reopen(&dir).expect("reopen registry once the child has exec'd");
     }
 
     // oracle: spec MS-DTYP §2.4.2.1
