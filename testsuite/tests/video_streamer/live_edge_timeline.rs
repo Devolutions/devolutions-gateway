@@ -21,8 +21,8 @@ const HEIGHT: usize = 240;
 
 // Requests follow the player's order: `Start` first, then one `Pull` after each server message until `StreamEnded`.
 // The server answers `Start` with `Metadata` and returns after sending `StreamEnded`, dropping its request channel.
-// Queuing a `Pull` before `Metadata` arrives would put the server one answer ahead of the test, so the test's next
-// `Pull` could be sent to a channel the server already closed.
+// Queuing a `Pull` before `Metadata` arrives would put the server one answer ahead of the test.
+// The test's next `Pull` could then be sent to a channel the server already closed.
 const START: &[u8] = &[0];
 const PULL: &[u8] = &[1];
 const CHUNK: u8 = 0;
