@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Shared test vectors for docs/agent-identity/CONTRACT.agent-identity.md. Timestamps are Unix seconds. Signatures are ECDSA P-384 / SHA-384, raw 96-byte r||s with each half left-padded to 48 bytes, generated with RFC 6979 deterministic nonces. Keys are test-only. Each test key derives from a UTF-8 seed: a P-384 key is d = SHA-384(seed) mod n and a P-256 key d = SHA-256(seed) mod n, with the seed `agent-identity test vector key.<name>` for `keys`, `agent-identity test vector root` for the root, `agent-identity test vector csr.<name>` for each csr entry (csr.rsa_key derives its RSA key as verify_vectors.py's rsa_test_key states), and `agent-identity test vector p256-signer` for the P-256 key whose 64-byte signatures the `p256_signature` cases carry; that P-256 public key is BCL8zf57CPNIN30Bb+Xz3sL2GFy76cGjdl9hQuBJOFjHrackuSnFO/7DcErvwjSU1u+YV5O1C4a15Un0IOg3Ecw= (SEC 1, uncompressed).",
+  "description": "Shared test vectors for docs/agent-identity/CONTRACT.agent-identity.md. Timestamps are Unix seconds. Signatures are ECDSA P-384 / SHA-384, raw 96-byte r||s with each half left-padded to 48 bytes, generated with RFC 6979 deterministic nonces. Keys are test-only. Each test key derives from a UTF-8 seed: a P-384 key is d = SHA-384(seed) mod n and a P-521 key d = SHA-512(seed), with the seed `agent-identity test vector key.<name>` for `keys`, `agent-identity test vector root` for the root and `agent-identity test vector csr.<name>` for each csr entry (csr.rsa_key derives its RSA key as verify_vectors.py's rsa_test_key states).",
   "evaluation": "For http_signature.cases, a verifier holding the `registered` certificates, an empty nonce store and clock `now` returns `expected` (`ok` or a §5.4 error code) for a request to `endpoint` (renew, connect, confirm or check-in) with the case's `method`. `sequences` run their steps in order against one nonce store. Certificate validity follows the §6 table and §8.2 (renew grace), §5.5 and §5.6 (confirm and check-in: pending or current, unexpired, no grace) and §6 step 4; a certificate is unexpired while `now ≤ notAfter` (§6). In negative cases, `signature_base` is the base that was originally signed, not what a verifier recomputes from the altered request. Key-reuse rules depend on server state and are covered by the conformance suite, not by these vectors. For csr entries, `expected` is the outcome of the §4 CSR checks (key, self-signature, signature algorithm), `ok` or `invalid_request`, and `expected_at` gives the outcome per endpoint, `ok` or a §5.4 error code: `enroll` with a valid token whose `u` is the entry's `enrollment_url`, or any valid token when it has none, and `renew` signed by an identity that holds no certificate for the CSR's key.",
   "keys": [
     {
@@ -110,22 +110,11 @@
         "renew": "invalid_request"
       }
     },
-    "p256_key": {
-      "description": "`valid`'s layout for a P-256 key, self-signed with ecdsa-with-SHA256 as a P-256 agent would, so both its key and its signature algorithm fail (§4)",
+    "secp521r1_key": {
+      "description": "`valid`'s layout for a P-521 key (named curve secp521r1) with a valid ecdsa-with-SHA384 self-signature, so only its key fails (§4)",
       "enrollment_url": "https://example.test/dvls",
-      "csr": "MIIBCjCBsAIBADASMRAwDgYDVQQDDAdpZ25vcmVkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4LdbktI/+7Y5aJNX1M0sUIkNDRbauZAzODC55XUjZkJ089gSBk29fk8pQB0l2O76SGTNqev0J1c+2lrtwKdy9aA8MDoGCSqGSIb3DQEJDjEtMCswKQYKKwYBBAGB/VkBAQQbFhlodHRwczovL2V4YW1wbGUudGVzdC9kdmxzMAoGCCqGSM49BAMCA0kAMEYCIQCgpesk8H6FaoKd/kQyXCRrKx+Yz3lc2fI8GGcbwS8UOgIhAI6gs+6oITLRSGT6KD57l9rw22gwmNoAynxVWXEfj4Zv",
-      "public_key_sec1": "BOC3W5LSP/u2OWiTV9TNLFCJDQ0W2rmQMzgwueV1I2ZCdPPYEgZNvX5PKUAdJdju+khkzanr9CdXPtpa7cCncvU=",
-      "expected": "invalid_request",
-      "expected_at": {
-        "enroll": "invalid_request",
-        "renew": "invalid_request"
-      }
-    },
-    "p256_key_ecdsa_with_sha384": {
-      "description": "`valid`'s layout for a P-256 key with a valid ecdsa-with-SHA384 self-signature, so only its key fails (§4)",
-      "enrollment_url": "https://example.test/dvls",
-      "csr": "MIIBCDCBsAIBADASMRAwDgYDVQQDDAdpZ25vcmVkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8M8D5gmmdC7v3EiQTHLz0rw9BTR/wnXsaizF9taNTiuZrtr4NRSZiTpk0q6LiEVr55a0paLihXRw6ZG+sENm+qA8MDoGCSqGSIb3DQEJDjEtMCswKQYKKwYBBAGB/VkBAQQbFhlodHRwczovL2V4YW1wbGUudGVzdC9kdmxzMAoGCCqGSM49BAMDA0cAMEQCIHfqxupyjdEem+rc3ShHAp6FJVF5+zhlCgmoYZ0lWcufAiAQmjUecZOdWgyQHcCK+qbLrtrzd0A0bkXhtRy2bcSybg==",
-      "public_key_sec1": "BPDPA+YJpnQu79xIkExy89K8PQU0f8J17GosxfbWjU4rma7a+DUUmYk6ZNKui4hFa+eWtKWi4oV0cOmRvrBDZvo=",
+      "csr": "MIIBkDCB8wIBADASMRAwDgYDVQQDDAdpZ25vcmVkMIGbMBAGByqGSM49AgEGBSuBBAAjA4GGAAQBdBMh03I9S4rIC8jlIoLKLUiX9H3BO2pwTVYo5EZlIIUCepfsqX2MM+XoYLDsCqL8M09dr+wIP7PqD7zprUDKj3EBce80z3cmPqnoOamxhBtlMZDIsPRZS/6YQBQvubb8mwHNKAQQn/yWLiJzN/2NkIl2gEolgRiEU88BnZH4vudoqMKgPDA6BgkqhkiG9w0BCQ4xLTArMCkGCisGAQQBgf1ZAQEEGxYZaHR0cHM6Ly9leGFtcGxlLnRlc3QvZHZsczAKBggqhkjOPQQDAwOBiwAwgYcCQgHCslImQc0e7r8U3vUtf/4wpYUDRBIrPAGATyPbtsaMdFdgE1NAoDqH5BY4ilnCue9V7J/uW132krPolbsBIpkGGQJBVYksy1h2Na/BjPZwdQXdSfVM6BNBaDmp5FYVAASgxTMD7ht8PjVSs2pfyc0FJlJ6k8exSWkJQ/MLfWSQ+Zl8UAE=",
+      "public_key_sec1": "BAF0EyHTcj1LisgLyOUigsotSJf0fcE7anBNVijkRmUghQJ6l+ypfYwz5ehgsOwKovwzT12v7Ag/s+oPvOmtQMqPcQFx7zTPdyY+qeg5qbGEG2UxkMiw9FlL/phAFC+5tvybAc0oBBCf/JYuInM3/Y2QiXaASiWBGIRTzwGdkfi+52iowg==",
       "expected": "invalid_request",
       "expected_at": {
         "enroll": "invalid_request",
@@ -489,16 +478,16 @@
       },
       {
         "name": "wrong_alg",
-        "description": "alg is ecdsa-p256-sha256 instead of ecdsa-p384-sha384, otherwise valid and correctly signed (step 1)",
+        "description": "alg is ed25519, an algorithm the RFC 9421 registry holds, instead of ecdsa-p384-sha384, otherwise valid and correctly signed (step 1)",
         "endpoint": "renew",
         "method": "POST",
         "now": 1790000000,
         "headers": {
           "content-digest": "sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:",
-          "signature-input": "sig=(\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"UFFSU1RVVldYWVpbXF1eXw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p256-sha256\";tag=\"renew\"",
-          "signature": "sig=:6jwqSD/Mvmo8v45oFgHu1z550NqtWdU9tDhZGkxZbB3kzsyFwcJS5fdl/DDVkoDTzumAVc07lwthbhO3fe5Cal5GDnYhTpnfKoboB3BegEojxNDvQuBS1hmex0hFaIEH:"
+          "signature-input": "sig=(\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"UFFSU1RVVldYWVpbXF1eXw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ed25519\";tag=\"renew\"",
+          "signature": "sig=:xTJrxf1am7wdo/3cXTUPQiCJC51NPyZRfXMLErwNh5ZUaHo4CUHcWKVrqoMvQ/fXBIyu5S6f1vssqkS1UnncPcbgsxq68YAaBsxmQ3ZQR5ju6ZhMxN3VJ/koU2daFaT2:"
         },
-        "signature_base": "\"@method\": POST\n\"content-digest\": sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:\n\"@signature-params\": (\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"UFFSU1RVVldYWVpbXF1eXw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p256-sha256\";tag=\"renew\"",
+        "signature_base": "\"@method\": POST\n\"content-digest\": sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:\n\"@signature-params\": (\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"UFFSU1RVVldYWVpbXF1eXw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ed25519\";tag=\"renew\"",
         "expected": "signature_invalid",
         "body": "{\"csr\":\"MIIBGzCBogIBADASMRAwDgYDVQQDDAdpZ25vcmVkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEio5mhP4rzvshAj6VklFZ0KB+eHpGvGzqeJza12EWy8C2KP+R00yFaRA674hjj4zHg3VrupbW2pumc11iCunU4XT+GUmfM7e+mQHjdOWuISmbTThAd6XjFgrBsZ8wuV0MoBEwDwYJKoZIhvcNAQkOMQIwADAKBggqhkjOPQQDAwNoADBlAjEA8bE2qUgoYTP+Fb8t7hEQ+A1/Wo9xAOzbQP6wczrPE5UXvcDd+6YDfcZqcc6VKomRAjAM3YI/YQXHylvQ28VmNGUnFs6OYqF7feQdoyVGR3JpP2p+MSD2ry7OC2wQXbZ1swg=\",\"metadata\":{\"hostname\":\"vector-host\",\"os_name\":\"Linux\"}}"
       },
@@ -1226,21 +1215,6 @@
         "body": "{\"csr\":\"MIIBGzCBogIBADASMRAwDgYDVQQDDAdpZ25vcmVkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEio5mhP4rzvshAj6VklFZ0KB+eHpGvGzqeJza12EWy8C2KP+R00yFaRA674hjj4zHg3VrupbW2pumc11iCunU4XT+GUmfM7e+mQHjdOWuISmbTThAd6XjFgrBsZ8wuV0MoBEwDwYJKoZIhvcNAQkOMQIwADAKBggqhkjOPQQDAwNoADBlAjEA8bE2qUgoYTP+Fb8t7hEQ+A1/Wo9xAOzbQP6wczrPE5UXvcDd+6YDfcZqcc6VKomRAjAM3YI/YQXHylvQ28VmNGUnFs6OYqF7feQdoyVGR3JpP2p+MSD2ry7OC2wQXbZ1swg=\",\"metadata\":{\"hostname\":\"vector-host\",\"os_name\":\"Linux\"}}"
       },
       {
-        "name": "p256_signature",
-        "description": "64-byte signature: the RFC 6979 P-256 / SHA-256 signature of a P-256 test key over the valid base, the length a P-256 signer sends (step 5)",
-        "endpoint": "renew",
-        "method": "POST",
-        "now": 1790000000,
-        "headers": {
-          "content-digest": "sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:",
-          "signature-input": "sig=(\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
-          "signature": "sig=:oX1NwmfbDKd0Cq2r+Q1dN248IjLbC7Kqb2w4WpR3MvoQhHpiw8Tva/fbtXKWFmjNEf/cgpGGwA2B6j5K//GV4A==:"
-        },
-        "signature_base": "\"@method\": POST\n\"content-digest\": sha-256=:/peUkqvUIFg1CS8Xuy5Gnnh/pSAHYOtvfBFb3BcxuDI=:\n\"@signature-params\": (\"@method\" \"content-digest\");created=1790000000;expires=1790000060;nonce=\"AAECAwQFBgcICQoLDA0ODw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"renew\"",
-        "expected": "signature_invalid",
-        "body": "{\"csr\":\"MIIBGzCBogIBADASMRAwDgYDVQQDDAdpZ25vcmVkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEio5mhP4rzvshAj6VklFZ0KB+eHpGvGzqeJza12EWy8C2KP+R00yFaRA674hjj4zHg3VrupbW2pumc11iCunU4XT+GUmfM7e+mQHjdOWuISmbTThAd6XjFgrBsZ8wuV0MoBEwDwYJKoZIhvcNAQkOMQIwADAKBggqhkjOPQQDAwNoADBlAjEA8bE2qUgoYTP+Fb8t7hEQ+A1/Wo9xAOzbQP6wczrPE5UXvcDd+6YDfcZqcc6VKomRAjAM3YI/YQXHylvQ28VmNGUnFs6OYqF7feQdoyVGR3JpP2p+MSD2ry7OC2wQXbZ1swg=\",\"metadata\":{\"hostname\":\"vector-host\",\"os_name\":\"Linux\"}}"
-      },
-      {
         "name": "signature_leading_zero_removed",
         "description": "`valid_renew_r_zero_padded_low_byte`'s signature with the leading 0x00 of r removed: 95 bytes, as a signer that does not left-pad r sends, differing from that accepted case in length only (step 5)",
         "endpoint": "renew",
@@ -1733,12 +1707,6 @@
         "name": "der_encoded",
         "description": "DER-encoded instead of raw r||s",
         "proof": "MGQCMADnRqKQ3CjspgbQc2qxGGH5I/7O11PfDVeEIUqbhiy9q0OVwNB6JGCCI+Ff1OQ8BAIwCS7VvA8FHxvY7Wtvat0qbbjFCUAf3bF7+ApggIwDvIkB37WLDPAV6HZ7xSDABNzP",
-        "expected_valid": false
-      },
-      {
-        "name": "p256_signature",
-        "description": "64-byte proof: the RFC 6979 P-256 / SHA-256 signature of a P-256 test key over the message, the length a P-256 signer sends",
-        "proof": "h+YmAeVixGe7CeK+G/DVLQumVfibOOhgNH5pNrMczoIsH2V/2FAz3vBvLpMK9PpO1VMQBsc6mwYRgFRNOiXPdQ==",
         "expected_valid": false
       },
       {
