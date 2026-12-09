@@ -14,6 +14,9 @@ COPY . .
 
 # The image ships the `production` profile, like the release binaries; a test of the image build can choose `dev`,
 # which compiles much faster.
+# UNTESTED: CI builds this stage with `dev` only, so nothing checks that the default profile builds with the pinned Rust image.
+# A failure there, such as in link-time optimization, would show only when the image is published.
+# When changing this stage, build the `local` target once without CARGO_PROFILE.
 ARG CARGO_PROFILE=production
 
 RUN rm -f rust-toolchain.toml \
