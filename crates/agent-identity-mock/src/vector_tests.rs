@@ -449,6 +449,7 @@ fn rfc6979_a_2_6_known_answers_verify() {
             case.message
         );
     }
+    return;
 
     fn hex(digits: &str) -> Vec<u8> {
         (0..digits.len())

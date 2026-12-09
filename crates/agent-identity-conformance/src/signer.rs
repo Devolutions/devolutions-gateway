@@ -228,6 +228,8 @@ mod tests {
 
     use super::*;
 
+    const RAW_SIGNATURE_LEN: usize = 48 /* r */ + 48 /* s */;
+
     #[test]
     fn signer_reproduces_vector_inputs_and_verifies_under_vector_keys() -> anyhow::Result<()> {
         // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
@@ -298,7 +300,7 @@ mod tests {
                 .and_then(|value| value.strip_suffix(':'))
                 .context("signature header encoding")?;
             let raw = STANDARD.decode(raw)?;
-            assert_eq!(raw.len(), 96, "{name} signature is not 96-byte r||s");
+            assert_eq!(raw.len(), RAW_SIGNATURE_LEN, "{name} signature is not 96-byte r||s");
             vector_public_key(vector_key)?
                 .verify(
                     case["signature_base"].as_str().context("signature base")?.as_bytes(),
@@ -331,7 +333,11 @@ mod tests {
             };
             let challenge = STANDARD.decode(field("challenge")?)?;
             let signature = pair.channel_proof(&challenge, nonce);
-            assert_eq!(signature.len(), 96, "{name} channel proof is not 96-byte r||s");
+            assert_eq!(
+                signature.len(),
+                RAW_SIGNATURE_LEN,
+                "{name} channel proof is not 96-byte r||s"
+            );
             assert_eq!(
                 STANDARD.encode(&signature),
                 case["proof"].as_str().context("channel proof")?,
