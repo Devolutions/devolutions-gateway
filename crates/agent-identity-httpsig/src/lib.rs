@@ -159,7 +159,7 @@ impl SigningKey for DeviceSigningKey<'_> {
     }
 
     fn alg(&self) -> AlgorithmName {
-        AlgorithmName::EcdsaP256Sha256
+        AlgorithmName::EcdsaP384Sha384
     }
 }
 

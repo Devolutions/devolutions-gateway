@@ -17,7 +17,7 @@ namespace Devolutions.Agent.Identity.Authority;
 internal sealed class SignatureFields
 {
     private const string Label = "sig";
-    private const string Algorithm = "ecdsa-p256-sha256";
+    private const string Algorithm = "ecdsa-p384-sha384";
     private const string DigestAlgorithm = "sha-256";
     private const int ThumbprintLength = 32;
     private const int NonceLength = 16;
@@ -155,7 +155,7 @@ internal sealed class SignatureFields
 
         if (alg.Value != Algorithm)
         {
-            failureDetail = "Step 1: alg is not ecdsa-p256-sha256.";
+            failureDetail = "Step 1: alg is not ecdsa-p384-sha384.";
             return false;
         }
 

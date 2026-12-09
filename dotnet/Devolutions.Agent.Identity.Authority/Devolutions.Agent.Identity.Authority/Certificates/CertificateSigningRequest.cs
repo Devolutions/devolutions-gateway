@@ -9,7 +9,7 @@ namespace Devolutions.Agent.Identity.Authority;
 /// </summary>
 /// <remarks>
 /// Only <see cref="Validate"/> and the request body parsers create instances,
-/// so an instance always holds an uncompressed P-256 key that signed its request.
+/// so an instance always holds an uncompressed P-384 key that signed its request.
 /// The request's subject, attributes and requested extensions are ignored and not kept,
 /// since an identity is never derived from claims in a CSR, except the enrollment URL that its extensionRequest names,
 /// which enrollment compares with the presented token (CONTRACT.agent-identity.md §4);
@@ -19,20 +19,20 @@ namespace Devolutions.Agent.Identity.Authority;
 public sealed class CertificateSigningRequest
 {
     private const string IdEcPublicKey = "1.2.840.10045.2.1";
-    private const string Secp256r1 = "1.2.840.10045.3.1.7";
-    private const string EcdsaWithSha256 = "1.2.840.10045.4.3.2";
+    private const string Secp384r1 = "1.3.132.0.34";
+    private const string EcdsaWithSha384 = "1.2.840.10045.4.3.3";
 
     // RFC 2985 §5.4.2: the extensionRequest attribute.
     private const string ExtensionRequest = "1.2.840.113549.1.9.14";
 
     private static readonly Asn1Tag AttributesTag = new(TagClass.ContextSpecific, 0, isConstructed: true);
 
-    // SEC 2 §2.4.2: secp256r1 is y² = x³ - 3x + b over the prime field of order p.
-    private static readonly BigInteger P256Prime = Unsigned(
-        "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF");
+    // SEC 2 §2.5.1: secp384r1 is y² = x³ - 3x + b over the prime field of order p.
+    private static readonly BigInteger P384Prime = Unsigned(
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF");
 
-    private static readonly BigInteger P256B = Unsigned(
-        "5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B");
+    private static readonly BigInteger P384B = Unsigned(
+        "B3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF");
 
     private CertificateSigningRequest(byte[] subjectPublicKeyInfo, string? enrollmentUrl)
     {
@@ -45,7 +45,7 @@ public sealed class CertificateSigningRequest
     /// The DER encoding of the request's <c>SubjectPublicKeyInfo</c>, exactly as the request holds it.
     /// </summary>
     /// <remarks>
-    /// Validation accepts only the canonical encoding of an uncompressed P-256 key,
+    /// Validation accepts only the canonical encoding of an uncompressed P-384 key,
     /// so each key has exactly one <c>SubjectPublicKeyInfo</c>.
     /// </remarks>
     public ReadOnlyMemory<byte> SubjectPublicKeyInfo { get; }
@@ -77,8 +77,9 @@ public sealed class CertificateSigningRequest
     /// each need only be a BER element of its type, a SEQUENCE and a constructed <c>[0]</c>,
     /// and the attributes never make the request invalid; the values of attributes other than extensionRequest stay
     /// unread.
-    /// Its key is <c>id-ecPublicKey</c> on the named curve P-256, as an uncompressed point on the curve (RFC 5480).
-    /// Its signature algorithm is <c>ecdsa-with-SHA256</c> without parameters (RFC 5758),
+    /// Its key is <c>id-ecPublicKey</c> on the named curve <c>secp384r1</c>, which is P-384,
+    /// as an uncompressed point on the curve (RFC 5480).
+    /// Its signature algorithm is <c>ecdsa-with-SHA384</c> without parameters (RFC 5758),
     /// and its signature verifies under its key over the exact bytes of its <c>certificationRequestInfo</c>.
     /// </remarks>
     /// <param name="der">The encoding of the request, DER except for its subject and attributes.</param>
@@ -133,15 +134,15 @@ public sealed class CertificateSigningRequest
         attributes.ThrowIfNotEmpty();
 
         AsnReader subjectPublicKeyInfoReader = new AsnReader(subjectPublicKeyInfo, AsnEncodingRules.DER).ReadSequence();
-        if (ReadP256Point(subjectPublicKeyInfoReader, out ECPoint point) is { } keyFailure)
+        if (ReadP384Point(subjectPublicKeyInfoReader, out ECPoint point) is { } keyFailure)
         {
             return CsrValidationResult.Failure(keyFailure);
         }
 
-        if (signatureAlgorithm.ReadObjectIdentifier() != EcdsaWithSha256 || signatureAlgorithm.HasData)
+        if (signatureAlgorithm.ReadObjectIdentifier() != EcdsaWithSha384 || signatureAlgorithm.HasData)
         {
             return CsrValidationResult.Failure(
-                "The CSR signature algorithm is not ecdsa-with-SHA256 without parameters.");
+                "The CSR signature algorithm is not ecdsa-with-SHA384 without parameters.");
         }
 
         if (signatureUnusedBits != 0 || !IsPositiveIntegerPair(signature))
@@ -150,12 +151,12 @@ public sealed class CertificateSigningRequest
                 "The CSR signature is not a DER ECDSA-Sig-Value of positive integers.");
         }
 
-        using ECDsa key = ECDsa.Create(new ECParameters { Curve = ECCurve.NamedCurves.nistP256, Q = point });
+        using ECDsa key = ECDsa.Create(new ECParameters { Curve = ECCurve.NamedCurves.nistP384, Q = point });
 
         if (!key.VerifyData(
             requestInfo.Span,
             signature,
-            HashAlgorithmName.SHA256,
+            HashAlgorithmName.SHA384,
             DSASignatureFormat.Rfc3279DerSequence))
         {
             return CsrValidationResult.Failure("The CSR self-signature does not verify.");
@@ -220,9 +221,9 @@ public sealed class CertificateSigningRequest
     }
 
     // RFC 5480 §2: SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING },
-    // with id-ecPublicKey, the namedCurve secp256r1 and an ECPoint whose octets are the bits of the BIT STRING.
-    // Returns why the key is not an uncompressed P-256 point, or null.
-    private static string? ReadP256Point(AsnReader subjectPublicKeyInfo, out ECPoint point)
+    // with id-ecPublicKey, the namedCurve secp384r1 and an ECPoint whose octets are the bits of the BIT STRING.
+    // Returns why the key is not an uncompressed P-384 point, or null.
+    private static string? ReadP384Point(AsnReader subjectPublicKeyInfo, out ECPoint point)
     {
         point = default;
 
@@ -238,25 +239,25 @@ public sealed class CertificateSigningRequest
         // RFC 5480 §2.1.1: the parameters are present and use the namedCurve choice.
         if (!algorithm.HasData
             || !algorithm.PeekTag().HasSameClassAndValue(Asn1Tag.ObjectIdentifier)
-            || algorithm.ReadObjectIdentifier() != Secp256r1
+            || algorithm.ReadObjectIdentifier() != Secp384r1
             || algorithm.HasData)
         {
-            return "The CSR key is not on the named curve P-256.";
+            return "The CSR key is not on the named curve P-384.";
         }
 
-        // SEC 1 §2.3.3: the uncompressed form is 04, then x and y in 32 octets each.
+        // SEC 1 §2.3.3: the uncompressed form is 04, then x and y in 48 octets each.
         // Requiring it gives each key exactly one encoding, and so one SubjectPublicKeyInfo SHA-256.
-        if (unusedBits != 0 || encodedPoint.Length != 65 || encodedPoint[0] != 0x04)
+        if (unusedBits != 0 || encodedPoint.Length != 97 || encodedPoint[0] != 0x04)
         {
-            return "The CSR key is not an uncompressed P-256 point.";
+            return "The CSR key is not an uncompressed P-384 point.";
         }
 
-        byte[] x = encodedPoint[1..33];
-        byte[] y = encodedPoint[33..];
+        byte[] x = encodedPoint[1..49];
+        byte[] y = encodedPoint[49..];
 
-        if (!IsOnP256(x, y))
+        if (!IsOnP384(x, y))
         {
-            return "The CSR key is not a point on P-256.";
+            return "The CSR key is not a point on P-384.";
         }
 
         point = new ECPoint { X = x, Y = y };
@@ -265,18 +266,18 @@ public sealed class CertificateSigningRequest
 
     // Checks the curve equation itself rather than relying on the platform's key import,
     // which throws an exception of a platform-specific type for a point off the curve.
-    private static bool IsOnP256(byte[] x, byte[] y)
+    private static bool IsOnP384(byte[] x, byte[] y)
     {
         BigInteger bx = new(x, isUnsigned: true, isBigEndian: true);
         BigInteger by = new(y, isUnsigned: true, isBigEndian: true);
 
-        if (bx >= P256Prime || by >= P256Prime)
+        if (bx >= P384Prime || by >= P384Prime)
         {
             return false;
         }
 
-        BigInteger left = by * by % P256Prime;
-        BigInteger right = BigInteger.Remainder((bx * bx * bx) - (3 * bx) + P256B, P256Prime);
+        BigInteger left = by * by % P384Prime;
+        BigInteger right = BigInteger.Remainder((bx * bx * bx) - (3 * bx) + P384B, P384Prime);
 
         return left == right;
     }

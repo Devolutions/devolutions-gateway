@@ -6,7 +6,7 @@ namespace Devolutions.Agent.Identity.Authority.Tests;
 
 /// <summary>
 /// The agent channel stream that <c>channel_proof</c> describes:
-/// its <c>connect_case</c> opened at that case's <c>now</c>, with the vector challenge.
+/// its <c>connect_case</c> opened at that case's <c>now</c>, with the vector challenge unless a test passes another.
 /// </summary>
 internal static class VectorChannel
 {
@@ -38,9 +38,13 @@ internal static class VectorChannel
     /// <param name="status">
     /// The status to register the device's certificate with, instead of the status that the vector file gives it.
     /// </param>
-    public static Task<ChannelOpening> OpenAsync(TimeProvider? clock = null, CertificateStatus? status = null)
+    /// <param name="challenge">The challenge the stream sends, instead of the vector challenge.</param>
+    public static Task<ChannelOpening> OpenAsync(
+        TimeProvider? clock = null,
+        CertificateStatus? status = null,
+        byte[]? challenge = null)
     {
-        return OpenAsync(new VectorAuthority(), clock, status);
+        return OpenAsync(new VectorAuthority(), clock, status, challenge);
     }
 
     /// <summary>
@@ -50,14 +54,15 @@ internal static class VectorChannel
     public static Task<ChannelOpening> OpenAsync(
         VectorAuthority authority,
         TimeProvider? clock = null,
-        CertificateStatus? status = null)
+        CertificateStatus? status = null,
+        byte[]? challenge = null)
     {
         if (status is { } registeredStatus)
         {
             RegisterDevice(authority.Registry, registeredStatus, identityRevoked: false);
         }
 
-        return OpenAsync(authority.Registry, authority.Nonces, clock);
+        return OpenAsync(authority.Registry, authority.Nonces, clock, challenge);
     }
 
     /// <summary>
@@ -67,19 +72,21 @@ internal static class VectorChannel
     public static async Task<ChannelOpening> OpenAsync(
         ICertificateRegistry registry,
         INonceStore? nonces = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        byte[]? challenge = null)
     {
+        challenge ??= Vectors.Challenge;
         RequestAuthenticator authenticator = new(
             registry,
             nonces ?? new RecordingNonceStore(),
             clock ?? new FixedTimeProvider(OpeningTime),
-            new ScriptedRandomNumberGenerator(Vectors.Challenge));
+            new ScriptedRandomNumberGenerator(challenge));
 
         ChannelOpeningResult result = await VectorAuthority.OpenChannelAsync(authenticator, ConnectCase);
 
         // oracle: reference docs/agent-identity/test-vectors.json channel_proof.connect_case
         Assert.True(result.Succeeded, result.FailureDetail);
-        Assert.Equal(Vectors.Challenge, result.Opening.Challenge.Challenge.Challenge_.ToByteArray());
+        Assert.Equal(challenge, result.Opening.Challenge.Challenge.Challenge_.ToByteArray());
         return result.Opening;
     }
 

@@ -707,8 +707,8 @@ mod tests {
     use http_body_util::combinators::UnsyncBoxBody;
     use http_body_util::{BodyExt as _, Full, StreamBody};
     use hyper::body::Frame;
-    use p256::ecdsa::signature::Signer as _;
-    use p256::ecdsa::{Signature, SigningKey};
+    use p384::ecdsa::signature::Signer as _;
+    use p384::ecdsa::{Signature, SigningKey};
     use prost::Message as _;
     use rstest::rstest;
     use serde_json::{Map, Value};
@@ -862,7 +862,7 @@ mod tests {
     fn sign(key: &SigningKey, keyid: &str, tag: &str, now: i64) -> anyhow::Result<(String, String, String)> {
         let nonce = URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes());
         let params = format!(
-            "(\"@method\");created={now};expires={};nonce=\"{nonce}\";keyid=\"{keyid}\";alg=\"ecdsa-p256-sha256\";tag=\"{tag}\"",
+            "(\"@method\");created={now};expires={};nonce=\"{nonce}\";keyid=\"{keyid}\";alg=\"ecdsa-p384-sha384\";tag=\"{tag}\"",
             now + 60,
         );
         let signature: Signature =
@@ -1058,7 +1058,7 @@ mod tests {
             };
             match answer {
                 Answer::Nothing => return Ok(()),
-                Answer::BadProof => hello.proof = vec![0; 64],
+                Answer::BadProof => hello.proof = vec![0; 96],
                 Answer::WrongCorrelation => message.correlation_id = Some(Uuid::new_v4().to_string()),
                 Answer::InvalidMetadata => {
                     hello
@@ -1565,7 +1565,7 @@ mod tests {
         let mut channel = Channel::open(&enrolled).await?;
         assert_eq!(channel.next(QUIET).await?, Some(Seen::Challenge));
 
-        let pending_key = SigningKey::from_slice(&[8; 32]).expect("valid P-256 scalar");
+        let pending_key = SigningKey::from_slice(&[8; 48]).expect("valid P-384 scalar");
         let pending_keyid = enrolled.add_pending(&pending_key).await;
         assert_eq!(
             enrolled.confirm(&pending_key, &pending_keyid, "").await?,
@@ -1593,7 +1593,7 @@ mod tests {
     #[tokio::test]
     async fn confirm_with_a_body_is_invalid_request_and_promotes_nothing() -> anyhow::Result<()> {
         let enrolled = Enrolled::new().await?;
-        let pending_key = SigningKey::from_slice(&[8; 32]).expect("valid P-256 scalar");
+        let pending_key = SigningKey::from_slice(&[8; 48]).expect("valid P-384 scalar");
         let pending_keyid = enrolled.add_pending(&pending_key).await;
 
         assert_eq!(

@@ -29,8 +29,8 @@ hyper-util = { version = "0.1", features = [
     "service",
 ] }
 # Pinned to the RC: `picky` pins `=0.14.0-rc.14` and the resolver cannot hold two
-# semver-compatible p256 versions.
-p256 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
+# semver-compatible p384 versions.
+p384 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
 prost = "0.13"
 prost-types = "0.13"
 rand = "0.10"

@@ -90,6 +90,13 @@ Not intended:
 - The protocol grows through optional fields and payloads that older receivers ignore.
   Authentication data stays strict because accepting extra or missing signed data could weaken verification.
 
+### Signature algorithm
+
+- Agent Identity uses ECDSA P-384 only: the authority's root and intermediate CA keys and every identity's device key are P-384, and every signature the contract defines is ECDSA P-384 with SHA-384.
+  P-384 keeps a security margin that P-256 is no longer considered to have.
+  Accepting a single curve keeps one signing and verification path.
+  SHA-256 stays for thumbprints, `Content-Digest` and token hashes, because each keeps a wide margin: thumbprints and token hashes depend only on SHA-256's resistance to preimages and second preimages, and a signed `Content-Digest` also on its roughly 128-bit resistance to collisions.
+
 ### Enrollment tokens
 
 - Enrollment tokens are opaque and versioned by their prefix.

@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
 use camino::Utf8Path;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::Generate as _;
-use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p384::elliptic_curve::Generate as _;
+use p384::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use private_fs::{Access, Account, Dir, EntryKind, FileOptions, Replace, Rule, Share};
 use secure_memory::ProtectedBytes;
 use uuid::Uuid;
@@ -17,12 +17,14 @@ use crate::{DeviceKey, name_matches_prefix, validate_name};
 const LOCK_NAME: &str = ".device-key.lock";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
-/// A P-256 key file takes about 140 bytes, so a file past this bound is not a key the crate wrote.
+/// A P-384 key file takes about 185 bytes, so a file past this bound is not a key the crate wrote.
 const MAX_KEY_FILE_LEN: u64 = 64 * 1024;
+/// The length of a P-384 private scalar.
+const SCALAR_LEN: usize = 48;
 
 struct FileKey {
     name: String,
-    scalar: ProtectedBytes<32>,
+    scalar: ProtectedBytes<SCALAR_LEN>,
     public_key: VerifyingKey,
 }
 
@@ -92,7 +94,7 @@ pub(super) fn generate(dir: &Utf8Path, name: &str) -> anyhow::Result<Box<dyn Dev
     let key = SigningKey::generate_from_rng(&mut rand::rng());
     let pkcs8 = key.to_pkcs8_der().context("encode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; SCALAR_LEN];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -147,7 +149,7 @@ pub(super) fn open(dir: &Utf8Path, name: &str) -> anyhow::Result<Option<Box<dyn 
     );
     let key = SigningKey::from_pkcs8_der(&pkcs8).context("decode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; SCALAR_LEN];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -339,7 +341,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use camino::Utf8PathBuf;
-    use p256::ecdsa::signature::Verifier as _;
+    use p384::ecdsa::signature::Verifier as _;
 
     use super::*;
     use crate::{KeyBackend, delete, generate, list, new_key_name, open};
@@ -469,6 +471,37 @@ mod tests {
         let signature = key.try_sign(base.as_bytes())?;
         // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
         public_key.verify(base.as_bytes(), &signature)?;
+        Ok(())
+    }
+
+    // oracle: intent crates/device-key/INTENT.md §Operations
+    #[test]
+    fn a_key_file_of_another_algorithm_cannot_be_opened() -> anyhow::Result<()> {
+        // A test-only P-521 PKCS#8 key that is otherwise a valid key file, so its curve is the only reason to refuse it.
+        // Made with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -pkeyopt ec_param_enc:named_curve
+        // -outform DER` (OpenSSL 4.1.0), then encoded as base64.
+        const P521_PKCS8: &str = "MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIAHCMSpcuZMqFUyi7+qi3Ua2yCnqm+NFsDpdbt1paZAv8E/PqtLX0wnq8hUpaeVp9hgzPNM7fva+SqKKQ316q1oSmhgYkDgYYABAG3+PXYqvy/8Bbh0+MtKDLFuhE3B+tUTrLJNL5Sr790Ro/WxS27n/N/DfYsFsadYIiM8af6Zk/Bas8biVhPqvp3xwGMTNSo/grBHvX5MvQLaQ5UjWuYgCb07UFdT5MzU51YvH/2cGb0m/S8zrdrW1VgTKXe+3bPEsZdcgdRGxcUA5P3yw==";
+
+        let dir = KeyDirectory::new()?;
+        let backend = dir.backend();
+        let name = new_key_name(TEST_PREFIX);
+        // The file is written as the crate writes a key file, so only its algorithm can refuse it.
+        dir.create_file(&key_file_name(&name))?
+            .write_all(&STANDARD.decode(P521_PKCS8)?)?;
+
+        let error = open(&backend, &name)
+            .err()
+            .context("a key file of another algorithm was opened")?;
+        // The curve is the PKCS#8 algorithm parameter, and secp521r1 is P-521 (RFC 5480 §2.1.1.1).
+        // oracle: spec RFC 5480 §2.1.1.1
+        assert!(
+            matches!(
+                error.downcast_ref::<p384::pkcs8::Error>(),
+                Some(p384::pkcs8::Error::PublicKey(p384::pkcs8::spki::Error::OidUnknown { oid }))
+                    if *oid == p384::pkcs8::ObjectIdentifier::new_unwrap("1.3.132.0.35")
+            ),
+            "{error:#}"
+        );
         Ok(())
     }
 

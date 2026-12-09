@@ -10,7 +10,7 @@ Later, features that authenticate as the device, such as Agent Tunnel, are expec
 ### Device key
 
 A device key is a key associated with a device.
-Device keys are ECDSA P-256 for now; other algorithms may come.
+Device keys are ECDSA P-384; other algorithms may come.
 A device key gives its public key.
 A device key must remain usable for TLS client authentication, so that features can authenticate the device over transports such as QUIC.
 
@@ -65,7 +65,7 @@ Opening a key that any other account can access fails, so a key created by a les
 
 ## Signing
 
-- Signing takes the message and, for P-256, returns the raw signature; producing DER is the caller's job.
+- Signing takes the message and, for P-384, returns the raw 96-byte `r‖s` signature over its SHA-384 digest; producing DER is the caller's job.
 - Signing can fail, and never panics.
 - A backend may return different signatures for the same message.
 
@@ -90,4 +90,4 @@ The file backend is a supported backend, not a test stand-in.
 Its key files are PKCS#8.
 On Unix, the directories it creates for keys are `0700`, so the access rule holds before the first key exists.
 It needs only two rights on the ancestors of its key directory, traversing them and reading their permissions, not listing them, so a service can keep keys under a parent it cannot list.
-Opening refuses a key file larger than 64 KiB without reading past that bound; a P-256 key file is about 140 bytes.
+Opening refuses a key file larger than 64 KiB without reading past that bound; a P-384 key file is about 185 bytes.

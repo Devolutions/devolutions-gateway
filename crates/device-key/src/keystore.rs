@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, ensure};
-use p256::ecdsa::{Signature, VerifyingKey};
-use sha2::{Digest as _, Sha256};
+use p384::ecdsa::{Signature, VerifyingKey};
+use sha2::{Digest as _, Sha384};
 use win_api_wrappers::handle::Handle;
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::token::Token;
@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::Cryptography::{
-    BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, CERT_KEY_SPEC,
+    BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P384_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P384_MAGIC, CERT_KEY_SPEC,
     MS_KEY_STORAGE_PROVIDER, NCRYPT_ALGORITHM_PROPERTY, NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_FLAGS, NCRYPT_HANDLE,
     NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_MAX_KEY_NAME_LENGTH, NCRYPT_NAME_PROPERTY, NCRYPT_PROV_HANDLE,
     NCRYPT_SECURITY_DESCR_PROPERTY, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptEnumKeys, NCryptExportKey,
@@ -59,7 +59,7 @@ impl Provider {
             NCryptCreatePersistedKey(
                 self.0,
                 &mut handle,
-                BCRYPT_ECDSA_P256_ALGORITHM,
+                BCRYPT_ECDSA_P384_ALGORITHM,
                 PCWSTR::from_raw(wide_name.as_ptr()),
                 CERT_KEY_SPEC(0),
                 NCRYPT_MACHINE_KEY_FLAG,
@@ -182,12 +182,12 @@ impl DeviceKey for StoreKey {
     }
 
     fn try_sign(&self, message: &[u8]) -> signature::Result<Signature> {
-        let digest = Sha256::digest(message);
+        let digest = Sha384::digest(message);
         let handle = self
             .handle
             .lock()
             .map_err(|_| signature::Error::from_source(std::io::Error::other("device key handle lock poisoned")))?;
-        let mut bytes = [0u8; 64];
+        let mut bytes = [0u8; 48 /* r */ + 48 /* s */];
         let mut used = 0;
         // SAFETY: The digest and signature buffers remain live and writable for the call.
         unsafe {
@@ -201,7 +201,7 @@ impl DeviceKey for StoreKey {
             )
         }
         .map_err(signature::Error::from_source)?;
-        if used != 64 {
+        if usize::try_from(used) != Ok(bytes.len()) {
             return Err(signature::Error::new());
         }
         Signature::from_slice(&bytes)
@@ -659,16 +659,17 @@ fn ensure_supported_algorithm(key: &Key) -> anyhow::Result<()> {
         .map(|pair| u16::from_le_bytes(*pair))
         .collect::<Vec<_>>();
     ensure!(
-        algorithm == wide("ECDSA_P256"),
-        "machine key algorithm is not ECDSA P-256"
+        algorithm == wide("ECDSA_P384"),
+        "machine key algorithm is not ECDSA P-384"
     );
     Ok(())
 }
 
 fn export_public_key(key: &Key) -> anyhow::Result<VerifyingKey> {
-    let mut blob = [0u8; 72];
+    // A BCRYPT_ECCKEY_BLOB header, then the point's coordinates.
+    let mut blob = [0u8; 4 /* dwMagic */ + 4 /* cbKey */ + 48 /* X */ + 48 /* Y */];
     let mut used = 0;
-    // SAFETY: A P-256 public blob fits in this writable 72-byte buffer.
+    // SAFETY: A P-384 public blob fits in this writable 104-byte buffer.
     unsafe {
         NCryptExportKey(
             key.0,
@@ -682,12 +683,12 @@ fn export_public_key(key: &Key) -> anyhow::Result<VerifyingKey> {
     }
     .context("export machine-key public point")?;
     ensure!(
-        used == 72
-            && u32::from_le_bytes(blob[..4].try_into()?) == BCRYPT_ECDSA_PUBLIC_P256_MAGIC
-            && u32::from_le_bytes(blob[4..8].try_into()?) == 32,
-        "machine key is not ECDSA P-256"
+        usize::try_from(used) == Ok(blob.len())
+            && u32::from_le_bytes(blob[..4].try_into()?) == BCRYPT_ECDSA_PUBLIC_P384_MAGIC
+            && u32::from_le_bytes(blob[4..8].try_into()?) == 48,
+        "machine key is not ECDSA P-384"
     );
-    let mut sec1 = [0u8; 65];
+    let mut sec1 = [0u8; 1 /* uncompressed tag */ + 48 /* X */ + 48 /* Y */];
     sec1[0] = 4;
     sec1[1..].copy_from_slice(&blob[8..]);
     VerifyingKey::from_sec1_bytes(&sec1).context("decode machine-key public point")
@@ -699,8 +700,8 @@ fn wide(string: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use p256::ecdsa::signature::Verifier as _;
-    use windows::Win32::Security::Cryptography::{BCRYPT_ECDSA_P384_ALGORITHM, NCRYPT_ALLOW_EXPORT_FLAG};
+    use p384::ecdsa::signature::Verifier as _;
+    use windows::Win32::Security::Cryptography::{BCRYPT_ECDSA_P521_ALGORITHM, NCRYPT_ALLOW_EXPORT_FLAG};
     use windows::Win32::Security::WinLocalSystemSid;
 
     use super::*;
@@ -887,7 +888,7 @@ mod tests {
         let _cleanup = TestKey(name.clone());
         plant(
             &name,
-            BCRYPT_ECDSA_P256_ALGORITHM,
+            BCRYPT_ECDSA_P384_ALGORITHM,
             NCRYPT_ALLOW_EXPORT_FLAG,
             &trusted_sddl()?,
         )?;
@@ -910,7 +911,7 @@ mod tests {
         let name = crate::new_key_name("devolutions-agent-test");
         let _cleanup = TestKey(name.clone());
         let sddl = format!("{}(A;;GR;;;BU)", trusted_sddl()?);
-        plant(&name, BCRYPT_ECDSA_P256_ALGORITHM, 0, &sddl)?;
+        plant(&name, BCRYPT_ECDSA_P384_ALGORITHM, 0, &sddl)?;
         let provider = Provider::open()?;
         let planted = provider.key(&name)?.context("planted machine key is missing")?;
         // The key keeps every other rule, so only its descriptor can refuse it.
@@ -929,15 +930,19 @@ mod tests {
         }
         let name = crate::new_key_name("devolutions-agent-test");
         let _cleanup = TestKey(name.clone());
-        plant(&name, BCRYPT_ECDSA_P384_ALGORITHM, 0, &trusted_sddl()?)?;
+        plant(&name, BCRYPT_ECDSA_P521_ALGORITHM, 0, &trusted_sddl()?)?;
         let provider = Provider::open()?;
         let planted = provider.key(&name)?.context("planted machine key is missing")?;
         // The key keeps every other rule, so only its algorithm can refuse it, whether the algorithm check or reading
-        // its P-256 public key does.
+        // its P-384 public key does.
         ensure_non_exportable(&planted)?;
         ensure_trusted_descriptor(&planted)?;
 
-        assert!(open(&name).is_err());
+        let error = open(&name)
+            .err()
+            .context("a machine key of another algorithm was opened")?;
+        // oracle: mutant a machine key of another algorithm refused for a reason other than its algorithm
+        assert!(format!("{error:#}").contains("is not ECDSA P-384"), "{error:#}");
         Ok(())
     }
 
@@ -950,7 +955,7 @@ mod tests {
         let name = crate::new_key_name("devolutions-agent-test");
         let alias = name.to_uppercase();
         let _cleanup = TestKey(alias.clone());
-        plant(&alias, BCRYPT_ECDSA_P256_ALGORITHM, 0, &trusted_sddl()?)?;
+        plant(&alias, BCRYPT_ECDSA_P384_ALGORITHM, 0, &trusted_sddl()?)?;
         let provider = Provider::open()?;
         let planted = export_public_key(&provider.key(&alias)?.context("planted machine key is missing")?)?;
 

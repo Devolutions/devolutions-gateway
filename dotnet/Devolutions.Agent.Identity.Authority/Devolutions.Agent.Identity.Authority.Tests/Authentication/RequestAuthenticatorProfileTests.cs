@@ -53,11 +53,10 @@ public class RequestAuthenticatorProfileTests
         ["Signature with a second label in a second field line"] = () =>
             RenewWithSignature(signature => [$"sig=:{signature}:", $"sig2=:{signature}:"]),
 
-        // RFC 8941 §4.2.7 lets a parser accept these forms, and they decode to the signed bytes.
-        ["Signature without padding"] = () =>
-            RenewWithSignature(signature => [$"sig=:{signature.TrimEnd('=')}:"]),
-        ["Signature with non-zero pad bits"] = () =>
-            RenewWithSignature(signature => [$"sig=:{Base64Forms.WithNonZeroPadBits(signature, urlSafe: false)}:"]),
+        // A lenient decoder reads these forms as the signed bytes.
+        // A 96-byte signature has no base64 padding, so padding after it is never canonical.
+        ["Signature with excess padding"] = () =>
+            RenewWithSignature(signature => [$"sig=:{signature}==:"]),
         ["Signature in the base64url alphabet"] = () =>
         {
             TestRequest request = Renew();
@@ -101,7 +100,7 @@ public class RequestAuthenticatorProfileTests
 
         ["expires as a string"] = () => RenewWith("expires", Quoted(Expires)),
         ["expires as a decimal"] = () => RenewWith("expires", $"{Expires}.0"),
-        ["alg as a token"] = () => RenewWith("alg", "ecdsa-p256-sha256"),
+        ["alg as a token"] = () => RenewWith("alg", "ecdsa-p384-sha384"),
 
         // A token starts with a letter, which the thumbprint of device-c does.
         ["keyid as a token"] = () =>

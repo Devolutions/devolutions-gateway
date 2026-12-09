@@ -9,7 +9,12 @@ use x509_cert::attr::Attribute;
 use x509_cert::ext::Extension;
 use x509_cert::request::{CertReq, CertReqInfo, Version};
 
-const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+/// `ecdsa-with-SHA384` ([RFC 5758 §3.2]), the CSR signature algorithm [CONTRACT.agent-identity.md §4
+/// "Certificates"][contract] requires.
+///
+/// [RFC 5758 §3.2]: https://www.rfc-editor.org/rfc/rfc5758#section-3.2
+/// [contract]: ../../../docs/agent-identity/CONTRACT.agent-identity.md#certificates
+const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 /// The PKCS#9 `extensionRequest` attribute ([RFC 2985 §5.4.2 "Extension request"][rfc2985]).
 ///
 /// [rfc2985]: https://www.rfc-editor.org/rfc/rfc2985#section-5.4.2
@@ -53,7 +58,7 @@ pub fn create(key: &dyn DeviceKey, base_url: &str) -> anyhow::Result<String> {
     let csr = CertReq {
         info,
         algorithm: AlgorithmIdentifierOwned {
-            oid: ECDSA_WITH_SHA256,
+            oid: ECDSA_WITH_SHA384,
             parameters: None,
         },
         signature: BitString::from_bytes(signature.to_der().as_bytes()).context("encode CSR signature")?,
@@ -65,8 +70,10 @@ pub fn create(key: &dyn DeviceKey, base_url: &str) -> anyhow::Result<String> {
 mod tests {
     use der::asn1::{Any, Ia5StringRef};
     use der::{Decode as _, Tag, Tagged as _};
-    use p256::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
+    use p384::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
+    use p384::pkcs8::DecodePrivateKey as _;
     use rstest::rstest;
+    use serde_json::Value;
     use signature::{Signer, Verifier as _};
 
     use super::*;
@@ -97,12 +104,14 @@ mod tests {
     #[test]
     fn csr_signatures_are_der_and_signing_failures_are_returned() -> anyhow::Result<()> {
         let mut key = TestKey {
-            signing_key: SigningKey::from_slice(&[1u8; 32])?,
+            signing_key: SigningKey::from_slice(&[1u8; 48])?,
             fail: false,
         };
         let csr = CertReq::from_der(&STANDARD.decode(create(&key, "https://example.test/dvls")?)?)?;
+        // `ecdsa-with-SHA384`, with its parameters absent.
         // oracle: spec RFC 5758 §3.2
-        assert_eq!(csr.algorithm.oid.to_string(), "1.2.840.10045.4.3.2");
+        assert_eq!(csr.algorithm.oid.to_string(), "1.2.840.10045.4.3.3");
+        assert!(csr.algorithm.parameters.is_none());
         assert_eq!(
             VerifyingKey::from_sec1_bytes(
                 csr.info
@@ -131,7 +140,7 @@ mod tests {
         #[case] base_url: &str,
     ) -> anyhow::Result<()> {
         let key = TestKey {
-            signing_key: SigningKey::from_slice(&[1u8; 32])?,
+            signing_key: SigningKey::from_slice(&[1u8; 48])?,
             fail: false,
         };
 
@@ -156,6 +165,51 @@ mod tests {
         assert_eq!(oid.to_string(), "1.3.6.1.4.1.32473.1.1");
         assert_eq!(fields[1].tag(), Tag::OctetString);
         assert_eq!(Ia5StringRef::from_der(fields[1].value())?.as_str(), base_url);
+        Ok(())
+    }
+
+    // The CSR carries the device key as an `id-ecPublicKey` key on the named curve `secp384r1` with an uncompressed
+    // point, so that the authority accepts it and each key has one SPKI SHA-256.
+    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
+    #[test]
+    fn csr_public_key_is_a_named_secp384r1_uncompressed_point() -> anyhow::Result<()> {
+        let vectors: Value = serde_json::from_str(include_str!("../../../docs/agent-identity/test-vectors.json"))?;
+        let vector = &vectors["csr"]["valid"];
+        let field = |name: &str| {
+            vector[name]
+                .as_str()
+                .with_context(|| format!("missing vector field {name}"))
+        };
+        let key = TestKey {
+            signing_key: SigningKey::from_pkcs8_der(&STANDARD.decode(field("private_key_pkcs8")?)?)?,
+            fail: false,
+        };
+
+        let csr = CertReq::from_der(&STANDARD.decode(create(&key, field("enrollment_url")?)?)?)?;
+
+        let public_key = &csr.info.public_key;
+        // oracle: spec RFC 5480 §2.1.1
+        assert_eq!(public_key.algorithm.oid.to_string(), "1.2.840.10045.2.1");
+        // oracle: spec RFC 5480 §2.1.1.1
+        let curve: ObjectIdentifier = ObjectIdentifier::from_der(
+            &public_key
+                .algorithm
+                .parameters
+                .as_ref()
+                .context("SPKI without curve parameters")?
+                .to_der()?,
+        )?;
+        assert_eq!(curve.to_string(), "1.3.132.0.34");
+        // oracle: spec RFC 5480 §2.2
+        // An uncompressed point is 0x04 followed by the 48-byte x and y coordinates.
+        let point = public_key
+            .subject_public_key
+            .as_bytes()
+            .context("CSR has no public key")?;
+        assert_eq!(point.len(), 1 /* form */ + 48 /* x */ + 48 /* y */);
+        assert_eq!(point[0], 0x04);
+        // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
+        assert_eq!(STANDARD.encode(point), field("public_key_sec1")?);
         Ok(())
     }
 }

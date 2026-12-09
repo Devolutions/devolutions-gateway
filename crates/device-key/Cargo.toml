@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 anyhow = "1"
 camino = "1"
-p256 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
 private-fs = { path = "../private-fs" }
 rand = "0.10"
 secure-memory = { path = "../secure-memory" }

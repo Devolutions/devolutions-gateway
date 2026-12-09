@@ -8,12 +8,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use der::{Decode as _, Encode as _, Reader as _};
 #[cfg(any(unix, windows))]
-use p256::ecdsa::SigningKey;
+use p384::ecdsa::SigningKey;
 #[cfg(windows)]
-use p256::ecdsa::VerifyingKey;
+use p384::ecdsa::VerifyingKey;
 #[cfg(any(unix, windows))]
-use p256::pkcs8::DecodePrivateKey as _;
-use p256::pkcs8::EncodePublicKey as _;
+use p384::pkcs8::DecodePrivateKey as _;
+use p384::pkcs8::EncodePublicKey as _;
 use rand::RngExt as _;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -124,7 +124,7 @@ fn contains_pkcs8_material(contents: &[u8]) -> bool {
     PEM_MARKERS
         .iter()
         .any(|marker| contents.windows(marker.len()).any(|window| window == *marker))
-        || p256::pkcs8::PrivateKeyInfoRef::try_from(contents).is_ok()
+        || p384::pkcs8::PrivateKeyInfoRef::try_from(contents).is_ok()
         || encrypted_pkcs8_der(contents).unwrap_or(false)
 }
 
@@ -6366,8 +6366,8 @@ pub(crate) async fn a_rotation_migrates_on_schedule(ctx: Context) -> anyhow::Res
 
 #[cfg(test)]
 mod tests {
-    use p256::elliptic_curve::Generate as _;
-    use p256::pkcs8::EncodePrivateKey as _;
+    use p384::elliptic_curve::Generate as _;
+    use p384::pkcs8::EncodePrivateKey as _;
 
     use super::*;
 
@@ -6647,7 +6647,7 @@ mod tests {
             "nested unrecorded .p8 file was accepted"
         );
         std::fs::remove_file(unexpected_key)?;
-        let pkcs8 = p256::SecretKey::generate_from_rng(&mut rand::rng()).to_pkcs8_der()?;
+        let pkcs8 = p384::SecretKey::generate_from_rng(&mut rand::rng()).to_pkcs8_der()?;
         std::fs::write(&unknown, pkcs8.as_bytes())?;
         ensure!(
             case.data_dir().audit_identity_tree().is_err(),
@@ -6784,7 +6784,7 @@ mod tests {
         let authority = uuid::Uuid::new_v4().to_string();
         let (retired, retired_key) = new_file_key(&case)?;
         let (renewed, renewed_key) = new_file_key(&case)?;
-        let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
         let snapshot = json!({ "keys": { "current": key_slot(&retired, &retired_key)? } });
         std::fs::remove_file(case.key_file_path(&retired))?;
         // The two records differ only in the leaf of their current key, so only that leaf decides the outcome.
@@ -7027,12 +7027,12 @@ mod tests {
         Ok(case)
     }
 
-    /// Stores a new P-256 file key with an owner-only mode, under a new name with the case's run prefix.
+    /// Stores a new P-384 file key with an owner-only mode, under a new name with the case's run prefix.
     fn new_file_key(case: &AgentCase) -> anyhow::Result<(String, rcgen::KeyPair)> {
         use std::io::Write as _;
 
         let name = format!("{}_{}", case.ctx.key_name_prefix, uuid::Uuid::new_v4());
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
         let path = case.key_file_path(&name);
         std::fs::create_dir_all(path.parent().context("key directory")?)?;
         let mut options = std::fs::OpenOptions::new();
