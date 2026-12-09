@@ -425,6 +425,8 @@ fn verify_chain(chain: &[String], roots: &Value, now: i64) -> anyhow::Result<()>
 
 /// Verifies the signature of `cert` with the key of `issuer`, which must be `ecdsa-with-SHA384` by a P-384 key ([CONTRACT.agent-identity.md] §4 "Certificates").
 ///
+/// The algorithm is named twice, in `tbsCertificate.signature` and in `signatureAlgorithm`, which must be equal (RFC 5280 §4.1.1.2), and `ecdsa-with-SHA384` takes no parameters (RFC 5758 §3.2).
+///
 /// [CONTRACT.agent-identity.md]: ../../../docs/agent-identity/CONTRACT.agent-identity.md
 fn verify_certificate_signature(cert: &Certificate, issuer: &Certificate) -> anyhow::Result<()> {
     // id-ecPublicKey and the named curve secp384r1, RFC 5480 §2.1.1.
@@ -443,6 +445,14 @@ fn verify_certificate_signature(cert: &Certificate, issuer: &Certificate) -> any
         curve == Some(P384) && algorithm == ECDSA_WITH_SHA384,
         "certificate is signed with {algorithm} by a {} key on curve {curve:?}, not with ecdsa-with-SHA384 by a P-384 key",
         issuer_key.algorithm.oid
+    );
+    ensure!(
+        cert.tbs_certificate().signature() == cert.signature_algorithm(),
+        "certificate names another algorithm in tbsCertificate.signature than in signatureAlgorithm"
+    );
+    ensure!(
+        cert.signature_algorithm().parameters.is_none(),
+        "certificate's ecdsa-with-SHA384 algorithm identifier carries parameters"
     );
     let key = VerifyingKey::from_public_key_der(&issuer_key.to_der()?)?;
     key.verify(&signed_bytes, &Signature::from_der(signature)?)?;
@@ -1443,7 +1453,7 @@ pub(crate) async fn p_signature_parameter_order_accepted_connect(ctx: Context) -
 
 /// Every `csr` vector refused by the §4 CSR checks, sent at enrollment and at renewal, where `expected_at` gives each outcome.
 ///
-/// Each differs from the vectors' `valid` CSR only in what its description names, such as a P-256 key (`p256_key_ecdsa_with_sha384`), a P-384 key signed with `ecdsa-with-SHA256` (`ecdsa_with_sha256`), explicit curve parameters, a compressed point or an RSA key.
+/// Each differs from the vectors' `valid` CSR only in what its description names, such as a key on another named curve (`secp521r1_key`), a P-384 key signed with `ecdsa-with-SHA256` (`ecdsa_with_sha256`), explicit curve parameters, a compressed point or an RSA key.
 /// Their enrollment URL is not the target's `u`, which renewal ignores and which §2.1 orders after `invalid_request` at enrollment.
 /// The suite's own CSR of a fresh key, renewed and enrolled after them, is the control.
 pub(crate) async fn p_refused_csr_vectors_rejected(ctx: Context) -> anyhow::Result<()> {
@@ -1458,32 +1468,36 @@ pub(crate) async fn p_refused_csr_vectors_rejected(ctx: Context) -> anyhow::Resu
         .iter()
         .filter(|(_, entry)| entry["expected"] == "invalid_request")
         .collect::<Vec<_>>();
-    for name in ["p256_key", "p256_key_ecdsa_with_sha384", "ecdsa_with_sha256"] {
+    for name in ["secp521r1_key", "ecdsa_with_sha256"] {
         ensure!(
             refused.iter().any(|(refused, _)| refused.as_str() == name),
             "the csr vectors no longer refuse {name}"
         );
     }
+    let management = ctx.target.management();
     for (name, entry) in refused {
         let body = serde_json::to_vec(&json!({ "csr": field(entry, "csr")?, "metadata": { "hostname": "changed" } }))?;
-        for (endpoint, reply) in [
-            ("enroll", enroll_raw(&ctx.target, &token, &body).await?),
-            ("renew", signed_raw(&ctx.target, &identity, "renew", &body).await?),
-        ] {
+        for endpoint in ["enroll", "renew"] {
             ensure!(
                 entry["expected_at"][endpoint] == "invalid_request",
                 "the {name} vector expects {} at {endpoint}",
                 entry["expected_at"][endpoint]
             );
+            let reply = if endpoint == "enroll" {
+                enroll_raw(&ctx.target, &token, &body).await?
+            } else {
+                signed_raw(&ctx.target, &identity, "renew", &body).await?
+            };
             expect_error(&reply, 400, "invalid_request").with_context(|| format!("{name} CSR at {endpoint}"))?;
+            assert_identity_metadata_and_certificates_unchanged(&ctx.target, &identity.identity_id, &before)
+                .await
+                .with_context(|| format!("{name} CSR at {endpoint}"))?;
+            ensure!(
+                management.token(&token.id).await?.used_count == 1 && management.identity_count(&token).await? == 1,
+                "the {name} CSR at {endpoint} created an identity or counted a token use"
+            );
         }
     }
-    assert_identity_metadata_and_certificates_unchanged(&ctx.target, &identity.identity_id, &before).await?;
-    let management = ctx.target.management();
-    ensure!(
-        management.token(&token.id).await?.used_count == 1 && management.identity_count(&token).await? == 1,
-        "a refused CSR vector created an identity or counted a token use"
-    );
     let renewed = KeyPair::generate()?;
     let body = serde_json::to_vec(&json!({ "csr": renewed.csr(&identity.base_url)?, "metadata": {} }))?;
     expect_status(&signed_raw(&ctx.target, &identity, "renew", &body).await?, 200)
@@ -2155,8 +2169,8 @@ pub(crate) async fn p_signature_parser_wire_negatives(ctx: Context) -> anyhow::R
                 resign_input(&identity.key, &mut headers)?;
             }
             "wrong_alg" => {
-                // The algorithm a P-256 signer declares (§6), on a request that is otherwise valid and correctly signed.
-                headers.input = headers.input.replace("ecdsa-p384-sha384", "ecdsa-p256-sha256");
+                // Another algorithm of the RFC 9421 registry, as the shared vectors' `wrong_alg` declares, on a request that is otherwise valid and correctly signed.
+                headers.input = headers.input.replace("ecdsa-p384-sha384", "ed25519");
                 resign_input(&identity.key, &mut headers)?;
             }
             "wrong_label" => {
@@ -2488,7 +2502,7 @@ fn without_padding(value: &str) -> anyhow::Result<String> {
     Ok(format!("{prefix}:{data}:"))
 }
 
-/// Appends `==` to a byte sequence whose canonical encoding has no padding, such as a 96-byte signature, so lenient decoders that skip padding still return the same bytes.
+/// Appends `==` to a byte sequence whose canonical encoding has no padding, such as a 96-byte signature: the bytes before the padding are unchanged, so a decoder that strips trailing padding before decoding returns the same bytes.
 fn with_excess_padding(value: &str) -> anyhow::Result<String> {
     let (prefix, encoded) = split_byte_sequence(value)?;
     ensure!(
@@ -8011,26 +8025,29 @@ mod tests {
     #[test]
     fn chain_verifies_p384_links_and_refuses_other_algorithms() -> anyhow::Result<()> {
         // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
+        // oracle: spec RFC 5280 §4.1.1.2
+        // oracle: spec RFC 5758 §3.2
         let p384 = || rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384);
-        // A chain whose root and intermediate are on `root_key` and a P-384 key, ending in a P-384 leaf.
-        let chain_from = |root_key: &rcgen::KeyPair| -> anyhow::Result<Vec<String>> {
-            let root_params = ca_params("root")?;
-            let root = root_params.self_signed(root_key)?;
-            let root_issuer = rcgen::Issuer::from_params(&root_params, root_key);
-            let issuer_key = p384()?;
-            let issuer_params = ca_params("p384 issuer")?;
-            let issuer = issuer_params.signed_by(&issuer_key, &root_issuer)?;
-            let issuer_signer = rcgen::Issuer::from_params(&issuer_params, &issuer_key);
-            let leaf =
-                rcgen::CertificateParams::new(vec!["leaf.local".to_owned()])?.signed_by(&p384()?, &issuer_signer)?;
-            Ok(vec![
-                STANDARD.encode(leaf.der()),
-                STANDARD.encode(issuer.der()),
-                STANDARD.encode(root.der()),
-            ])
-        };
-        let refused_for_algorithm = |chain: &[String], roots: &Value, position: usize| -> anyhow::Result<()> {
-            let error = verify_chain(chain, roots, time::OffsetDateTime::now_utc().unix_timestamp())
+        let root_key = p384()?;
+        let root_params = ca_params("root")?;
+        let root = root_params.self_signed(&root_key)?;
+        let root_issuer = rcgen::Issuer::from_params(&root_params, &root_key);
+        let issuer_key = p384()?;
+        let issuer_params = ca_params("p384 issuer")?;
+        let issuer = issuer_params.signed_by(&issuer_key, &root_issuer)?;
+        let issuer_signer = rcgen::Issuer::from_params(&issuer_params, &issuer_key);
+        let leaf = rcgen::CertificateParams::new(vec!["leaf.local".to_owned()])?.signed_by(&p384()?, &issuer_signer)?;
+        let chain = vec![
+            STANDARD.encode(leaf.der()),
+            STANDARD.encode(issuer.der()),
+            STANDARD.encode(root.der()),
+        ];
+        let roots = json!({ "roots": [{ "certificate": chain[2] }] });
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        verify_chain(&chain, &roots, now)?;
+        // Each altered certificate no longer verifies under its issuer, so only a failure naming its rule shows that the rule refused it.
+        let refused = |chain: &[String], position: usize, rule: &str| -> anyhow::Result<()> {
+            let error = verify_chain(chain, &roots, now)
                 .err()
                 .context("the chain was accepted")?;
             ensure!(
@@ -8039,23 +8056,19 @@ mod tests {
             );
             let error = format!("{error:#}");
             ensure!(
-                error.starts_with(&format!("chain certificate {position}: "))
-                    && error.contains("not with ecdsa-with-SHA384 by a P-384 key"),
-                "the failure does not refuse chain certificate {position} for its issuer's algorithm: {error}"
+                error.starts_with(&format!("chain certificate {position}: ")) && error.contains(rule),
+                "the failure does not refuse chain certificate {position} for {rule:?}: {error}"
             );
             Ok(())
         };
-        let chain = chain_from(&p384()?)?;
-        let roots = json!({ "roots": [{ "certificate": chain[2] }] });
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
-        verify_chain(&chain, &roots, now)?;
+        let with_leaf = |leaf: Vec<u8>| vec![STANDARD.encode(leaf), chain[1].clone(), chain[2].clone()];
         let mut bad_leaf = decoded_certificate(&chain[0])?;
         *bad_leaf.last_mut().context("leaf signature missing")? ^= 1;
-        let tampered = vec![STANDARD.encode(bad_leaf), chain[1].clone(), chain[2].clone()];
         ensure!(
-            verify_chain(&tampered, &roots, now).is_err(),
+            verify_chain(&with_leaf(bad_leaf), &roots, now).is_err(),
             "invalid P-384-signed certificate was accepted"
         );
+        let other_algorithm = "not with ecdsa-with-SHA384 by a P-384 key";
         // secp384r1 becomes 1.3.132.0.35, secp521r1 (RFC 5480 §2.1.1.1), which the contract excludes.
         let p384_oid = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
         let mut other_curve = decoded_certificate(&chain[1])?;
@@ -8065,23 +8078,61 @@ mod tests {
             .context("issuer does not use secp384r1")?;
         other_curve[offset + p384_oid.len() - 1] = 0x23;
         let excluded = vec![chain[0].clone(), STANDARD.encode(other_curve), chain[2].clone()];
-        // The altered issuer also no longer verifies under the root, so only the leaf's own failure shows that the algorithm rule refused it.
-        refused_for_algorithm(&excluded, &roots, 0).context("an issuer key on secp521r1")?;
-        // ecdsa-with-SHA384 (1.2.840.10045.4.3.3) becomes ecdsa-with-SHA256 (…4.3.2, RFC 5758 §3.2) in the leaf's outer signatureAlgorithm, the last copy of the OID.
-        let sha384_oid = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
-        let mut sha256_leaf = decoded_certificate(&chain[0])?;
-        let offset = sha256_leaf
-            .windows(sha384_oid.len())
-            .rposition(|window| window == sha384_oid)
-            .context("leaf is not signed with ecdsa-with-SHA384")?;
-        sha256_leaf[offset + sha384_oid.len() - 1] = 0x02;
-        let relabelled = vec![STANDARD.encode(sha256_leaf), chain[1].clone(), chain[2].clone()];
-        refused_for_algorithm(&relabelled, &roots, 0).context("a leaf signed by a P-384 key with ecdsa-with-SHA256")?;
-        // A P-256 root signs the intermediate with ecdsa-with-SHA256, the profile a P-256 authority issues.
-        let p256_rooted = chain_from(&rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?)?;
-        let p256_roots = json!({ "roots": [{ "certificate": p256_rooted[2] }] });
-        refused_for_algorithm(&p256_rooted, &p256_roots, 1).context("an intermediate signed by a P-256 root")?;
+        refused(&excluded, 0, other_algorithm).context("an issuer key on secp521r1")?;
+        // The DER AlgorithmIdentifiers of ecdsa-with-SHA384 (1.2.840.10045.4.3.3) and ecdsa-with-SHA256 (…4.3.2), RFC 5758 §3.2, and the former with a NULL parameter.
+        let sha384 = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+        let sha256 = [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+        let sha384_null = [
+            0x30, 0x0c, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03, 0x05, 0x00,
+        ];
+        let leaf_der = decoded_certificate(&chain[0])?;
+        refused(
+            &with_leaf(with_algorithms(&leaf_der, &sha256, &sha256)?),
+            0,
+            other_algorithm,
+        )
+        .context("a leaf signed by a P-384 key with ecdsa-with-SHA256")?;
+        refused(
+            &with_leaf(with_algorithms(&leaf_der, &sha256, &sha384)?),
+            0,
+            "another algorithm in tbsCertificate.signature",
+        )
+        .context("a leaf naming ecdsa-with-SHA256 in tbsCertificate.signature only")?;
+        refused(
+            &with_leaf(with_algorithms(&leaf_der, &sha384_null, &sha384_null)?),
+            0,
+            "carries parameters",
+        )
+        .context("a leaf whose ecdsa-with-SHA384 identifiers carry a NULL parameter")?;
         Ok(())
+    }
+
+    /// `certificate` with `in_tbs` as its `tbsCertificate.signature` and `outer` as its `signatureAlgorithm`, each a DER AlgorithmIdentifier.
+    fn with_algorithms(certificate: &[u8], in_tbs: &[u8], outer: &[u8]) -> anyhow::Result<Vec<u8>> {
+        fn items(sequence: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
+            let sequence = <&der::asn1::SequenceRef>::from_der(sequence)?;
+            let mut reader = der::SliceReader::new(sequence.as_bytes())?;
+            let mut items = Vec::new();
+            while !der::Reader::is_finished(&reader) {
+                items.push(der::Reader::decode::<der::asn1::AnyRef<'_>>(&mut reader)?.to_der()?);
+            }
+            Ok(items)
+        }
+        fn sequence(items: &[Vec<u8>]) -> anyhow::Result<Vec<u8>> {
+            let content = items.concat();
+            Ok([vec![0x30], der::Length::try_from(content.len())?.to_der()?, content].concat())
+        }
+        let [tbs, algorithm, signature] = <[Vec<u8>; 3]>::try_from(items(certificate)?)
+            .map_err(|_| anyhow::anyhow!("a certificate is not three items"))?;
+        let mut tbs_items = items(&tbs)?;
+        // RFC 5280 §4.1: tbsCertificate holds version [0], serialNumber, then signature.
+        let slot = tbs_items.get_mut(2).context("tbsCertificate has no signature field")?;
+        ensure!(
+            *slot == algorithm,
+            "tbsCertificate.signature is not the certificate's signatureAlgorithm"
+        );
+        *slot = in_tbs.to_vec();
+        sequence(&[sequence(&tbs_items)?, outer.to_vec(), signature])
     }
 
     #[test]

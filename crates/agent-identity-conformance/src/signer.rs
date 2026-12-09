@@ -231,6 +231,9 @@ mod tests {
     #[test]
     fn signer_reproduces_vector_inputs_and_verifies_under_vector_keys() -> anyhow::Result<()> {
         // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
+        // oracle: spec RFC 6979 §3.2
+        // The positive vectors are RFC 6979 signatures, as their description says and verify_vectors.py checks, and so are
+        // the suite's, so each reproduces the vector's bytes; for the zero-padded vectors that pins the left padding of §6.
         const ALGORITHM_BEFORE_KEY_ID: [SignatureParameter; 6] = [
             SignatureParameter::Created,
             SignatureParameter::Expires,
@@ -288,6 +291,7 @@ mod tests {
             assert_eq!(signed.input, input, "{name} input");
             assert_eq!(signed.base, case["signature_base"], "{name} signature base");
             assert_eq!(signed.digest.as_deref(), case["headers"]["content-digest"].as_str());
+            assert_eq!(signed.signature, case["headers"]["signature"], "{name} signature");
             let raw = signed
                 .signature
                 .strip_prefix("sig=:")
@@ -328,6 +332,11 @@ mod tests {
             let challenge = STANDARD.decode(field("challenge")?)?;
             let signature = pair.channel_proof(&challenge, nonce);
             assert_eq!(signature.len(), 96, "{name} channel proof is not 96-byte r||s");
+            assert_eq!(
+                STANDARD.encode(&signature),
+                case["proof"].as_str().context("channel proof")?,
+                "{name} channel proof"
+            );
             proof_key
                 .verify(&hex(field("message_hex")?)?, &Signature::from_slice(&signature)?)
                 .with_context(|| format!("{name} channel proof does not verify over the vector message"))?;
@@ -367,7 +376,11 @@ mod tests {
     }
 
     fn hex(text: &str) -> anyhow::Result<Vec<u8>> {
-        ensure!(text.len().is_multiple_of(2), "odd-length hex");
+        // `from_str_radix` alone would take a sign such as `+1`, and slicing would split a multi-byte character.
+        ensure!(
+            text.len().is_multiple_of(2) && text.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "not an even number of hex digits"
+        );
         (0..text.len())
             .step_by(2)
             .map(|index| u8::from_str_radix(&text[index..index + 2], 16).context("hex digit"))
