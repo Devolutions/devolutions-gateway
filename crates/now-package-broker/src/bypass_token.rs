@@ -67,8 +67,8 @@ pub struct BypassRequest {
 }
 
 impl BypassRequest {
-    /// Validates the exact [`PackageRequest`] a bypass token for these fields authorizes against the Broker's source-name,
-    /// elevation and bypass command rules; see the "Package operations" section of
+    /// Validates the exact [`PackageRequest`] a bypass token for these fields authorizes against the Broker's
+    /// source-name, elevation and bypass command rules; see the "Package operations" section of
     /// [`CONTRACT.package-management.md`][contract].
     ///
     /// [contract]: ../../../agent-channel-proto/CONTRACT.package-management.md#operations
