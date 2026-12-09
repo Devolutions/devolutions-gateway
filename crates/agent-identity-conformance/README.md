@@ -14,6 +14,9 @@ Start two mocks as described in the [mock README] for the complete multi-authori
 ```
 
 Use `--filter p_` for protocol-only checks or `--list` to inspect test names.
+To share one run between several runners, give each its own authorities and either `--shard <index>/<count>`, which selects every `<count>`-th test from the `<index>`-th, counting from 0, or `--serial-only`.
+Shards skip the tests marked serial, which change machine-wide state or bound a duration that concurrent tests would stretch; run those with `--serial-only` once no other runner is running.
+The testsuite runs four shards side by side, then the serial tests.
 Use `--key-backend windows-software-provider|file` to select `Identity.KeyBackend` (`WindowsSoftwareProvider` or `File`); the default is Windows software provider on Windows and file elsewhere.
 The runner calls each authority's management API as an application identity, with its key and secret: `--app-key` and `--app-secret` name one holding every Agent Identity permission, and `--second-app-key` and `--second-app-secret` one on the second authority; on the mock, they are the mock's own `--app-key` and `--app-secret`.
 A key requires its secret, which the `AGENT_IDENTITY_CONFORMANCE_APP_SECRET`, `AGENT_IDENTITY_CONFORMANCE_SECOND_APP_SECRET` and `AGENT_IDENTITY_CONFORMANCE_UNPRIVILEGED_APP_SECRET` environment variables can supply instead, to keep secrets off the command line.
@@ -62,7 +65,7 @@ Windows software provider keys must allow only the agent's account and SYSTEM, r
 The Windows software provider stores keys as machine keys, which only an elevated administrator can create, so in an unelevated run every test that starts the agent reports `SKIP`.
 The SYSTEM fixture requires an elevated administrator unless the suite already runs as SYSTEM; without this fixture, the Windows non-exportability case reports `SKIP`.
 `--authority-id` and `--second-authority-id` check server and stored authority IDs when supplied; they do not control cleanup.
-The runner stops after 14 minutes 30 seconds; the testsuite allows 15 minutes and terminates the runner's process tree on timeout.
+The runner stops after 14 minutes 30 seconds; the testsuite allows each runner 15 minutes and terminates its process tree on timeout.
 
 ## Several authorities
 

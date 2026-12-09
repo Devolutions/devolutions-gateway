@@ -360,6 +360,62 @@ jobs:
           sudo apt-get update
           sudo apt-get -o Acquire::Retries=3 install libsystemd-dev
 
+      # One Cargo invocation builds the test binaries and the binaries the testsuite drives, with the feature resolution of
+      # `cargo test --workspace`, so that the test run and the steps after it compile nothing again.
+      # A per-package build, as `cargo test -p` or the testsuite's own fallback would do, resolves features differently
+      # and compiles much of the dependency graph a second time.
+      - name: Build tests
+        shell: pwsh
+        env:
+          AWS_LC_SYS_NO_ASM: true
+        run: |
+          $CargoArgs = @('build', '--locked', '--profile', 'dev', '--target', '${{ matrix.target }}', '--message-format=json-render-diagnostics')
+
+          function Get-Executables([string[]]$BuildArgs) {
+            $Messages = & cargo @CargoArgs @BuildArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo build $BuildArgs failed"
+            }
+            $Messages |
+              ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
+          }
+
+          function Select-Executable($Artifacts, [string]$Name, [bool]$Test) {
+            $Path = $Artifacts |
+              Where-Object { $_.target.name -eq $Name -and [bool]$_.profile.test -eq $Test } |
+              Select-Object -ExpandProperty executable -Last 1
+            if (-not $Path) {
+              throw "cargo did not report the $Name executable"
+            }
+            [System.IO.Path]::GetFullPath($Path)
+          }
+
+          $Artifacts = Get-Executables @('--workspace', '--lib', '--bins', '--tests', '--examples')
+          $Variables = [ordered]@{
+            TESTSUITE_DGW_BIN = Select-Executable $Artifacts 'devolutions-gateway' $false
+            TESTSUITE_AGENT_BIN = Select-Executable $Artifacts 'devolutions-agent' $false
+            TESTSUITE_AGENT_IDENTITY_MOCK_BIN = Select-Executable $Artifacts 'agent-identity-mock' $false
+            TESTSUITE_AGENT_IDENTITY_CONFORMANCE_BIN = Select-Executable $Artifacts 'agent-identity-conformance' $false
+            TESTSUITE_JETSOCAT_BIN = Select-Executable $Artifacts 'jetsocat' $false
+            INTEGRATION_TESTS_BIN = Select-Executable $Artifacts 'integration_tests' $true
+            DEVICE_KEY_LIB_TESTS_BIN = Select-Executable $Artifacts 'device_key' $true
+          }
+
+          # On Windows, jetsocat ships with native-tls rather than the default rustls, so the testsuite drives that build.
+          # It goes to its own file name, because Cargo writes both builds to the same path.
+          if ($IsWindows) {
+            $Jetsocat = Get-Executables @('-p', 'jetsocat', '--bin', 'jetsocat', '--no-default-features', '--features', 'native-tls detect-proxy')
+            $NativeTls = Join-Path (Split-Path $Variables.TESTSUITE_JETSOCAT_BIN) 'jetsocat-native-tls.exe'
+            Copy-Item -LiteralPath (Select-Executable $Jetsocat 'jetsocat' $false) -Destination $NativeTls -Force
+            $Variables.TESTSUITE_JETSOCAT_BIN = $NativeTls
+          }
+
+          $Variables.GetEnumerator() | ForEach-Object {
+            Write-Host "$($_.Key)=$($_.Value)"
+            "$($_.Key)=$($_.Value)" | Out-File -FilePath $Env:GITHUB_ENV -Append -Encoding utf8
+          }
+
       - name: Tests
         run: ./ci/tlk.ps1 test -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile 'dev'
         shell: pwsh
@@ -395,12 +451,13 @@ jobs:
           path: ${{ runner.temp }}/agent-identity-conformance
           if-no-files-found: ignore
 
+      # The steps below run the test binaries that "Build tests" built, from the package directory as `cargo test` would,
+      # because a `cargo test -p` here would resolve features for one package and compile again.
       - name: Timing-sensitive tests
+        working-directory: testsuite
         run: |
-          cargo test --locked --target ${{ matrix.target }} -p testsuite --test integration_tests timing:: -- --ignored --test-threads=1
+          & $Env:INTEGRATION_TESTS_BIN timing:: --ignored --test-threads=1
         shell: pwsh
-        env:
-          AWS_LC_SYS_NO_ASM: true
 
       - name: XMF tests
         if: ${{ matrix.os != 'macos' }}
@@ -409,21 +466,18 @@ jobs:
           ./ci/download-cadeau.ps1 -Platform $Platform -Architecture '${{ matrix.arch }}'
           $Lib = @{'windows'='xmf.dll'; 'linux'='libxmf.so'}['${{ matrix.os }}']
           $Env:DGATEWAY_LIB_XMF_PATH = Join-Path 'native-libs' $Lib | Resolve-Path
-          cargo test --locked --target ${{ matrix.target }} -p testsuite --test integration_tests video_streamer:: -- --ignored
+          Push-Location testsuite
+          & $Env:INTEGRATION_TESTS_BIN video_streamer:: --ignored
         shell: pwsh
-        env:
-          AWS_LC_SYS_NO_ASM: true
 
       - name: Root-only tests
         if: ${{ matrix.os == 'linux' }}
-        # Cargo builds as the runner user and runs only the test binary as root, so no build output is owned by root.
+        # Cargo built the test binaries as the runner user, and only they run as root, so no build output is owned by root.
         # UNTESTED: the test binary runs as root.
         # A root-only test run without root skips and passes, so after changing this step, check that its log has no SKIP line.
         run: |
-          cargo test --locked --target ${{ matrix.target }} --config "target.${{ matrix.target }}.runner='sudo'" -p device-key --lib root_only_
-          cargo test --locked --target ${{ matrix.target }} --config "target.${{ matrix.target }}.runner='sudo'" -p testsuite --test integration_tests private_fs::unix::root_only_
-        env:
-          AWS_LC_SYS_NO_ASM: true
+          (cd crates/device-key && sudo "$DEVICE_KEY_LIB_TESTS_BIN" root_only_)
+          (cd testsuite && sudo "$INTEGRATION_TESTS_BIN" private_fs::unix::root_only_)
 
       - name: Show sccache stats
         if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
