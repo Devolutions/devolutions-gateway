@@ -456,7 +456,31 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           save: ${{ needs.preflight.outputs.rust-cache-save }}
-          key: dev
+          # The key names the debug info below, because Cargo rebuilds the cached dependencies when it changes,
+          # and an entry restored with the wrong setting would match exactly and so never be saved again.
+          key: dev-lean-debug
+
+      # Debug info is most of the linking and caching cost of this job, and a test failure needs only the source lines of
+      # the workspace crates: the panic message gives the location, and the backtrace gives the frames in our code.
+      # Workspace crates keep line tables, and dependencies, which are rebuilt only when the cache misses, keep none,
+      # so a backtrace through a dependency shows function names without source lines.
+      # A user-level Cargo configuration reaches every Cargo invocation of the job, whereas `--config` or an environment
+      # variable would reach only those we edit, and `CARGO_PROFILE_DEV_PACKAGE_*` does not exist.
+      # UNTESTED: every Cargo invocation of this job sees this configuration.
+      # One that did not would rebuild the whole dependency graph, so after changing the job's steps, check that the log of
+      # "Tests" has no `Compiling` line.
+      - name: Configure debug info
+        shell: pwsh
+        run: |
+          $CargoHome = if ($Env:CARGO_HOME) { $Env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          New-Item -ItemType Directory -Force $CargoHome | Out-Null
+          Add-Content -Path (Join-Path $CargoHome 'config.toml') -Value @'
+          [profile.dev]
+          debug = "line-tables-only"
+
+          [profile.dev.package."*"]
+          debug = "none"
+          '@
 
       - name: Configure Linux runner
         if: ${{ matrix.os == 'linux' }}
