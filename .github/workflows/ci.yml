@@ -2026,14 +2026,17 @@ jobs:
 
   upload-git-log:
     name: Upload git-log output
+    # A prerelease is a production build of master: the nightly production build and a release run upload one.
+    # A push to master builds the release profile and uploads none, which also keeps one prerelease a day rather than one a commit.
     # Without a status function, a condition gets an implicit success(), which is false when any ancestor job was skipped, not only a direct need.
-    # The gate needs jobs that are skipped by design, such as dependency-review on a push, so the condition reads the gate's result instead.
-    # UNTESTED: no pull request run reaches this job or onedrive, so nothing checks that they run after a green push to master,
-    # or that they stay skipped when the gate fails or the run is cancelled.
+    # The gate needs jobs that are skipped by design, such as dependency-review outside a pull request, so the condition reads the gate's result instead.
+    # UNTESTED: no pull request run reaches this job or onedrive, so nothing checks that they run after a green production run on master,
+    # or that they stay skipped for a push to master, when the gate fails or when the run is cancelled.
     # A wrong condition stops prerelease uploads without failing the run, or uploads a build that did not pass.
-    # When changing either condition or the jobs the gate needs, check on the next push to master that both jobs ran.
-    # The nightly production build checks the products and uploads no prerelease; onedrive follows this job.
-    if: ${{ !cancelled() && needs.success.result == 'success' && github.ref == 'refs/heads/master' && github.event_name != 'schedule' }}
+    # When changing either condition or the jobs the gate needs, check on the next nightly production run that both jobs ran,
+    # and on the next push to master that both were skipped.
+    # onedrive follows this job.
+    if: ${{ !cancelled() && needs.success.result == 'success' && github.ref == 'refs/heads/master' && needs.preflight.outputs.rust-profile == 'production' }}
     needs: [preflight, success]
     runs-on: ubuntu-latest
 
