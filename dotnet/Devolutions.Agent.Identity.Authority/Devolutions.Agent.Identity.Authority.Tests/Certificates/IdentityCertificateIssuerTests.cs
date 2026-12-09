@@ -512,6 +512,26 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
                 X509SignatureGenerator.CreateForRSA(key, RSASignaturePadding.Pkcs1),
                 key);
         },
+        // The rule covers the root itself, so a P-384 root signed with SHA-256 breaks it.
+        ["a P-384 root self-signed with ecdsa-with-SHA256"] = () =>
+        {
+            ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+            return new OwnedRootSigner(
+                ProfileRoot(new CertificateRequest(RootName, key, HashAlgorithmName.SHA256)),
+                X509SignatureGenerator.CreateForECDsa(key),
+                key);
+        },
+        // Its signer holds the root's own key but names ecdsa-with-SHA256, so only the signer's algorithm breaks the
+        // profile.
+        // oracle: spec RFC 5758 §3.2
+        ["a P-384 root whose signer names ecdsa-with-SHA256"] = () =>
+        {
+            ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+            return new OwnedRootSigner(
+                ProfileRoot(new CertificateRequest(RootName, key, HashAlgorithmName.SHA384)),
+                new EcdsaWithSha256Generator(key),
+                key);
+        },
         // Its signer holds another key than its certificate's, so the certificates it signs do not chain to it.
         // oracle: spec RFC 5280 §6.1
         ["a P-384 certificate whose signer holds another P-384 key"] = () =>
@@ -812,6 +832,27 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         {
             certificate.Dispose();
             key.Dispose();
+        }
+    }
+
+    // An ECDSA generator that names ecdsa-with-SHA256 (RFC 5758 §3.2) whatever hash it is asked for.
+    private sealed class EcdsaWithSha256Generator(ECDsa key) : X509SignatureGenerator
+    {
+        private readonly X509SignatureGenerator _inner = CreateForECDsa(key);
+
+        public override byte[] GetSignatureAlgorithmIdentifier(HashAlgorithmName hashAlgorithm)
+        {
+            return [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+        }
+
+        public override byte[] SignData(byte[] data, HashAlgorithmName hashAlgorithm)
+        {
+            return _inner.SignData(data, hashAlgorithm);
+        }
+
+        protected override PublicKey BuildPublicKey()
+        {
+            return _inner.PublicKey;
         }
     }
 

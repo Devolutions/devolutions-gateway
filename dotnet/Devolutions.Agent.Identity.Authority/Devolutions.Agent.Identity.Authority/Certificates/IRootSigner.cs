@@ -9,8 +9,8 @@ public interface IRootSigner
 {
     /// <summary>
     /// The root certificate, which must have a subject key identifier,
-    /// and fit the chain profile of CONTRACT.agent-identity.md §4: a P-384 key, basicConstraints with cA set,
-    /// and key usage with keyCertSign.
+    /// and fit the chain profile of CONTRACT.agent-identity.md §4: a P-384 key, a signature with ecdsa-with-SHA384,
+    /// basicConstraints with cA set, and key usage with keyCertSign.
     /// </summary>
     /// <remarks>
     /// Its subject becomes the issuer of each identity certificate,

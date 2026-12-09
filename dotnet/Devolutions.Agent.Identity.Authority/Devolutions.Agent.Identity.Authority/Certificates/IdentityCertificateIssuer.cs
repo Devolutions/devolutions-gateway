@@ -25,7 +25,9 @@ public static class IdentityCertificateIssuer
     // RFC 5480 §2.1.1.1: the DER encoding of the namedCurve secp384r1, which is P-384.
     private static readonly byte[] P384CurveParameters = [0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
 
-    // RFC 5758 §3.2: the DER AlgorithmIdentifier of ecdsa-with-SHA384, whose parameters are absent.
+    // RFC 5758 §3.2: ecdsa-with-SHA384, and its DER AlgorithmIdentifier, whose parameters are absent.
+    private const string EcdsaWithSha384Oid = "1.2.840.10045.4.3.3";
+
     private static readonly byte[] EcdsaWithSha384Identifier =
         [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
 
@@ -80,8 +82,9 @@ public static class IdentityCertificateIssuer
     /// <see cref="EnrollmentDecision.SubjectPublicKeyInfoSha256"/> of <paramref name="creating"/>;
     /// or the issuer certificate has no subject key identifier, or its <c>notAfter</c> is not after the current second;
     /// or the issuer is outside the chain profile of CONTRACT.agent-identity.md §4:
-    /// its certificate has no P-384 key, no basicConstraints with cA set or no key usage with keyCertSign,
-    /// or its generator does not sign with ecdsa-with-SHA384 or holds another key than its certificate's.
+    /// its certificate has no P-384 key, is not signed with ecdsa-with-SHA384, has no basicConstraints with cA set
+    /// or no key usage with keyCertSign, or its generator does not sign with ecdsa-with-SHA384 or holds another key
+    /// than its certificate's.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="lifetime"/> is shorter than one second.
@@ -145,6 +148,14 @@ public static class IdentityCertificateIssuer
         if (!IsP384Key(issuerCertificate.PublicKey))
         {
             throw new ArgumentException("The issuer certificate's key is not a P-384 key.", nameof(issuer));
+        }
+
+        // The rule covers the issuer certificate itself, so its own signature counts too.
+        if (issuerCertificate.SignatureAlgorithm.Value != EcdsaWithSha384Oid)
+        {
+            throw new ArgumentException(
+                "The issuer certificate is not signed with ecdsa-with-SHA384.",
+                nameof(issuer));
         }
 
         // Read once, so that every check acts on the generator that signs.
@@ -280,8 +291,9 @@ public static class IdentityCertificateIssuer
     /// <see cref="RenewalDecision.SubjectPublicKeyInfoSha256"/> of <paramref name="issuing"/>;
     /// or the issuer certificate has no subject key identifier, or its <c>notAfter</c> is not after the current second;
     /// or the issuer is outside the chain profile of CONTRACT.agent-identity.md §4:
-    /// its certificate has no P-384 key, no basicConstraints with cA set or no key usage with keyCertSign,
-    /// or its generator does not sign with ecdsa-with-SHA384 or holds another key than its certificate's.
+    /// its certificate has no P-384 key, is not signed with ecdsa-with-SHA384, has no basicConstraints with cA set
+    /// or no key usage with keyCertSign, or its generator does not sign with ecdsa-with-SHA384 or holds another key
+    /// than its certificate's.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="lifetime"/> is shorter than one second.

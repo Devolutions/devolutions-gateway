@@ -58,7 +58,7 @@ public class ChannelHandshakeTests
 
         // The shared vectors cover the other ways a proof fails, one of which is repeated here to pair it below.
         ["a Hello with the proof of another device"] = opening => VectorChannel.HelloMessage(opening, OtherKeyProof),
-        ["a Hello with a 63-byte proof"] = opening => VectorChannel.HelloMessage(opening, ValidProof[..63]),
+        ["a Hello with a 95-byte proof"] = opening => VectorChannel.HelloMessage(opening, ValidProof[..95]),
         ["a Hello with a valid proof and one more byte"] = opening =>
             VectorChannel.HelloMessage(opening, [.. ValidProof, 0x00]),
     };
@@ -83,7 +83,7 @@ public class ChannelHandshakeTests
         ("a Hello without correlation_id", "a Hello with invalid metadata"),
         ("a Hello correlated to another id", "a Hello with invalid metadata"),
         ("a Hello with the proof of another device", "a Hello with invalid metadata"),
-        ("a Hello with a 63-byte proof", "a Hello with invalid metadata"),
+        ("a Hello with a 95-byte proof", "a Hello with invalid metadata"),
     ];
 
     // Answers that the registry must never give for the thumbprint of the certificate that opened the stream.
