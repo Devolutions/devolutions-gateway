@@ -13,11 +13,6 @@ inputs:
     description: Distinguishes jobs whose builds differ but run on the same job and runner, such as matrix entries
     required: true
 
-outputs:
-  cache-hit:
-    description: Whether the restored entry matched exactly, in which case the job does not save one
-    value: ${{ steps.cache.outputs.cache-hit }}
-
 runs:
   using: composite
 
@@ -26,7 +21,6 @@ runs:
     # Its key covers the toolchain, Cargo manifests and lockfile, so an entry that misses still restores the closest one.
     # Saving only where asked keeps the number of entries, and the space they take, small enough not to be evicted.
     - name: Setup Rust cache
-      id: cache
       if: ${{ inputs.enabled == 'true' }}
       uses: Swatinem/rust-cache@v2.9.1
       with:

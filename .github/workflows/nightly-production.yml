@@ -1,0 +1,68 @@
+name: Nightly production build
+
+# Pushes to master build the products with the release profile, and only releases build production,
+# whose link-time optimization and stripping can fail where release succeeds.
+# Building production every night shows such a failure within a day rather than at release time.
+# The run saves no cache, and ci.yml uploads no prerelease for a scheduled run.
+
+on:
+  schedule:
+    - cron: '23 4 * * *' # 4:23 AM UTC every day
+
+jobs:
+  changes:
+    name: Check for new commits
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+
+    steps:
+      # A commit that already passed a nightly production build needs no other.
+      - name: Check for new commits
+        id: check
+        run: |
+          $Built = gh run list --workflow nightly-production.yml --status success --branch '${{ github.ref_name }}' --limit 1 --json headSha --jq '.[0].headSha' --repo $Env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -Ne 0) {
+            exit $LASTEXITCODE
+          }
+          $Changed = if ($Built -Eq '${{ github.sha }}') { 'false' } else { 'true' }
+          echo "changed=$Changed" >> $Env:GITHUB_OUTPUT
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  ci:
+    name: CI
+    needs: [changes]
+    if: ${{ needs.changes.outputs.changed == 'true' }}
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+    with:
+      rust-profile: production
+      rust-cache: false
+
+  notify:
+    name: Notify failure
+    runs-on: ubuntu-latest
+    if: ${{ always() && contains(needs.*.result, 'failure') }}
+    needs: [changes, ci]
+    env:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_ARCHITECTURE }}
+      SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+    steps:
+      - name: Send Slack notification
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*${{ github.repository }}* :fire::fire::fire::fire::fire: \n The nightly production build for *${{ github.repository }}* is <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|broken>"
+                  }
+                }
+              ]
+            }

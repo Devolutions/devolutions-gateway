@@ -8,6 +8,14 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
+      rust-profile:
+        description: The Cargo profile of the product builds; releases need production
+        required: false
+        type: choice
+        options:
+          - release
+          - production
+        default: release
       rust-cache:
         description: Use the Rust dependency cache
         required: false
@@ -19,6 +27,11 @@ on:
         description: The commit SHA to build
         required: false
         type: string
+      rust-profile:
+        description: The Cargo profile of the product builds, release or production; releases need production
+        required: false
+        type: string
+        default: release
       rust-cache:
         description: Use the Rust dependency cache
         required: false
@@ -133,16 +146,26 @@ jobs:
               exit 1
           fi
 
+      # Pushes to master build the release profile, like pull requests, so that the cache master saves serves them.
+      # Releases and the nightly production build ask for production, whose link-time optimization takes much longer.
+      # The profile is recorded in an artifact, which the Package and Release workflows check before releasing.
       - name: Configure rust profile
         id: rust-profile
         run: |
-          $CargoProfile = "release"
-          if ($true) { # TEMPORARY validation: behave like master
-            echo "::notice::Building production profile"
-            $CargoProfile = "production"
+          # The input is undefined on push and pull_request.
+          $CargoProfile = "${{ inputs.rust-profile }}"
+          if (-Not $CargoProfile) {
+            $CargoProfile = "release"
           }
+          if ($CargoProfile -NotIn "release", "production") {
+            echo "::error::Unsupported Rust profile '$CargoProfile'; use release or production"
+            exit 1
+          }
+          echo "::notice::Building $CargoProfile profile"
 
           echo "rust-profile=$CargoProfile" >> $Env:GITHUB_OUTPUT
+          New-Item -ItemType Directory rust-profile | Out-Null
+          Set-Content -Path rust-profile/RUST_PROFILE -Value $CargoProfile -NoNewline
         shell: pwsh
 
       - name: Configure Rust cache
@@ -162,6 +185,12 @@ jobs:
         with:
           name: version
           path: VERSION
+
+      - name: Upload Rust profile artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-profile
+          path: rust-profile/RUST_PROFILE
 
   lints:
     name: lints [${{ matrix.os }}]
@@ -883,7 +912,6 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust cache
-        id: rust-cache
         uses: ./.github/actions/setup-rust-cache
         with:
           enabled: ${{ needs.preflight.outputs.rust-cache }}
@@ -1037,17 +1065,6 @@ jobs:
 
           ./ci/tlk.ps1 build -Product gateway -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile ${{ needs.preflight.outputs.rust-profile }}
 
-          # Pull requests build the release profile, whose dependencies share no artifacts with the production profile's.
-          # A job that saves a new cache entry also builds the release profile, with the same environment, so that the
-          # entry holds the dependencies pull requests need; nothing from this build is staged.
-          # UNTESTED: pull requests reuse these dependencies only if this build's environment matches theirs, and the
-          # shipped files come only from the production build; when changing this step or `tlk.ps1 build`, check that a
-          # pull request's build after a master run compiles only workspace crates, and that nothing here is staged.
-          if ('${{ needs.preflight.outputs.rust-cache-save == 'true' && steps.rust-cache.outputs.cache-hit != 'true' && needs.preflight.outputs.rust-profile != 'release' }}' -Eq 'true') {
-            Remove-Item Env:DGATEWAY_EXECUTABLE -ErrorAction Ignore
-            $Env:TARGET_OUTPUT_PATH = Join-Path $Env:RUNNER_TEMP 'release-cache'
-            ./ci/tlk.ps1 build -Product gateway -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile release
-          }
         shell: pwsh
         env:
           CARGO_PACKAGE: devolutions-gateway
@@ -1166,7 +1183,6 @@ jobs:
         shell: bash
 
       - name: Setup Rust cache
-        id: rust-cache
         uses: ./.github/actions/setup-rust-cache
         with:
           enabled: ${{ needs.preflight.outputs.rust-cache }}
@@ -1375,17 +1391,6 @@ jobs:
 
           ./ci/tlk.ps1 build -Product agent -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile ${{ needs.preflight.outputs.rust-profile }}
 
-          # Pull requests build the release profile, whose dependencies share no artifacts with the production profile's.
-          # A job that saves a new cache entry also builds the release profile, with the same environment, so that the
-          # entry holds the dependencies pull requests need; nothing from this build is staged.
-          # UNTESTED: pull requests reuse these dependencies only if this build's environment matches theirs, and the
-          # shipped files come only from the production build; when changing this step or `tlk.ps1 build`, check that a
-          # pull request's build after a master run compiles only workspace crates, and that nothing here is staged.
-          if ('${{ needs.preflight.outputs.rust-cache-save == 'true' && steps.rust-cache.outputs.cache-hit != 'true' && needs.preflight.outputs.rust-profile != 'release' }}' -Eq 'true') {
-            Remove-Item Env:DAGENT_* -ErrorAction Ignore
-            $Env:TARGET_OUTPUT_PATH = Join-Path $Env:RUNNER_TEMP 'release-cache'
-            ./ci/tlk.ps1 build -Product agent -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile release
-          }
         shell: pwsh
         env:
           CARGO_PACKAGE: devolutions-agent
@@ -1870,7 +1875,8 @@ jobs:
 
   upload-git-log:
     name: Upload git-log output
-    if: ${{ github.ref == 'refs/heads/master' }}
+    # The nightly production build checks the products and uploads no prerelease.
+    if: ${{ github.ref == 'refs/heads/master' && github.event_name != 'schedule' }}
     needs: [preflight, success]
     runs-on: ubuntu-latest
 
@@ -1894,7 +1900,7 @@ jobs:
   onedrive:
     name: OneDrive
     environment: onedrive-upload
-    if: ${{ github.ref == 'refs/heads/master' }}
+    if: ${{ github.ref == 'refs/heads/master' && github.event_name != 'schedule' }}
     needs: [preflight, upload-git-log]
     runs-on: ubuntu-latest
 
