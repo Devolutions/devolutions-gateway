@@ -29,12 +29,6 @@ public class RequestAuthenticatorVectorTests
     private const string Rfc6979TestS =
         "DDD0760448D42D8A43AF45AF836FCE4DE8BE06B485E9B61B827C2F13173923E06A739F040649A667BF3B828246BAA5A5";
 
-    private static readonly Dictionary<string, (string R, string S)> Rfc6979Signatures = new()
-    {
-        ["sample"] = (Rfc6979SampleR, Rfc6979SampleS),
-        ["test"] = (Rfc6979TestR, Rfc6979TestS),
-    };
-
     private static HttpSignatureVectors Vectors => TestVectors.Instance.HttpSignature;
 
     public static TheoryData<string> OkCaseNames =>
@@ -108,6 +102,7 @@ public class RequestAuthenticatorVectorTests
 
     // RFC 6979 Appendix A.2.6 gives P-384 / SHA-384 signatures under its own key, a known answer from outside the
     // project, so the primitive fails it if it hashes with another algorithm or reads another signature layout.
+    // The shared file's copy holds the RFC's key, and for each message its r and s, whose r‖s is its signature.
     // oracle: spec RFC 6979 §A.2.6
     [Theory]
     [InlineData("sample", Rfc6979SampleR, Rfc6979SampleS)]
@@ -122,27 +117,11 @@ public class RequestAuthenticatorVectorTests
             Convert.FromHexString(r + s));
 
         Assert.True(valid);
-    }
-
-    // The shared file's copy of RFC 6979 Appendix A.2.6 is the RFC's: its key, and for each message its r and s,
-    // whose r‖s is its signature, which verifies.
-    // oracle: spec RFC 6979 §A.2.6
-    // oracle: reference docs/agent-identity/test-vectors.json rfc6979_a_2_6
-    [Theory]
-    [MemberData(nameof(VectorData.Rfc6979Messages), MemberType = typeof(VectorData))]
-    public void Rfc6979VectorHoldsTheRfcValues(string message)
-    {
         Rfc6979Vector vector = TestVectors.Instance.Rfc6979A26;
         Rfc6979CaseVector signature = vector.Case(message);
-        using ECDsa publicKey = Rfc6979PublicKey(vector.Ux, vector.Uy);
-
-        bool valid = EcdsaP384Signature.Verify(publicKey, Encoding.UTF8.GetBytes(message), signature.Signature);
-
-        Assert.True(valid);
-        Assert.Equal(Rfc6979Ux, vector.Ux);
-        Assert.Equal(Rfc6979Uy, vector.Uy);
-        Assert.Equal(Rfc6979Signatures[message], (signature.R, signature.S));
-        Assert.Equal(Convert.FromHexString(signature.R + signature.S), signature.Signature);
+        Assert.Equal((Rfc6979Ux, Rfc6979Uy), (vector.Ux, vector.Uy));
+        Assert.Equal((r, s), (signature.R, signature.S));
+        Assert.Equal(Convert.FromHexString(r + s), signature.Signature);
     }
 
     // Nonces are committed only after the signature verifies, so garbage requests cannot burn nonces.
