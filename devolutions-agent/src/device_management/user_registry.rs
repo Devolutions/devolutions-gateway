@@ -660,25 +660,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reopen_waits_for_a_child_that_still_holds_the_lock() {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         use std::process::{Command, Stdio};
 
         let dir = registry_dir();
         let registry = open(&dir).expect("open registry");
 
-        // Unlike the registry's own descriptor, this duplicate stays open across `exec`, so the child keeps it.
+        // The child's standard output is a duplicate of the lock's descriptor, the only one that survives `exec`.
+        // The clone is close-on-exec, so no process spawned by a parallel test holds it, and the child writes nothing.
         // The child reads its standard input until it closes, and only this process holds that pipe's writer.
-        // SAFETY: `dup` has no memory-safety preconditions, and the registry's descriptor is open.
-        let raw = unsafe { libc::dup(registry._lock.as_raw_fd()) };
-        assert!(raw >= 0, "duplicate the lock descriptor");
-        // SAFETY: `raw` is a descriptor that `dup` just returned and nothing else owns.
-        let copy = unsafe { OwnedFd::from_raw_fd(raw) };
+        let lock_copy = registry._lock.try_clone().expect("duplicate the lock descriptor");
         let mut child = Command::new("cat")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(lock_copy))
             .spawn()
             .expect("spawn child");
-        drop(copy);
         drop(registry);
 
         // The child exits only once the lock was seen held, so the reopen succeeds only by retrying.
