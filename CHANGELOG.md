@@ -27,14 +27,16 @@ This document provides a list of notable changes introduced in Devolutions Gatew
 
 - _agent_: isolate elevated package broker runs from the requesting user ([#2036](https://github.com/Devolutions/devolutions-gateway/issues/2036)) ([8dd59fddce](https://github.com/Devolutions/devolutions-gateway/commit/8dd59fddce71302f2c322edaf4610f65cb7569b5)) ([#2225](https://github.com/Devolutions/devolutions-gateway/issues/2225)) ([4c125bb8f3](https://github.com/Devolutions/devolutions-gateway/commit/4c125bb8f3a7642e3fc7b4d2451892fef3812750)) ([#2226](https://github.com/Devolutions/devolutions-gateway/issues/2226)) ([726b5bc408](https://github.com/Devolutions/devolutions-gateway/commit/726b5bc408dfc6049b0f6d064fdc7e6e2df4a513)) ([#2248](https://github.com/Devolutions/devolutions-gateway/issues/2248)) ([abb1f526b9](https://github.com/Devolutions/devolutions-gateway/commit/abb1f526b9e77760ba576c5f1aeb7eb5e5d2c0e2)) ([#2264](https://github.com/Devolutions/devolutions-gateway/issues/2264)) ([7faa510e7b](https://github.com/Devolutions/devolutions-gateway/commit/7faa510e7b29c4203ecc1c66dc744fbf1f1adfdf)) ([#2265](https://github.com/Devolutions/devolutions-gateway/issues/2265)) ([b4627899c5](https://github.com/Devolutions/devolutions-gateway/commit/b4627899c5692d1cea32c9b614c0740fc70260ba)) ([DGW-501](https://devolutions.atlassian.net/browse/DGW-501)) ([DGW-509](https://devolutions.atlassian.net/browse/DGW-509)) ([DGW-515](https://devolutions.atlassian.net/browse/DGW-515)) ([DGW-516](https://devolutions.atlassian.net/browse/DGW-516))
 
-  Elevated package operations run without a UAC prompt, so nothing the requesting user controls reaches them anymore: they get the machine environment, a private temporary profile, machine-wide package sources only, and output pipes no other process inherits.
+  Elevated package operations run without a UAC prompt, so they no longer take what the requesting user controls: they get the machine environment, a private temporary profile and machine-wide package sources only, and other processes the broker starts no longer inherit their output pipes.
   Elevated Chocolatey operations run as LocalSystem, since Chocolatey otherwise reloads the user's environment, and what an elevated run creates is owned by the Administrators group.
+  Elevated WinGet operations and elevated PowerShell 7 uninstalls still run with the requester's token, so the requester's registry environment, certificate store and known folders still reach them, and a process another Agent component starts while an operation launches can still inherit that operation's output pipe.
   Elevated runs are refused when a custom install location, a module folder or a package cache is writable by non-administrators, elevated Windows PowerShell operations and PowerShell 7 installs and updates are refused, and the broker never uninstalls the Devolutions Agent.
 
 - _agent_: run only the package operations that policy describes ([#2224](https://github.com/Devolutions/devolutions-gateway/issues/2224)) ([f697b5c0e8](https://github.com/Devolutions/devolutions-gateway/commit/f697b5c0e89ef877cd8e27739bd9e0cf9184961f)) ([#2261](https://github.com/Devolutions/devolutions-gateway/issues/2261)) ([a646146657](https://github.com/Devolutions/devolutions-gateway/commit/a646146657e6a58bf7eb589b4267edd5e25a0919)) ([#2260](https://github.com/Devolutions/devolutions-gateway/issues/2260)) ([f7d60cfdb5](https://github.com/Devolutions/devolutions-gateway/commit/f7d60cfdb53550b70cd23e0c553ee0761cf514b0)) ([#2262](https://github.com/Devolutions/devolutions-gateway/issues/2262)) ([13f3886660](https://github.com/Devolutions/devolutions-gateway/commit/13f3886660da1e05d39ba3b3239075fc85187165)) ([DGW-500](https://devolutions.atlassian.net/browse/DGW-500)) ([DGW-529](https://devolutions.atlassian.net/browse/DGW-529))
 
   The broker now refuses requests whose custom parameters change the package source, update every package, or act machine-wide without asking for the machine scope, and refuses Scoop updates.
-  An update-only rule can no longer install a package: Chocolatey upgrades fail for packages that aren't installed, and an elevated WinGet update requires a machine-wide installation that only administrators can change.
+  Chocolatey upgrades now fail for packages that aren't installed, so an update-only rule can't install one, and an elevated WinGet update requires a machine-wide installation that only administrators can change.
+  Updates through other package managers, such as pip, npm or Cargo, still install a package that is absent.
 
 ### Features
 
@@ -42,7 +44,7 @@ This document provides a list of notable changes introduced in Devolutions Gatew
 
   A provisioner such as DVLS can now have an AI model analyze a recording with `PUT /jet/tasks/recording-ai-analysis/{task_id}` and follow it with `GET` on the same route.
   The analysis supports OpenAI, Anthropic, Mistral, Gemini and OpenAI-compatible endpoints, is written in the requested language with a summary, and is added to the recording as `ai-analysis-0.slog`, where each action carries an `impact` rating and a `sensitiveData` flag.
-  The API key stays encrypted in memory and is never written to disk.
+  The API key is stored encrypted in memory, decrypted only to call the provider, and never written to disk.
 
 - _dgw_: search recording logs ([#2112](https://github.com/Devolutions/devolutions-gateway/issues/2112)) ([577087c00b](https://github.com/Devolutions/devolutions-gateway/commit/577087c00b24ab803bce2b7d632665cac1859df5)) ([#2137](https://github.com/Devolutions/devolutions-gateway/issues/2137)) ([0467406c73](https://github.com/Devolutions/devolutions-gateway/commit/0467406c731637e67892320ca826a2427c879f04)) ([#2150](https://github.com/Devolutions/devolutions-gateway/issues/2150)) ([2639960f9f](https://github.com/Devolutions/devolutions-gateway/commit/2639960f9f483aa42657f36a453c8dbae174d61e)) ([DGW-463](https://devolutions.atlassian.net/browse/DGW-463))
 
@@ -54,7 +56,7 @@ This document provides a list of notable changes introduced in Devolutions Gatew
   After remuxing a WebM recording, Gateway re-encodes it with only the frames whose picture changed, and keeps the result when it is smaller.
   Idle recordings shrink to a few percent of their size.
 
-- _diagnostics_: list and retrieve retained log files ([#2185](https://github.com/Devolutions/devolutions-gateway/issues/2185)) ([3a21b56297](https://github.com/Devolutions/devolutions-gateway/commit/3a21b56297c36a9b38c06ff11a72c39d7f6dcafc))
+- _dgw_: list and retrieve retained log files ([#2185](https://github.com/Devolutions/devolutions-gateway/issues/2185)) ([3a21b56297](https://github.com/Devolutions/devolutions-gateway/commit/3a21b56297c36a9b38c06ff11a72c39d7f6dcafc))
 
   `GET /jet/diagnostics/logs/files` lists the retained Gateway log files, and `GET /jet/diagnostics/logs/files/{name}` retrieves one.
   Both require the `gateway.diagnostics.read` scope.
@@ -85,7 +87,7 @@ This document provides a list of notable changes introduced in Devolutions Gatew
 - _agent_: enroll a device identity with an authority ([#2000](https://github.com/Devolutions/devolutions-gateway/issues/2000)) ([1c51c7752a](https://github.com/Devolutions/devolutions-gateway/commit/1c51c7752abeab9857634f5f9f545dc82559469a)) ([#2159](https://github.com/Devolutions/devolutions-gateway/issues/2159)) ([3187467093](https://github.com/Devolutions/devolutions-gateway/commit/3187467093802969a30ed41432d0ab5d1686f157)) ([#2166](https://github.com/Devolutions/devolutions-gateway/issues/2166)) ([057cd64697](https://github.com/Devolutions/devolutions-gateway/commit/057cd64697d55a68ec3d19b215fb5518d670aee9)) ([#2170](https://github.com/Devolutions/devolutions-gateway/issues/2170)) ([c718be604a](https://github.com/Devolutions/devolutions-gateway/commit/c718be604acc72469ab540986bf33c730891c4f5)) ([#2177](https://github.com/Devolutions/devolutions-gateway/issues/2177)) ([db8227832d](https://github.com/Devolutions/devolutions-gateway/commit/db8227832df7d28dce530ae64bc3effdbc4ab0c4)) ([#2209](https://github.com/Devolutions/devolutions-gateway/issues/2209)) ([50a29acd0f](https://github.com/Devolutions/devolutions-gateway/commit/50a29acd0f9ff942498be27e12d9a5c2d5e2e44b)) ([DGW-478](https://devolutions.atlassian.net/browse/DGW-478)) ([DGW-479](https://devolutions.atlassian.net/browse/DGW-479))
 
   Devolutions Agent can now obtain a device identity and certificate from an authority such as Devolutions Server, renew it on its own, and keep an authenticated gRPC channel to the authority.
-  One reusable enrollment token, passed with `identity enroll -` or the MSI's `IDENTITY_ENROLLMENT_TOKEN` property, enrolls any number of machines.
+  One enrollment token enrolls several machines, up to the use limit and expiry the authority sets for it; pass it with `identity enroll -`, or to the installer through a file named by the `IDENTITY_ENROLLMENT_TOKEN_FILE` property, which keeps the token off the msiexec command line.
 
 - _agent,agent-installer_: add macOS installer package ([#2192](https://github.com/Devolutions/devolutions-gateway/issues/2192)) ([86d84a6687](https://github.com/Devolutions/devolutions-gateway/commit/86d84a6687538aad3bc57525d3d9a48d41403742)) ([DGW-544](https://devolutions.atlassian.net/browse/DGW-544))
 
@@ -121,6 +123,7 @@ This document provides a list of notable changes introduced in Devolutions Gatew
 - _dgw_: [**breaking**] listen on IPv6 for wildcard hosts on Linux ([#2128](https://github.com/Devolutions/devolutions-gateway/issues/2128)) ([a99429804b](https://github.com/Devolutions/devolutions-gateway/commit/a99429804b1366c93281cac334c95fb074e78cd7)) ([DGW-548](https://devolutions.atlassian.net/browse/DGW-548))
 
   A `*` internal URL now creates both the `0.0.0.0` and the `[::]` listeners on Linux, as documented, and every IPv6 listener is now IPv6-only.
+  An existing `[::]` listener on Linux therefore stops accepting IPv4 connections: use `*`, or add a `0.0.0.0` listener, to keep serving IPv4.
 
 - _dgw,jetsocat_: stop leaking detached tasks ([#2148](https://github.com/Devolutions/devolutions-gateway/issues/2148)) ([e6587f20dd](https://github.com/Devolutions/devolutions-gateway/commit/e6587f20dd159878979f83e7d733989f7e6854be)) ([DGW-549](https://devolutions.atlassian.net/browse/DGW-549))
 
@@ -137,7 +140,7 @@ This document provides a list of notable changes introduced in Devolutions Gatew
 - _agent_: keep the NOW channel available and in sync ([#2096](https://github.com/Devolutions/devolutions-gateway/issues/2096)) ([2b103e50e5](https://github.com/Devolutions/devolutions-gateway/commit/2b103e50e50ed22ca8c74e460e611a4b56456fd7)) ([#2156](https://github.com/Devolutions/devolutions-gateway/issues/2156)) ([c9943d925a](https://github.com/Devolutions/devolutions-gateway/commit/c9943d925a3bc8b075fa690771ac661790fe470e)) ([#2204](https://github.com/Devolutions/devolutions-gateway/issues/2204)) ([80b4b831df](https://github.com/Devolutions/devolutions-gateway/commit/80b4b831df992c327e5e57d224c4242b396c16ba)) ([DGW-552](https://devolutions.atlassian.net/browse/DGW-552))
 
   NOW stays available across Agent restarts, RDP reconnects and transport failures, and heartbeats now flow periodically even on a busy channel.
-  The Agent always answers capability requests with the negotiated capability set, closes the channel instead of dropping messages, ends attached executions with their channel, and logs NOW message contents only at `debug` level.
+  The Agent always answers capability requests with the negotiated capability set, closes the channel instead of dropping messages, ends attached executions with their channel, except elevated ones, which can outlive it, and logs NOW message contents only at `debug` level.
 
 - _agent_: find Store pwsh and fix PowerShell arguments ([#2175](https://github.com/Devolutions/devolutions-gateway/issues/2175)) ([e382917aba](https://github.com/Devolutions/devolutions-gateway/commit/e382917aba361851a787217bbb81758ac3a8847c)) ([DGW-553](https://devolutions.atlassian.net/browse/DGW-553))
 
