@@ -8,22 +8,52 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
-      sccache:
-        description: Enable sccache for Rust compilation caching
+      rust-profile:
+        description: The Cargo profile of the product builds; releases need production
+        required: false
+        type: choice
+        options:
+          - release
+          - production
+        default: release
+      rust-cache:
+        description: Use the Rust dependency cache
         required: false
         type: boolean
         default: true
   workflow_call:
     inputs:
+      dispatch:
+        description: Marker to indicate that the workflow was dispatched via workflow_call
+        type: string
+        required: false
+        default: workflow_call
       ref:
         description: The commit SHA to build
         required: false
         type: string
-      sccache:
-        description: Enable sccache for Rust compilation caching
+      rust-profile:
+        description: The Cargo profile of the product builds, release or production; releases need production
+        required: false
+        type: string
+        default: release
+      rust-cache:
+        description: Use the Rust dependency cache
         required: false
         type: boolean
         default: true
+
+# A new push to a pull request cancels that pull request's run still in progress, since only the latest commit's result counts.
+# Every other run gets a group of its own, so it never waits on or cancels another:
+# each push to master uploads its own prerelease, and a manual or called run is asked for on purpose.
+# A called workflow sees its caller's `github` context, so only the `dispatch` input tells this workflow's own pull request runs apart from a call by a workflow a pull request triggered.
+# The literal prefix keeps the group distinct from any group a caller sets, which would otherwise deadlock the call.
+# UNTESTED: no run checks that a push to master, a manual run or a call from another workflow gets a group of its own;
+# a shared group would queue or cancel prerelease uploads and release builds.
+# When changing the group, check that every event other than this workflow's own pull_request yields the run ID.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && !inputs.dispatch && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.dispatch }}
 
 jobs:
   preflight:
@@ -33,10 +63,12 @@ jobs:
       ref: ${{ steps.get-commit.outputs.ref }}
       version: ${{ steps.get-version.outputs.version }}
       rust-profile: ${{ steps.rust-profile.outputs.rust-profile }}
-      sccache: ${{ steps.sccache.outputs.enabled }}
+      rust-cache: ${{ steps.rust-cache.outputs.enabled }}
+      rust-cache-save: ${{ steps.rust-cache.outputs.save }}
       jetsocat-build-matrix: ${{ steps.setup-matrix.outputs.jetsocat-build-matrix }}
       gateway-build-matrix: ${{ steps.setup-matrix.outputs.gateway-build-matrix }}
       agent-build-matrix: ${{ steps.setup-matrix.outputs.agent-build-matrix }}
+      docs-only: ${{ steps.docs-only.outputs.docs-only }}
 
     steps:
       - name: Setup matrix
@@ -112,6 +144,55 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ steps.get-commit.outputs.ref }}
+          # A pull request's merge commit and its first parent, the base the docs-only check compares against.
+          fetch-depth: 2
+
+      # A pull request that changes only documentation or agent skills cannot change what the product jobs build or test,
+      # so those jobs skip it, and the success job accepts their skip only when this step says so.
+      # Any other run, an unclassified file, or a failed or empty diff runs every job.
+      # Markdown is inert except where a build reads it:
+      # a crate's README.md becomes its rustdoc, CHANGELOG.md feeds the Linux packages,
+      # and the packaging, PowerShell module, web app and OpenAPI folders are copied or generated as a whole.
+      # The repository checks never skip: oracle markers read Markdown sections, skill links read the skill folders, and the Agent Identity vectors and dependency review are cheap.
+      # UNTESTED: no run checks that a diff failure, a called run or a manual run yields 'false';
+      # a wrong 'true' would let a code change merge without being built or tested.
+      # When changing this step, check that every path out of it other than an all-inert pull request diff writes 'false'.
+      - name: Detect a docs-only pull request
+        id: docs-only
+        run: |
+          function Test-Inert([string] $Path) {
+            if ($Path -cmatch '^\.(agents|claude)/skills/') { return $true }
+            $Name = ($Path -split '/')[-1]
+            if ($Name -cnotlike '*.md') { return $false }
+            if ($Name -ieq 'CHANGELOG.md') { return $false }
+            if ($Name -ieq 'README.md' -And $Path -cnotmatch '^(README\.md$|docs/)') { return $false }
+            if ($Path -match '^(package|powershell|webapp)/' -Or $Path -match '(^|/)openapi/') { return $false }
+            return $true
+          }
+
+          $DocsOnly = 'false'
+          if ('${{ github.event_name }}' -Eq 'pull_request' -And -Not '${{ inputs.dispatch }}') {
+            # Without renames, a file moved into the documentation still lists its old path.
+            $Files = @(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::warning::Listing the pull request's changed files failed; running every job"
+              # The step ends with `exit $LASTEXITCODE`, which would otherwise fail preflight instead of running every job.
+              $global:LASTEXITCODE = 0
+            } elseif ($Files.Count -eq 0) {
+              Write-Host 'The pull request changes no file; running every job'
+            } else {
+              $Product = @($Files | Where-Object { -Not (Test-Inert $_) })
+              if ($Product.Count -eq 0) {
+                $DocsOnly = 'true'
+                Write-Host "::notice::Only documentation or agent skills changed; skipping the product build and test jobs"
+              } else {
+                Write-Host "Files outside documentation and agent skills:"
+                $Product | ForEach-Object { Write-Host "  $_" }
+              }
+            }
+          }
+          echo "docs-only=$DocsOnly" >> $Env:GITHUB_OUTPUT
+        shell: pwsh
 
       - name: Get version
         id: get-version
@@ -132,25 +213,40 @@ jobs:
               exit 1
           fi
 
+      # Pushes to master build the release profile, like pull requests, so that the cache master saves serves them.
+      # Releases and the nightly production build ask for production, whose link-time optimization takes much longer.
+      # The profile is recorded in an artifact, which the Package and Release workflows check before releasing.
       - name: Configure rust profile
         id: rust-profile
         run: |
-          $CargoProfile = "release"
-          if ("${{ github.ref }}" -Eq "refs/heads/master") {
-            echo "::notice::Building production profile"
-            $CargoProfile = "production"
+          # The input is undefined on push and pull_request.
+          $CargoProfile = "${{ inputs.rust-profile }}"
+          if (-Not $CargoProfile) {
+            $CargoProfile = "release"
           }
+          if ($CargoProfile -NotIn "release", "production") {
+            echo "::error::Unsupported Rust profile '$CargoProfile'; use release or production"
+            exit 1
+          }
+          echo "::notice::Building $CargoProfile profile"
 
           echo "rust-profile=$CargoProfile" >> $Env:GITHUB_OUTPUT
+          New-Item -ItemType Directory rust-profile | Out-Null
+          Set-Content -Path rust-profile/RUST_PROFILE -Value $CargoProfile -NoNewline
         shell: pwsh
 
-      - name: Configure sccache
-        id: sccache
+      - name: Configure Rust cache
+        id: rust-cache
         run: |
-          # Enable sccache by default; only disable if explicitly set to false
-          # This handles push/pull_request triggers where inputs.sccache is undefined
-          $Enabled = if ("${{ inputs.sccache }}" -eq "false") { "false" } else { "true" }
+          # The input is undefined on push and pull_request, which use the cache.
+          $Enabled = if ("${{ inputs.rust-cache }}" -eq "false") { "false" } else { "true" }
+          # Pull requests restore the entries that pushes to master save, and save none of their own,
+          # so the repository holds one entry per cached job rather than one per pull request and job.
+          # UNTESTED: no pull request run saves, so nothing checks that a push to master does; when changing this step or the
+          # cache keys, check after the next push to master that the cached jobs saved their entries.
+          $Save = if ($Enabled -eq "true" -and "${{ github.event_name }}" -eq "push") { "true" } else { "false" }
           echo "enabled=$Enabled" >> $Env:GITHUB_OUTPUT
+          echo "save=$Save" >> $Env:GITHUB_OUTPUT
         shell: pwsh
 
       - name: Upload version artifact
@@ -159,8 +255,15 @@ jobs:
           name: version
           path: VERSION
 
+      - name: Upload Rust profile artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-profile
+          path: rust-profile/RUST_PROFILE
+
   lints:
     name: lints [${{ matrix.os }}]
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -188,15 +291,19 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
+      # The condition is here rather than in the action, which comes from the commit being built and may predate it.
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: clippy
 
       - name: Check clippy
         shell: pwsh
@@ -206,11 +313,6 @@ jobs:
               Write-Output "::error::Clippy warnings detected, please run 'cargo clippy --workspace --all-targets' and fix all warnings"
               exit 1
           }
-
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
   oracle-markers:
     name: oracle markers
@@ -309,6 +411,7 @@ jobs:
 
   tests:
     name: tests [${{ matrix.os }} ${{ matrix.arch }}]
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -342,21 +445,87 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: dev
 
       - name: Configure Linux runner
         if: ${{ matrix.os == 'linux' }}
         run: |
           sudo apt-get update
           sudo apt-get -o Acquire::Retries=3 install libsystemd-dev
+
+      # One Cargo invocation builds the test binaries and the binaries the testsuite drives, with the feature resolution of
+      # `cargo test --workspace`, so that the test run and the steps after it compile nothing again.
+      # A per-package build, as `cargo test -p` or the testsuite's own fallback would do, resolves features differently
+      # and compiles much of the dependency graph a second time.
+      # UNTESTED: behaviour that depends on the dependency features a product ships with.
+      # The binaries the testsuite drives get the features of the whole workspace, which add to those of the per-package builds
+      # that ship; Gateway, for example, gains the `ring` provider of rustls next to aws-lc-rs, and its own `openapi` feature.
+      # Only jetsocat on Windows is built here as it ships.
+      # Other jobs build the shipped feature sets, but the testsuite does not run against them.
+      # When a change depends on which features are enabled, such as the choice of TLS crypto provider, check it against a
+      # per-package build, and compare `cargo tree -e features -p <package>` with `cargo tree -e features --workspace`.
+      - name: Build tests
+        shell: pwsh
+        env:
+          AWS_LC_SYS_NO_ASM: true
+        run: |
+          $CargoArgs = @('build', '--locked', '--profile', 'dev', '--target', '${{ matrix.target }}', '--message-format=json-render-diagnostics')
+
+          function Get-Executables([string[]]$BuildArgs) {
+            $Messages = & cargo @CargoArgs @BuildArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo build $BuildArgs failed"
+            }
+            $Messages |
+              ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
+          }
+
+          function Select-Executable($Artifacts, [string]$Name, [bool]$Test) {
+            $Path = $Artifacts |
+              Where-Object { $_.target.name -eq $Name -and [bool]$_.profile.test -eq $Test } |
+              Select-Object -ExpandProperty executable -Last 1
+            if (-not $Path) {
+              throw "cargo did not report the $Name executable"
+            }
+            [System.IO.Path]::GetFullPath($Path)
+          }
+
+          $Artifacts = Get-Executables @('--workspace', '--lib', '--bins', '--tests', '--examples')
+          $Variables = [ordered]@{
+            TESTSUITE_DGW_BIN = Select-Executable $Artifacts 'devolutions-gateway' $false
+            TESTSUITE_AGENT_BIN = Select-Executable $Artifacts 'devolutions-agent' $false
+            TESTSUITE_AGENT_IDENTITY_MOCK_BIN = Select-Executable $Artifacts 'agent-identity-mock' $false
+            TESTSUITE_AGENT_IDENTITY_CONFORMANCE_BIN = Select-Executable $Artifacts 'agent-identity-conformance' $false
+            TESTSUITE_JETSOCAT_BIN = Select-Executable $Artifacts 'jetsocat' $false
+            INTEGRATION_TESTS_BIN = Select-Executable $Artifacts 'integration_tests' $true
+            DEVICE_KEY_LIB_TESTS_BIN = Select-Executable $Artifacts 'device_key' $true
+          }
+
+          # On Windows, jetsocat ships with native-tls rather than the default rustls, so the testsuite drives that build.
+          # It goes to its own file name, because Cargo writes both builds to the same path.
+          if ($IsWindows) {
+            $Jetsocat = Get-Executables @('-p', 'jetsocat', '--bin', 'jetsocat', '--no-default-features', '--features', 'native-tls detect-proxy')
+            $NativeTls = Join-Path (Split-Path $Variables.TESTSUITE_JETSOCAT_BIN) 'jetsocat-native-tls.exe'
+            Copy-Item -LiteralPath (Select-Executable $Jetsocat 'jetsocat' $false) -Destination $NativeTls -Force
+            $Variables.TESTSUITE_JETSOCAT_BIN = $NativeTls
+          }
+
+          $Variables.GetEnumerator() | ForEach-Object {
+            Write-Host "$($_.Key)=$($_.Value)"
+            "$($_.Key)=$($_.Value)" | Out-File -FilePath $Env:GITHUB_ENV -Append -Encoding utf8
+          }
 
       - name: Tests
         run: ./ci/tlk.ps1 test -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile 'dev'
@@ -393,12 +562,13 @@ jobs:
           path: ${{ runner.temp }}/agent-identity-conformance
           if-no-files-found: ignore
 
+      # The steps below run the test binaries that "Build tests" built, from the package directory as `cargo test` would,
+      # because a `cargo test -p` here would resolve features for one package and compile again.
       - name: Timing-sensitive tests
+        working-directory: testsuite
         run: |
-          cargo test --locked --target ${{ matrix.target }} -p testsuite --test integration_tests timing:: -- --ignored --test-threads=1
+          & $Env:INTEGRATION_TESTS_BIN timing:: --ignored --test-threads=1
         shell: pwsh
-        env:
-          AWS_LC_SYS_NO_ASM: true
 
       - name: XMF tests
         if: ${{ matrix.os != 'macos' }}
@@ -407,29 +577,22 @@ jobs:
           ./ci/download-cadeau.ps1 -Platform $Platform -Architecture '${{ matrix.arch }}'
           $Lib = @{'windows'='xmf.dll'; 'linux'='libxmf.so'}['${{ matrix.os }}']
           $Env:DGATEWAY_LIB_XMF_PATH = Join-Path 'native-libs' $Lib | Resolve-Path
-          cargo test --locked --target ${{ matrix.target }} -p testsuite --test integration_tests video_streamer:: -- --ignored
+          Push-Location testsuite
+          & $Env:INTEGRATION_TESTS_BIN video_streamer:: --ignored
         shell: pwsh
-        env:
-          AWS_LC_SYS_NO_ASM: true
 
       - name: Root-only tests
         if: ${{ matrix.os == 'linux' }}
-        # Cargo builds as the runner user and runs only the test binary as root, so no build output is owned by root.
+        # Cargo built the test binaries as the runner user, and only they run as root, so no build output is owned by root.
         # UNTESTED: the test binary runs as root.
         # A root-only test run without root skips and passes, so after changing this step, check that its log has no SKIP line.
         run: |
-          cargo test --locked --target ${{ matrix.target }} --config "target.${{ matrix.target }}.runner='sudo'" -p device-key --lib root_only_
-          cargo test --locked --target ${{ matrix.target }} --config "target.${{ matrix.target }}.runner='sudo'" -p testsuite --test integration_tests private_fs::unix::root_only_
-        env:
-          AWS_LC_SYS_NO_ASM: true
-
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
+          (cd crates/device-key && sudo "$DEVICE_KEY_LIB_TESTS_BIN" root_only_)
+          (cd testsuite && sudo "$INTEGRATION_TESTS_BIN" private_fs::unix::root_only_)
 
   agent-tunnel-e2e:
     name: agent tunnel end-to-end test
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -440,11 +603,6 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
-
       - name: Configure runner
         run: docker info
 
@@ -454,19 +612,15 @@ jobs:
         env:
           AWS_LC_SYS_NO_ASM: true
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   check-dependencies:
     name: Check no ${{ matrix.banned }} in ${{ matrix.package }} [${{ matrix.target }}]
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        banned: [aws-lc-rs]
+        banned: [ring]
         target: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
         package: [devolutions-gateway, jetsocat]
 
@@ -480,8 +634,28 @@ jobs:
         run: ./ci/check-crate-is-not-in-the-tree.ps1 -Package '${{ matrix.package }}' -UnwantedDependency '${{ matrix.banned }}' -Target '${{ matrix.target }}'
         shell: pwsh
 
+  dependency-review:
+    name: Dependency review
+    if: ${{ github.event_name == 'pull_request' }}
+    needs: [preflight]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout ${{ github.repository }}
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+
+      - name: Run dependency review
+        uses: actions/dependency-review-action@v5
+        with:
+          fail-on-scopes: runtime, development, unknown
+
   jetsocat:
     name: jetsocat [${{ matrix.os }} ${{ matrix.arch }}]
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -505,15 +679,11 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
-
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
 
       - name: Setup LLVM
         if: ${{ runner.os == 'Linux' }}
@@ -539,13 +709,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ runner.os == 'Windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -605,11 +775,6 @@ jobs:
           echo "staging-path=$StagingPath" >> $Env:GITHUB_OUTPUT
         shell: pwsh
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -662,7 +827,7 @@ jobs:
   devolutions-gateway-webapp:
     name: Devolutions Gateway Web Apps
     # DEVOLUTIONSBOT_TOKEN is a repository secret, and it can't be used by PRs originating from forks.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ needs.preflight.outputs.docs-only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     needs: [preflight]
     runs-on: ubuntu-latest
 
@@ -741,6 +906,7 @@ jobs:
 
   devolutions-gateway-powershell:
     name: devolutions-gateway-powershell
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: ubuntu-latest
 
@@ -801,6 +967,7 @@ jobs:
   # Keep artifact production in the Ubuntu job above to avoid duplicate shipping PowerShell artifacts.
   gateway-service-account-tests:
     name: Gateway service account tests [Windows]
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: windows-latest
 
@@ -862,7 +1029,8 @@ jobs:
 
   devolutions-gateway:
     name: devolutions-gateway [${{ matrix.os }} ${{ matrix.arch }}]
-    if: ${{ always() }}
+    # Runs when the web app job is skipped for a fork, but not for a docs-only pull request or a cancelled run.
+    if: ${{ !cancelled() && needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight, devolutions-gateway-powershell, devolutions-gateway-webapp]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -876,9 +1044,11 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: release-${{ matrix.arch }}
 
       - name: Download webapp-client
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -954,13 +1124,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -1026,6 +1196,7 @@ jobs:
           }
 
           ./ci/tlk.ps1 build -Product gateway -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile ${{ needs.preflight.outputs.rust-profile }}
+
         shell: pwsh
         env:
           CARGO_PACKAGE: devolutions-gateway
@@ -1072,11 +1243,6 @@ jobs:
           DGATEWAY_EXECUTABLE: ${{ steps.load-variables.outputs.dgateway-executable }}
           TARGET_OUTPUT_PATH: ${{ steps.load-variables.outputs.target-output-path }}
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -1086,7 +1252,7 @@ jobs:
   devolutions-gateway-merge:
     name: devolutions gateway merge artifacts
     # Keep fork builds eligible when the webapp job is skipped, but never merge partial Gateway artifacts.
-    if: ${{ always() && needs.devolutions-gateway.result == 'success' }}
+    if: ${{ !cancelled() && needs.devolutions-gateway.result == 'success' }}
     needs: [preflight, devolutions-gateway]
     runs-on: ubuntu-latest
 
@@ -1101,6 +1267,7 @@ jobs:
   devolutions-pedm-desktop:
     name: devolutions-pedm-desktop
     runs-on: windows-latest
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1124,6 +1291,7 @@ jobs:
 
   devolutions-agent:
     name: devolutions-agent [${{ matrix.os }} ${{ matrix.arch }}]
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight, devolutions-pedm-desktop]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -1142,15 +1310,18 @@ jobs:
         run: |
           set -eux
           rm -rf "$HOME/.cargo/bin"
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | bash -s -- -y --default-toolchain none --no-modify-path --profile minimal
+          # Retry because resolving sh.rustup.rs fails at times; a retried download restarts cleanly only into a file.
+          curl --proto '=https' --tlsv1.2 -sSf --retry 5 --retry-all-errors --retry-delay 10 -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
+          bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: release-${{ matrix.arch }}
 
       - name: Load dynamic variables
         id: load-variables
@@ -1258,13 +1429,13 @@ jobs:
       - name: Configure Windows runner
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }
@@ -1353,6 +1524,7 @@ jobs:
           }
 
           ./ci/tlk.ps1 build -Product agent -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile ${{ needs.preflight.outputs.rust-profile }}
+
         shell: pwsh
         env:
           CARGO_PACKAGE: devolutions-agent
@@ -1410,11 +1582,6 @@ jobs:
           }
         shell: pwsh
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -1450,6 +1617,7 @@ jobs:
   devolutions-pedm-client:
     name: devolutions-pedm-client
     runs-on: ubuntu-latest
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1471,6 +1639,7 @@ jobs:
   dotnet-utils-tests:
     name: .NET utils tests
     runs-on: windows-2022
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1516,6 +1685,7 @@ jobs:
   agent-installer-event-log-tests:
     name: Agent installer Event Log lifecycle tests
     runs-on: windows-2022
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1531,6 +1701,7 @@ jobs:
   gateway-installer-tests:
     name: Gateway installer tests
     runs-on: windows-2022
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1546,6 +1717,7 @@ jobs:
   winapi-sanitizer-tests:
     name: Windows API sanitizer tests
     runs-on: windows-2022
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1553,11 +1725,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ needs.preflight.outputs.ref }}
-
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
 
       - name: Prepare runner
         run: |
@@ -1589,13 +1756,9 @@ jobs:
           cargo +nightly test --target x86_64-pc-windows-msvc -p win-api-wrappers -p devolutions-pedm
         shell: pwsh
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   winapi-miri:
     name: Windows API miri tests [${{ matrix.os }}][${{ matrix.mode }}]
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -1621,11 +1784,6 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
-
       # NOTE: Pinned to a specific nightly version for reproducibility.
       # Update this manually on a regular basis.
       - name: Prepare runner
@@ -1638,14 +1796,10 @@ jobs:
           cargo +nightly-2026-02-11 miri test -p win-api-wrappers
         shell: pwsh
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   pedm-simulator:
     name: PEDM simulator
     runs-on: windows-2022
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1702,6 +1856,7 @@ jobs:
   agent-policy-e2e:
     name: Agent policy end-to-end test
     runs-on: windows-2022
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
     env:
       AGENT_POLICY_TEST_SHA: ${{ inputs.ref || github.event.pull_request.head.sha || needs.preflight.outputs.ref }}
@@ -1713,9 +1868,11 @@ jobs:
           ref: ${{ env.AGENT_POLICY_TEST_SHA }}
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: dev
 
       # Keep this installation aligned with the PEDM simulator job.
       - name: Install PsExec
@@ -1771,20 +1928,62 @@ jobs:
             exit $exitCode
           }
 
+      # PsExec runs the test as LocalSystem in session 0, while the runner's user is logged on to another session.
+      # PsExec drops the end of a LocalSystem process's output, so a batch file redirects it on that side.
+      # Requiring one passed test keeps a renamed test from matching nothing and passing.
+      - name: Run cross-session capture test as LocalSystem
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $artifacts = cargo test --locked -p now-package-broker --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $testExe = $artifacts |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $testExe) {
+            throw 'cargo did not report the now-package-broker test executable'
+          }
+          $testExe = [System.IO.Path]::GetFullPath($testExe)
+          $testName = 'executor::windows::process::tests::local_system_captures_a_child_spawned_into_a_user_session'
+          $outPath = Join-Path $env:RUNNER_TEMP 'cross-session-capture.out'
+          $batchPath = Join-Path $env:RUNNER_TEMP 'cross-session-capture.cmd'
+          Set-Content -Path $batchPath -Encoding ascii -Value @(
+            "@`"$testExe`" --ignored --exact $testName > `"$outPath`" 2>&1"
+            '@exit /b %ERRORLEVEL%'
+          )
+          psexec -accepteula -nobanner -s cmd.exe /c $batchPath
+          $exitCode = $LASTEXITCODE
+          if (Test-Path -Path $outPath) {
+            Get-Content -Path $outPath
+          }
+          if ($exitCode -ne 0) {
+            exit $exitCode
+          }
+          if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 1 passed')) {
+            throw 'the cross-session capture test did not run'
+          }
+
+      # The script changes machine ACLs and Chocolatey sources; only safe on this disposable hosted runner.
+      - name: Run elevated Chocolatey plan as LocalSystem
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./ci/broker-local-system-chocolatey-e2e.ps1
+
       # Installs the real `devolutions-agent` SCM service; only safe on this disposable hosted runner.
       - name: Probe standard-user access to the LocalSystem Agent service
         if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
         shell: pwsh
         run: ./ci/agent-service-standard-user-probe.ps1 -AgentPath ./target/debug/devolutions-agent.exe
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   secure-memory-verifier:
     name: secure-memory-verifier
     runs-on: windows-2022
+    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight]
 
     steps:
@@ -1793,37 +1992,48 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
-
       - name: Run secure-memory-verifier
         run: cargo run -p secure-memory-verifier -- all
         shell: pwsh
 
-      - name: Show sccache stats
-        if: ${{ needs.preflight.outputs.sccache == 'true' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   success:
     name: Success
     if: ${{ always() }}
-    needs: [tests, agent-tunnel-e2e, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
+    needs: [preflight, tests, agent-tunnel-e2e, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, dependency-review, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
     runs-on: ubuntu-latest
 
     steps:
       - name: Check success
         run: |
-          $results = '${{ toJSON(needs.*.result) }}' | ConvertFrom-Json
-          $succeeded = $($results | Where { $_ -Ne "success" }).Count -Eq 0
-          exit $(if ($succeeded) { 0 } else { 1 })
+          $needs = '${{ toJSON(needs) }}' | ConvertFrom-Json
+          # A docs-only pull request skips the product jobs; a job skipped in any other run is a failure.
+          # The jobs that never skip need only preflight, so with preflight required to succeed, none of them can be skipped here.
+          # UNTESTED: no run checks that a skipped job fails the gate when preflight does not report a docs-only pull request;
+          # accepting it would pass a run whose product jobs never ran.
+          # When changing this check, make sure a skip is accepted only on preflight's 'docs-only' output.
+          $DocsOnly = '${{ needs.preflight.outputs.docs-only }}' -Eq 'true'
+          $failed = @($needs.PSObject.Properties | Where-Object {
+            if ($_.Name -Eq 'dependency-review' -And '${{ github.event_name }}' -Ne 'pull_request') {
+              $_.Value.result -Ne 'skipped'
+            } elseif ($DocsOnly -And $_.Name -Ne 'preflight') {
+              $_.Value.result -NotIn 'success', 'skipped'
+            } else {
+              $_.Value.result -Ne 'success'
+            }
+          })
+          exit $(if ($failed.Count -Eq 0) { 0 } else { 1 })
         shell: pwsh
 
   upload-git-log:
     name: Upload git-log output
-    if: ${{ github.ref == 'refs/heads/master' }}
+    # Without a status function, a condition gets an implicit success(), which is false when any ancestor job was skipped, not only a direct need.
+    # The gate needs jobs that are skipped by design, such as dependency-review on a push, so the condition reads the gate's result instead.
+    # UNTESTED: no pull request run reaches this job or onedrive, so nothing checks that they run after a green push to master,
+    # or that they stay skipped when the gate fails or the run is cancelled.
+    # A wrong condition stops prerelease uploads without failing the run, or uploads a build that did not pass.
+    # When changing either condition or the jobs the gate needs, check on the next push to master that both jobs ran.
+    # The nightly production build checks the products and uploads no prerelease; onedrive follows this job.
+    if: ${{ !cancelled() && needs.success.result == 'success' && github.ref == 'refs/heads/master' && github.event_name != 'schedule' }}
     needs: [preflight, success]
     runs-on: ubuntu-latest
 
@@ -1847,7 +2057,8 @@ jobs:
   onedrive:
     name: OneDrive
     environment: onedrive-upload
-    if: ${{ github.ref == 'refs/heads/master' }}
+    # The skipped ancestors of the gate are ancestors of this job too; see upload-git-log.
+    if: ${{ !cancelled() && needs.upload-git-log.result == 'success' && github.ref == 'refs/heads/master' }}
     needs: [preflight, upload-git-log]
     runs-on: ubuntu-latest
 

@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
 use camino::Utf8Path;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::Generate as _;
-use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p384::elliptic_curve::Generate as _;
+use p384::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use private_fs::{Access, Account, Dir, EntryKind, FileOptions, Replace, Rule, Share};
 use secure_memory::ProtectedBytes;
 use uuid::Uuid;
@@ -17,12 +17,14 @@ use crate::{DeviceKey, name_matches_prefix, validate_name};
 const LOCK_NAME: &str = ".device-key.lock";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
-/// A P-256 key file takes about 140 bytes, so a file past this bound is not a key the crate wrote.
+/// A P-384 key file takes about 185 bytes, so a file past this bound is not a key the crate wrote.
 const MAX_KEY_FILE_LEN: u64 = 64 * 1024;
+/// The length of a P-384 private scalar.
+const SCALAR_LEN: usize = 48;
 
 struct FileKey {
     name: String,
-    scalar: ProtectedBytes<32>,
+    scalar: ProtectedBytes<SCALAR_LEN>,
     public_key: VerifyingKey,
 }
 
@@ -79,10 +81,20 @@ pub(super) fn generate(dir: &Utf8Path, name: &str) -> anyhow::Result<Box<dyn Dev
     ensure!(!dir.as_str().is_empty(), "key directory is empty");
     let dir = Dir::create_base(dir, &key_dir_rule()).context("create key directory")?;
     let _lock = lock_and_reconcile(&dir)?;
+    let file_name = key_file_name(name);
+    // A file system that ignores case refuses the name when an entry's name differs from it in case alone; every
+    // platform refuses it, so that generation succeeds or fails alike wherever it runs.
+    ensure!(
+        !dir.entries().context("list key directory")?.iter().any(|entry| entry
+            .name
+            .to_str()
+            .is_some_and(|entry| entry.eq_ignore_ascii_case(&file_name))),
+        "key file {file_name}, or one whose name differs from it in case alone, already exists"
+    );
     let key = SigningKey::generate_from_rng(&mut rand::rng());
     let pkcs8 = key.to_pkcs8_der().context("encode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; SCALAR_LEN];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -93,7 +105,7 @@ pub(super) fn generate(dir: &Utf8Path, name: &str) -> anyhow::Result<Box<dyn Dev
     let written = (&file).write_all(pkcs8.as_bytes()).context("write key file");
     drop(pkcs8);
     let installed = written.and_then(|()| {
-        dir.persist(&file, &temporary, &key_file_name(name), Replace::Refuse)
+        dir.persist(&file, &temporary, &file_name, Replace::Refuse)
             .context("install key file")
     });
     if let Err(error) = installed {
@@ -114,7 +126,11 @@ pub(super) fn open(dir: &Utf8Path, name: &str) -> anyhow::Result<Option<Box<dyn 
     };
     let _lock = lock_and_reconcile(&dir)?;
     let Some(file) = dir
-        .open_file(&key_file_name(name), &key_file_rule(), FileOptions::new().read(true))
+        .open_file(
+            &key_file_name(name),
+            &key_file_rule(),
+            FileOptions::new().read(true).exact_name(true),
+        )
         .context("open key file")?
     else {
         return Ok(None);
@@ -133,7 +149,7 @@ pub(super) fn open(dir: &Utf8Path, name: &str) -> anyhow::Result<Option<Box<dyn 
     );
     let key = SigningKey::from_pkcs8_der(&pkcs8).context("decode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; SCALAR_LEN];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -150,12 +166,10 @@ pub(super) fn delete(dir: &Utf8Path, name: &str) -> anyhow::Result<()> {
         return Ok(());
     };
     let _lock = lock_and_reconcile(&dir)?;
-    let file_name = key_file_name(name);
-    if !listed_with_exact_name(&dir, &file_name)? {
+    let Some(file_name) = retire(&dir, &key_file_name(name), name).context("retire key file")? else {
         return Ok(());
-    }
-    let file_name = retire(&dir, &file_name, name).context("retire key file")?;
-    dir.remove_file(&file_name).context("delete key file")?;
+    };
+    dir.remove_file_exact(&file_name).context("delete key file")?;
     Ok(())
 }
 
@@ -231,29 +245,34 @@ fn cleanup_abandoned(dir: &Dir) -> anyhow::Result<()> {
         // crate's own, and no leftover copy of a private key survives a later operation: one that can't be removed, as
         // while another process holds it open, fails the operation, listing included.
         let file_name = if file_name.ends_with(".tmp") {
-            retire(dir, file_name, name).context("retire abandoned key file")?
+            match retire(dir, file_name, name).context("retire abandoned key file")? {
+                Some(file_name) => file_name,
+                None => continue,
+            }
         } else {
             file_name.to_owned()
         };
-        dir.remove_file(&file_name).context("remove abandoned key file")?;
+        dir.remove_file_exact(&file_name).context("remove abandoned key file")?;
     }
     Ok(())
 }
 
-/// Renames `file_name`, a file of the key `name`, to a tombstone on Windows, and returns the name to remove.
+/// Renames the file named exactly `file_name`, a file of the key `name`, to a tombstone on Windows, and returns the
+/// name to remove, or `None` when no file has exactly that name.
 ///
 /// Where Windows can't remove a file with POSIX semantics, such as on FAT or before Windows 10 1709, a removed file keeps
 /// its name until every handle on it is closed, so it is renamed first to free its name at once.
 #[cfg(windows)]
-fn retire(dir: &Dir, file_name: &str, name: &str) -> anyhow::Result<String> {
+fn retire(dir: &Dir, file_name: &str, name: &str) -> anyhow::Result<Option<String>> {
     let tombstone = tombstone_name(name);
-    dir.rename(file_name, &tombstone, Replace::Refuse)?;
-    Ok(tombstone)
+    Ok(dir
+        .rename_exact(file_name, &tombstone, Replace::Refuse)?
+        .then_some(tombstone))
 }
 
 #[cfg(not(windows))]
-fn retire(_: &Dir, file_name: &str, _: &str) -> anyhow::Result<String> {
-    Ok(file_name.to_owned())
+fn retire(_: &Dir, file_name: &str, _: &str) -> anyhow::Result<Option<String>> {
+    Ok(Some(file_name.to_owned()))
 }
 
 fn lock_options() -> FileOptions {
@@ -315,16 +334,6 @@ fn wait_for_lock(deadline: Instant) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reports whether `dir` lists `file_name` spelled exactly as given.
-/// A case-insensitive file system, such as NTFS or APFS, also resolves `file_name` to a name that differs in case.
-fn listed_with_exact_name(dir: &Dir, file_name: &str) -> anyhow::Result<bool> {
-    Ok(dir
-        .entries()
-        .context("list key directory")?
-        .iter()
-        .any(|entry| entry.name == file_name))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -332,7 +341,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use camino::Utf8PathBuf;
-    use p256::ecdsa::signature::Verifier as _;
+    use p384::ecdsa::signature::Verifier as _;
 
     use super::*;
     use crate::{KeyBackend, delete, generate, list, new_key_name, open};
@@ -462,6 +471,37 @@ mod tests {
         let signature = key.try_sign(base.as_bytes())?;
         // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
         public_key.verify(base.as_bytes(), &signature)?;
+        Ok(())
+    }
+
+    // oracle: intent crates/device-key/INTENT.md §Operations
+    #[test]
+    fn a_key_file_of_another_algorithm_cannot_be_opened() -> anyhow::Result<()> {
+        // A test-only P-521 PKCS#8 key that is otherwise a valid key file, so its curve is the only reason to refuse it.
+        // Made with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -pkeyopt ec_param_enc:named_curve
+        // -outform DER` (OpenSSL 4.1.0), then encoded as base64.
+        const P521_PKCS8: &str = "MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIAHCMSpcuZMqFUyi7+qi3Ua2yCnqm+NFsDpdbt1paZAv8E/PqtLX0wnq8hUpaeVp9hgzPNM7fva+SqKKQ316q1oSmhgYkDgYYABAG3+PXYqvy/8Bbh0+MtKDLFuhE3B+tUTrLJNL5Sr790Ro/WxS27n/N/DfYsFsadYIiM8af6Zk/Bas8biVhPqvp3xwGMTNSo/grBHvX5MvQLaQ5UjWuYgCb07UFdT5MzU51YvH/2cGb0m/S8zrdrW1VgTKXe+3bPEsZdcgdRGxcUA5P3yw==";
+
+        let dir = KeyDirectory::new()?;
+        let backend = dir.backend();
+        let name = new_key_name(TEST_PREFIX);
+        // The file is written as the crate writes a key file, so only its algorithm can refuse it.
+        dir.create_file(&key_file_name(&name))?
+            .write_all(&STANDARD.decode(P521_PKCS8)?)?;
+
+        let error = open(&backend, &name)
+            .err()
+            .context("a key file of another algorithm was opened")?;
+        // The curve is the PKCS#8 algorithm parameter, and secp521r1 is P-521 (RFC 5480 §2.1.1.1).
+        // oracle: spec RFC 5480 §2.1.1.1
+        assert!(
+            matches!(
+                error.downcast_ref::<p384::pkcs8::Error>(),
+                Some(p384::pkcs8::Error::PublicKey(p384::pkcs8::spki::Error::OidUnknown { oid }))
+                    if *oid == p384::pkcs8::ObjectIdentifier::new_unwrap("1.3.132.0.35")
+            ),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -1243,30 +1283,33 @@ mod tests {
 
     // oracle: intent crates/device-key/INTENT.md §Operations
     #[test]
-    fn a_key_file_name_with_an_uppercase_key_name_survives_delete() -> anyhow::Result<()> {
+    fn a_key_file_name_with_an_uppercase_key_name_is_another_key() -> anyhow::Result<()> {
         let name = new_key_name(TEST_PREFIX);
-        case_alias_survives_delete_and_list(&name, &format!("{}.p8", name.to_uppercase()))
+        case_alias_is_another_key(&name, &format!("{}.p8", name.to_uppercase()))
     }
 
     // oracle: intent crates/device-key/INTENT.md §Operations
     #[test]
-    fn a_key_file_name_with_an_uppercase_extension_survives_delete() -> anyhow::Result<()> {
+    fn a_key_file_name_with_an_uppercase_extension_is_another_key() -> anyhow::Result<()> {
         let name = new_key_name(TEST_PREFIX);
-        case_alias_survives_delete_and_list(&name, &format!("{name}.P8"))
+        case_alias_is_another_key(&name, &format!("{name}.P8"))
     }
 
-    /// Leaves an alias, a file named like `name`'s key file but for case.
-    /// A case-insensitive file system, such as NTFS or APFS, resolves the key file's path to the alias.
-    fn case_alias_survives_delete_and_list(name: &str, alias: &str) -> anyhow::Result<()> {
+    /// Leaves an alias, a key file named like `name`'s but for case, which a file system that ignores case, such as NTFS
+    /// or APFS, resolves `name`'s key file to.
+    fn case_alias_is_another_key(name: &str, alias: &str) -> anyhow::Result<()> {
         let directory = KeyDirectory::new()?;
         let backend = directory.backend();
-        directory.create_file(alias)?;
+        let pkcs8 = SigningKey::generate_from_rng(&mut rand::rng()).to_pkcs8_der()?;
+        directory.create_file(alias)?.write_all(pkcs8.as_bytes())?;
         let alias = directory.0.join(alias);
 
-        // An operation may skip an unexpected entry or fail, so only what it leaves behind is checked.
-        let _ = delete(&backend, name);
+        assert!(open(&backend, name)?.is_none());
+        delete(&backend, name)?;
+        // oracle: regression DGW-484
+        assert!(generate(&backend, name).is_err());
 
-        assert!(alias.is_file());
+        assert_eq!(fs::read(&alias)?, pkcs8.as_bytes());
         assert!(list(&backend, TEST_PREFIX)?.is_empty());
         Ok(())
     }

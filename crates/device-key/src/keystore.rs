@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, ensure};
-use p256::ecdsa::{Signature, VerifyingKey};
-use sha2::{Digest as _, Sha256};
+use p384::ecdsa::{Signature, VerifyingKey};
+use sha2::{Digest as _, Sha384};
 use win_api_wrappers::handle::Handle;
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::token::Token;
@@ -15,12 +15,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::Cryptography::{
-    BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, CERT_KEY_SPEC,
+    BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P384_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P384_MAGIC, CERT_KEY_SPEC,
     MS_KEY_STORAGE_PROVIDER, NCRYPT_ALGORITHM_PROPERTY, NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_FLAGS, NCRYPT_HANDLE,
-    NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PROV_HANDLE, NCRYPT_SECURITY_DESCR_PROPERTY,
-    NCryptCreatePersistedKey, NCryptDeleteKey, NCryptEnumKeys, NCryptExportKey, NCryptFinalizeKey, NCryptFreeBuffer,
-    NCryptFreeObject, NCryptGetProperty, NCryptKeyName, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty,
-    NCryptSignHash,
+    NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_MAX_KEY_NAME_LENGTH, NCRYPT_NAME_PROPERTY, NCRYPT_PROV_HANDLE,
+    NCRYPT_SECURITY_DESCR_PROPERTY, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptEnumKeys, NCryptExportKey,
+    NCryptFinalizeKey, NCryptFreeBuffer, NCryptFreeObject, NCryptGetProperty, NCryptKeyName, NCryptOpenKey,
+    NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash,
 };
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
@@ -59,7 +59,7 @@ impl Provider {
             NCryptCreatePersistedKey(
                 self.0,
                 &mut handle,
-                BCRYPT_ECDSA_P256_ALGORITHM,
+                BCRYPT_ECDSA_P384_ALGORITHM,
                 PCWSTR::from_raw(wide_name.as_ptr()),
                 CERT_KEY_SPEC(0),
                 NCRYPT_MACHINE_KEY_FLAG,
@@ -69,7 +69,16 @@ impl Provider {
         Ok(Key(handle))
     }
 
+    /// Opens the machine key named exactly `name`, and returns `None` for a key whose name differs from it in case alone,
+    /// which the provider also opens under `name`.
     fn key(&self, name: &str) -> anyhow::Result<Option<Key>> {
+        let Some(key) = self.key_ignoring_case(name)? else {
+            return Ok(None);
+        };
+        Ok((key.name()? == name).then_some(key))
+    }
+
+    fn key_ignoring_case(&self, name: &str) -> anyhow::Result<Option<Key>> {
         let wide_name = wide(name);
         let mut handle = NCRYPT_KEY_HANDLE::default();
         // SAFETY: The output pointer is writable and the key name is NUL-terminated.
@@ -106,6 +115,34 @@ impl Drop for Provider {
 struct Key(NCRYPT_KEY_HANDLE);
 
 impl Key {
+    /// Returns the name the key was created under, which the provider keeps as it was spelled.
+    fn name(&self) -> anyhow::Result<String> {
+        let mut bytes = [0u8; 2 * (NCRYPT_MAX_KEY_NAME_LENGTH as usize + 1)];
+        let mut used = 0;
+        // SAFETY: The writable buffer holds a NUL-terminated UTF-16 name of the longest length the provider allows.
+        unsafe {
+            NCryptGetProperty(
+                NCRYPT_HANDLE(self.0.0),
+                NCRYPT_NAME_PROPERTY,
+                Some(&mut bytes),
+                &mut used,
+                OBJECT_SECURITY_INFORMATION(0),
+            )
+        }
+        .context("read machine-key name")?;
+        let name = bytes
+            .get(..usize::try_from(used)?)
+            .filter(|bytes| bytes.len() % 2 == 0)
+            .context("invalid machine-key name")?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|&unit| unit != 0)
+            .collect::<Vec<_>>();
+        String::from_utf16(&name).context("machine-key name is not UTF-16")
+    }
+
     fn delete(self) -> windows::core::Result<()> {
         // SAFETY: NCryptDeleteKey releases this valid key handle on success.
         unsafe { NCryptDeleteKey(self.0, 0) }?;
@@ -145,12 +182,12 @@ impl DeviceKey for StoreKey {
     }
 
     fn try_sign(&self, message: &[u8]) -> signature::Result<Signature> {
-        let digest = Sha256::digest(message);
+        let digest = Sha384::digest(message);
         let handle = self
             .handle
             .lock()
             .map_err(|_| signature::Error::from_source(std::io::Error::other("device key handle lock poisoned")))?;
-        let mut bytes = [0u8; 64];
+        let mut bytes = [0u8; 48 /* r */ + 48 /* s */];
         let mut used = 0;
         // SAFETY: The digest and signature buffers remain live and writable for the call.
         unsafe {
@@ -164,7 +201,7 @@ impl DeviceKey for StoreKey {
             )
         }
         .map_err(signature::Error::from_source)?;
-        if used != 64 {
+        if usize::try_from(used) != Ok(bytes.len()) {
             return Err(signature::Error::new());
         }
         Signature::from_slice(&bytes)
@@ -343,7 +380,11 @@ pub(super) fn generate(name: &str) -> anyhow::Result<Box<dyn DeviceKey>> {
         .sid;
     let _lock = CreationLock::acquire(name, &user)?;
     let user = user.to_string();
-    ensure!(provider.key(name)?.is_none(), "machine key {name} already exists");
+    // The provider ignores case in key names, so a key whose name differs in case alone takes the name too.
+    ensure!(
+        provider.key_ignoring_case(name)?.is_none(),
+        "machine key {name}, or one whose name differs from it in case alone, already exists"
+    );
     let key = provider.create(name)?;
     configure_and_finalize(&key, &user)?;
     if let Err(error) = ensure_trusted_descriptor(&key) {
@@ -618,16 +659,17 @@ fn ensure_supported_algorithm(key: &Key) -> anyhow::Result<()> {
         .map(|pair| u16::from_le_bytes(*pair))
         .collect::<Vec<_>>();
     ensure!(
-        algorithm == wide("ECDSA_P256"),
-        "machine key algorithm is not ECDSA P-256"
+        algorithm == wide("ECDSA_P384"),
+        "machine key algorithm is not ECDSA P-384"
     );
     Ok(())
 }
 
 fn export_public_key(key: &Key) -> anyhow::Result<VerifyingKey> {
-    let mut blob = [0u8; 72];
+    // A BCRYPT_ECCKEY_BLOB header, then the point's coordinates.
+    let mut blob = [0u8; 4 /* dwMagic */ + 4 /* cbKey */ + 48 /* X */ + 48 /* Y */];
     let mut used = 0;
-    // SAFETY: A P-256 public blob fits in this writable 72-byte buffer.
+    // SAFETY: A P-384 public blob fits in this writable 104-byte buffer.
     unsafe {
         NCryptExportKey(
             key.0,
@@ -641,12 +683,12 @@ fn export_public_key(key: &Key) -> anyhow::Result<VerifyingKey> {
     }
     .context("export machine-key public point")?;
     ensure!(
-        used == 72
-            && u32::from_le_bytes(blob[..4].try_into()?) == BCRYPT_ECDSA_PUBLIC_P256_MAGIC
-            && u32::from_le_bytes(blob[4..8].try_into()?) == 32,
-        "machine key is not ECDSA P-256"
+        usize::try_from(used) == Ok(blob.len())
+            && u32::from_le_bytes(blob[..4].try_into()?) == BCRYPT_ECDSA_PUBLIC_P384_MAGIC
+            && u32::from_le_bytes(blob[4..8].try_into()?) == 48,
+        "machine key is not ECDSA P-384"
     );
-    let mut sec1 = [0u8; 65];
+    let mut sec1 = [0u8; 1 /* uncompressed tag */ + 48 /* X */ + 48 /* Y */];
     sec1[0] = 4;
     sec1[1..].copy_from_slice(&blob[8..]);
     VerifyingKey::from_sec1_bytes(&sec1).context("decode machine-key public point")
@@ -658,8 +700,8 @@ fn wide(string: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use p256::ecdsa::signature::Verifier as _;
-    use windows::Win32::Security::Cryptography::{BCRYPT_ECDSA_P384_ALGORITHM, NCRYPT_ALLOW_EXPORT_FLAG};
+    use p384::ecdsa::signature::Verifier as _;
+    use windows::Win32::Security::Cryptography::{BCRYPT_ECDSA_P521_ALGORITHM, NCRYPT_ALLOW_EXPORT_FLAG};
     use windows::Win32::Security::WinLocalSystemSid;
 
     use super::*;
@@ -846,7 +888,7 @@ mod tests {
         let _cleanup = TestKey(name.clone());
         plant(
             &name,
-            BCRYPT_ECDSA_P256_ALGORITHM,
+            BCRYPT_ECDSA_P384_ALGORITHM,
             NCRYPT_ALLOW_EXPORT_FLAG,
             &trusted_sddl()?,
         )?;
@@ -869,7 +911,7 @@ mod tests {
         let name = crate::new_key_name("devolutions-agent-test");
         let _cleanup = TestKey(name.clone());
         let sddl = format!("{}(A;;GR;;;BU)", trusted_sddl()?);
-        plant(&name, BCRYPT_ECDSA_P256_ALGORITHM, 0, &sddl)?;
+        plant(&name, BCRYPT_ECDSA_P384_ALGORITHM, 0, &sddl)?;
         let provider = Provider::open()?;
         let planted = provider.key(&name)?.context("planted machine key is missing")?;
         // The key keeps every other rule, so only its descriptor can refuse it.
@@ -888,15 +930,44 @@ mod tests {
         }
         let name = crate::new_key_name("devolutions-agent-test");
         let _cleanup = TestKey(name.clone());
-        plant(&name, BCRYPT_ECDSA_P384_ALGORITHM, 0, &trusted_sddl()?)?;
+        plant(&name, BCRYPT_ECDSA_P521_ALGORITHM, 0, &trusted_sddl()?)?;
         let provider = Provider::open()?;
         let planted = provider.key(&name)?.context("planted machine key is missing")?;
         // The key keeps every other rule, so only its algorithm can refuse it, whether the algorithm check or reading
-        // its P-256 public key does.
+        // its P-384 public key does.
         ensure_non_exportable(&planted)?;
         ensure_trusted_descriptor(&planted)?;
 
-        assert!(open(&name).is_err());
+        let error = open(&name)
+            .err()
+            .context("a machine key of another algorithm was opened")?;
+        // oracle: mutant a machine key of another algorithm refused for a reason other than its algorithm
+        assert!(format!("{error:#}").contains("is not ECDSA P-384"), "{error:#}");
+        Ok(())
+    }
+
+    // oracle: intent crates/device-key/INTENT.md §Operations
+    #[test]
+    fn a_machine_key_whose_name_differs_in_case_is_another_key() -> anyhow::Result<()> {
+        if !run_machine_key_test()? {
+            return Ok(());
+        }
+        let name = crate::new_key_name("devolutions-agent-test");
+        let alias = name.to_uppercase();
+        let _cleanup = TestKey(alias.clone());
+        plant(&alias, BCRYPT_ECDSA_P384_ALGORITHM, 0, &trusted_sddl()?)?;
+        let provider = Provider::open()?;
+        let planted = export_public_key(&provider.key(&alias)?.context("planted machine key is missing")?)?;
+
+        assert!(open(&name)?.is_none());
+        delete(&name)?;
+        // oracle: regression DGW-484
+        assert!(generate(&name).is_err());
+
+        let kept = provider
+            .key(&alias)?
+            .context("the machine key was deleted through its name in lower case")?;
+        assert_eq!(export_public_key(&kept)?, planted);
         Ok(())
     }
 

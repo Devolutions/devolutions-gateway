@@ -82,18 +82,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Args> {
     })
 }
 
-/// TLS CA + server certificate for `localhost`, `127.0.0.1` and the listen address `ip` (rcgen), with ALPN
+/// TLS CA + server certificate on P-384 for `localhost`, `127.0.0.1` and the listen address `ip` (rcgen), with ALPN
 /// `h2` and `http/1.1`.
 fn tls_config(ip: IpAddr) -> anyhow::Result<(tokio_rustls::rustls::ServerConfig, String)> {
-    let ca_key = rcgen::KeyPair::generate().context("generate TLS CA key")?;
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).context("generate TLS CA key")?;
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).context("TLS CA params")?;
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Mock TLS Root");
     let ca_cert = ca_params.self_signed(&ca_key).context("self-sign TLS CA")?;
+    let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
 
-    let server_key = rcgen::KeyPair::generate().context("generate TLS server key")?;
+    let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).context("generate TLS server key")?;
     let mut server_params =
         rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned(), ip.to_string()])
             .context("TLS server params")?;
@@ -101,10 +102,10 @@ fn tls_config(ip: IpAddr) -> anyhow::Result<(tokio_rustls::rustls::ServerConfig,
         .distinguished_name
         .push(rcgen::DnType::CommonName, "localhost");
     let server_cert = server_params
-        .signed_by(&server_key, &ca_cert, &ca_key)
+        .signed_by(&server_key, &ca_issuer)
         .context("sign TLS server certificate")?;
 
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let mut config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions")?
@@ -268,7 +269,7 @@ mod tests {
         roots.add(CertificateDer::from(
             x509_cert::Certificate::from_pem(ca_pem.as_bytes())?.to_der()?,
         ))?;
-        let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
         let client = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)

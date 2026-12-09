@@ -1,21 +1,21 @@
-//! PKCS#10 CSR checking per CONTRACT.agent-identity.md §4: uncompressed P-256 key required, self-signature verified, enrollment URL extension read, subject and other attributes ignored.
-//! X.509 and DER provide CSR types; the signature is checked with P-256.
+//! PKCS#10 CSR checking per CONTRACT.agent-identity.md §4: uncompressed P-384 key required, `ecdsa-with-SHA384` self-signature verified, enrollment URL extension read, subject and other attributes ignored.
+//! X.509 and DER provide CSR types; the signature is checked with P-384.
 
 use der::asn1::{AnyRef, BitStringRef, ObjectIdentifier};
 use der::{Decode as _, Reader as _, SliceReader, Tag, TagNumber, Tagged as _};
-use p256::ecdsa::signature::Verifier as _;
-use p256::ecdsa::{Signature, VerifyingKey};
+use p384::ecdsa::signature::Verifier as _;
+use p384::ecdsa::{Signature, VerifyingKey};
 use x509_cert::request::Version;
 use x509_cert::spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
 
 /// id-ecPublicKey (RFC 5480).
 const ID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
-/// secp256r1 / P-256 (RFC 5480).
-const SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+/// secp384r1 (RFC 5480).
+const SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 /// extensionRequest (RFC 2985 §5.4.2).
 const EXTENSION_REQUEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.14");
-/// ecdsa-with-SHA256 (RFC 5758).
-const ECDSA_WITH_SHA_256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+/// ecdsa-with-SHA384 (RFC 5758).
+const ECDSA_WITH_SHA_384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 /// The enrollment URL extension, as CONTRACT.agent-identity.md §4 names it.
 pub(crate) const ENROLLMENT_URL_EXTENSION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.1.1");
 
@@ -27,7 +27,7 @@ pub(crate) struct CheckedCsr {
     pub(crate) enrollment_url: Option<String>,
 }
 
-/// Parses a PKCS#10 CSR (DER), requires a P-256 subject key and verifies the self-signature.
+/// Parses a PKCS#10 CSR (DER), requires a P-384 subject key and an `ecdsa-with-SHA384` self-signature, and verifies it.
 /// Returns the subject public key and the requested enrollment URL, or `None` for any §5.4 `invalid_request` case.
 pub(crate) fn check_csr(der_bytes: &[u8]) -> Option<CheckedCsr> {
     let (info, algorithm, signature) = AnyRef::from_der(der_bytes)
@@ -42,8 +42,8 @@ pub(crate) fn check_csr(der_bytes: &[u8]) -> Option<CheckedCsr> {
         })
         .ok()?;
 
-    // RFC 5758 §3.2: the ecdsa-with-SHA256 encoding "MUST omit the parameters field".
-    if !(algorithm.oid == ECDSA_WITH_SHA_256 && algorithm.parameters.is_none()) {
+    // RFC 5758 §3.2: the ecdsa-with-SHA384 encoding "MUST omit the parameters field".
+    if !(algorithm.oid == ECDSA_WITH_SHA_384 && algorithm.parameters.is_none()) {
         return None;
     }
 
@@ -52,17 +52,18 @@ pub(crate) fn check_csr(der_bytes: &[u8]) -> Option<CheckedCsr> {
         return None;
     }
     let params_oid = spki.algorithm.parameters?.decode_as::<ObjectIdentifier>().ok()?;
-    if params_oid != SECP256R1 {
+    if params_oid != SECP384R1 {
         return None;
     }
     // Only the uncompressed form (0x04 ‖ X ‖ Y), so that each key has exactly one SPKI SHA-256.
     let point = spki.subject_public_key.as_bytes()?;
-    if point.len() != 65 || point[0] != 0x04 {
+    if point.len() != 1 /* 0x04 */ + 48 /* X */ + 48 /* Y */ || point[0] != 0x04 {
         return None;
     }
     let key = VerifyingKey::from_sec1_bytes(point).ok()?;
 
     // The signature covers `info` as received, never a re-encoding, which could differ in the subject or attributes.
+    // P-384 verification hashes with SHA-384, the digest `ecdsa-with-SHA384` names.
     // `as_bytes` rejects unused bits, since the BIT STRING holds the DER `Ecdsa-Sig-Value` (RFC 3279 §2.2.3), a whole number of octets.
     let signature = Signature::from_der(signature.as_bytes()?).ok()?;
     key.verify(info, &signature).ok()?;
@@ -182,12 +183,12 @@ fn split_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 mod tests {
     use der::asn1::{Any, BitString, ObjectIdentifier};
     use der::{Encode as _, Length};
-    use p256::ecdsa::signature::Signer as _;
-    use p256::ecdsa::{DerSignature, SigningKey};
+    use p384::ecdsa::signature::Signer as _;
+    use p384::ecdsa::{DerSignature, SigningKey};
     use rstest::rstest;
     use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 
-    use super::{ECDSA_WITH_SHA_256, ENROLLMENT_URL_EXTENSION, ID_EC_PUBLIC_KEY, SECP256R1, check_csr};
+    use super::{ECDSA_WITH_SHA_384, ENROLLMENT_URL_EXTENSION, ID_EC_PUBLIC_KEY, SECP384R1, check_csr};
 
     /// extensionRequest (RFC 2985 §5.4.2).
     const EXTENSION_REQUEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.14");
@@ -200,12 +201,12 @@ mod tests {
     /// An attribute whose length takes 5 bytes in the long form, which BER allows and the reader doesn't frame.
     const FIVE_BYTE_LONG_FORM_LENGTH: &[u8] = &[0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00];
 
-    /// secp384r1 (RFC 5480).
-    const SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+    /// secp521r1 (RFC 5480), a curve the contract refuses.
+    const SECP521R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
     /// id-ecDH (RFC 5480): an EC key restricted to key agreement.
     const ID_EC_DH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.1.12");
-    /// ecdsa-with-SHA384 (RFC 5758).
-    const ECDSA_WITH_SHA_384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+    /// ecdsa-with-SHA256 (RFC 5758), a signature algorithm the contract refuses.
+    const ECDSA_WITH_SHA_256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 
     /// One RDN holding O=a before CN=z, while DER sorts CN (type OID ending `03`) before O (ending `0A`).
     const UNSORTED_RDN: &[u8] = &[
@@ -271,9 +272,9 @@ mod tests {
             Self {
                 version: vec![0x02, 0x01, 0x00],
                 subject: vec![0x30, 0x00],
-                public_key: public_key(ID_EC_PUBLIC_KEY, SECP256R1, false),
+                public_key: public_key(ID_EC_PUBLIC_KEY, SECP384R1, false),
                 attributes: vec![0xA0, 0x00],
-                signature_algorithm: algorithm(ECDSA_WITH_SHA_256, &[]),
+                signature_algorithm: algorithm(ECDSA_WITH_SHA_384, &[]),
                 signer: signer(),
                 signature_unused_bits: 0,
                 trailing: Vec::new(),
@@ -308,7 +309,7 @@ mod tests {
     }
 
     fn signer() -> SigningKey {
-        SigningKey::from_slice(&[1; 32]).expect("valid P-256 scalar")
+        SigningKey::from_slice(&[1; 48]).expect("valid P-384 scalar")
     }
 
     /// `AlgorithmIdentifier` with the encoded `parameters`, absent when empty.
@@ -394,15 +395,14 @@ mod tests {
         [&[tlv[0], 0x81], &tlv[1..]].concat()
     }
 
-    /// CONTRACT.agent-identity.md §4: the CSR public key must be "an uncompressed P-256 point [...], else
-    /// `invalid_request`".
+    /// CONTRACT.agent-identity.md §4: the CSR public key must have "an uncompressed point", "else `invalid_request`".
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     #[rstest]
     #[case::uncompressed(false, true)]
     #[case::compressed(true, false)]
     fn csr_key_must_be_an_uncompressed_point(#[case] compress: bool, #[case] accepted: bool) {
         let csr = Csr {
-            public_key: public_key(ID_EC_PUBLIC_KEY, SECP256R1, compress),
+            public_key: public_key(ID_EC_PUBLIC_KEY, SECP384R1, compress),
             ..Csr::valid()
         };
         assert_eq!(check_csr(&csr.encode()).is_some(), accepted);
@@ -444,19 +444,20 @@ mod tests {
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §conventions
     // oracle: spec RFC 2986 §4
     #[rstest]
-    #[case::wrong_curve(Csr { public_key: public_key(ID_EC_PUBLIC_KEY, SECP384R1, false), ..Csr::valid() })]
-    #[case::wrong_key_algorithm(Csr { public_key: public_key(ID_EC_DH, SECP256R1, false), ..Csr::valid() })]
-    #[case::bad_self_signature(Csr { signer: SigningKey::from_slice(&[2; 32]).expect("valid P-256 scalar"), ..Csr::valid() })]
-    // Signed with SHA-256, so that only the algorithm identifier is wrong.
-    #[case::signature_algorithm_not_ecdsa_with_sha256(Csr { signature_algorithm: algorithm(ECDSA_WITH_SHA_384, &[]), ..Csr::valid() })]
-    // RFC 5758 §3.2: the ecdsa-with-SHA256 encoding "MUST omit the parameters field"; here they are NULL.
+    // The P-384 point under the P-521 curve OID, so that only the named curve is wrong.
+    #[case::wrong_curve(Csr { public_key: public_key(ID_EC_PUBLIC_KEY, SECP521R1, false), ..Csr::valid() })]
+    #[case::wrong_key_algorithm(Csr { public_key: public_key(ID_EC_DH, SECP384R1, false), ..Csr::valid() })]
+    #[case::bad_self_signature(Csr { signer: SigningKey::from_slice(&[2; 48]).expect("valid P-384 scalar"), ..Csr::valid() })]
+    // Signed with SHA-384, so that only the algorithm identifier is wrong.
+    #[case::signature_algorithm_not_ecdsa_with_sha384(Csr { signature_algorithm: algorithm(ECDSA_WITH_SHA_256, &[]), ..Csr::valid() })]
+    // RFC 5758 §3.2: the ecdsa-with-SHA384 encoding "MUST omit the parameters field"; here they are NULL.
     // oracle: spec RFC 5758 §3.2
-    #[case::signature_algorithm_with_parameters(Csr { signature_algorithm: algorithm(ECDSA_WITH_SHA_256, &[0x05, 0x00]), ..Csr::valid() })]
+    #[case::signature_algorithm_with_parameters(Csr { signature_algorithm: algorithm(ECDSA_WITH_SHA_384, &[0x05, 0x00]), ..Csr::valid() })]
     // RFC 3279 §2.2.3: the BIT STRING holds the DER `Ecdsa-Sig-Value`, a whole number of octets.
     // oracle: spec RFC 3279 §2.2.3
     #[case::signature_not_octet_aligned(Csr { signature_unused_bits: 1, ..Csr::valid() })]
     #[case::version_2(Csr { version: vec![0x02, 0x01, 0x01], ..Csr::valid() })]
-    #[case::non_minimal_length_in_public_key(Csr { public_key: with_long_form_length(&public_key(ID_EC_PUBLIC_KEY, SECP256R1, false)), ..Csr::valid() })]
+    #[case::non_minimal_length_in_public_key(Csr { public_key: with_long_form_length(&public_key(ID_EC_PUBLIC_KEY, SECP384R1, false)), ..Csr::valid() })]
     #[case::subject_not_a_name(Csr { subject: vec![0x31, 0x00], ..Csr::valid() })]
     #[case::attributes_not_tagged_0(Csr { attributes: vec![0xA1, 0x00], ..Csr::valid() })]
     #[case::trailing_data(Csr { trailing: vec![0x00], ..Csr::valid() })]

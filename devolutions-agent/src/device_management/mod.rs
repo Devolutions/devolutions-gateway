@@ -1,14 +1,25 @@
 //! Handles device-management requests for UniGetUI discovery, package inventory and software catalogs.
 
+#[cfg(windows)]
+mod catalog;
 mod context;
 #[cfg(windows)]
 mod operation;
 #[cfg(any(windows, test))]
 mod operation_journal;
+#[cfg(windows)]
+mod ownership;
+#[cfg(any(windows, test))]
+mod rescan;
 #[cfg(any(windows, test))]
 mod unigetui;
 #[cfg(any(windows, test))]
 mod user_registry;
+
+#[cfg(windows)]
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_channel_client::Reporter;
 #[cfg(any(windows, test))]
@@ -34,19 +45,63 @@ pub const CAPABILITY: &str = "device_management";
 const MAX_INVENTORY_PART_BYTES: usize = 60_000;
 const MAX_CHANNEL_ENVELOPE_BYTES: usize = 65_536;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Snapshot {
     packages: Vec<InstalledPackage>,
     managers: Vec<PackageManager>,
     sources: Vec<PackageSource>,
-    scan_completed_at: prost_types::Timestamp,
-    update_scan_completed_at: Option<prost_types::Timestamp>,
 }
 
-/// Maximum number of concurrent device-management request workers.
+/// Longest wait for the ownership checks of one inventory reply.
+#[cfg(windows)]
+const OWNERSHIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Most ownership workers that may run at once, including workers whose request already timed out.
+#[cfg(windows)]
+const MAX_OWNERSHIP_WORKERS: usize = 4;
+
+#[cfg(windows)]
+static OWNERSHIP_WORKERS: Semaphore = Semaphore::const_new(MAX_OWNERSHIP_WORKERS);
+
+/// Maximum number of concurrent workers for each class of device-management request.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
-// UNTESTED: This cap prevents request floods from spawning unbounded tasks.
-// Check that permits stay held for the worker lifetime when changing dispatch.
+// UNTESTED: The non-operation request cap prevents their workers from growing without bound.
+// Check that permits stay held for each worker's lifetime when changing dispatch.
+
+// Each package-operation worker causes at most one concurrent Broker execution pipe connection presenting its grant.
+#[cfg(windows)]
+const _: () = assert!(
+    MAX_CONCURRENT_REQUESTS <= now_package_broker::pipe::MAX_CONCURRENT_GRANT_CONNECTIONS,
+    "the Broker could refuse concurrent package operations as busy"
+);
+
+pub(crate) fn has_unrecorded_malformed_operation_id(
+    context: &DeviceManagementContext,
+    request: &DeviceManagementRequest,
+) -> bool {
+    let Some(Request::PackageOperation(operation)) = &request.request else {
+        return false;
+    };
+    let id = operation.operation_id.as_str();
+    #[cfg(windows)]
+    // A refused journal cannot prove that an ID was never recorded.
+    if !id.is_empty()
+        && context
+            .journal()
+            .is_none_or(|journal| journal.is_unavailable() || journal.may_contain(id))
+    {
+        return false;
+    }
+    #[cfg(not(windows))]
+    let _ = context;
+    !Uuid::try_parse(id).is_ok_and(|uuid| *uuid.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == *id)
+}
+
+pub(crate) struct ChannelReporter {
+    pub reporter: Reporter,
+    #[cfg(windows)]
+    pub journal_full_warned: Arc<AtomicBool>,
+}
 
 /// Serves one device management request, answering the request message `id` through `reporter`.
 pub(crate) fn handle(
@@ -55,12 +110,28 @@ pub(crate) fn handle(
     authority_id: Uuid,
     id: String,
     request: DeviceManagementRequest,
-    reporter: Reporter,
+    channel_reporter: ChannelReporter,
     shutdown: watch::Receiver<bool>,
 ) {
+    let ChannelReporter {
+        reporter,
+        #[cfg(windows)]
+        journal_full_warned,
+    } = channel_reporter;
     let Some(request) = request.request else {
         debug!(%id, "Device management request without content");
         return;
+    };
+
+    #[cfg(windows)]
+    let request = match request {
+        Request::PackageOperation(request) => {
+            if !*shutdown.borrow() {
+                dispatch_package_operation(context, authority_id, id, request, reporter, journal_full_warned);
+            }
+            return;
+        }
+        request => request,
     };
 
     let Some(permit) = request_permit() else {
@@ -76,7 +147,9 @@ pub(crate) fn handle(
         if *shutdown.borrow() {
             return;
         }
-        let is_operation = matches!(&request, Request::PackageOperation(_));
+        let settles_through_shutdown = settles_through_shutdown(&request);
+        #[cfg(windows)]
+        let catalog_shutdown = shutdown.clone();
         let processing = async move {
             match request {
                 Request::SyncInventory(request) => {
@@ -87,20 +160,47 @@ pub(crate) fn handle(
                 }
                 Request::DiscoverUnigetuiInstances(_) => send_instances(&context, &reporter, &id).await,
                 Request::PackageOperation(request) => {
-                    let result = run_package_operation(&context, authority_id, request).await;
-                    reporter.send(Some(id), package_operation_report(result));
+                    #[cfg(windows)]
+                    dispatch_package_operation(context, authority_id, id, request, reporter, journal_full_warned);
+                    #[cfg(not(windows))]
+                    {
+                        let result = run_package_operation(&context, authority_id, request).await;
+                        send_operation_result(&id, result, &mut |correlation_id, report| {
+                            reporter.send(correlation_id, report);
+                        });
+                    }
                 }
                 Request::CatalogSync(request) => {
-                    reporter.send(Some(id), catalog_unavailable_report(request.revision));
+                    // UNTESTED: revisions are kept for the sending authority, so this passes `authority_id`, never the
+                    // receiving identity, whose successor would otherwise accept a stale request the outgoing one left
+                    // queued.
+                    // Tests call `catalog::sync` directly; when changing this, keep the authority's ID here.
+                    #[cfg(windows)]
+                    let response = sync_catalog(authority_id, request, catalog_shutdown).await;
+                    #[cfg(not(windows))]
+                    let response = catalog_unavailable_report(request.revision);
+                    reporter.send(Some(id), response);
                 }
             }
         };
-        finish_request(is_operation, processing, shutdown).await;
+        finish_request(settles_through_shutdown, processing, shutdown).await;
     });
 }
 
-async fn finish_request(is_operation: bool, processing: impl Future<Output = ()>, mut shutdown: watch::Receiver<bool>) {
-    if is_operation {
+/// Reports whether a request runs to its end once started, even when its identity's workers are shutting down.
+///
+/// A package operation must settle its journal entry, and a catalog synchronization runs a blocking job that dropping its
+/// future would not stop, so its worker permit is held until that job ends.
+fn settles_through_shutdown(request: &Request) -> bool {
+    matches!(request, Request::PackageOperation(_) | Request::CatalogSync(_))
+}
+
+async fn finish_request(
+    settles_through_shutdown: bool,
+    processing: impl Future<Output = ()>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if settles_through_shutdown {
         processing.await;
     } else {
         tokio::select! {
@@ -156,6 +256,47 @@ fn report(report: Report) -> DeviceManagementReport {
     DeviceManagementReport { report: Some(report) }
 }
 
+/// Applies a catalog synchronization, and reports whether the catalog is left as it asks.
+///
+/// Dropping the returned future doesn't stop a synchronization already started, so it is cancelled once `shutdown`
+/// says the identity's workers are stopping, before it changes anything.
+#[cfg(windows)]
+async fn sync_catalog(
+    authority_id: Uuid,
+    request: agent_channel_proto::CatalogSync,
+    shutdown: watch::Receiver<bool>,
+) -> DeviceManagementReport {
+    let revision = request.revision;
+    let applied = tokio::task::spawn_blocking(move || {
+        let locations = catalog::Locations::system()?;
+        catalog::sync(&locations, &catalog::Rules::system(), authority_id, request, &|| {
+            *shutdown.borrow()
+        })
+    })
+    .await
+    .context("software catalog synchronization task failed")
+    .and_then(|applied| applied);
+    catalog_report(revision, applied)
+}
+
+/// Reports `applied`, the outcome of synchronizing `revision`, as the result that tells the authority whether to retry.
+#[cfg(any(windows, test))]
+fn catalog_report(revision: i64, applied: anyhow::Result<()>) -> DeviceManagementReport {
+    let (ok, error) = match applied {
+        Ok(()) => {
+            debug!(revision, "Applied software catalog");
+            (true, String::new())
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            warn!(revision, %error, "Software catalog synchronization failed");
+            (false, error)
+        }
+    };
+    report(Report::CatalogSyncResult(CatalogSyncResult { revision, ok, error }))
+}
+
+#[cfg(not(windows))]
 fn catalog_unavailable_report(revision: i64) -> DeviceManagementReport {
     report(Report::CatalogSyncResult(CatalogSyncResult {
         revision,
@@ -218,6 +359,15 @@ fn send_bounded_report(
     }
     send(Some(correlation_id.to_owned()), report);
     true
+}
+
+/// Sends an operation result, leaving it unanswered when a recorded ID outside the UUID form makes it too large.
+fn send_operation_result(
+    correlation_id: &str,
+    result: PackageOperationResult,
+    send: &mut impl FnMut(Option<String>, DeviceManagementReport),
+) {
+    send_bounded_report(correlation_id, package_operation_report(result), send);
 }
 
 /// Sends the inventory in parts that each fit in one channel envelope.
@@ -325,8 +475,6 @@ fn inventory_parts(
         sources: inventory.sources,
         target_user_uuid: target_user_uuid.to_owned(),
         registry_epoch: registry_epoch.to_owned(),
-        scan_completed_at: Some(inventory.scan_completed_at),
-        update_scan_completed_at: inventory.update_scan_completed_at,
         page_index: u32::MAX,
         page_count: u32::MAX,
     };
@@ -350,8 +498,6 @@ fn inventory_parts(
                 sources: Vec::new(),
                 target_user_uuid: target_user_uuid.to_owned(),
                 registry_epoch: registry_epoch.to_owned(),
-                scan_completed_at: current.scan_completed_at,
-                update_scan_completed_at: current.update_scan_completed_at,
                 page_index: u32::MAX,
                 page_count: u32::MAX,
             };
@@ -450,7 +596,38 @@ async fn collect_inventory(
         .request("GetInventorySnapshot", serde_json::json!({}))
         .await
         .context("safe UniGetUI inventory snapshot is unavailable")?;
-    unigetui::parse_snapshot(snapshot)
+    // UNTESTED: `parse_evidence` and `parse_snapshot` both keep the order of `installedPackages`, so each row's evidence lines up with that row; a parser that reorders or drops rows without changing the count would attach one row's installation to another.
+    // Tests cover each parser alone; check that neither sorts or filters rows when changing either.
+    let evidence = ownership::parse_evidence(&snapshot);
+    let snapshot = unigetui::parse_snapshot(snapshot)?;
+
+    // UNTESTED: Every inventory reply passes through the ownership proof, and a row keeps the unknown scope `parse_snapshot` gave it unless the proof replaces it.
+    // Tests reach neither UniGetUI nor the registry here; check that no other path builds an inventory reply when changing this function.
+    let user_sid = endpoint.user_sid().clone();
+    let session_id = endpoint.session_id();
+    let unproven = snapshot.clone();
+    // UNTESTED: An install folder behind a link to an unresponsive share can stall a worker past the request, so at most `MAX_OWNERSHIP_WORKERS` workers run at once, a worker starts no folder lookup once the timeout has passed, and a reply that finds no worker free or waits too long reports every row as unknown.
+    // Check that a worker keeps its slot until it exits and that the timeout still bounds the request when changing this function.
+    let Ok(slot) = OWNERSHIP_WORKERS.try_acquire() else {
+        warn!("Too many ownership checks are still running; every package reports an unknown scope");
+        return Ok(unproven);
+    };
+    let deadline = std::time::Instant::now() + OWNERSHIP_TIMEOUT;
+    let classified = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut snapshot = snapshot;
+        ownership::classify_device_rows(&user_sid, session_id, deadline, &mut snapshot.packages, &evidence);
+        // Rows checked after the deadline were skipped, so a later row could have shared an installation with a proven one.
+        (std::time::Instant::now() < deadline).then_some(snapshot)
+    });
+    match tokio::time::timeout(OWNERSHIP_TIMEOUT, classified).await {
+        Ok(Ok(Some(classified))) => Ok(classified),
+        Ok(Ok(None)) | Err(_) => {
+            warn!("Ownership checks timed out; every package reports an unknown scope");
+            Ok(unproven)
+        }
+        Ok(Err(error)) => Err(error).context("ownership worker failed"),
+    }
 }
 
 #[cfg(not(windows))]
@@ -462,12 +639,27 @@ async fn collect_inventory(
 }
 
 #[cfg(windows)]
-async fn run_package_operation(
-    context: &DeviceManagementContext,
+fn dispatch_package_operation(
+    context: DeviceManagementContext,
     authority_id: Uuid,
+    id: String,
     request: PackageOperationRequest,
-) -> PackageOperationResult {
-    operation::run(context, authority_id, request).await
+    reporter: Reporter,
+    journal_full_warned: Arc<AtomicBool>,
+) {
+    operation::submit(
+        context,
+        authority_id,
+        request,
+        Box::new(move |result| {
+            if result.error == operation::JOURNAL_FULL_ERROR && !journal_full_warned.swap(true, Ordering::Relaxed) {
+                warn!("Package operation journal is full; nothing was started");
+            }
+            send_operation_result(&id, result, &mut |correlation_id, report| {
+                reporter.send(correlation_id, report);
+            });
+        }),
+    );
 }
 
 #[cfg(not(windows))]
@@ -485,9 +677,107 @@ async fn run_package_operation(
     }
 }
 
+/// The system temporary directory can be writable by other accounts, which fails the journal's check.
+/// Use the user's local application data directory when available.
+#[cfg(all(test, windows))]
+fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    tempfile::Builder::new().prefix("operation-").tempdir_in(base)
+}
+
+/// Bounds a test wait that must end, generously enough to absorb slow journal I/O.
+///
+/// INVARIANT: Shorter than the operation start wait, so an operation that waits for its start deadline still exceeds it.
+#[cfg(test)]
+const SETTLE_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(test)]
 mod tests {
+    use agent_channel_proto::ManagerScanState;
+
     use super::*;
+
+    // oracle: mutant package operations reserve a shared non-operation request permit
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn package_dispatch_does_not_take_a_shared_request_permit() -> anyhow::Result<()> {
+        use agent_channel_client::{ChannelClient, HelloFields, Settings, Target};
+
+        let root = test_tempdir()?;
+        let data = camino::Utf8Path::from_path(root.path()).expect("test path is UTF-8");
+        let recorded = PackageOperationRequest {
+            operation_id: Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        let (context, _entered, resume) = DeviceManagementContext::default()
+            .with_remote_features(true, false)
+            .with_recorded_operation_for_test(data, &recorded)?;
+        let coordinator = Arc::clone(context.operations());
+        let request = PackageOperationRequest {
+            operation_id: Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        let key = device_key::generate(
+            &device_key::KeyBackend::File { dir: data.join("keys") },
+            &device_key::new_key_name("test"),
+        )?;
+        let client = ChannelClient::new(http_client_proxy::ProxyConfig::Off, &[], Settings::default())?;
+        let channel = client.connect(Target {
+            url: url::Url::parse("https://127.0.0.1:1")?,
+            key: Arc::from(key),
+            leaf_certificate_der: Vec::new(),
+            hello: Arc::new(|| HelloFields {
+                metadata: Default::default(),
+                config_revision: 0,
+                capabilities: Vec::new(),
+            }),
+        })?;
+        let request_permits = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut permits = Vec::new();
+            while permits.len() < MAX_CONCURRENT_REQUESTS {
+                match request_permit() {
+                    Some(permit) => permits.push(permit),
+                    None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+            permits
+        })
+        .await?;
+        let (_shutdown, shutdown) = watch::channel(false);
+        handle(
+            context.clone(),
+            Uuid::nil(),
+            Uuid::nil(),
+            Uuid::new_v4().to_string(),
+            DeviceManagementRequest {
+                request: Some(Request::PackageOperation(request.clone())),
+            },
+            ChannelReporter {
+                reporter: channel.reporter(),
+                journal_full_warned: Arc::new(AtomicBool::new(false)),
+            },
+            shutdown,
+        );
+
+        let mut other_workers = Vec::new();
+        while let Some(permit) = coordinator.try_worker() {
+            other_workers.push(permit);
+        }
+        assert_eq!(other_workers.len() + 1, MAX_CONCURRENT_REQUESTS);
+
+        drop(other_workers);
+        drop(request_permits);
+        resume.send(())?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            context.submit_operation_for_test(request),
+        )
+        .await?;
+        Ok(())
+    }
 
     fn inventory(
         packages: Vec<InstalledPackage>,
@@ -498,14 +788,6 @@ mod tests {
             packages,
             managers,
             sources,
-            scan_completed_at: prost_types::Timestamp {
-                seconds: 1_704_067_200,
-                nanos: 0,
-            },
-            update_scan_completed_at: Some(prost_types::Timestamp {
-                seconds: 1_704_067_210,
-                nanos: 0,
-            }),
         }
     }
 
@@ -586,7 +868,42 @@ mod tests {
         assert!(sent.is_empty());
     }
 
+    // An authority retries a revision until the Agent reports it applied, so a failure reported as success stops retries.
+    // oracle: reference Devolutions/RDM@90dbb49ba1ba:DVLS/Server/server/Common/V2/Infractructure/Persistence/DeviceManagementCatalogDeploymentDataStore.cs
+    #[test]
+    fn a_failed_catalog_synchronization_is_reported_as_failed_for_its_revision() {
+        let Some(Report::CatalogSyncResult(result)) =
+            catalog_report(42, Err(anyhow::anyhow!("catalog directory is locked"))).report
+        else {
+            panic!("expected a catalog synchronization result");
+        };
+        assert_eq!(result.revision, 42);
+        assert!(!result.ok);
+        assert!(result.error.contains("catalog directory is locked"));
+    }
+
+    // oracle: reference Devolutions/RDM@90dbb49ba1ba:DVLS/Server/server/Common/V2/Infractructure/Persistence/DeviceManagementCatalogDeploymentDataStore.cs
+    #[test]
+    fn an_applied_catalog_synchronization_is_reported_as_applied_for_its_revision() {
+        let Some(Report::CatalogSyncResult(result)) = catalog_report(43, Ok(())).report else {
+            panic!("expected a catalog synchronization result");
+        };
+        assert_eq!(result.revision, 43);
+        assert!(result.ok);
+        assert!(result.error.is_empty());
+    }
+
+    // A catalog synchronization's blocking job outlives a dropped future, so its permit must outlive the job.
+    // oracle: mutant a catalog synchronization dropped at shutdown while its blocking job still runs
+    #[test]
+    fn a_catalog_synchronization_runs_to_its_end_through_shutdown() {
+        assert!(settles_through_shutdown(&Request::CatalogSync(
+            agent_channel_proto::CatalogSync::default()
+        )));
+    }
+
     // oracle: mutant unavailable catalog synchronization is reported as successful
+    #[cfg(not(windows))]
     #[test]
     fn catalog_sync_is_reported_unavailable() {
         let response = catalog_unavailable_report(42);
@@ -864,6 +1181,64 @@ mod tests {
         );
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §channel-service
+    #[test]
+    fn capacity_failures_fit_the_channel_envelope() {
+        use agent_channel_proto::{AgentMessage, agent_message};
+
+        let id = "550e8400-e29b-11d4-a716-446655440000";
+        for error in [
+            "agent busy: nothing was started",
+            "agent journal full: nothing was started",
+        ] {
+            let report = package_operation_report(PackageOperationResult {
+                operation_id: id.to_owned(),
+                success: false,
+                error: error.to_owned(),
+                status: PackageOperationStatus::Unspecified.into(),
+                execution_started: None,
+            });
+            let envelope = AgentMessage {
+                id: id.to_owned(),
+                correlation_id: Some(id.to_owned()),
+                payload: Some(agent_message::Payload::DeviceManagement(report)),
+            };
+            assert!(envelope.encoded_len() <= MAX_CHANNEL_ENVELOPE_BYTES);
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §channel-service
+    #[test]
+    fn operation_result_too_large_for_the_envelope_is_left_unanswered() {
+        let correlation_id = "550e8400-e29b-11d4-a716-446655440000";
+        let result = |operation_id: String| PackageOperationResult {
+            operation_id,
+            success: false,
+            error: "agent busy: nothing was started".to_owned(),
+            status: PackageOperationStatus::Unspecified.into(),
+            execution_started: None,
+        };
+        let mut reports = Vec::new();
+        let mut send = |correlation_id, report| reports.push((correlation_id, report));
+
+        send_operation_result(
+            correlation_id,
+            result("x".repeat(MAX_CHANNEL_ENVELOPE_BYTES)),
+            &mut send,
+        );
+        send_operation_result(correlation_id, result(correlation_id.to_owned()), &mut send);
+
+        assert_eq!(
+            reports,
+            [(
+                Some(correlation_id.to_owned()),
+                package_operation_report(result(correlation_id.to_owned()))
+            )]
+        );
+    }
+
     #[test]
     fn inventory_pages_identify_a_complete_collection() {
         // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §inventory
@@ -872,6 +1247,12 @@ mod tests {
             installed: true,
             enabled: true,
             version: String::new(),
+            installed_scan: ManagerScanState::Completed.into(),
+            installed_scan_completed_at: Some(prost_types::Timestamp {
+                seconds: 1_704_067_200,
+                nanos: 0,
+            }),
+            update_scan_completed_at: None,
         };
         let source = PackageSource {
             manager: "winget".to_owned(),
@@ -911,8 +1292,6 @@ mod tests {
         for (index, page) in pages.iter().enumerate() {
             assert_eq!(page.target_user_uuid, target_user_uuid);
             assert_eq!(page.registry_epoch, registry_epoch);
-            assert_eq!(page.scan_completed_at, pages[0].scan_completed_at);
-            assert_eq!(page.update_scan_completed_at, pages[0].update_scan_completed_at);
             assert_eq!(page.report_id, pages[0].report_id);
             assert_eq!(usize::try_from(page.page_index).expect("page index fits"), index);
             assert_eq!(usize::try_from(page.page_count).expect("page count fits"), pages.len());

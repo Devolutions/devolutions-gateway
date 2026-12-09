@@ -19,7 +19,8 @@ jobs:
     secrets: inherit
     with:
       ref: ${{ inputs.ref }}
-      sccache: false
+      rust-profile: production
+      rust-cache: false
 
   # Run Linux install QA against the packages produced by ci.yml before
   # proceeding with signing and release. Runs in parallel with packaging.

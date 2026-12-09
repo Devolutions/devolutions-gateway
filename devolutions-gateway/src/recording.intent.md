@@ -28,3 +28,17 @@ Gateway does not refuse a later push for the same session with a new token after
 # Compaction
 When the XMF native library is loaded, Gateway remuxes each WebM clip once its push ends, whether or not compaction then runs or succeeds; without the library, the clip stays exactly as recorded.
 Compaction replaces the clip only when its remuxed output is strictly smaller; otherwise the remuxed clip stays.
+
+
+<a id="push-events"></a>
+# Push events
+A push carries bytes in both directions: the producer sends the recording, and Gateway sends push events.
+A push event is one thing Gateway tells the producer about its recording.
+We use WebSocket subprotocols to negotiate this, as the shadow endpoint does: a producer that offers `jrec-push.v2` gets push events, and a producer that does not offer it is sent nothing, because the first producers never read what Gateway sends.
+The recording bytes a producer sends are the same with and without the subprotocol.
+Each push event is one WebSocket message holding one JSON object, and its `kind` names the event.
+A producer ignores a `kind` it does not know, so a new kind of push event needs no new subprotocol.
+The `viewers` push event gives the number of shadow viewers that stream the recording live; Gateway sends it when the push connects and whenever that number changes.
+Shadow viewers that keep streaming while the producer reconnects stay in that number.
+Gateway sends push events to every producer that negotiated them; whether the recorded user is told is the producer's choice, so Gateway has no setting for it.
+When Gateway cannot send a push event, the recording continues.

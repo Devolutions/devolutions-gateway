@@ -23,7 +23,7 @@ public sealed record TestVectors(
     IReadOnlyDictionary<string, CsrVector> Csr,
     HttpSignatureVectors HttpSignature,
     ChannelProofVectors ChannelProof,
-    [property: JsonPropertyName("rfc9421_b_2_4")] Rfc9421Vector Rfc9421B24)
+    [property: JsonPropertyName("rfc6979_a_2_6")] Rfc6979Vector Rfc6979A26)
 {
     private const int SupportedVersion = 1;
 
@@ -167,14 +167,38 @@ public sealed record ChannelProofVectors(
     }
 }
 
-public sealed record ChannelProofCaseVector(string Name, string Description, byte[] Proof, bool ExpectedValid);
-
-public sealed record Rfc9421Vector(
+/// <param name="Challenge">
+/// The challenge of a case that proves over its own,
+/// absent for a case over <see cref="ChannelProofVectors.Challenge"/>.
+/// </param>
+/// <param name="Message">The proof input over <paramref name="Challenge"/>, present with it.</param>
+public sealed record ChannelProofCaseVector(
+    string Name,
     string Description,
-    byte[] PublicKeySpki,
-    string SignatureBase,
-    byte[] Signature,
-    bool ExpectedValid);
+    byte[] Proof,
+    bool ExpectedValid,
+    byte[]? Challenge = null,
+    [property: JsonPropertyName("message_hex"), JsonConverter(typeof(HexConverter))] byte[]? Message = null);
+
+/// <summary>
+/// RFC 6979 Appendix A.2.6, P-384 with SHA-384: the key and the deterministic signature of each message,
+/// each integer in hexadecimal as the RFC prints it.
+/// </summary>
+public sealed record Rfc6979Vector(
+    string Description,
+    string X,
+    string Ux,
+    string Uy,
+    IReadOnlyList<Rfc6979CaseVector> Cases)
+{
+    public Rfc6979CaseVector Case(string message)
+    {
+        return Cases.Single(c => c.Message == message);
+    }
+}
+
+/// <param name="Signature"><c>r‖s</c>, the encoding of CONTRACT.agent-identity.md §6.</param>
+public sealed record Rfc6979CaseVector(string Message, string R, string S, byte[] Signature);
 
 internal sealed class UnixSecondsConverter : JsonConverter<DateTimeOffset>
 {

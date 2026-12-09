@@ -3,9 +3,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use der::Encode as _;
 use der::asn1::{BitString, Ia5String, ObjectIdentifier, OctetString, SetOfVec};
-use p256::ecdsa::signature::Signer as _;
-use p256::ecdsa::{DerSignature, Signature, SigningKey};
-use p256::elliptic_curve::Generate as _;
+use p384::ecdsa::signature::Signer as _;
+use p384::ecdsa::{DerSignature, Signature, SigningKey};
+use p384::elliptic_curve::Generate as _;
 use rand::RngExt as _;
 use sha2::{Digest as _, Sha256};
 use x509_cert::attr::Attribute;
@@ -22,8 +22,10 @@ use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 /// [CONTRACT.agent-identity.md]: ../../../docs/agent-identity/CONTRACT.agent-identity.md
 pub(crate) const ENROLLMENT_URL_EXTENSION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.32473.1.1");
 
-/// `ecdsa-with-SHA256`, RFC 5758 §3.2.
-pub(crate) const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+/// `ecdsa-with-SHA384`, RFC 5758 §3.2, the one signature algorithm [CONTRACT.agent-identity.md] §4 "Certificates" allows for CSRs and certificates.
+///
+/// [CONTRACT.agent-identity.md]: ../../../docs/agent-identity/CONTRACT.agent-identity.md
+pub(crate) const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 
 pub(crate) struct KeyPair {
     pub(crate) key: SigningKey,
@@ -49,7 +51,7 @@ const DEFAULT_PARAMETER_ORDER: [SignatureParameter; 6] = [
 ];
 
 impl KeyPair {
-    /// Generates a new P-256 key from the thread's random number generator.
+    /// Generates a new P-384 key from the thread's random number generator.
     pub(crate) fn generate() -> anyhow::Result<Self> {
         Ok(Self {
             key: SigningKey::generate_from_rng(&mut rand::rng()),
@@ -84,7 +86,7 @@ impl KeyPair {
         let request = CertReq {
             info,
             algorithm: AlgorithmIdentifierOwned {
-                oid: ECDSA_WITH_SHA256,
+                oid: ECDSA_WITH_SHA384,
                 parameters: None,
             },
             signature: BitString::from_bytes(signature.as_bytes())?,
@@ -135,7 +137,7 @@ impl KeyPair {
                 SignatureParameter::Expires => format!("expires={expires}"),
                 SignatureParameter::Nonce => format!("nonce=\"{nonce}\""),
                 SignatureParameter::KeyId => format!("keyid=\"{keyid}\""),
-                SignatureParameter::Algorithm => "alg=\"ecdsa-p256-sha256\"".to_owned(),
+                SignatureParameter::Algorithm => "alg=\"ecdsa-p384-sha384\"".to_owned(),
                 SignatureParameter::Tag => format!("tag=\"{tag}\""),
             })
             .collect::<Vec<_>>()
@@ -219,15 +221,19 @@ pub(crate) fn enrollment_url_extension(url: &str) -> anyhow::Result<Extension> {
 
 #[cfg(test)]
 mod tests {
-    use p256::ecdsa::VerifyingKey;
-    use p256::ecdsa::signature::Verifier as _;
-    use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
+    use anyhow::ensure;
+    use p384::ecdsa::VerifyingKey;
+    use p384::ecdsa::signature::Verifier as _;
+    use p384::pkcs8::DecodePrivateKey as _;
 
     use super::*;
 
     #[test]
     fn signer_reproduces_vector_inputs_and_verifies_under_vector_keys() -> anyhow::Result<()> {
         // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
+        // oracle: spec RFC 6979 §3.2
+        // The positive vectors are RFC 6979 signatures, as their description says and verify_vectors.py checks, and so are
+        // the suite's, so each reproduces the vector's bytes; for the zero-padded vectors that pins the left padding of §6.
         const ALGORITHM_BEFORE_KEY_ID: [SignatureParameter; 6] = [
             SignatureParameter::Created,
             SignatureParameter::Expires,
@@ -248,6 +254,10 @@ mod tests {
             ("valid_connect_alg_before_keyid", "device-a"),
             ("valid_confirm_alg_before_keyid", "device-g"),
             ("valid_check_in_alg_before_keyid", "device-a"),
+            // r or s is below 2^376, so these signatures need the left padding of §6 to reach 96 bytes.
+            ("valid_renew_r_zero_padded", "device-a"),
+            ("valid_connect_s_zero_padded", "device-a"),
+            ("valid_renew_r_zero_padded_low_byte", "device-a"),
         ] {
             let case = cases
                 .iter()
@@ -281,15 +291,18 @@ mod tests {
             assert_eq!(signed.input, input, "{name} input");
             assert_eq!(signed.base, case["signature_base"], "{name} signature base");
             assert_eq!(signed.digest.as_deref(), case["headers"]["content-digest"].as_str());
+            assert_eq!(signed.signature, case["headers"]["signature"], "{name} signature");
             let raw = signed
                 .signature
                 .strip_prefix("sig=:")
                 .and_then(|value| value.strip_suffix(':'))
                 .context("signature header encoding")?;
+            let raw = STANDARD.decode(raw)?;
+            assert_eq!(raw.len(), 96, "{name} signature is not 96-byte r||s");
             vector_public_key(vector_key)?
                 .verify(
                     case["signature_base"].as_str().context("signature base")?.as_bytes(),
-                    &Signature::from_slice(&STANDARD.decode(raw)?)?,
+                    &Signature::from_slice(&raw)?,
                 )
                 .with_context(|| format!("{name} signature does not verify under the vector key"))?;
         }
@@ -298,31 +311,81 @@ mod tests {
             key: SigningKey::from_pkcs8_der(&key_der)?,
         };
         let proof = &vectors["channel_proof"];
-        let challenge = STANDARD.decode(proof["challenge"].as_str().context("challenge")?)?;
         let nonce = proof["connect_nonce"].as_str().context("connect nonce")?;
-        let message_hex = proof["message_hex"].as_str().context("message hex")?;
-        let message = (0..message_hex.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&message_hex[index..index + 2], 16))
-            .collect::<Result<Vec<_>, _>>()?;
         let proof_key = VerifyingKey::from_sec1_bytes(
             &STANDARD.decode(proof["public_key_sec1"].as_str().context("channel proof public key")?)?,
         )?;
-        proof_key
-            .verify(
-                &message,
-                &Signature::from_slice(&pair.channel_proof(&challenge, nonce))?,
-            )
-            .context("channel proof does not verify over the vector message")?;
-        let rfc = &vectors["rfc9421_b_2_4"];
-        let pub_der = STANDARD.decode(rfc["public_key_spki"].as_str().context("rfc public key")?)?;
-        let key = VerifyingKey::from_public_key_der(&pub_der)?;
-        let signature = Signature::from_slice(&STANDARD.decode(rfc["signature"].as_str().context("rfc signature")?)?)?;
-        key.verify(
-            rfc["signature_base"].as_str().context("rfc base")?.as_bytes(),
-            &signature,
-        )?;
+        // A case that gives its own challenge and message overrides the shared ones.
+        for name in ["valid", "valid_r_zero_padded_low_byte"] {
+            let case = proof["cases"]
+                .as_array()
+                .context("channel proof cases")?
+                .iter()
+                .find(|case| case["name"] == name)
+                .context("missing channel proof vector")?;
+            let field = |key: &str| {
+                case[key]
+                    .as_str()
+                    .or_else(|| proof[key].as_str())
+                    .context("channel proof field")
+            };
+            let challenge = STANDARD.decode(field("challenge")?)?;
+            let signature = pair.channel_proof(&challenge, nonce);
+            assert_eq!(signature.len(), 96, "{name} channel proof is not 96-byte r||s");
+            assert_eq!(
+                STANDARD.encode(&signature),
+                case["proof"].as_str().context("channel proof")?,
+                "{name} channel proof"
+            );
+            proof_key
+                .verify(&hex(field("message_hex")?)?, &Signature::from_slice(&signature)?)
+                .with_context(|| format!("{name} channel proof does not verify over the vector message"))?;
+        }
         Ok(())
+    }
+
+    /// RFC 6979 Appendix A.2.6 publishes the deterministic ECDSA signatures of P-384 with SHA-384, so a key that reproduces them signs with the curve, hash and `r‖s` encoding of §6.
+    #[test]
+    fn signer_reproduces_rfc6979_p384_sha384_known_answers() -> anyhow::Result<()> {
+        // oracle: spec RFC 6979 §A.2.6
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/agent-identity/test-vectors.json"))?;
+        let known = &vectors["rfc6979_a_2_6"];
+        let pair = KeyPair {
+            key: SigningKey::from_slice(&hex(text(&known["x"])?)?)?,
+        };
+        let point = [vec![4], hex(text(&known["ux"])?)?, hex(text(&known["uy"])?)?].concat();
+        assert_eq!(
+            pair.key.verifying_key(),
+            &VerifyingKey::from_sec1_bytes(&point)?,
+            "(Ux, Uy) is not x's public key"
+        );
+        let cases = known["cases"].as_array().context("RFC 6979 cases")?;
+        assert_eq!(cases.len(), 2, "RFC 6979 A.2.6 gives SHA-384 answers for two messages");
+        for case in cases {
+            let message = text(&case["message"])?;
+            let signature: Signature = pair.key.sign(message.as_bytes());
+            let mut expected = hex(text(&case["r"])?)?;
+            expected.extend(hex(text(&case["s"])?)?);
+            assert_eq!(signature.to_bytes().to_vec(), expected, "{message} r||s");
+        }
+        return Ok(());
+
+        fn text(value: &serde_json::Value) -> anyhow::Result<&str> {
+            value.as_str().context("RFC 6979 field")
+        }
+    }
+
+    fn hex(text: &str) -> anyhow::Result<Vec<u8>> {
+        // `from_str_radix` alone would take a sign such as `+1`, and slicing would split a multi-byte character.
+        ensure!(
+            text.len().is_multiple_of(2) && text.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "not an even number of hex digits"
+        );
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).context("hex digit"))
+            .collect()
     }
 
     /// A CSR the suite sends must look like the agent's, so that an authority refusing it refuses the agent too.
@@ -332,7 +395,7 @@ mod tests {
         // oracle: spec RFC 2986 §4.1
         // oracle: spec RFC 5272 §3.1
         use der::Decode as _;
-        use p256::pkcs8::EncodePublicKey as _;
+        use p384::pkcs8::EncodePublicKey as _;
 
         let url = "https://host:8443/dvls";
         let pair = KeyPair::generate()?;
@@ -352,7 +415,7 @@ mod tests {
         assert_eq!(extension.extn_id, ENROLLMENT_URL_EXTENSION);
         assert!(!extension.critical, "the enrollment URL extension is critical");
         assert_eq!(Ia5String::from_der(extension.extn_value.as_bytes())?.as_str(), url);
-        assert_eq!(request.algorithm.oid, ECDSA_WITH_SHA256);
+        assert_eq!(request.algorithm.oid, ECDSA_WITH_SHA384);
         assert_eq!(
             request.info.public_key.to_der()?,
             pair.key.verifying_key().to_public_key_der()?.as_bytes()

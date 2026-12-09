@@ -99,6 +99,36 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CI_RUN: ${{ steps.get-run.outputs.run }}
 
+      # Only a CI run that built the production profile may be released; pushes to master build release.
+      # A run without the record, such as one older than the record itself, is refused as well, and so is a dry run,
+      # which rehearses the release that would follow it.
+      # UNTESTED: this step runs only when releasing; after changing it or the record ci.yml uploads, check that it
+      # refuses a CI run of a push to master and accepts one dispatched with the production profile.
+      - name: Check Rust profile
+        run: |
+          gh run download $Env:RUN -n rust-profile -D rust-profile --repo $Env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -Ne 0) {
+            echo "::error::Run $Env:RUN has no rust-profile artifact, so its products cannot be shown to use the production profile"
+            exit 1
+          }
+          $CargoProfile = Get-Content -Path rust-profile/RUST_PROFILE -Raw
+          if ($CargoProfile -Ne "production") {
+            echo "::error::Run $Env:RUN built the '$CargoProfile' profile; packaging takes only products built with the production profile"
+            exit 1
+          }
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN: ${{ steps.get-run.outputs.run }}
+
+      # The Release workflow checks this record in the Package run it is given.
+      - name: Upload Rust profile artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-profile
+          path: rust-profile/RUST_PROFILE
+          overwrite: true
+
       - name: Checkout ${{ github.repository }}
         uses: actions/checkout@v6
         with:
@@ -255,13 +285,13 @@ jobs:
       - name: Configure runner (Windows)
         if: ${{ matrix.os == 'windows' }}
         run: |
-          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts.
+          # Retry because the Chocolatey community feed intermittently fails with gateway timeouts for several minutes.
           # The retry is inline because this job may check out an older commit that lacks any shared helper.
           function Install-ChocoPackage {
             for ($Attempt = 1; $true; $Attempt++) {
               choco install @args --no-progress
               if ($LASTEXITCODE -eq 0) { return }
-              if ($Attempt -ge 4) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
+              if ($Attempt -ge 6) { throw "choco install $args failed after $Attempt attempts with exit code $LASTEXITCODE" }
               Start-Sleep -Seconds (30 * $Attempt)
             }
           }

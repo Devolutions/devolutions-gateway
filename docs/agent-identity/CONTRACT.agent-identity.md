@@ -137,18 +137,18 @@ Unless stated otherwise, implementations must follow these conventions.
 
 - Chains are leaf-first, any length; the agent never assumes a tier count.
 - The number of CA tiers and the rest of the root profile are each authority's choice, within the rule below.
-- Every certificate in a chain is signed with `ecdsa-with-SHA256` by a P-256 key or with `ecdsa-with-SHA384` by a P-384 key, never with RSA, and every CA certificate, the root included, carries basicConstraints with `cA` set and key usage with `keyCertSign`.
-- Leaf: P-256, `CN=<identity_id>`, SAN URI `urn:uuid:<identity_id>`, EKU clientAuth, KeyUsage digitalSignature; its lifetime is a server setting with a default of 90 days, capped at the issuing root's `notAfter`.
+- Every certificate in a chain is signed with `ecdsa-with-SHA384` by a P-384 key, and every CA certificate, the root included, carries basicConstraints with `cA` set and key usage with `keyCertSign`.
+- Leaf: P-384, `CN=<identity_id>`, SAN URI `urn:uuid:<identity_id>`, EKU clientAuth, KeyUsage digitalSignature; its lifetime is a server setting with a default of 90 days, capped at the issuing root's `notAfter`.
   The setting is at least 15 minutes, so that the agent's scheduled renewal, at two-thirds of the lifetime, is not held back by its 10-minute wait between renewals.
   The leaf carries no other extension except an authority key identifier, a subject key identifier and the enrollment URL extension; in particular it carries no basicConstraints, so a leaf can never act as a CA.
 - The enrollment URL extension, OID `1.3.6.1.4.1.32473.1.1`, non-critical, holds as an `IA5String` the `u` of the token that enrolled the identity, without trailing slashes (§2); a leaf carries it exactly once, and every certificate issued for that identity carries the same value.
   That OID sits under the enterprise number RFC 5612 reserves for documentation; it is replaced by one under Devolutions' own IANA enterprise number before the feature is released.
 - Every arc of every OID in a certificate or CSR fits in 32 bits, because common X.509 libraries refuse larger arcs.
 - The agent's CSR carries one attribute, an `extensionRequest` holding only the enrollment URL extension with the base URL it sends the request to, without trailing slashes: its token's `u` at enrollment, its identity's base URL at renewal.
-- The server takes the CSR's public key (an uncompressed P-256 point required, else `invalid_request`, so that each key has exactly one SPKI SHA-256), verifies the CSR self-signature (else `invalid_request`) and reads the enrollment URL extension from its `extensionRequest`; it ignores the subject and every other attribute or requested extension, and does not require their contents in canonical DER form, such as a sorted `SET OF`.
+- The server takes the CSR's public key (an `id-ecPublicKey` key with the named curve `secp384r1` (RFC 5480) and an uncompressed point required, else `invalid_request`, so that each key has exactly one SPKI SHA-256), verifies the CSR self-signature (else `invalid_request`) and reads the enrollment URL extension from its `extensionRequest`; it ignores the subject and every other attribute or requested extension, and does not require their contents in canonical DER form, such as a sorted `SET OF`.
   A CSR that requests the enrollment URL extension more than once, in one `extensionRequest` or several, or not as an `IA5String`, names no enrollment URL.
 - At enrollment, the server refuses a CSR that names no enrollment URL, or whose value is not the presented token's `u` without trailing slashes, with `token_url_mismatch`, and creates nothing; at renewal it ignores the value.
-- The CSR signature algorithm is `ecdsa-with-SHA256`; anything else → `invalid_request`.
+- The CSR signature algorithm is `ecdsa-with-SHA384`; anything else → `invalid_request`.
 
 <a id="http-api"></a>
 
@@ -333,14 +333,14 @@ When several outcomes apply to one request, a body larger than 64 KiB returns `4
 ## 6. RFC 9421 profile
 
 - Label `sig`.
-- `Signature-Input: sig=(<components>);created=<int>;expires=<int>;nonce="<base64url 16 random bytes>";keyid="<thumbprint>";alg="ecdsa-p256-sha256";tag="<renew|connect|confirm|check-in>"`.
+- `Signature-Input: sig=(<components>);created=<int>;expires=<int>;nonce="<base64url 16 random bytes>";keyid="<thumbprint>";alg="ecdsa-p384-sha384";tag="<renew|connect|confirm|check-in>"`.
 - Signature parameters may appear in any order; each parameter listed above appears exactly once, and no other parameter is allowed.
   A verifier builds `@signature-params` from the received member (RFC 9421 §2.3); the line above shows one order.
 - Components: `renew` and `check-in` → `("@method" "content-digest")`; `connect` and `confirm` → `("@method")`.
   A header the operation does not cover, such as `Content-Digest` on `confirm`, is ignored.
 - `Content-Digest: sha-256=:<base64>:` (RFC 9530).
 - Byte sequences in `Signature` and `Content-Digest` use `base64` with padding, in its canonical form; any other encoding fails step 1 below.
-- Signature: ECDSA P-256 over SHA-256 of the signature base, raw 64-byte `r‖s`.
+- Signature: `ecdsa-p384-sha384` as RFC 9421 §3.3.5 defines it, ECDSA P-384 over SHA-384 of the signature base, encoded as `r‖s` with each of `r` and `s` a 48-byte big-endian unsigned integer left-padded with zeros, 96 bytes in all.
 - Agent sets `expires = created + 60`.
 - A certificate is unexpired while `now ≤ notAfter`, as in RFC 5280 §4.1.2.5.
   `notBefore` is not checked: the authority issued the certificate itself, so a future `notBefore` only reflects its own clock, and rejecting it would lock devices out over an authority-side fault.
@@ -398,7 +398,7 @@ An authority never holds an effective config whose `ConfigUpdate` envelope would
 
 1. The agent opens the stream with the signed opening request (§6, `tag="connect"`) and sends nothing until it receives `Challenge`.
 2. The server verifies the signature (§6), then sends `Challenge` as its first message, with 32 random bytes fresh for this stream.
-3. The agent sends `Hello` with `correlation_id` = Challenge `id` and `proof` = ECDSA P-256 / SHA-256, raw 64-byte `r‖s`, by the same key, over the bytes:
+3. The agent sends `Hello` with `correlation_id` = Challenge `id` and `proof` = an ECDSA P-384 signature over SHA-384 of the bytes below, by the same key, encoded as the §6 signature (96-byte `r‖s`):
    `"devolutions-agent-identity/v1/channel-proof" ‖ 0x00 ‖ challenge (32 bytes) ‖ connect nonce (UTF-8 bytes of the `nonce` parameter)`.
 4. The server verifies `proof` with the public key of the certificate that authenticated the opening request.
    On success it replies `Welcome` (`correlation_id` = Hello `id`), replaces the identity's metadata (§3), and only then treats the stream as authenticated.

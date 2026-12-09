@@ -23,10 +23,10 @@ internal static class ChannelProof
     }
 
     /// <summary>
-    /// Verifies a proof, which fails unless it is a raw 64-byte <c>r‖s</c> signature by the key.
+    /// Verifies a proof, which fails unless it is a raw 96-byte <c>r‖s</c> signature by the key.
     /// </summary>
     /// <param name="subjectPublicKeyInfo">
-    /// The P-256 key of the certificate that authenticated the opening request.
+    /// The P-384 key of the certificate that authenticated the opening request.
     /// </param>
     /// <param name="challenge">The random bytes of the Challenge that the stream sent.</param>
     /// <param name="connectNonce">The <c>nonce</c> parameter of the opening request.</param>
@@ -40,6 +40,6 @@ internal static class ChannelProof
         using ECDsa publicKey = ECDsa.Create();
         publicKey.ImportSubjectPublicKeyInfo(subjectPublicKeyInfo, out _);
 
-        return EcdsaP256Signature.Verify(publicKey, BuildInput(challenge, connectNonce), proof);
+        return EcdsaP384Signature.Verify(publicKey, BuildInput(challenge, connectNonce), proof);
     }
 }

@@ -1,4 +1,4 @@
-//! In-memory CA per CONTRACT.agent-identity.md §4: a P-256 root per rotation generation and
+//! In-memory CA per CONTRACT.agent-identity.md §4: a P-384 root per rotation generation and
 //! per-identity leaves (`CN=<identity_id>`, SAN URI `urn:uuid:<identity_id>`, EKU
 //! clientAuth, KU digitalSignature, enrollment URL).
 
@@ -8,8 +8,8 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use der::Encode as _;
 use der::asn1::{Ia5String, ObjectIdentifier, Utf8StringRef};
-use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::Generate as _;
+use p384::ecdsa::{DerSignature, SigningKey, VerifyingKey};
+use p384::elliptic_curve::Generate as _;
 use sha2::Digest as _;
 use spki::EncodePublicKey as _;
 use x509_cert::builder::profile::BuilderProfile;
@@ -104,7 +104,7 @@ pub(crate) struct RootCa {
 }
 
 impl RootCa {
-    /// Creates a self-signed P-256 root, `CN=Mock Agent Identity Root <n>`, 10 years.
+    /// Creates a self-signed P-384 root, signed with `ecdsa-with-SHA384`, `CN=Mock Agent Identity Root <n>`, 10 years.
     pub(crate) fn generate(n: u32, now: i64) -> anyhow::Result<Self> {
         let mut rng = rand::rng();
         let key = SigningKey::generate_from_rng(&mut rng);
@@ -237,15 +237,95 @@ pub(crate) fn public_key_der(key: &VerifyingKey) -> Vec<u8> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use der::Decode as _;
     use der::asn1::ObjectIdentifier;
-    use p256::ecdsa::SigningKey;
+    use der::{Decode as _, Encode as _};
+    use p384::ecdsa::signature::Verifier as _;
+    use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
     use x509_cert::ext::pkix::KeyUsage;
 
     use super::{EnrollmentUrlExtension, RootCa, issue_leaf};
     use crate::oracle::ENROLLMENT_URL_EXTENSION;
 
     const URL: &str = "https://host.example/dvls";
+
+    /// id-ecPublicKey (RFC 5480).
+    const ID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+    /// secp384r1 (RFC 5480).
+    const SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+    /// ecdsa-with-SHA384 (RFC 5758).
+    const ECDSA_WITH_SHA_384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+
+    /// Returns the P-384 key of the certificate `der`, after checking that its `SubjectPublicKeyInfo` names
+    /// `id-ecPublicKey` on `secp384r1` (RFC 5480 §2).
+    fn p384_subject_key(der: &[u8]) -> anyhow::Result<VerifyingKey> {
+        let certificate = x509_cert::Certificate::from_der(der)?;
+        let spki = certificate.tbs_certificate().subject_public_key_info();
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .map(|parameters| parameters.decode_as::<ObjectIdentifier>())
+            .transpose()?;
+        assert_eq!((spki.algorithm.oid, curve), (ID_EC_PUBLIC_KEY, Some(SECP384R1)));
+        let point = spki
+            .subject_public_key
+            .as_bytes()
+            .ok_or_else(|| anyhow::anyhow!("unaligned public key"))?;
+        Ok(VerifyingKey::from_sec1_bytes(point)?)
+    }
+
+    /// Checks that the certificate `der` is signed with `ecdsa-with-SHA384` (RFC 5758 §3.2: parameters absent) by
+    /// `issuer_key`.
+    fn assert_signed_with_ecdsa_with_sha384(der: &[u8], issuer_key: &VerifyingKey) -> anyhow::Result<()> {
+        let certificate = x509_cert::Certificate::from_der(der)?;
+        for algorithm in [
+            certificate.signature_algorithm(),
+            certificate.tbs_certificate().signature(),
+        ] {
+            assert_eq!(
+                (algorithm.oid, algorithm.parameters.as_ref()),
+                (ECDSA_WITH_SHA_384, None)
+            );
+        }
+        let signature = certificate
+            .signature()
+            .as_bytes()
+            .ok_or_else(|| anyhow::anyhow!("unaligned signature"))?;
+        // P-384 verification hashes with SHA-384, the digest `ecdsa-with-SHA384` names.
+        issuer_key.verify(
+            &certificate.tbs_certificate().to_der()?,
+            &Signature::from_der(signature)?,
+        )?;
+        Ok(())
+    }
+
+    /// CONTRACT.agent-identity.md §4: "Every certificate in a chain is signed with `ecdsa-with-SHA384` by a P-384 key",
+    /// and the leaf is P-384.
+    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
+    // oracle: spec RFC 5480 §2
+    // oracle: spec RFC 5758 §3.2
+    #[test]
+    fn root_and_leaf_are_p384_signed_with_ecdsa_with_sha384() -> anyhow::Result<()> {
+        let now = 1_800_000_000;
+        let root = RootCa::generate(1, now)?;
+        let key = SigningKey::from_slice(&[7; 48]).expect("valid P-384 scalar");
+
+        let leaf = issue_leaf(
+            &root,
+            uuid::Uuid::nil(),
+            key.verifying_key(),
+            EnrollmentUrlExtension::Conforming(URL),
+            2,
+            now,
+            3600,
+        )?;
+
+        let root_key = p384_subject_key(&root.cert_der)?;
+        assert_signed_with_ecdsa_with_sha384(&root.cert_der, &root_key)?;
+        assert_eq!(&p384_subject_key(&leaf.der)?, key.verifying_key());
+        assert_signed_with_ecdsa_with_sha384(&leaf.der, &root_key)?;
+        Ok(())
+    }
 
     /// CONTRACT.agent-identity.md §4: the leaf has a SAN, an EKU, a KeyUsage and the enrollment URL extension, and
     /// "carries no other extension except an authority key identifier, a subject key identifier and the enrollment URL
@@ -261,7 +341,7 @@ mod tests {
         let extended_key_usage = ObjectIdentifier::new_unwrap("2.5.29.37");
         let now = 1_800_000_000;
         let root = RootCa::generate(1, now)?;
-        let key = SigningKey::from_slice(&[7; 32]).expect("valid P-256 scalar");
+        let key = SigningKey::from_slice(&[7; 48]).expect("valid P-384 scalar");
 
         let leaf = issue_leaf(
             &root,
@@ -311,7 +391,7 @@ mod tests {
     fn leaf_names_its_identity_under_the_root_subject() -> anyhow::Result<()> {
         let now = 1_800_000_000;
         let root = RootCa::generate(1, now)?;
-        let key = SigningKey::from_slice(&[7; 32]).expect("valid P-256 scalar");
+        let key = SigningKey::from_slice(&[7; 48]).expect("valid P-384 scalar");
         let identity_id = uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
 
         let leaf = issue_leaf(
@@ -344,7 +424,7 @@ mod tests {
     fn leaf_names_the_enrollment_url_in_a_non_critical_extension() -> anyhow::Result<()> {
         let now = 1_800_000_000;
         let root = RootCa::generate(1, now)?;
-        let key = SigningKey::from_slice(&[7; 32]).expect("valid P-256 scalar");
+        let key = SigningKey::from_slice(&[7; 48]).expect("valid P-384 scalar");
 
         let leaf = issue_leaf(
             &root,

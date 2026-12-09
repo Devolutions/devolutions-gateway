@@ -13,8 +13,9 @@ export interface SessionTokenParameters {
 
 export interface IronRDPConnectionParameters {
   host: string;
-  username: string;
-  password: string;
+  /** Credentials known before connecting, as in an `.rdp` file; without them the user is asked while connecting. */
+  credentials?: { username: string; password: string };
+  /** Kerberos realm the KDC token is issued for, known once the user has entered the domain. */
   domain?: string;
   port?: number;
   gatewayAddress: string;
@@ -30,8 +31,6 @@ export interface IronRDPConnectionParameters {
 
 export interface IronVNCConnectionParameters {
   host: string;
-  username?: string;
-  password: string;
   port?: number;
   gatewayAddress?: string;
   token?: string;
@@ -48,8 +47,6 @@ export interface IronVNCConnectionParameters {
 
 export interface IronARDConnectionParameters {
   host: string;
-  username: string;
-  password: string;
   port?: number;
   gatewayAddress?: string;
   token?: string;

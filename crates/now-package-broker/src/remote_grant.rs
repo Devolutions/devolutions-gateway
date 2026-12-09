@@ -22,7 +22,8 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use win_api_wrappers::identity::sid::Sid;
 
-const GRANT_LIFETIME: Duration = Duration::from_secs(60);
+/// How long a grant stays pending after it is issued.
+pub const GRANT_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_PENDING_GRANTS: usize = 256;
 const MAX_RECORDS: usize = 1024;
 
@@ -44,9 +45,9 @@ impl fmt::Debug for RemoteGrant {
     }
 }
 
-/// The authority fields a grant is bound to.
-#[derive(Debug, Clone)]
-pub struct GrantSpec {
+/// The Broker request fields a grant binds, before a target SID or request ID is attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRequest {
     pub operation: Operation,
     pub manager: ManagerName,
     /// Broker `Source.Name`, compared exactly without Unicode normalization; empty selects the default or no feed.
@@ -59,12 +60,54 @@ pub struct GrantSpec {
     pub version: Option<VersionString>,
     pub scope: Option<Scope>,
     pub requested_elevation: Elevation,
-    /// SID of the user the operation runs as, taken from the authority's selection.
-    pub target_sid: Sid,
     /// Fixed `Options.NoUpgrade` value the request must carry.
     ///
     /// The Agent sets it for WinGet installs so an install cannot upgrade an existing package.
     pub no_upgrade: bool,
+}
+
+impl GrantRequest {
+    /// Validates the exact [`PackageRequest`] a grant for these fields authorizes against the Broker's source-name,
+    /// elevation and remote-grant command rules; see the "Package operations" section of
+    /// [`CONTRACT.package-management.md`][contract].
+    ///
+    /// [contract]: ../../../agent-channel-proto/CONTRACT.package-management.md#operations
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if !source_fits(self) {
+            anyhow::bail!("{}", IssueError::InvalidSource);
+        }
+        let request = canonical_request(self, &Uuid::nil());
+        if let Err((_, message)) = crate::server::check_grant_request(&request) {
+            anyhow::bail!(message);
+        }
+        crate::command_builder::build_remote_grant_command(&request).map(|_| ())
+    }
+
+    /// Attaches `target_sid` so [`RemoteGrantStore::issue`] can mint a grant for these fields.
+    pub fn into_spec(self, target_sid: Sid) -> GrantSpec {
+        GrantSpec {
+            request: self,
+            target_sid,
+        }
+    }
+}
+
+/// Whether `spec`'s source name and URL fit its operation: an install needs a source name, an uninstall has no
+/// source, and an update with an empty name has no URL.
+fn source_fits(spec: &GrantRequest) -> bool {
+    match spec.operation {
+        Operation::Install => !spec.source_name.is_empty(),
+        Operation::Update => !spec.source_name.is_empty() || spec.source_url.is_none(),
+        Operation::Uninstall => spec.source_name.is_empty() && spec.source_url.is_none(),
+    }
+}
+
+/// The authority fields a grant is bound to.
+#[derive(Debug, Clone)]
+pub struct GrantSpec {
+    pub request: GrantRequest,
+    /// SID of the user the operation runs as, taken from the authority's selection.
+    pub target_sid: Sid,
 }
 
 /// A newly issued grant and the broker request ID it is bound to.
@@ -73,6 +116,20 @@ pub struct IssuedGrant {
     pub grant: RemoteGrant,
     /// Lowercase hyphenated UUID the broker request must carry as `RequestId`.
     pub request_id: Uuid,
+}
+
+/// A grant that was pending when it was looked up, identified without its secret.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PendingGrant {
+    key: [u8; 32],
+    expires_at: Instant,
+}
+
+impl PendingGrant {
+    /// When the grant expires; it cannot be consumed from then on.
+    pub(crate) fn expires_at(&self) -> Instant {
+        self.expires_at
+    }
 }
 
 /// The pipe caller, after the handler has authenticated it.
@@ -139,7 +196,7 @@ struct Entry {
 ///
 /// The states are ordered: a record only moves forward.
 /// There is deliberately no "not started" or "failed" state, because the Broker cannot prove either.
-/// An exit code alone does not establish a package outcome.
+/// An exit code alone does not establish the package's installed state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OutcomeSummary {
     /// No matching record exists: never consumed, evicted, lost in a restart or bound to another request.
@@ -150,6 +207,10 @@ pub enum OutcomeSummary {
     Started,
     /// The Broker observed the started process exit with this code.
     Exited { exit_code: i32 },
+    /// The execution ended without an observable exit, preserving whether the process was started.
+    ///
+    /// This does not prove that the process stopped.
+    Unobservable { started: bool },
 }
 
 struct Record {
@@ -176,7 +237,15 @@ impl State {
             let victim = self
                 .records
                 .iter()
-                .min_by_key(|(_, record)| (!matches!(record.state, OutcomeSummary::Exited { .. }), record.sequence))
+                .min_by_key(|(_, record)| {
+                    (
+                        !matches!(
+                            record.state,
+                            OutcomeSummary::Exited { .. } | OutcomeSummary::Unobservable { .. }
+                        ),
+                        record.sequence,
+                    )
+                })
                 .map(|(key, _)| *key);
 
             if let Some(victim) = victim {
@@ -218,6 +287,21 @@ impl ExecutionRecord {
     /// Records that the started process exited with `exit_code`; returns whether the record advanced.
     pub fn mark_exited(&self, exit_code: i32) -> bool {
         self.advance(OutcomeSummary::Started, OutcomeSummary::Exited { exit_code })
+    }
+
+    /// Records that no exit can be observed, without discarding any start evidence.
+    pub fn mark_unobservable(&self) -> bool {
+        let mut state = self.store.state.lock();
+        let Some(record) = state.records.get_mut(&self.key) else {
+            return false;
+        };
+        let started = match record.state {
+            OutcomeSummary::Consumed => false,
+            OutcomeSummary::Started => true,
+            _ => return false,
+        };
+        record.state = OutcomeSummary::Unobservable { started };
+        true
     }
 
     fn advance(&self, from: OutcomeSummary, to: OutcomeSummary) -> bool {
@@ -271,7 +355,22 @@ impl RemoteGrantStore {
         caller: &VerifiedCaller,
         request: &PackageRequest,
     ) -> Result<ExecutionRecord, GrantDenied> {
-        self.consume_at(Instant::now(), grant, caller, request)
+        // The clock is read under the store lock, so a call delayed across the grant's expiry cannot consume it.
+        self.consume_at(Instant::now, grant, caller, request)
+    }
+
+    /// Withdraws `grant` if it is still unconsumed, so it can no longer be used and no longer counts against the pending limit.
+    ///
+    /// A record created by an earlier consumption is unaffected.
+    pub fn revoke(&self, grant: &RemoteGrant) {
+        if let Ok(secret) = hex::decode(grant.expose_secret()) {
+            self.state.lock().grants.remove(&digest(&secret));
+        }
+    }
+
+    /// Identifies `grant` while it is issued, unexpired, unconsumed and not revoked, without consuming it.
+    pub(crate) fn pending(&self, grant: &str) -> Option<PendingGrant> {
+        self.pending_at(Instant::now(), grant)
     }
 
     /// Reads the non-secret outcome summary for an issued grant without changing it.
@@ -289,18 +388,12 @@ impl RemoteGrantStore {
     }
 
     fn issue_at(&self, now: Instant, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
-        // An empty name authorizes the manager's default feed (update) or no feed at all (uninstall); never an install.
-        let source_fits = match spec.operation {
-            Operation::Install => !spec.source_name.is_empty(),
-            Operation::Update => !spec.source_name.is_empty() || spec.source_url.is_none(),
-            Operation::Uninstall => spec.source_name.is_empty() && spec.source_url.is_none(),
-        };
-        if !source_fits {
+        if !source_fits(&spec.request) {
             return Err(IssueError::InvalidSource);
         }
 
         let request_id = Uuid::new_v4();
-        let request = comparable(&canonical_request(&spec, &request_id)).ok_or(IssueError::Unserializable)?;
+        let request = comparable(&canonical_request(&spec.request, &request_id)).ok_or(IssueError::Unserializable)?;
 
         let mut secret = [0u8; 32];
         secret[..16].copy_from_slice(Uuid::new_v4().as_bytes());
@@ -329,9 +422,23 @@ impl RemoteGrantStore {
         })
     }
 
+    fn pending_at(&self, now: Instant, grant: &str) -> Option<PendingGrant> {
+        let key = digest(&hex::decode(grant).ok()?);
+
+        self.state
+            .lock()
+            .grants
+            .get(&key)
+            .filter(|entry| now < entry.expires_at)
+            .map(|entry| PendingGrant {
+                key,
+                expires_at: entry.expires_at,
+            })
+    }
+
     fn consume_at(
         &self,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
         grant: &str,
         caller: &VerifiedCaller,
         request: &PackageRequest,
@@ -342,6 +449,7 @@ impl RemoteGrantStore {
 
         // The grant is removed and its record created under one lock, so concurrent duplicates cannot both win.
         let mut state = self.state.lock();
+        let now = now();
         state.grants.retain(|_, entry| entry.expires_at > now);
 
         match state.grants.get(&key) {
@@ -366,7 +474,7 @@ impl RemoteGrantStore {
 /// so a new field gets an explicit decision rather than silently authorizing any value.
 /// UNTESTED: this exhaustiveness is checked only by the compiler, so on a `now-policy-api` upgrade
 /// give each new field a fixed safe value here or bind it in the grant.
-fn canonical_request(spec: &GrantSpec, request_id: &Uuid) -> PackageRequest {
+fn canonical_request(spec: &GrantRequest, request_id: &Uuid) -> PackageRequest {
     PackageRequest {
         request_kind: api::PackageRequestKind,
         request_version: api::API_VERSION_STR.into(),
@@ -431,6 +539,18 @@ fn digest(secret: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
+impl RemoteGrantStore {
+    /// Issues a grant that expires `remaining` from now.
+    pub(crate) fn issue_expiring_in(&self, remaining: Duration, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
+        let issued_at = Instant::now()
+            .checked_sub(GRANT_LIFETIME - remaining)
+            .expect("the clock reaches back a grant lifetime");
+
+        self.issue_at(issued_at, spec)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use now_policy_api::Transport;
     use windows::Win32::Security::{WinLocalSystemSid, WinWorldSid};
@@ -456,16 +576,18 @@ mod tests {
 
     fn spec() -> GrantSpec {
         GrantSpec {
-            operation: Operation::Install,
-            manager: ManagerName::Winget,
-            source_name: "winget".to_owned(),
-            source_url: Some("https://cdn.winget.microsoft.com/cache".to_owned()),
-            package_id: PackageIdentifier("Mozilla.Firefox".to_owned()),
-            version: Some(VersionString("1.2.3".to_owned())),
-            scope: Some(Scope::User),
-            requested_elevation: Elevation::Standard,
+            request: GrantRequest {
+                operation: Operation::Install,
+                manager: ManagerName::Winget,
+                source_name: "winget".to_owned(),
+                source_url: Some("https://cdn.winget.microsoft.com/cache".to_owned()),
+                package_id: PackageIdentifier("Mozilla.Firefox".to_owned()),
+                version: Some(VersionString("1.2.3".to_owned())),
+                scope: Some(Scope::User),
+                requested_elevation: Elevation::Standard,
+                no_upgrade: false,
+            },
             target_sid: sid(WinWorldSid),
-            no_upgrade: false,
         }
     }
 
@@ -476,20 +598,20 @@ mod tests {
             request_version: "1.0".into(),
             request_id: api::ResourceId::from(request_id.to_string().as_str()),
             created_at: Utc::now(),
-            operation: spec.operation,
-            manager: spec.manager,
+            operation: spec.request.operation,
+            manager: spec.request.manager,
             source: RequestSource {
-                name: spec.source_name.clone(),
-                url: spec.source_url.clone(),
+                name: spec.request.source_name.clone(),
+                url: spec.request.source_url.clone(),
             },
             package: api::RequestPackage {
-                id: spec.package_id.clone(),
-                version: spec.version.clone(),
+                id: spec.request.package_id.clone(),
+                version: spec.request.version.clone(),
                 architecture: None,
                 channel: None,
             },
             options: api::RequestOptions {
-                scope: spec.scope,
+                scope: spec.request.scope,
                 interactive: false,
                 skip_hash_check: false,
                 pre_release: false,
@@ -499,11 +621,11 @@ mod tests {
                 post_operation_command: None,
                 kill_before_operation: Vec::new(),
                 uninstall_previous: false,
-                no_upgrade: spec.no_upgrade,
+                no_upgrade: spec.request.no_upgrade,
             },
             client: api::ClientContext {
                 transport: Transport::HttpNamedPipe,
-                requested_elevation: spec.requested_elevation,
+                requested_elevation: spec.request.requested_elevation,
                 effective_user: "DOMAIN\\user".to_owned(),
                 client_executable_path: "C:\\UniGetUI\\UniGetUI.exe".to_owned(),
                 client_version: "1.0.0".to_owned(),
@@ -531,11 +653,11 @@ mod tests {
         );
     }
 
-    fn assert_changed_spec_is_denied(mutate: impl FnOnce(&mut GrantSpec)) {
+    fn assert_changed_spec_is_denied(mutate: impl FnOnce(&mut GrantRequest)) {
         let store = RemoteGrantStore::new();
         let mut spec = spec();
         let issued = store.issue(spec.clone()).expect("issue");
-        mutate(&mut spec);
+        mutate(&mut spec.request);
         let request = matching_request(&spec, &issued.request_id);
 
         assert_eq!(
@@ -603,9 +725,9 @@ mod tests {
     fn request_without_optional_authority_fields_is_consumed() {
         let store = RemoteGrantStore::new();
         let mut spec = spec();
-        spec.version = None;
-        spec.scope = None;
-        spec.source_url = None;
+        spec.request.version = None;
+        spec.request.scope = None;
+        spec.request.source_url = None;
         let issued = store.issue(spec.clone()).expect("issue");
         let request = matching_request(&spec, &issued.request_id);
 
@@ -620,7 +742,7 @@ mod tests {
     fn unauthorized_source_url_is_denied() {
         let store = RemoteGrantStore::new();
         let mut spec = spec();
-        spec.source_url = None;
+        spec.request.source_url = None;
         let issued = store.issue(spec.clone()).expect("issue");
         let mut request = matching_request(&spec, &issued.request_id);
         request.source.url = Some("https://example.test/feed".to_owned());
@@ -636,7 +758,7 @@ mod tests {
     fn empty_source_url_does_not_match_absent_url() {
         let store = RemoteGrantStore::new();
         let mut spec = spec();
-        spec.source_url = None;
+        spec.request.source_url = None;
         let issued = store.issue(spec.clone()).expect("issue");
         let mut request = matching_request(&spec, &issued.request_id);
         request.source.url = Some(String::new());
@@ -652,9 +774,9 @@ mod tests {
     fn canonically_equivalent_source_name_is_denied() {
         let store = RemoteGrantStore::new();
         let mut spec = spec();
-        spec.source_name = "caf\u{e9}".to_owned();
+        spec.request.source_name = "caf\u{e9}".to_owned();
         let issued = store.issue(spec.clone()).expect("issue");
-        spec.source_name = "cafe\u{301}".to_owned();
+        spec.request.source_name = "cafe\u{301}".to_owned();
         let request = matching_request(&spec, &issued.request_id);
 
         assert_eq!(
@@ -669,22 +791,22 @@ mod tests {
         let store = RemoteGrantStore::new();
 
         let mut install = spec();
-        install.source_name = String::new();
-        install.source_url = None;
+        install.request.source_name = String::new();
+        install.request.source_url = None;
         assert_eq!(
             store.issue(install).expect_err("empty install"),
             IssueError::InvalidSource
         );
 
         let mut uninstall = spec();
-        uninstall.operation = Operation::Uninstall;
+        uninstall.request.operation = Operation::Uninstall;
         assert_eq!(
             store.issue(uninstall.clone()).expect_err("uninstall source"),
             IssueError::InvalidSource
         );
 
-        uninstall.source_name = String::new();
-        uninstall.source_url = None;
+        uninstall.request.source_name = String::new();
+        uninstall.request.source_url = None;
         store.issue(uninstall).expect("sourceless uninstall");
     }
 
@@ -694,12 +816,12 @@ mod tests {
         let store = RemoteGrantStore::new();
 
         let mut update = spec();
-        update.operation = Operation::Update;
-        update.source_name = String::new();
-        update.source_url = None;
+        update.request.operation = Operation::Update;
+        update.request.source_name = String::new();
+        update.request.source_url = None;
         store.issue(update.clone()).expect("default-feed update");
 
-        update.source_url = Some("https://example.invalid/feed".to_owned());
+        update.request.source_url = Some("https://example.invalid/feed".to_owned());
         assert_eq!(store.issue(update).expect_err("url only"), IssueError::InvalidSource);
     }
 
@@ -762,7 +884,7 @@ mod tests {
         assert_eq!(
             store
                 .consume_at(
-                    start + GRANT_LIFETIME,
+                    || start + GRANT_LIFETIME,
                     issued.grant.expose_secret(),
                     &caller(),
                     &request
@@ -771,6 +893,42 @@ mod tests {
             Err(GrantDenied)
         );
         assert!(store.state.lock().grants.is_empty());
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[test]
+    fn a_consumption_delayed_across_expiry_is_denied() {
+        let store = RemoteGrantStore::new();
+        let spec = spec();
+        let issued = store
+            .issue_expiring_in(Duration::from_millis(300), spec.clone())
+            .expect("issue");
+        let request = matching_request(&spec, &issued.request_id);
+        let expires_at = store
+            .pending(issued.grant.expose_secret())
+            .expect("pending grant")
+            .expires_at();
+
+        // Holding the store lock delays the consumption past the grant's expiry.
+        let state = store.state.lock();
+        let (consuming_tx, consuming) = std::sync::mpsc::channel();
+        let consumption = std::thread::spawn({
+            let store = store.clone();
+            let grant = issued.grant.expose_secret().to_owned();
+            move || {
+                consuming_tx.send(()).expect("the test is waiting");
+                try_consume(&store, &grant, &caller(), &request)
+            }
+        });
+        // The consumption starts before the grant expires, so a clock read before the lock would see it pending.
+        consuming.recv().expect("the consumption starts");
+        std::thread::sleep(expires_at.saturating_duration_since(Instant::now()));
+        drop(state);
+
+        assert_eq!(
+            consumption.join().expect("the consumption does not panic"),
+            Err(GrantDenied)
+        );
     }
 
     // oracle: mutant removing the pending cap or expiry purge lets the store grow without bound
@@ -791,6 +949,71 @@ mod tests {
             .issue_at(start + GRANT_LIFETIME, spec())
             .expect("expired grants make room");
         assert_eq!(store.state.lock().grants.len(), 1);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[test]
+    fn only_an_issued_unexpired_unconsumed_grant_is_pending() {
+        let (store, issued, request) = issued();
+        let grant = issued.grant.expose_secret();
+        assert!(store.pending(grant).is_some(), "an issued grant is pending");
+        assert!(store.pending(grant).is_some(), "looking a grant up does not consume it");
+        assert!(store.pending(&"00".repeat(32)).is_none(), "an unknown grant");
+        assert!(store.pending("not hex").is_none(), "a malformed grant");
+
+        let start = Instant::now();
+        let expiring = store.issue_at(start, spec()).expect("issue");
+        assert!(
+            store
+                .pending_at(start + GRANT_LIFETIME, expiring.grant.expose_secret())
+                .is_none(),
+            "an expired grant"
+        );
+        let last_moment = store.issue_at(start, spec()).expect("issue");
+        assert!(
+            store
+                .pending_at(
+                    start + GRANT_LIFETIME - Duration::from_millis(1),
+                    last_moment.grant.expose_secret()
+                )
+                .is_some(),
+            "a grant in its last moment"
+        );
+
+        let revoked = store.issue(spec()).expect("issue");
+        store.revoke(&revoked.grant);
+        assert!(
+            store.pending(revoked.grant.expose_secret()).is_none(),
+            "a revoked grant"
+        );
+
+        try_consume(&store, grant, &caller(), &request).expect("consume");
+        assert!(store.pending(grant).is_none(), "a consumed grant");
+    }
+
+    // oracle: mutant revocation that leaves the grant usable, counted, or erases a consumed record
+    #[test]
+    fn revoking_withdraws_only_an_unconsumed_grant() {
+        let (store, unsent, request) = issued();
+        store.revoke(&unsent.grant);
+        assert!(store.state.lock().grants.is_empty());
+        assert_eq!(
+            store
+                .consume(unsent.grant.expose_secret(), &caller(), &request)
+                .map(drop),
+            Err(GrantDenied)
+        );
+
+        let (store, consumed, request) = issued();
+        let record = store
+            .consume(consumed.grant.expose_secret(), &caller(), &request)
+            .expect("consume");
+        assert!(record.mark_started());
+        store.revoke(&consumed.grant);
+        assert_eq!(
+            store.outcome(&consumed.grant, &consumed.request_id),
+            OutcomeSummary::Started
+        );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -915,7 +1138,7 @@ mod tests {
     fn install_bound_to_no_upgrade_requires_it() {
         let store = RemoteGrantStore::new();
         let mut spec = spec();
-        spec.no_upgrade = true;
+        spec.request.no_upgrade = true;
         let issued = store.issue(spec.clone()).expect("issue");
         let mut request = matching_request(&spec, &issued.request_id);
         request.options.no_upgrade = false;
@@ -1019,6 +1242,26 @@ mod tests {
         assert!(!record.mark_exited(0));
         assert!(!record.mark_started());
         assert_eq!(read(), OutcomeSummary::Exited { exit_code: 3 });
+        assert!(!record.mark_unobservable());
+        assert_eq!(read(), OutcomeSummary::Exited { exit_code: 3 });
+    }
+
+    // oracle: mutant a terminal unobservable record gains a later, unreliable exit
+    #[test]
+    fn unobservable_outcome_keeps_start_evidence_and_is_terminal() {
+        let (store, issued, request) = issued();
+        let record = store
+            .consume(issued.grant.expose_secret(), &caller(), &request)
+            .expect("consume");
+        assert!(record.mark_started());
+        assert!(record.mark_unobservable());
+        assert!(!record.mark_started());
+        assert!(!record.mark_exited(0));
+        assert!(!record.mark_unobservable());
+        assert_eq!(
+            store.outcome(&issued.grant, &issued.request_id),
+            OutcomeSummary::Unobservable { started: true }
+        );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -1077,5 +1320,96 @@ mod tests {
             "a late update must not resurrect an evicted record"
         );
         assert_eq!(store.outcome(&first.grant, &first.request_id), OutcomeSummary::Unknown);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn grant_request_validation_rejects_chocolatey_source_types() {
+        let mut request = GrantRequest {
+            operation: Operation::Install,
+            manager: ManagerName::Chocolatey,
+            source_name: "community".to_owned(),
+            source_url: None,
+            package_id: PackageIdentifier("git".to_owned()),
+            version: None,
+            scope: Some(Scope::Machine),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        request.validate().expect("configured Chocolatey source is valid");
+
+        for source_name in ["python", "123"] {
+            request.source_name = source_name.to_owned();
+            let error = request.validate().expect_err("Chocolatey source type must be rejected");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "Chocolatey package source name '{source_name}' selects a Chocolatey source type, not a configured source"
+                )
+            );
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn grant_request_validation_rejects_ambiguous_sources_and_unsupported_versions() {
+        let powershell = GrantRequest {
+            operation: Operation::Install,
+            manager: ManagerName::PowerShell,
+            source_name: "PSGallery".to_owned(),
+            source_url: None,
+            package_id: PackageIdentifier("Pester".to_owned()),
+            version: None,
+            scope: Some(Scope::User),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        powershell.validate().expect("exact PowerShell repository is valid");
+        for source_name in [" PSGallery ", "PS*", "PS\u{00AD}Gallery"] {
+            GrantRequest {
+                source_name: source_name.to_owned(),
+                ..powershell.clone()
+            }
+            .validate()
+            .expect_err("ambiguous source name must be rejected");
+        }
+
+        let scoop_update = GrantRequest {
+            operation: Operation::Update,
+            manager: ManagerName::Scoop,
+            source_name: String::new(),
+            source_url: None,
+            package_id: PackageIdentifier("7zip".to_owned()),
+            version: None,
+            scope: Some(Scope::User),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        scoop_update.validate().expect("unversioned Scoop update is valid");
+        GrantRequest {
+            version: Some(VersionString("26.05".to_owned())),
+            ..scoop_update
+        }
+        .validate()
+        .expect_err("versioned Scoop update must be rejected");
+
+        let vcpkg_install = GrantRequest {
+            operation: Operation::Install,
+            manager: ManagerName::Vcpkg,
+            source_name: "x64-windows".to_owned(),
+            source_url: None,
+            package_id: PackageIdentifier("zlib".to_owned()),
+            version: None,
+            scope: Some(Scope::User),
+            requested_elevation: Elevation::Standard,
+            no_upgrade: false,
+        };
+        vcpkg_install.validate().expect("unversioned vcpkg install is valid");
+        GrantRequest {
+            version: Some(VersionString("1.3.1".to_owned())),
+            ..vcpkg_install
+        }
+        .validate()
+        .expect_err("versioned vcpkg install must be rejected");
     }
 }

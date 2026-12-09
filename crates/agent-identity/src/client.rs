@@ -15,8 +15,8 @@ use der::asn1::Ia5StringRef;
 use der::{Decode as _, Encode as _};
 use device_key::DeviceKey;
 use http_client_proxy::{ProxyConfig, SystemProxySettings};
-use p256::ecdsa::VerifyingKey;
-use p256::pkcs8::EncodePublicKey as _;
+use p384::ecdsa::VerifyingKey;
+use p384::pkcs8::EncodePublicKey as _;
 use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, Error as _};
@@ -244,16 +244,11 @@ impl Client {
             return Ok(client.clone());
         }
         let mut builder = reqwest::Client::builder()
-            .use_rustls_tls()
-            // Disable the bundled WebPKI roots, then restore only the OS roots.
-            .tls_built_in_root_certs(false)
-            .tls_built_in_native_certs(true)
+            .tls_backend_rustls()
+            .tls_certs_merge(self.extra_trusted_roots.iter().cloned())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .no_proxy();
-        for root in &self.extra_trusted_roots {
-            builder = builder.add_root_certificate(root.clone());
-        }
         let proxy = http_client_proxy::try_proxy_for_url(url, &self.proxy, self.system_proxy).map_err(|error| {
             warn!(error = format!("{error:#}"), "Failed to read the system proxy");
             ClientError::local("system proxy unreadable")
@@ -469,10 +464,8 @@ impl Client {
 /// Fails with a transient error for a proxy that reqwest would ignore, connecting directly instead, which identity
 /// requests never do (`crates/agent-identity/INTENT.md`, "Trust and transport").
 ///
-/// Reqwest 0.12.28 reads a proxy URL without a host, such as `proxy.corp:8080` whose scheme is its host name, as an
-/// `http://` URL.
-/// It hands the proxy to hyper-util 0.1.20 `parse_env_uri`, which ignores any scheme other than these, and any proxy
-/// whose text is not an `http::Uri` with a host.
+/// Reqwest reads a proxy URL without a host, such as `proxy.corp:8080`, as an `http://` URL.
+/// The hyper-util matcher ignores unsupported schemes and URIs without a host.
 fn check_proxy_is_usable(proxy: &Url) -> ClientResult<()> {
     let read_as_http;
     let proxy = if proxy.has_host() {
@@ -724,7 +717,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use der::asn1::{OctetString, Utf8StringRef};
     use http_client_proxy::{AutomaticConfiguration, ManualProxyConfig};
-    use p256::ecdsa::{DerSignature, Signature, SigningKey};
+    use p384::ecdsa::{DerSignature, Signature, SigningKey};
     use rstest::rstest;
     use spki::SubjectPublicKeyInfoOwned;
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -785,8 +778,8 @@ mod tests {
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     #[test]
     fn leaf_validity_reads_the_first_certificate_of_the_chain() -> anyhow::Result<()> {
-        let leaf = self_signed_leaf(&SigningKey::from_slice(&[7u8; 32])?, 1_800_000_000, 1_800_086_400)?;
-        let issuer = self_signed_leaf(&SigningKey::from_slice(&[8u8; 32])?, 1_700_000_000, 1_900_000_000)?;
+        let leaf = self_signed_leaf(&SigningKey::from_slice(&[7u8; 48])?, 1_800_000_000, 1_800_086_400)?;
+        let issuer = self_signed_leaf(&SigningKey::from_slice(&[8u8; 48])?, 1_700_000_000, 1_900_000_000)?;
         assert_eq!(
             leaf_validity(&[leaf, issuer])?,
             (
@@ -800,10 +793,10 @@ mod tests {
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §errors
     #[test]
     fn enrollment_leaf_must_match_the_pending_key() -> anyhow::Result<()> {
-        let key = SigningKey::from_slice(&[7u8; 32])?;
+        let key = SigningKey::from_slice(&[7u8; 48])?;
         let leaf = self_signed_leaf(&key, 1_800_000_000, 1_800_086_400)?;
         assert!(validate_certificate_chain(std::slice::from_ref(&leaf), key.verifying_key()).is_ok());
-        let other_key = SigningKey::from_slice(&[8u8; 32])?;
+        let other_key = SigningKey::from_slice(&[8u8; 48])?;
         assert_eq!(
             validate_certificate_chain(std::slice::from_ref(&leaf), other_key.verifying_key()),
             Err(ClientError::invalid_response("leaf key mismatch"))
@@ -837,12 +830,12 @@ mod tests {
     /// An enrollment chain whose leaf carries `extensions`.
     fn enrollment_chain(extensions: Vec<Extension>) -> anyhow::Result<Vec<String>> {
         let leaf = leaf_with_extensions(
-            &SigningKey::from_slice(&[7u8; 32])?,
+            &SigningKey::from_slice(&[7u8; 48])?,
             1_800_000_000,
             1_800_086_400,
             extensions,
         )?;
-        let root = self_signed_leaf(&SigningKey::from_slice(&[8u8; 32])?, 1_700_000_000, 1_900_000_000)?;
+        let root = self_signed_leaf(&SigningKey::from_slice(&[8u8; 48])?, 1_700_000_000, 1_900_000_000)?;
         Ok(vec![leaf, root])
     }
 
@@ -1173,7 +1166,7 @@ mod tests {
     }
 
     // oracle: intent crates/agent-identity/INTENT.md §Trust and transport
-    // oracle: reference reqwest 0.12.28 `IntoProxy`, which reads a proxy URL without a host as an `http://` URL
+    // oracle: reference reqwest 0.13.5 `IntoProxy`, which reads a proxy URL without a host as an `http://` URL
     #[tokio::test]
     async fn a_manual_proxy_without_a_scheme_carries_the_request_as_an_http_proxy() -> anyhow::Result<()> {
         let authority = CountingListener::start().await?;
@@ -1296,7 +1289,7 @@ mod tests {
 
         /// Sends this request to `base_url` with `client`, and returns its error.
         async fn send_with_to(self, client: Client, base_url: &str) -> anyhow::Result<Option<ClientError>> {
-            let key = TestKey(SigningKey::from_slice(&[7u8; 32])?);
+            let key = TestKey(SigningKey::from_slice(&[7u8; 48])?);
             let error = match self {
                 Self::Enroll => {
                     let bag = URL_SAFE_NO_PAD.encode(format!(r#"{{"u":"{base_url}"}}"#));

@@ -15,26 +15,46 @@
 //! `Update-Module` updates from the repository a module was installed from. Those commands
 //! first check that every installed version came from the requested source instead.
 //! Options that don't apply to PowerShell modules (interactive, custom install
-//! location, winget's no-upgrade / uninstall-previous) are intentionally omitted.
+//! location, skip hash check, winget's no-upgrade / uninstall-previous) are intentionally omitted.
+//! PowerShellGet has no installer hash check to skip: its `-SkipPublisherCheck` skips the
+//! publisher signature check instead, which a request to skip the hash check does not ask for.
 
 use anyhow::bail;
-use now_policy_api::{ManagerName, Operation, PackageRequest, Scope};
+use now_policy_api::{Elevation, ManagerName, Operation, PackageRequest, Scope};
 
 use super::{quote_powershell_literal, uses_default_source, validate_package_version, validate_source_name};
 
 /// Version range syntax accepted by PSResourceGet, such as `[1.0, 2.0)` or `1.*`.
 const POWERSHELL7_VERSION_RANGE_CHARACTERS: &[char] = &['[', ']', '(', ')', ',', '*', ' '];
 
-/// Pins culture-sensitive lookups, including `-Repository` name matching, to the
-/// invariant culture instead of the host locale.
-const INVARIANT_CULTURE_PREFIX: &str =
-    "[System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture;";
+/// Makes every error terminate the script with a nonzero exit, and pins culture-sensitive
+/// lookups, including `-Repository` name matching, to the invariant culture instead of the
+/// host locale.
+///
+/// The preference is global because script-module functions such as PowerShellGet's
+/// `Install-Module` read it from the global scope, not from the calling script.
+const SCRIPT_PREFIX: &str = "$global:ErrorActionPreference = 'Stop'; [System.Globalization.CultureInfo]::CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture;";
+
+/// The executor reports the script's exit code, and a script that reaches its end without an
+/// error has succeeded.
+const SCRIPT_SUFFIX: &str = "; exit 0";
 
 /// Build a Windows PowerShell 5.x (PowerShellGet) command from a validated request.
 pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, false)?;
+    build_powershell5(request, crate::evaluator::effective_execution_elevation(request))
+}
 
-    let mut script = INVARIANT_CULTURE_PREFIX.to_owned();
+/// Build a Windows PowerShell 5.x command for a remote grant, which runs with the requested elevation.
+///
+/// The caller must enforce the grant's target-user token and requested elevation.
+pub(super) fn build_powershell5_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+    build_powershell5(request, request.client.requested_elevation)
+}
+
+fn build_powershell5(request: &PackageRequest, elevation: Elevation) -> anyhow::Result<Vec<String>> {
+    validate_powershell_request(request, false, elevation)?;
+
+    let mut script = SCRIPT_PREFIX.to_owned();
 
     if request.operation != Operation::Install {
         // PowerShellGet 1.x has no `-AllowPrerelease`; 2.x lists prerelease versions only with it.
@@ -72,16 +92,13 @@ pub fn build_powershell5_command(request: &PackageRequest) -> anyhow::Result<Vec
         }
     }
 
-    if matches!(request.operation, Operation::Install | Operation::Update) {
-        // `Update-Module` has no `-SkipPublisherCheck`, so updates keep the publisher check.
-        if request.options.skip_hash_check && request.operation == Operation::Install {
-            append_raw(&mut script, "-SkipPublisherCheck");
-        }
-
-        if let Some(version) = request.package.version.as_deref() {
-            append_flag_value(&mut script, "-RequiredVersion", version);
-        }
+    if request.operation != Operation::Uninstall
+        && let Some(version) = request.package.version.as_deref()
+    {
+        append_flag_value(&mut script, "-RequiredVersion", version);
     }
+
+    script.push_str(SCRIPT_SUFFIX);
 
     Ok(vec![
         "powershell.exe".to_owned(),
@@ -106,9 +123,15 @@ pub(super) fn build_powershell7_remote_grant_command(request: &PackageRequest) -
 }
 
 fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<Vec<String>> {
-    validate_powershell_request(request, remote_grant)?;
+    // A remote grant runs with the requested elevation, even with a machine scope.
+    let elevation = if remote_grant {
+        request.client.requested_elevation
+    } else {
+        crate::evaluator::effective_execution_elevation(request)
+    };
+    validate_powershell_request(request, remote_grant, elevation)?;
 
-    let mut script = INVARIANT_CULTURE_PREFIX.to_owned();
+    let mut script = SCRIPT_PREFIX.to_owned();
 
     if request.operation == Operation::Uninstall {
         let lookup = format!(
@@ -166,6 +189,8 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
         }
     }
 
+    script.push_str(SCRIPT_SUFFIX);
+
     Ok(vec![
         "pwsh.exe".to_owned(),
         "-NoProfile".to_owned(),
@@ -174,7 +199,31 @@ fn build_powershell7(request: &PackageRequest, remote_grant: bool) -> anyhow::Re
     ])
 }
 
-fn validate_powershell_request(request: &PackageRequest, allow_default_update_source: bool) -> anyhow::Result<()> {
+/// Validate a request that runs with `elevation`.
+fn validate_powershell_request(
+    request: &PackageRequest,
+    allow_default_update_source: bool,
+    elevation: Elevation,
+) -> anyhow::Result<()> {
+    // SECURITY: Code the user runs unelevated must not get code loaded into the user's elevated run.
+    // An elevated run uses the user's linked administrator token, so it reads the user's own registry hive, which the user's unelevated processes can change.
+    // Windows PowerShell's PackageManagement loads the provider assemblies registered there without checking their signatures, and the user's shell folder settings can redirect the folders it searches, whatever the operation.
+    // PSResourceGet resolves repository names only through registrations in the user's profile, and its store can't be moved.
+    // Uninstall downloads nothing, so it resolves no repository.
+    if elevation == Elevation::Elevated {
+        if request.manager == ManagerName::PowerShell {
+            bail!(
+                "elevated Windows PowerShell requests are not supported by the broker, \
+                 because PackageManagement loads package providers that the user's unelevated processes can register"
+            );
+        }
+        if request.operation != Operation::Uninstall {
+            bail!(
+                "elevated PowerShell 7 installs and updates are not supported by the broker, \
+                 because PSResourceGet resolves repository names only through the user's own registrations"
+            );
+        }
+    }
     if request.source.url.is_some() {
         bail!("PowerShell package sources with URLs are not supported by the broker");
     }
@@ -240,6 +289,11 @@ fn append_repository(script: &mut String, request: &PackageRequest) -> anyhow::R
 /// the requested source, so a command without `-Repository` only acts on modules from the
 /// source that policy evaluation matched.
 /// An empty source acts on the installed module whatever repository it came from.
+///
+/// The recorded repository must equal the source ignoring ASCII case only.
+/// PowerShell's `-ne` compares linguistically, which ignores characters such as a soft hyphen,
+/// and `OrdinalIgnoreCase` maps some non-ASCII letters such as a long s to ASCII ones, so either
+/// alone would accept a differently named repository.
 fn append_installed_repository_check(
     script: &mut String,
     lookup: &str,
@@ -251,7 +305,7 @@ fn append_installed_repository_check(
     append_raw(
         script,
         &format!(
-            "if (@({lookup} | Where-Object {{ $_.Repository -ne {} }}).Count -ne 0) {{ throw 'The installed module was not installed from the requested repository.' }};",
+            r"if (@({lookup} | Where-Object {{ -not ($_.Repository -is [string] -and $_.Repository -cmatch '\A[\x00-\x7F]*\z' -and [string]::Equals($_.Repository, {}, [System.StringComparison]::OrdinalIgnoreCase)) }}).Count -ne 0) {{ throw 'The installed module was not installed from the requested repository.' }};",
             quote_powershell_literal(repository),
         ),
     );
@@ -360,6 +414,8 @@ mod tests {
     #[test]
     fn remote_grant_allows_powershell7_default_source_update_only() {
         let mut request = make_request(ManagerName::PowerShell7);
+        // Remote grants elevate only WinGet.
+        request.client.requested_elevation = Elevation::Standard;
         request.operation = Operation::Update;
         request.source.name = String::new();
 
@@ -383,6 +439,7 @@ mod tests {
     #[test]
     fn remote_grant_named_source_update_is_unchanged() {
         let mut request = make_request(ManagerName::PowerShell7);
+        request.client.requested_elevation = Elevation::Standard;
         request.operation = Operation::Update;
 
         assert_eq!(
@@ -440,7 +497,7 @@ mod tests {
         assert_eq!(cmd[0], "powershell.exe");
         // verb, then -Name <id>, -Confirm:$false, -Force.
         assert!(script.starts_with(&format!(
-            "{INVARIANT_CULTURE_PREFIX} Install-Module -Name 'Pester' -Repository 'PSGallery' -Confirm:$false -Force"
+            "{SCRIPT_PREFIX} Install-Module -Name 'Pester' -Repository 'PSGallery' -Confirm:$false -Force"
         )));
         assert!(script.contains("-Scope CurrentUser"));
         assert!(script.contains("-RequiredVersion '5.6.0'"));
@@ -448,13 +505,17 @@ mod tests {
 
     #[test]
     fn powershell5_machine_scope_is_allusers() {
+        // Only a remote grant runs a machine-scope Windows PowerShell request without elevation.
         let mut request = make_request(ManagerName::PowerShell);
         request.options.scope = Some(Scope::Machine);
-        let cmd = build_powershell5_command(&request).expect("build command");
+        request.client.requested_elevation = Elevation::Standard;
+        let cmd = crate::command_builder::build_remote_grant_command(&request).expect("build command");
         let script = script_of(&cmd);
         assert!(script.contains("-Scope AllUsers"));
     }
 
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §opt-ins
+    // oracle: reference PowerShellGet 2.2.5 `Install-Module`, whose `-SkipPublisherCheck` skips the publisher signature check, not a hash check
     #[test]
     fn powershell5_prerelease_and_skiphash() {
         let mut request = make_request(ManagerName::PowerShell);
@@ -463,7 +524,7 @@ mod tests {
         let cmd = build_powershell5_command(&request).expect("build command");
         let script = script_of(&cmd);
         assert!(script.contains("-AllowPrerelease"));
-        assert!(script.contains("-SkipPublisherCheck"));
+        assert!(!script.contains("-SkipPublisherCheck"));
     }
 
     #[test]
@@ -508,9 +569,9 @@ mod tests {
             let cmd = crate::command_builder::build_command(&request).expect("build command");
             let (check, _) = split_at_call(script_of(&cmd), verb);
             assert!(
-                check.contains(&format!(
-                    "if (@({lookup} | Where-Object {{ $_.Repository -ne 'PSGallery' }}).Count -ne 0) {{ throw "
-                )),
+                check.contains(&format!("if (@({lookup} | Where-Object {{"))
+                    && check.contains("'PSGallery'")
+                    && check.contains("throw "),
                 "{verb}: {check}"
             );
         }
@@ -576,7 +637,7 @@ mod tests {
         let script = script_of(&cmd);
         assert_eq!(cmd[0], "pwsh.exe");
         assert!(script.starts_with(&format!(
-            "{INVARIANT_CULTURE_PREFIX} Install-PSResource -Name 'Pester' -Repository 'PSGallery' -Confirm:$false"
+            "{SCRIPT_PREFIX} Install-PSResource -Name 'Pester' -Repository 'PSGallery' -Confirm:$false"
         )));
         assert!(script.contains("-Version '5.6.0'"));
         assert!(script.contains("-TrustRepository"));
@@ -678,6 +739,10 @@ mod tests {
             "1.0\u{201B}",
             "1.0;x",
             "$x",
+            "$(calc)",
+            "1.0`x",
+            "1.0\"",
+            "1.0\nx",
             "-1.0",
         ] {
             let mut request = make_request(ManagerName::PowerShell);
@@ -691,6 +756,10 @@ mod tests {
             "PS\u{2019}Gallery",
             "PS;Gallery",
             "$Gallery",
+            "PS$(calc)",
+            "PS`Gallery",
+            "PS\"Gallery",
+            "PS\nGallery",
             "-Gallery",
         ] {
             let mut request = make_request(ManagerName::PowerShell7);
@@ -709,5 +778,210 @@ mod tests {
         let mut request = make_request(ManagerName::PowerShell);
         request.package.version = Some(VersionString("[1.0.0, 2.0.0)".to_owned()));
         build_powershell5_command(&request).expect_err("PowerShellGet -RequiredVersion only accepts exact versions");
+    }
+
+    /// Runs the generated script for a module that is not installed, under a `Restricted` execution policy for this process only.
+    #[cfg(windows)]
+    fn run_for_missing_module(manager: ManagerName, operation: Operation, source: &str) -> Option<i32> {
+        let mut request = make_request(manager);
+        request.operation = operation;
+        request.source.name = source.to_owned();
+        request.package.id = PackageIdentifier::from("Devolutions-NoSuchModule-7f3c".to_owned());
+        let build = if manager == ManagerName::PowerShell7 {
+            build_powershell7_command
+        } else {
+            build_powershell5_command
+        };
+        let mut cmd = build(&request).expect("build command");
+        cmd.splice(2..2, ["-ExecutionPolicy".to_owned(), "Restricted".to_owned()]);
+        crate::executor::run_prepared_for_test(&cmd, None)
+    }
+
+    /// Runs the PowerShell 5 update script against stand-ins for PowerShellGet whose installed module
+    /// records `recorded_repository`, a PowerShell expression.
+    #[cfg(windows)]
+    fn run_update_with_recorded_repository(recorded_repository: &str) -> Option<i32> {
+        let mut request = make_request(ManagerName::PowerShell);
+        request.operation = Operation::Update;
+        let mut cmd = build_powershell5_command(&request).expect("build command");
+        let script = cmd.last_mut().expect("script argument");
+        assert!(script.starts_with(SCRIPT_PREFIX));
+        script.insert_str(
+            SCRIPT_PREFIX.len(),
+            &format!(
+                " function Get-InstalledModule {{ [CmdletBinding()] param($Name, [switch]$AllVersions) [pscustomobject]@{{ Name = $Name; Repository = {recorded_repository} }} }}; function Update-Module {{ [CmdletBinding(SupportsShouldProcess)] param($Name, [switch]$Force, $Scope, $RequiredVersion) }};"
+            ),
+        );
+        crate::executor::run_prepared_for_test(&cmd, None)
+    }
+
+    // oracle: contract Devolutions/now-libraries@469ce8575463:policies/CONTRACT.policy.md §managers
+    #[cfg(windows)]
+    #[test]
+    fn powershell5_update_requires_the_recorded_repository_to_equal_the_source_ignoring_ascii_case() {
+        for recorded in ["'PSGallery'", "'psgallery'"] {
+            assert_eq!(run_update_with_recorded_repository(recorded), Some(0), "{recorded}");
+        }
+        for recorded in [
+            "'Other'",
+            "$null",
+            "'PSGallery' + [char]0xAD",
+            "'P' + [char]0x17F + 'Gallery'",
+        ] {
+            assert_ne!(run_update_with_recorded_repository(recorded), Some(0), "{recorded}");
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[cfg(windows)]
+    #[test]
+    fn powershell5_script_fails_for_a_module_that_is_not_installed() {
+        for operation in [Operation::Update, Operation::Uninstall] {
+            for source in ["PSGallery", ""] {
+                assert_ne!(
+                    run_for_missing_module(ManagerName::PowerShell, operation, source),
+                    Some(0),
+                    "{operation:?} from {source:?}"
+                );
+            }
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[cfg(windows)]
+    #[test]
+    fn powershell7_script_fails_for_a_resource_that_is_not_installed() {
+        let pwsh =
+            std::path::Path::new(&std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned()))
+                .join(r"PowerShell\7\pwsh.exe");
+        if !pwsh.exists() {
+            // PowerShell 7 is optional on Windows; nothing to check without it.
+            return;
+        }
+        for source in ["PSGallery", ""] {
+            assert_ne!(
+                run_for_missing_module(ManagerName::PowerShell7, Operation::Uninstall, source),
+                Some(0),
+                "uninstall from {source:?}"
+            );
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn scripts_fail_closed_and_exit_explicitly() {
+        for manager in [ManagerName::PowerShell, ManagerName::PowerShell7] {
+            for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+                let mut request = make_request(manager);
+                request.operation = operation;
+                let cmd = if manager == ManagerName::PowerShell7 {
+                    build_powershell7_command(&request)
+                } else {
+                    build_powershell5_command(&request)
+                }
+                .expect("build command");
+                let script = script_of(&cmd);
+                assert!(
+                    script.starts_with("$global:ErrorActionPreference = 'Stop';"),
+                    "{manager:?} {operation:?}"
+                );
+                assert!(script.ends_with("; exit 0"), "{manager:?} {operation:?}");
+            }
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[cfg(windows)]
+    #[test]
+    fn script_fails_on_a_non_terminating_error_inside_a_module_function() {
+        let mut cmd = build_powershell5_command(&make_request(ManagerName::PowerShell)).expect("build command");
+        // A dynamic module has its own session state, like PowerShellGet's script module.
+        *cmd.last_mut().expect("script argument") = format!(
+            "{SCRIPT_PREFIX} New-Module -ScriptBlock {{ function Test-Fails {{ [CmdletBinding()] param() Write-Error 'failed'; 'continued' }} }} | Import-Module; Test-Fails{SCRIPT_SUFFIX}"
+        );
+
+        assert_ne!(crate::executor::run_prepared_for_test(&cmd, None), Some(0));
+    }
+
+    /// A request that runs with the administrator token.
+    fn elevated_request(manager: ManagerName, operation: Operation) -> PackageRequest {
+        let mut request = make_request(manager);
+        request.operation = operation;
+        request.options.scope = Some(Scope::Machine);
+        request
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: reference PSResourceGet v1.1.1 `RepositorySettings`, whose only repository store is `LocalApplicationData\PSResourceGet\PSResourceRepository.xml` in the user's profile
+    #[test]
+    fn elevated_powershell7_install_and_update_are_rejected() {
+        for operation in [Operation::Install, Operation::Update] {
+            let error = build_powershell7_command(&elevated_request(ManagerName::PowerShell7, operation))
+                .expect_err("elevated PSResourceGet resolves the user's repositories");
+            assert!(error.to_string().contains("PowerShell 7"), "{operation:?}: {error:#}");
+
+            let mut request = elevated_request(ManagerName::PowerShell7, operation);
+            request.options.scope = Some(Scope::User);
+            build_powershell7_command(&request).expect("a user-scope run is not elevated");
+        }
+
+        build_powershell7_command(&elevated_request(ManagerName::PowerShell7, Operation::Uninstall))
+            .expect("uninstall resolves no repository");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: mutant refusing an elevated Windows PowerShell request only for an unrelated reason, such as an install without a repository
+    #[test]
+    fn elevated_windows_powershell_requests_are_rejected() {
+        for operation in [Operation::Install, Operation::Update, Operation::Uninstall] {
+            for repository in ["PSGallery", "Internal", ""] {
+                let mut request = elevated_request(ManagerName::PowerShell, operation);
+                request.source.name = repository.to_owned();
+                for error in [
+                    build_powershell5_command(&request).expect_err("an elevated Windows PowerShell run"),
+                    crate::command_builder::build_remote_grant_command(&request)
+                        .expect_err("an elevated Windows PowerShell grant"),
+                ] {
+                    assert!(
+                        error
+                            .to_string()
+                            .starts_with("elevated Windows PowerShell requests are not supported"),
+                        "{operation:?} {repository:?}: {error:#}"
+                    );
+                }
+            }
+
+            let mut request = elevated_request(ManagerName::PowerShell, operation);
+            request.options.scope = Some(Scope::User);
+            build_powershell5_command(&request).expect("a user-scope run is not elevated");
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    fn standard_remote_grant_with_machine_scope_keeps_user_repositories() {
+        for operation in [Operation::Install, Operation::Update] {
+            let mut request = elevated_request(ManagerName::PowerShell, operation);
+            request.client.requested_elevation = Elevation::Standard;
+            request.source.name = "Internal".to_owned();
+            crate::command_builder::build_remote_grant_command(&request).expect("PowerShell 5 grant runs standard");
+
+            let mut request = elevated_request(ManagerName::PowerShell7, operation);
+            request.client.requested_elevation = Elevation::Standard;
+            request.source.name = "Internal".to_owned();
+            crate::command_builder::build_remote_grant_command(&request).expect("PowerShell 7 grant runs standard");
+
+            request.source.name = "PSGallery".to_owned();
+            crate::command_builder::build_remote_grant_command(&request).expect("PSGallery grant");
+
+            request.client.requested_elevation = Elevation::Elevated;
+            crate::command_builder::build_remote_grant_command(&request)
+                .expect_err("an elevated PowerShell 7 grant resolves the user's repositories");
+        }
+
+        let mut request = elevated_request(ManagerName::PowerShell7, Operation::Update);
+        request.client.requested_elevation = Elevation::Standard;
+        request.source.name = String::new();
+        crate::command_builder::build_remote_grant_command(&request).expect("default-source PowerShell 7 grant");
     }
 }

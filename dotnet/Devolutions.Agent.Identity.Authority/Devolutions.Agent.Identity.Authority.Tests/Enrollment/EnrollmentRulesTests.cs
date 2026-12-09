@@ -109,7 +109,7 @@ public class EnrollmentRulesTests
     [Fact]
     public void CreateIdentityCarriesTheSpkiSha256OfTheCsrKey()
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
         CertificateSigningRequest csr = TestEnrollmentUrl.Csr(key, TokenUrl);
 
         EnrollmentDecision decision = EnrollmentRules.Decide(Token(), csr, null, Now);

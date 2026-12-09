@@ -2416,7 +2416,7 @@ fn open_transaction_file(path: &Path) -> anyhow::Result<File> {
 }
 
 #[derive(Debug)]
-enum RenameFailure {
+pub(crate) enum RenameFailure {
     Win32(std::io::Error),
     Native { win32: std::io::Error, status: NTSTATUS },
 }
@@ -2516,7 +2516,7 @@ fn rename_with_fallback(
     }
 }
 
-fn rename_file_handle(file: &File, root: &File, new_name: &OsStr) -> Result<(), RenameFailure> {
+pub(crate) fn rename_file_handle(file: &File, root: &File, new_name: &OsStr) -> Result<(), RenameFailure> {
     let information = RenameInformation::new(HANDLE(root.as_raw_handle()), new_name);
     rename_with_fallback(
         || set_file_rename_information(file, &information),

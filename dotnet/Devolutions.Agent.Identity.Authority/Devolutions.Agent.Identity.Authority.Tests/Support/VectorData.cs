@@ -16,4 +16,7 @@ public static class VectorData
 
     public static TheoryData<string> ChannelProofCaseNames =>
         new(TestVectors.Instance.ChannelProof.Cases.Select(c => c.Name));
+
+    public static TheoryData<string> ChannelProofCaseWithOwnChallengeNames =>
+        new(TestVectors.Instance.ChannelProof.Cases.Where(c => c.Challenge is not null).Select(c => c.Name));
 }

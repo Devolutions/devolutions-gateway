@@ -5,10 +5,10 @@ use std::collections::hash_map::Entry;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::VerifyingKey;
+use p384::ecdsa::VerifyingKey;
 use uuid::Uuid;
 
-use super::{content_digest_header, sfv, verify_p256_signature};
+use super::{content_digest_header, sfv, verify_p384_signature};
 
 /// Endpoint a signature is verified for (the `tag` must match).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +150,7 @@ impl AuthenticatedIdentity {
 const MAX_WINDOW_SECS: i64 = 300;
 const CLOCK_TOLERANCE_SECS: i64 = 60;
 const NONCE_KEEP_SECS: i64 = 60;
-const PROFILE_ALG: &str = "ecdsa-p256-sha256";
+const PROFILE_ALG: &str = "ecdsa-p384-sha384";
 
 /// Verifies an RFC 9421-signed request per CONTRACT.agent-identity.md §6, checks in exactly the
 /// contract's order.
@@ -285,7 +285,7 @@ pub(crate) fn verify_request(
         }
     }
     let base = signature_base(method, content_digest, inner);
-    if !verify_p256_signature(&cert.public_key, base.as_bytes(), sig_bytes) {
+    if !verify_p384_signature(&cert.public_key, base.as_bytes(), sig_bytes) {
         return Err(Rejection::SignatureInvalid);
     }
 
@@ -387,7 +387,7 @@ mod tests {
     /// Verifies a request for `endpoint` at `now = 1000`, signed by a certificate valid over `validity` with a signature that never verifies.
     /// `SignatureInvalid` therefore means that step 4 accepted the certificate.
     fn step_4_outcome(endpoint: Endpoint, status: CertStatus, validity: (i64, i64)) -> Option<Rejection> {
-        let key = p256::ecdsa::SigningKey::from_slice(&[1; 32]).expect("valid P-256 scalar");
+        let key = p384::ecdsa::SigningKey::from_slice(&[1; 48]).expect("valid P-384 scalar");
         let cert = RegisteredCert {
             identity_id: Uuid::nil(),
             revoked: false,
@@ -403,7 +403,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         let signature_input = format!(
-            "sig=({components});created=1000;expires=1060;nonce=\"{}\";keyid=\"{}\";alg=\"ecdsa-p256-sha256\";tag=\"{}\"",
+            "sig=({components});created=1000;expires=1060;nonce=\"{}\";keyid=\"{}\";alg=\"ecdsa-p384-sha384\";tag=\"{}\"",
             URL_SAFE_NO_PAD.encode([0u8; 16]),
             URL_SAFE_NO_PAD.encode([0u8; 32]),
             endpoint.tag()
@@ -412,7 +412,8 @@ mod tests {
             endpoint,
             "POST",
             Some(signature_input.as_bytes()),
-            Some(format!("sig=:{}==:", "A".repeat(86)).as_bytes()),
+            // 96 zero bytes: `r = 0` is outside `[1, n − 1]`, so the signature never verifies.
+            Some(format!("sig=:{}:", "A".repeat(128)).as_bytes()),
             Some(content_digest_header(&[]).as_bytes()),
             &[],
             1000,
@@ -463,7 +464,7 @@ mod tests {
     #[test]
     fn rejects_extra_signature_parameters_including_bare_boolean() {
         let header = format!(
-            "sig=(\"@method\");created=100;expires=160;nonce=\"{}\";keyid=\"{}\";alg=\"ecdsa-p256-sha256\";tag=\"confirm\"",
+            "sig=(\"@method\");created=100;expires=160;nonce=\"{}\";keyid=\"{}\";alg=\"ecdsa-p384-sha384\";tag=\"confirm\"",
             URL_SAFE_NO_PAD.encode([0u8; 16]),
             URL_SAFE_NO_PAD.encode([0u8; 32])
         );
@@ -498,15 +499,15 @@ mod tests {
     }
 
     impl CheckInHeaders {
-        /// Well-formed headers whose byte sequences are 64 and 32 zero bytes in canonical base64 (RFC 4648 §4).
+        /// Well-formed headers whose byte sequences are 96 and 32 zero bytes in canonical base64 (RFC 4648 §4).
         fn well_formed() -> Self {
             Self {
                 signature_input: format!(
-                    "sig=(\"@method\" \"content-digest\");created=100;expires=160;nonce=\"{}\";keyid=\"{}\";alg=\"ecdsa-p256-sha256\";tag=\"check-in\"",
+                    "sig=(\"@method\" \"content-digest\");created=100;expires=160;nonce=\"{}\";keyid=\"{}\";alg=\"ecdsa-p384-sha384\";tag=\"check-in\"",
                     URL_SAFE_NO_PAD.encode([0u8; 16]),
                     URL_SAFE_NO_PAD.encode([0u8; 32])
                 ),
-                signature: format!("sig=:{}==:", "A".repeat(86)),
+                signature: format!("sig=:{}:", "A".repeat(128)),
                 content_digest: format!("sha-256=:{}=:", "A".repeat(43)),
             }
         }
@@ -535,8 +536,9 @@ mod tests {
 
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §signatures
     #[rstest]
-    #[case::signature_nonzero_trailing_bits(|h: &mut CheckInHeaders| h.signature = format!("sig=:{}B==:", "A".repeat(85)))]
-    #[case::signature_missing_padding(|h: &mut CheckInHeaders| h.signature = format!("sig=:{}:", "A".repeat(86)))]
+    // A 96-byte value has no padding and no trailing bits, so these encode 95 bytes; the signature length is checked only at step 5.
+    #[case::signature_nonzero_trailing_bits(|h: &mut CheckInHeaders| h.signature = format!("sig=:{}B=:", "A".repeat(126)))]
+    #[case::signature_missing_padding(|h: &mut CheckInHeaders| h.signature = format!("sig=:{}:", "A".repeat(127)))]
     #[case::digest_nonzero_trailing_bits(|h: &mut CheckInHeaders| h.content_digest = format!("sha-256=:{}B=:", "A".repeat(42)))]
     #[case::digest_missing_padding(|h: &mut CheckInHeaders| h.content_digest = format!("sha-256=:{}:", "A".repeat(43)))]
     #[case::repeated_signature_input_label(|h: &mut CheckInHeaders| h.signature_input = format!("{0}, {0}", h.signature_input))]

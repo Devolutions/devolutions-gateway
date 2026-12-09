@@ -1,5 +1,5 @@
 {
-  "private_key_pkcs8": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxX9emz51HKJMFCGrqX5OInby2wJew9nUcM40oGkUOg2hRANCAAQg8CWz0zJ+w0sZTLvRXPj6Cz6GBrwspv4gaIXtZhySJdp0ZdEq7PEipiYV/BRYIgba8+MxjgNR9UvO8OGhF/UL",
-  "public_key_sec1": "BCDwJbPTMn7DSxlMu9Fc+PoLPoYGvCym/iBohe1mHJIl2nRl0Srs8SKmJhX8FFgiBtrz4zGOA1H1S87w4aEX9Qs=",
-  "signature_base": "\"@method\": POST\n\"@signature-params\": (\"@method\");created=1790000000;expires=1790000060;nonce=\"EBESExQVFhcYGRobHB0eHw\";keyid=\"9T7LbsyWVkALFgAtl2E5ESBgMfMDbKbr_RT36B9OM7w\";alg=\"ecdsa-p256-sha256\";tag=\"connect\""
+  "private_key_pkcs8": "MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDAzM11CR89IF2+1Zxmpm9qKS8v/0o3ZA6isxPO0W4WpPVK7ToKlVENSsbef+2K/m4KhZANiAARYoqBSW0iqtvGvJGZcKBDApdBLv65ESMVUHvO2mbhyJkldsEsn4yuyHDsxxex6ZDOVCLZjkC10nqloWibUpZu5LXWwTTcL41nquKcWQAf35Pb/OKU10CwqHxsvwyEUhJs=",
+  "public_key_sec1": "BFiioFJbSKq28a8kZlwoEMCl0Eu/rkRIxVQe87aZuHImSV2wSyfjK7IcOzHF7HpkM5UItmOQLXSeqWhaJtSlm7ktdbBNNwvjWeq4pxZAB/fk9v84pTXQLCofGy/DIRSEmw==",
+  "signature_base": "\"@method\": POST\n\"@signature-params\": (\"@method\");created=1790000000;expires=1790000060;nonce=\"EBESExQVFhcYGRobHB0eHw\";keyid=\"FIotMKCu6Z1VQxCnz-l-k8vSAC9nuL1s3i5AaajNtw8\";alg=\"ecdsa-p384-sha384\";tag=\"connect\""
 }

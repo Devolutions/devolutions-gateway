@@ -1,43 +1,26 @@
 name: Setup Rust Cache
-description: Setup Rust dependency caching and optionally sccache for compilation caching
+description: Restore a job's Rust dependency cache, holding the Cargo registry and compiled dependencies, and save it at the end of the job
 author: Devolutions Architecture Team
 
 inputs:
-  sccache-enabled:
-    description: Enable sccache for compilation caching
-    default: 'true'
+  save:
+    description: Save the cache at the end of the job, unless the restored entry already matched exactly
+    default: 'false'
+  key:
+    description: Distinguishes jobs whose builds differ but run on the same job and runner, such as matrix entries
+    required: true
 
 runs:
   using: composite
 
   steps:
-    # cache-targets is disabled because sccache handles compiled artifacts.
-    # This only caches cargo registry and git dependencies, which are
-    # independent of the build profile, so it's safe for production builds.
+    # The entry holds the dependencies, not the workspace crates, which every commit may change.
+    # Its key covers the toolchain, Cargo manifests and lockfile, so an entry that misses still restores the closest one.
+    # Saving only where asked keeps the number of entries, and the space they take, small enough not to be evicted.
+    # The organization allows this action only as v2, v2.7.3 or v2.9.1, and v2.9.1 deletes the profiles inside a
+    # target-triple folder before saving, which v2.9.2 fixed, so the major-version tag is used.
     - name: Setup Rust cache
-      uses: Swatinem/rust-cache@v2.9.1
+      uses: Swatinem/rust-cache@v2
       with:
-        cache-targets: false
-
-    # ACTIONS_RESULTS_URL and ACTIONS_RUNTIME_TOKEN are internal GitHub Actions
-    # variables required by sccache's GHA cache backend. These variables are only
-    # accessible via process.env in Node.js, not as shell environment variables.
-    # We use github-script to forward them to subsequent steps.
-    - name: Configure sccache
-      if: ${{ inputs.sccache-enabled == 'true' }}
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('SCCACHE_GHA_ENABLED', 'on');
-          core.exportVariable('RUSTC_WRAPPER', 'sccache');
-          core.exportVariable('ACTIONS_CACHE_SERVICE_V2', 'on');
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL);
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN);
-
-    - name: Install sccache
-      if: ${{ inputs.sccache-enabled == 'true' }}
-      shell: pwsh
-      run: |
-        $Platform = @{'Windows'='win'; 'Linux'='linux'; 'macOS'='osx'}['${{ runner.os }}']
-        $Arch = @{'X64'='x64'; 'ARM64'='arm64'}['${{ runner.arch }}']
-        ${{ github.workspace }}/ci/install-sccache.ps1 -Platform $Platform -Architecture $Arch
+        key: ${{ inputs.key }}
+        save-if: ${{ inputs.save }}

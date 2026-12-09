@@ -335,8 +335,8 @@ public class ResponseBodiesTests
 
     private static X509Certificate2 SelfSignedRoot(DateTimeOffset notBefore, DateTimeOffset notAfter)
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        CertificateRequest request = new("CN=Test Agent Identity Root 2", key, HashAlgorithmName.SHA256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+        CertificateRequest request = new("CN=Test Agent Identity Root 2", key, HashAlgorithmName.SHA384);
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
 
         return request.CreateSelfSigned(notBefore, notAfter);

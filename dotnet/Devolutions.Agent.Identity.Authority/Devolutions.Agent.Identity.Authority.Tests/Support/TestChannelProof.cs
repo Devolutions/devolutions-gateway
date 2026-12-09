@@ -30,7 +30,7 @@ internal static class TestChannelProof
 
         return privateKey.SignData(
             input,
-            HashAlgorithmName.SHA256,
+            HashAlgorithmName.SHA384,
             DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
     }
 }

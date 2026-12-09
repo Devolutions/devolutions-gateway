@@ -1,5 +1,6 @@
 //! Process creation helpers for Windows execution.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,17 +13,19 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use win_api_wrappers::handle::Handle;
 use win_api_wrappers::process::{self, StartupInfo};
-use win_api_wrappers::security::attributes::SecurityAttributesInit;
 use win_api_wrappers::thread::{ThreadAttributeList, ThreadAttributeType};
 use win_api_wrappers::token::Token;
 use win_api_wrappers::utils::{self, CommandLine, Pipe, WideString};
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::System::Pipes::PeekNamedPipe;
 use windows::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, NORMAL_PRIORITY_CLASS, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+use super::elevated_env::ElevatedEnvironment;
+use super::plan_job::PlanJob;
 use super::user_env::UserEnv;
 use crate::event_channel::{OperationEventSink, OutputStream};
 use crate::executor::{
@@ -33,7 +36,7 @@ use crate::policy_security;
 
 /// How long a canceled process is given to exit after the graceful console
 /// ctrl event before it is forcefully terminated.
-const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(60);
+pub(super) const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(60);
 
 /// Granularity of the wait loop used to observe cancellation requests.
 const WAIT_SLICE_MS: u32 = 500;
@@ -63,6 +66,15 @@ impl<'a> OutputCapture<'a> {
     }
 }
 
+/// Whether a process runs with an elevated token, and the environment block it gets.
+#[derive(Clone, Copy)]
+pub(super) enum ChildEnvironment<'a> {
+    /// The process runs with the user's standard token and gets the user's own environment, loaded when the process is created.
+    User,
+    /// The process runs with an elevated token, so its executable must be one only administrators can change, and it gets this fixed environment.
+    Elevated(&'a ElevatedEnvironment),
+}
+
 /// Create a process under the given token and wait for exit.
 ///
 /// This is the unified process-creation path used by both SYSTEM and current-user modes.
@@ -75,22 +87,41 @@ impl<'a> OutputCapture<'a> {
 ///
 /// Returns the process exit code and (when captured) its output.
 ///
+/// A process whose token is elevated must be given [`ChildEnvironment::Elevated`], so that it never inherits variables the user controls.
+///
 /// When `cancel` is provided and fires while the process is running, the process is
 /// stopped (gracefully first, forcefully after [`CANCEL_GRACE_PERIOD`]) and an error
 /// chain containing [`OperationCanceled`] is returned.
+///
+/// With a `job`, the process enters the job before it runs any code, so its descendants belong to the job too.
+/// Cancellation and the operation timeout then end the whole job, not only this process.
+/// A process that can't enter the job is ended and the call fails.
 #[allow(clippy::cast_possible_wrap)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent aspect of one spawn, and the callers pass them by name; grouping them would only move the list"
+)]
 pub(super) fn create_process(
     token: &Token,
     command: &[String],
     session_id: u32,
     capture: OutputCapture<'_>,
-    requires_elevation: bool,
+    environment: ChildEnvironment<'_>,
     process_started: Option<ProcessStartedCallback>,
     cancel: Option<&CancellationToken>,
+    job: Option<&PlanJob>,
 ) -> anyhow::Result<ExecutionOutput> {
-    // Reject an already-canceled token before any setup or spawn so a cancellation
-    // arriving between plan stages never launches the next command. Races with a
-    // cancellation arriving after this check are handled by the wait loop below.
+    let requires_elevation = matches!(environment, ChildEnvironment::Elevated(_));
+
+    // SECURITY: An elevated process that inherits the user's environment loads code the user chose, such as a .NET profiler or startup hook, or PowerShell modules from the user's folders.
+    // UNTESTED: A standard plan run with an elevated token is refused here, as `run_plan` already refuses it.
+    // Tests can't obtain an elevated token; check with a broker started from an elevated shell in user mode.
+    if !requires_elevation && token.is_elevated().context("failed to query process token elevation")? {
+        bail!("an elevated process must not be created with the user's environment");
+    }
+
+    // Reject an already-canceled token before any setup or spawn so a cancellation arriving between plan stages never launches the next command.
+    // A cancellation arriving after this check is caught by the check just before the spawn, or else by the wait loop below.
     if let Some(cancel) = cancel
         && cancel.is_cancelled()
     {
@@ -115,7 +146,23 @@ pub(super) fn create_process(
     // `_exe_guard` keeps the executable opened as the target user pinned (and, when
     // elevation is required, verified) until this function returns, i.e. after the spawned
     // process has finished. The service account only launches the guard's final local path.
-    let (resolved_exe, _exe_guard) = resolve_executable(exe_name, &user_env, requires_elevation)?;
+    let (resolved_exe, _exe_guard) = match job {
+        // A plan with a job is a LocalSystem Chocolatey plan, which holds the turn of such plans, so another process that holds up the open, for example with an oplock on `cmd.exe`, which every user can read, must refuse the plan rather than keep later plans waiting.
+        // UNTESTED: The bound ends the wait only when `CancelSynchronousIo` reaches it, which held in every isolated run of its oplock test but not under the full suite's load, where the cancellation waited for the oplock's release; DGW-538 tracks giving up on a wait that can't be interrupted.
+        // The process creation's own open of the executable isn't held up, since Windows grants the oplocks that make an open wait only on a file nobody else has open, and the guard stays open until the process exists.
+        // When changing this, run `opening_the_executable_of_a_plan_with_a_job_returns_when_canceled` alone, and check that the guard is taken before the process is created and kept until then.
+        Some(_) => {
+            let never_canceled = CancellationToken::new();
+            super::interruptible::run_interruptible(
+                "open-local-system-executable",
+                || format!("opening the executable '{exe_name}' of the LocalSystem Chocolatey run"),
+                cancel.unwrap_or(&never_canceled),
+                super::LOCAL_SYSTEM_CHECK_DEADLINE,
+                |_| resolve_executable(exe_name, &user_env, requires_elevation),
+            )?
+        }
+        None => resolve_executable(exe_name, &user_env, requires_elevation)?,
+    };
 
     info!(
         exe = %resolved_exe.display(),
@@ -134,35 +181,29 @@ pub(super) fn create_process(
     // Capture pipes are only set up when requested. They must be kept alive through
     // process creation, and the child's ends closed afterwards so the reader sees EOF.
     //
-    // Strict sinks create every end non-inheritable and later make only the child's own ends
-    // inheritable (see `StrictSpawn`), so the read ends can never be inherited by any child.
+    // The read ends are never inheritable.
+    // The child's ends are inheritable only during the window described at `CaptureSpawn::begin`.
     let strict_sink = event_sink.filter(|sink| sink.is_strict());
     let strict_capture = capture && strict_sink.is_some();
-    let inheritable = SecurityAttributesInit {
-        inherit_handle: true,
-        ..Default::default()
-    }
-    .init();
-    let pipe_attributes = if strict_capture { None } else { Some(&inheritable) };
     let (stdout_read, stderr_read, held_write_ends, held_stdin_read) = if capture {
-        let (out_read, out_write) =
-            Pipe::new_anonymous(pipe_attributes, 0).context("failed to create stdout capture pipe")?;
-        let (err_read, err_write) =
-            Pipe::new_anonymous(pipe_attributes, 0).context("failed to create stderr capture pipe")?;
-        // Empty stdin (write end closed immediately so the child reads EOF).
-        let (in_read, in_write) = Pipe::new_anonymous(pipe_attributes, 0).context("failed to create stdin pipe")?;
-        drop(in_write);
+        let CapturePipes {
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            stdin_read,
+        } = CapturePipes::new()?;
 
         startup_info.flags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        startup_info.std_input = in_read.handle.raw();
-        startup_info.std_output = out_write.handle.raw();
-        startup_info.std_error = err_write.handle.raw();
+        startup_info.std_input = stdin_read.handle.raw();
+        startup_info.std_output = stdout_write.handle.raw();
+        startup_info.std_error = stderr_write.handle.raw();
 
         (
-            Some(out_read),
-            Some(err_read),
-            Some((out_write, err_write)),
-            Some(in_read),
+            Some(stdout_read),
+            Some(stderr_read),
+            Some((stdout_write, stderr_write)),
+            Some(stdin_read),
         )
     } else {
         (None, None, None, None)
@@ -170,15 +211,31 @@ pub(super) fn create_process(
 
     // `CREATE_NEW_PROCESS_GROUP` makes the child's PID a process group ID so a
     // console ctrl event can later target the whole group for graceful cancellation.
-    let creation_flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | NORMAL_PRIORITY_CLASS;
+    // A process that goes into a job starts suspended, so that it enters the job before it runs any code.
+    //
+    // UNTESTED: The process enters the job before it runs any code.
+    // A process that ran first could start a child that outlives the plan outside the job, and the plan would neither wait for it nor end it.
+    // A test can't tell: the assignment wins the race against the startup of the processes the tests use even without `CREATE_SUSPENDED`.
+    // When changing this, check that the flag is set whenever a job is given and that the thread is resumed only after the assignment.
+    let creation_flags = CREATE_NEW_CONSOLE
+        | CREATE_NEW_PROCESS_GROUP
+        | NORMAL_PRIORITY_CLASS
+        | if job.is_some() {
+            CREATE_SUSPENDED
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
 
     debug!("Calling process::create_process_as_user");
 
-    // Strict capture: restrict inheritance to the child's three std handles, for as short
-    // a window as possible. Dropped (clearing the inherit flags) right after creation.
-    let strict_spawn = match (&held_write_ends, &held_stdin_read) {
-        (Some((out_write, err_write)), Some(in_read)) if strict_capture => Some(
-            StrictSpawn::begin(
+    // The ignored test `local_system_captures_a_child_spawned_into_a_user_session`, which CI runs as LocalSystem, covers a capturing spawn from session 0 into a user's session.
+    // It spawns with the session token directly, so the token elevation checks in `run_plan` are not part of it.
+    //
+    // Restrict inheritance to the child's three std handles, for as short a window as possible.
+    // The guard is dropped, clearing the inherit flags, right after creation.
+    let capture_spawn = match (&held_write_ends, &held_stdin_read) {
+        (Some((out_write, err_write)), Some(in_read)) => Some(
+            CaptureSpawn::begin(
                 [&in_read.handle, &out_write.handle, &err_write.handle],
                 &mut startup_info,
             )
@@ -187,20 +244,30 @@ pub(super) fn create_process(
         _ => None,
     };
 
+    // Taking the capture lock can wait for another spawn's process creation.
+    // A cancellation that arrived during that wait must not launch the command, which could already start an installer.
+    // The check at the top of this function cannot see it.
+    // Dropping the guard on this path clears the inherit flags as usual.
+    if let Some(cancel) = cancel
+        && cancel.is_cancelled()
+    {
+        return Err(anyhow::Error::new(OperationCanceled));
+    }
+
     let spawn_result = process::create_process_as_user(
         Some(token),
         Some(&resolved_exe),
         Some(&cmd_line),
         None,
         None,
-        // Inherit handles only when capturing (so the child receives the pipe ends).
-        capture,
+        // A handle list requires inheritance, and a capturing spawn always has one.
+        capture_spawn.is_some(),
         creation_flags,
-        Some(&user_vars),
+        Some(environment_block(environment, &user_vars)),
         None,
         &mut startup_info,
     );
-    drop(strict_spawn);
+    drop(capture_spawn);
 
     let process_info = match spawn_result {
         Ok(info) => info,
@@ -220,6 +287,9 @@ pub(super) fn create_process(
             });
         }
     };
+    if let Some(job) = job {
+        start_in_job(job, &process_info)?;
+    }
     let started_at = Utc::now();
     if let Some(process_started) = process_started {
         process_started(started_at);
@@ -250,8 +320,10 @@ pub(super) fn create_process(
         );
         completeness.mark_now();
     }
-    // Strict sinks use polling readers that can be stopped; a descendant that inherited a
-    // write end can otherwise keep a blocking read pending after the child exited.
+    // Strict sinks and plans with a job use polling readers that can be stopped, since a descendant that inherited a write end can otherwise keep a blocking read pending after the child exited.
+    // A plan with a job is a LocalSystem Chocolatey plan, which holds the lock that runs one such plan at a time, and usually the machine `TEMP` cleanup folders, until it ends, so a process it leaves running must not keep it waiting for output.
+    // The stopped readers close the read ends, so that process's later writes to its output fail and aren't captured.
+    let bounded_drain = strict_sink.is_some() || job.is_some();
     let reader_stop = ReaderStop::default();
     let _stop_on_drop = StopOnDrop(reader_stop.clone());
     let stdout_reader = stdout_read.map(|pipe| {
@@ -259,7 +331,7 @@ pub(super) fn create_process(
             pipe,
             event_sink.cloned(),
             OutputStream::Stdout,
-            strict_sink.map(|_| reader_stop.clone()),
+            bounded_drain.then(|| reader_stop.clone()),
         )
     });
     let stderr_reader = stderr_read.map(|pipe| {
@@ -267,18 +339,18 @@ pub(super) fn create_process(
             pipe,
             event_sink.cloned(),
             OutputStream::Stderr,
-            strict_sink.map(|_| reader_stop.clone()),
+            bounded_drain.then(|| reader_stop.clone()),
         )
     });
 
     let deadline = Instant::now() + OperationTracker::operation_timeout();
-    // Whenever the loop breaks, the process has exited (or was terminated). Readers then
-    // reach EOF unless a descendant retains a write end; strict sinks bound that wait below.
+    // Whenever the loop breaks, the process has exited or was terminated.
+    // The readers then reach EOF unless a descendant retains a write end, a wait that strict sinks and plans with a job bound below.
     let outcome = loop {
         if let Some(cancel) = cancel
             && cancel.is_cancelled()
         {
-            stop_canceled_process(&process_info, session_id)?;
+            stop_canceled_process(&process_info, session_id, job)?;
             break WaitOutcome::Canceled;
         }
 
@@ -297,20 +369,31 @@ pub(super) fn create_process(
                 pid = process_info.process_id,
                 "Process timed out; terminating"
             );
-            process_info
-                .process
-                .terminate(1)
-                .context("failed to terminate timed-out process")?;
+            // UNTESTED: The operation timeout ends the whole job of a plan that has one, and only the root process of a plan without one.
+            // The timeout is a constant that tests can't shorten, so no test reaches this branch; check that the two arms stay in step with `stop_canceled_process`, which ends the job for cancellation.
+            match job {
+                Some(job) => job
+                    .terminate()
+                    .context("failed to terminate the timed-out plan's job")?,
+                None => process_info
+                    .process
+                    .terminate(1)
+                    .context("failed to terminate timed-out process")?,
+            }
             let _ = process_info.process.wait(None);
             break WaitOutcome::TimedOut;
         }
     };
 
     // Join the reader threads on every outcome so they are never left detached.
-    let drain = strict_sink.map(|sink| PostExitDrain {
+    // UNTESTED: Only a plan with a job whose process exited on its own lets a cancellation end the drain early, so that its job, which the cancellation ends right after, doesn't keep running for the rest of the drain.
+    // Without a job, the cancellation has nothing left to end, and on a cancellation or a timeout the process, or the plan's job, is already ended, so the readers reach EOF unless a descendant outside a job keeps a write end; ending the drain at once in these cases would drop output still in the pipes.
+    // No test checks which runs pass the cancellation on; when changing this, check a cancellation after the exit with and without a job, and one that stops the process.
+    let drain = bounded_drain.then_some(PostExitDrain {
         stop: &reader_stop,
-        sink,
+        sink: event_sink,
         timeout: POST_EXIT_DRAIN_TIMEOUT,
+        cancel: cancel.filter(|_| job.is_some() && matches!(outcome, WaitOutcome::Exited)),
     });
     let (stdout_tail, stderr_tail) = drain_readers(stdout_reader, stderr_reader, drain);
     let readers_complete =
@@ -346,6 +429,17 @@ pub(super) fn create_process(
     }
 }
 
+/// Returns the environment block of a process created with `environment`, given the user's own `user_vars`.
+fn environment_block<'a>(
+    environment: ChildEnvironment<'a>,
+    user_vars: &'a HashMap<String, String>,
+) -> &'a HashMap<String, String> {
+    match environment {
+        ChildEnvironment::User => user_vars,
+        ChildEnvironment::Elevated(elevated) => elevated.vars(),
+    }
+}
+
 /// How the wait loop in [`create_process`] concluded.
 enum WaitOutcome {
     /// The process exited on its own.
@@ -358,7 +452,7 @@ enum WaitOutcome {
 
 /// Whether strict output capture may report a stream as complete.
 ///
-/// `StrictSpawn` keeps the broker's read ends and unrelated handles out of the child, but
+/// `CaptureSpawn` keeps the broker's read ends and unrelated handles out of the child, but
 /// the child's own pipe ends are inheritable between `begin` and `Drop`, and the Agent
 /// process creates other children with unrestricted handle inheritance that no lock held
 /// here can exclude. Such a child could inherit a write end, inject output, or hold the pipe
@@ -366,15 +460,55 @@ enum WaitOutcome {
 /// captured output.
 const STRICT_CAPTURE_COMPLETION_TRUSTED: bool = false;
 
-/// Serializes the inheritable window of strict spawns against each other.
-static STRICT_SPAWN_LOCK: Mutex<()> = Mutex::new(());
-
-/// Restricts a strict capture spawn to the child's three std handles.
+/// Serializes the inheritable window of capturing spawns against each other.
 ///
-/// The handles are made inheritable only for the lifetime of this value, and
-/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensures no other inheritable handle of the process
-/// reaches the child.
-struct StrictSpawn {
+/// With the window serialized, at most one spawn's three child ends are inheritable at any moment.
+/// That limits what a child created elsewhere in the process with unrestricted inheritance can take.
+/// Concurrent capturing spawns cannot inherit each other's ends anyway, because each passes a handle list.
+static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Holds off capturing spawns, so that a process created with unrestricted inheritance meanwhile inherits none of their ends.
+pub(crate) fn lock_capture_spawns() -> std::sync::MutexGuard<'static, ()> {
+    CAPTURE_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The pipes of one captured child: the broker's read ends and the child's ends.
+///
+/// Every end is non-inheritable.
+/// [`CaptureSpawn`] makes the child's ends inheritable for the spawn only.
+/// The stdin pipe's write end is closed at creation so the child reads EOF.
+struct CapturePipes {
+    stdout_read: Pipe,
+    stdout_write: Pipe,
+    stderr_read: Pipe,
+    stderr_write: Pipe,
+    stdin_read: Pipe,
+}
+
+impl CapturePipes {
+    fn new() -> anyhow::Result<Self> {
+        let (stdout_read, stdout_write) =
+            Pipe::new_anonymous(None, 0).context("failed to create stdout capture pipe")?;
+        let (stderr_read, stderr_write) =
+            Pipe::new_anonymous(None, 0).context("failed to create stderr capture pipe")?;
+        let (stdin_read, stdin_write) = Pipe::new_anonymous(None, 0).context("failed to create stdin pipe")?;
+        drop(stdin_write);
+
+        Ok(Self {
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            stdin_read,
+        })
+    }
+}
+
+/// Restricts a capturing spawn to the child's three std handles.
+///
+/// The handles are made inheritable only for the lifetime of this value.
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` ensures no other inheritable handle of the process reaches the child.
+struct CaptureSpawn {
     handles: [HANDLE; 3],
     // Owns the memory `startup_info.attribute_list` points into; must outlive the spawn.
     _attributes: ThreadAttributeList,
@@ -382,9 +516,21 @@ struct StrictSpawn {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-impl StrictSpawn {
+impl CaptureSpawn {
     fn begin(handles: [&Handle; 3], startup_info: &mut StartupInfo) -> anyhow::Result<Self> {
-        let lock = STRICT_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        tests::CAPTURE_LOCK_WAITERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::thread::current().id());
+
+        // UNTESTED: that no other child of the Agent inherits this spawn's child ends.
+        // Other Agent components create children with unrestricted handle inheritance, for example `std::process::Command`, which takes its own lock, not this one.
+        // No lock here excludes those spawns.
+        // Between making the child's ends inheritable and clearing them, such a child can inherit this spawn's child ends (stdin read, stdout write, stderr write), never the broker's read ends.
+        // It could then write into, or hold open, the operation's output.
+        // Check every place the Agent creates processes when changing this window or what is inheritable inside it.
+        let lock = CAPTURE_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let handles = handles.map(Handle::raw);
 
         let handle_list = ThreadAttributeType::HandleList(handles.to_vec());
@@ -406,7 +552,7 @@ impl StrictSpawn {
     }
 }
 
-impl Drop for StrictSpawn {
+impl Drop for CaptureSpawn {
     fn drop(&mut self) {
         for handle in self.handles {
             if let Err(error) = set_inheritable(handle, false) {
@@ -474,7 +620,7 @@ fn join_output_reader(handle: std::thread::JoinHandle<ReaderResult>) -> ReaderRe
     })
 }
 
-/// How long a strict sink waits, after the process exited, for the readers to reach EOF.
+/// How long a strict sink, or a plan with a job, waits after the process exited for the readers to reach EOF.
 ///
 /// A descendant that inherited a write end can keep the pipe open indefinitely; output
 /// is then declared incomplete rather than waiting for it.
@@ -506,15 +652,16 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Post-exit wait configuration for strict sinks.
+/// Post-exit wait configuration for strict sinks and plans with a job.
 struct PostExitDrain<'a> {
     stop: &'a ReaderStop,
-    sink: &'a OperationEventSink,
+    sink: Option<&'a OperationEventSink>,
     timeout: Duration,
+    /// Ends the wait early, so that a plan's job, which a cancellation after the process exited ends, isn't kept running for the rest of `timeout`.
+    cancel: Option<&'a CancellationToken>,
 }
 
-/// Join both readers; with `drain`, first give them `timeout` to reach EOF and otherwise
-/// mark the output incomplete and stop them.
+/// Join both readers; with `drain`, first give them `timeout` to reach EOF, or until `cancel` fires, and otherwise mark the output incomplete and stop them.
 ///
 /// Stopping is race-free because polling readers check the request on every iteration
 /// instead of blocking inside `ReadFile`, so the joins below always return.
@@ -527,12 +674,15 @@ fn drain_readers(
         let deadline = Instant::now() + drain.timeout;
         let all_finished =
             || stdout.as_ref().is_none_or(|h| h.is_finished()) && stderr.as_ref().is_none_or(|h| h.is_finished());
-        while !all_finished() && Instant::now() < deadline {
+        let canceled = || drain.cancel.is_some_and(CancellationToken::is_cancelled);
+        while !all_finished() && Instant::now() < deadline && !canceled() {
             std::thread::sleep(READER_POLL_INTERVAL);
         }
         if !all_finished() {
             warn!("Output pipes stayed open after process exit; output is incomplete");
-            drain.sink.mark_incomplete();
+            if let Some(sink) = drain.sink {
+                sink.mark_incomplete();
+            }
             drain.stop.stop();
         }
     }
@@ -698,23 +848,57 @@ fn resolve_executable(
     bail!("trusted executable '{exe_name}' not found in target user PATH");
 }
 
+/// Make a process created suspended run, once it is in `job`.
+///
+/// A process that can't enter the job, or can't be resumed, is ended instead, because it would otherwise run outside the job or never run.
+fn start_in_job(job: &PlanJob, process_info: &process::ProcessInformation) -> anyhow::Result<()> {
+    let started = job
+        .assign(&process_info.process)
+        .context("failed to assign the process to the plan's job")
+        .and_then(|()| {
+            process_info
+                .thread
+                .resume()
+                .context("failed to resume the process in the plan's job")
+        });
+    if let Err(error) = started {
+        // UNTESTED: A process that can't be assigned to the job or resumed is ended, and the call fails.
+        // A process that kept running would run outside the job, or stay suspended and never exit, and tests can't make the assignment or the resume fail.
+        // When changing this, check that every failure path ends the process and returns the error.
+        // A suspended process that was not ended never exits, so waiting for it would hang.
+        match process_info.process.terminate(1) {
+            Ok(()) => {
+                let _ = process_info.process.wait(None);
+            }
+            Err(terminate_error) => {
+                warn!(
+                    error = format!("{terminate_error:#}"),
+                    "Failed to end a process that could not enter the plan's job"
+                );
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Stop a process whose operation was canceled.
 ///
 /// Attempts a graceful stop first by delivering a `CTRL_BREAK_EVENT` to the child's
 /// process group, then waits up to [`CANCEL_GRACE_PERIOD`] for the process to exit.
-/// If the event cannot be delivered or the grace period elapses, the root process is
-/// forcefully terminated.
 ///
-/// Only the root process is terminated on fallback — deliberately. Package managers
-/// spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install
-/// mid-way can corrupt the system; letting an in-flight installer finish is preferred
-/// over guaranteeing the whole tree dies (job-object based tree termination was
-/// considered and rejected for this reason).
-fn stop_canceled_process(process_info: &process::ProcessInformation, session_id: u32) -> anyhow::Result<()> {
+/// With a `job`, the whole job is then ended, whether or not the process exited after the event.
+/// Without one, only the root process is terminated, and only if the event could not be delivered or the grace period elapsed.
+/// Package managers spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install mid-way can corrupt the system, so a plan without a job lets an in-flight installer finish rather than guaranteeing that the whole tree dies.
+fn stop_canceled_process(
+    process_info: &process::ProcessInformation,
+    session_id: u32,
+    job: Option<&PlanJob>,
+) -> anyhow::Result<()> {
     let pid = process_info.process_id;
     info!(session_id, pid, "Cancellation requested; stopping process");
 
-    match send_ctrl_break(pid) {
+    let exited_after_event = match send_ctrl_break(pid) {
         Ok(()) => {
             let grace_ms = u32::try_from(CANCEL_GRACE_PERIOD.as_millis()).expect("grace period fits into u32");
             if process_info
@@ -724,9 +908,11 @@ fn stop_canceled_process(process_info: &process::ProcessInformation, session_id:
                 != WAIT_TIMEOUT
             {
                 info!(session_id, pid, "Canceled process exited after ctrl event");
-                return Ok(());
+                true
+            } else {
+                warn!(session_id, pid, "Canceled process ignored ctrl event; terminating");
+                false
             }
-            warn!(session_id, pid, "Canceled process ignored ctrl event; terminating");
         }
         Err(error) => {
             warn!(
@@ -735,7 +921,28 @@ fn stop_canceled_process(process_info: &process::ProcessInformation, session_id:
                 error = format!("{error:#}"),
                 "Failed to deliver ctrl event to canceled process; terminating"
             );
+            false
         }
+    };
+
+    // UNTESTED: What a canceled plan leaves running differs between plans with a job and plans without one.
+    // A plan with a job ends every process it started, including an installer child that is mid-way, which can corrupt that installation.
+    // A package's MSI runs in the Windows Installer service, outside the job, so ending the job does not reach it.
+    // Only LocalSystem Chocolatey plans have a job, and tests can't obtain the elevated or LocalSystem token such a plan needs, so only the job mechanics are tested, not this choice.
+    // A plan without a job ends only its root process, so its installer children keep running.
+    // They run in the requester's session, where the user can answer an installer window or end it.
+    // An orphaned MSI installer also holds the Windows Installer mutex, which blocks later MSI installs until it exits or an administrator ends it.
+    // Check both cases when changing this function, and weigh interrupting an installation against orphaning it.
+    if let Some(job) = job {
+        job.terminate().context("failed to terminate the canceled plan's job")?;
+        if !exited_after_event {
+            let _ = process_info.process.wait(None);
+        }
+        info!(session_id, pid, "Canceled plan's processes terminated");
+        return Ok(());
+    }
+    if exited_after_event {
+        return Ok(());
     }
 
     process_info
@@ -801,20 +1008,26 @@ fn is_trusted_winget_path(candidate: &Path, env: &UserEnv<'_>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::executor::windows) mod tests {
     use std::collections::HashMap;
 
     use now_policy_api::event_channel::EventFrame;
     use win_api_wrappers::identity::sid::Sid;
+    use win_api_wrappers::process::Process;
     use win_api_wrappers::security::acl::{
         Acl, ExplicitAccess, InheritableAcl, InheritableAclKind, Trustee, set_named_security_info,
     };
+    use win_api_wrappers::security::attributes::SecurityAttributesInit;
     use win_api_wrappers::str::U16CString;
     use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::Security::Authorization::{GRANT_ACCESS, SE_FILE_OBJECT};
     use windows::Win32::Security::{NO_INHERITANCE, WinWorldSid};
 
     use super::*;
+    use crate::impersonation::tests::current_process_token;
+
+    /// Threads that entered `CaptureSpawn::begin`, recorded just before it takes `CAPTURE_SPAWN_LOCK`, so a test can act while one of them waits on it.
+    pub(super) static CAPTURE_LOCK_WAITERS: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
@@ -862,8 +1075,9 @@ mod tests {
 
         let drain = PostExitDrain {
             stop: &stop,
-            sink: &sink,
+            sink: Some(&sink),
             timeout: Duration::from_secs(5),
+            cancel: None,
         };
         let (stdout, _) = drain_readers(Some(reader), None, Some(drain));
         assert!(stdout.expect("stdout result").complete);
@@ -897,8 +1111,9 @@ mod tests {
         let started = Instant::now();
         let drain = PostExitDrain {
             stop: &stop,
-            sink: &sink,
+            sink: Some(&sink),
             timeout: Duration::from_millis(300),
+            cancel: None,
         };
         // The write end stays open, as when a descendant inherited it: the join must
         // still return, with the reader stopped rather than blocked forever.
@@ -915,9 +1130,110 @@ mod tests {
         drop(retained_write);
     }
 
+    // oracle: regression DGW-535
+    #[test]
+    #[ignore = "reliable only when run alone: under the full suite's load, the cancellation can't interrupt the held open"]
+    fn opening_the_executable_of_a_plan_with_a_job_returns_when_canceled() {
+        use crate::executor::windows::machine_temp::tests::HeldFile;
+
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let exe = temp.path().join("held.exe");
+        std::fs::write(&exe, "planted").expect("plant the executable");
+        let command = vec![exe.display().to_string()];
+        let held = HeldFile::new(&exe);
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
+        let cancel = CancellationToken::new();
+        let spawning = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                let job = PlanJob::create().expect("create the job");
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(false, None),
+                    child_environment(elevated.as_ref()),
+                    None,
+                    Some(&cancel),
+                    Some(&job),
+                )
+                .map(drop)
+            }
+        });
+
+        std::thread::sleep(Duration::from_secs(1));
+        cancel.cancel();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !spawning.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = spawning.is_finished();
+        // Releasing the oplock lets an open that ignores the cancellation go on, so the join below returns either way.
+        drop(held);
+        let outcome = spawning.join().expect("the spawning thread");
+        assert!(
+            finished,
+            "opening an executable held with an oplock kept a canceled plan waiting"
+        );
+        let error = outcome.expect_err("a canceled plan must not start");
+        assert!(error.chain().any(|cause| cause.is::<OperationCanceled>()), "{error:#}");
+    }
+
+    // oracle: mutant a post-exit drain that ignores a cancellation
+    #[test]
+    fn a_canceled_post_exit_drain_stops_the_readers_at_once() {
+        use std::io::Write as _;
+
+        let stop = ReaderStop::default();
+        let (read, mut retained_write) = Pipe::new_anonymous(None, 0).expect("create pipe");
+        retained_write.write_all(b"partial").expect("write to pipe");
+        let reader = spawn_output_reader(read, None, OutputStream::Stdout, Some(stop.clone()));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let started = Instant::now();
+        // The write end stays open, as when a descendant inherited it, so only the cancellation ends the wait before its timeout.
+        let drain = PostExitDrain {
+            stop: &stop,
+            sink: None,
+            timeout: Duration::from_secs(60),
+            cancel: Some(&cancel),
+        };
+        let (stdout, _) = drain_readers(Some(reader), None, Some(drain));
+
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a canceled drain waited for its timeout"
+        );
+        assert!(!stdout.expect("stdout result").complete);
+        drop(retained_write);
+    }
+
+    // oracle: regression DGW-516
+    #[test]
+    fn capture_pipes_are_created_non_inheritable() {
+        use windows::Win32::Foundation::GetHandleInformation;
+
+        let pipes = CapturePipes::new().expect("create capture pipes");
+        for (name, pipe) in [
+            ("stdout read", &pipes.stdout_read),
+            ("stdout write", &pipes.stdout_write),
+            ("stderr read", &pipes.stderr_read),
+            ("stderr write", &pipes.stderr_write),
+            ("stdin read", &pipes.stdin_read),
+        ] {
+            let mut flags = 0u32;
+            // SAFETY: `pipe` owns a valid handle and `flags` is a live out-pointer.
+            unsafe { GetHandleInformation(pipe.handle.raw(), &mut flags) }.expect("query handle flags");
+            assert_eq!(flags & HANDLE_FLAG_INHERIT.0, 0, "{name} end is inheritable");
+        }
+    }
+
     // oracle: mutant inherited read ends or leaked inheritable write ends after spawn
     #[test]
-    fn strict_spawn_makes_only_child_ends_inheritable_and_clears_them_on_drop() {
+    fn capture_spawn_makes_only_child_ends_inheritable_and_clears_them_on_drop() {
         use windows::Win32::Foundation::GetHandleInformation;
 
         fn is_inheritable(handle: &Handle) -> bool {
@@ -933,12 +1249,27 @@ mod tests {
         assert!(!is_inheritable(&out_read.handle), "pipes start non-inheritable");
 
         let mut startup_info = StartupInfo::default();
-        let spawn = StrictSpawn::begin(
+        let spawn = CaptureSpawn::begin(
             [&in_read.handle, &out_write.handle, &err_write.handle],
             &mut startup_info,
         )
-        .expect("begin strict spawn");
+        .expect("begin capture spawn");
         assert!(startup_info.attribute_list.is_some());
+        let ThreadAttributeType::HandleList(listed) = &spawn._handle_list else {
+            panic!("the guard must carry a handle list");
+        };
+        // The attribute does not depend on the order of the list.
+        assert_eq!(listed.len(), 3, "the handle list must hold exactly three entries");
+        for (name, end) in [
+            ("stdin read", &in_read.handle),
+            ("stdout write", &out_write.handle),
+            ("stderr write", &err_write.handle),
+        ] {
+            assert!(
+                listed.contains(&end.raw()),
+                "the handle list lacks the {name} child end"
+            );
+        }
         assert!(is_inheritable(&in_read.handle));
         assert!(is_inheritable(&out_write.handle));
         assert!(is_inheritable(&err_write.handle));
@@ -958,15 +1289,359 @@ mod tests {
         assert!(!join_output_reader(handle).complete);
     }
 
-    // UNTESTED: that a real child created by `create_process` with a strict sink receives
-    // only its three std handles (the handle-list restriction) and that the broker's read
-    // ends are never inherited; only the inheritance flags are checked above. Also untested:
-    // anonymous-pipe EOF with real child processes, and the post-exit drain against a real
-    // descendant holding an inherited write end (only an in-process retained write end is
-    // exercised). Strict captured output is deliberately never completed
-    // (`STRICT_CAPTURE_COMPLETION_TRUSTED`); legacy sinks still block in `ReadFile` and wait
-    // for such a descendant until it exits or the operation times out. Check these when
-    // changing handle inheritance, the reader threads, or the spawn/drain in `create_process`.
+    /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the test's token is elevated, as for an administrator without UAC.
+    pub(in crate::executor::windows) fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
+        token.is_elevated().expect("query token elevation").then(|| {
+            ElevatedEnvironment::create(None, &token_user(token).lookup_account(None))
+                .expect("build the elevated environment")
+        })
+    }
+
+    pub(in crate::executor::windows) fn child_environment(
+        elevated: Option<&ElevatedEnvironment>,
+    ) -> ChildEnvironment<'_> {
+        elevated.map_or(ChildEnvironment::User, ChildEnvironment::Elevated)
+    }
+
+    // oracle: mutant cancellation arriving while waiting for the capture lock still launches the command
+    #[test]
+    fn cancellation_while_waiting_for_the_capture_lock_launches_nothing() {
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let command = vec![
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "Start-Sleep -Seconds 30".to_owned(),
+        ];
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
+        let cancel = CancellationToken::new();
+        let started = Arc::new(AtomicBool::new(false));
+
+        let lock = CAPTURE_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let spawned = std::thread::spawn({
+            let cancel = cancel.clone();
+            let started = Arc::clone(&started);
+            move || {
+                let process_started: ProcessStartedCallback = Arc::new(move |_| started.store(true, Ordering::SeqCst));
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(true, None),
+                    child_environment(elevated.as_ref()),
+                    Some(process_started),
+                    Some(&cancel),
+                    None,
+                )
+            }
+        });
+        // Canceling only once the worker reaches the lock means it has passed the check at the top of `create_process`.
+        let worker = spawned.thread().id();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !CAPTURE_LOCK_WAITERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&worker)
+        {
+            if spawned.is_finished() {
+                if let Err(error) = spawned.join().expect("spawn thread") {
+                    panic!("the spawn failed before reaching the capture lock: {error:#}");
+                }
+                panic!("the spawn returned before reaching the capture lock");
+            }
+            if deadline <= Instant::now() {
+                // Canceling first keeps the worker from launching the command once the panic releases the lock.
+                cancel.cancel();
+                panic!("the spawn did not reach the capture lock within 30 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.cancel();
+        drop(lock);
+
+        let error = spawned
+            .join()
+            .expect("spawn thread")
+            .expect_err("a canceled spawn must fail");
+        assert!(
+            error.chain().any(|cause| cause.is::<OperationCanceled>()),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "a process was created after the cancellation"
+        );
+    }
+
+    // oracle: regression DGW-516
+    #[test]
+    fn capturing_child_does_not_inherit_unrelated_inheritable_handles() {
+        use windows::Win32::Foundation::{CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE};
+
+        /// What the probe found out about the foreign handle in the child.
+        #[derive(Debug, PartialEq)]
+        enum Probe {
+            NotHeld,
+            Held,
+            Failed(String),
+        }
+
+        // Stands for an inheritable handle that another part of the process holds, such as another operation's pipe end.
+        let inheritable = SecurityAttributesInit {
+            inherit_handle: true,
+            ..Default::default()
+        }
+        .init();
+        let (foreign_read, _foreign_write) = Pipe::new_anonymous(Some(&inheritable), 0).expect("create pipe");
+
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let pid_file = dir.path().join("pid");
+        let release_file = dir.path().join("release");
+        // Inside a single-quoted PowerShell string, a quote is escaped by doubling it.
+        let quoted = |path: &Path| path.display().to_string().replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             Write-Output $PID; \
+             [Console]::Error.WriteLine('stderr-marker'); \
+             Set-Content -Path '{pid}' -Value $PID; \
+             $limit = (Get-Date).AddSeconds(60); \
+             while (-not (Test-Path '{release}') -and (Get-Date) -lt $limit) {{ Start-Sleep -Milliseconds 50 }}",
+            pid = quoted(&pid_file),
+            release = quoted(&release_file),
+        );
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let command = vec![
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            script,
+        ];
+
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
+        let cancel = CancellationToken::new();
+        let spawned = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(true, None),
+                    child_environment(elevated.as_ref()),
+                    None,
+                    Some(&cancel),
+                    None,
+                )
+            }
+        });
+
+        // Nothing below may panic before the release file exists, so a failure cannot leave the child waiting.
+        // The wait ends when the child reports its PID, exits, or 5 minutes pass.
+        // PowerShell reported its PID within about 25 seconds in full-suite runs, so 5 minutes is about 12 times that, while still failing inside the CI job's time limit.
+        // With the test and its children capped to 0.1% of the machine's CPU in a job object, the whole test, which includes this wait, took between about 137 and 274 seconds over three runs, so this wait stayed at least about 26 seconds under the bound.
+        let wait_deadline = Instant::now() + Duration::from_secs(5 * 60);
+        let mut timed_out = false;
+        let child_pid = loop {
+            // Sampled before the read, so that a child writing its PID and exiting in between is not reported as exiting without one.
+            let finished = spawned.is_finished();
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break Some(pid);
+            }
+            if finished {
+                break None;
+            }
+            if wait_deadline <= Instant::now() {
+                // Canceling sends the child a console break, and `create_process` terminates it after `CANCEL_GRACE_PERIOD` if it still runs, whether or not the release file exists.
+                // A hung child therefore costs up to the bound plus the grace period.
+                // Sending the break detaches this process from its console (`FreeConsole`) without reattaching it, so a local run from a console may lose its output after a timeout.
+                // Only a run that has already failed pays that cost.
+                cancel.cancel();
+                timed_out = true;
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        let probe = child_pid.map(|pid| {
+            let child = match Process::get_by_pid(pid, PROCESS_DUP_HANDLE) {
+                Ok(child) => child,
+                Err(error) => return Probe::Failed(format!("open child process: {error}")),
+            };
+            // SAFETY: `GetCurrentProcess` has no preconditions.
+            let current_process = unsafe { GetCurrentProcess() };
+            let mut duplicate = HANDLE::default();
+            // SAFETY: Both process handles are valid, and `duplicate` is a live out-pointer.
+            let duplicated = unsafe {
+                DuplicateHandle(
+                    child.handle.raw(),
+                    foreign_read.handle.raw(),
+                    current_process,
+                    &mut duplicate,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if duplicated.is_err() {
+                // Opening the child with `PROCESS_DUP_HANDLE` already succeeded.
+                // An inherited pipe end is a file object that always duplicates.
+                // So a failure means the value names something else in the child.
+                return Probe::NotHeld;
+            }
+            // SAFETY: Both handles are valid in this process.
+            let same_object = unsafe { CompareObjectHandles(duplicate, foreign_read.handle.raw()) }.as_bool();
+            // SAFETY: `duplicate` is a handle owned by this test.
+            if let Err(error) = unsafe { CloseHandle(duplicate) } {
+                return Probe::Failed(format!("close duplicated handle: {error}"));
+            }
+            if same_object { Probe::Held } else { Probe::NotHeld }
+        });
+
+        std::fs::write(&release_file, b"").expect("release the child");
+        let created = spawned.join().expect("spawn thread");
+        assert!(
+            !timed_out,
+            "the PowerShell child reported no PID within 5 minutes; create_process returned {created:?}"
+        );
+        let output = created.expect("create_process");
+
+        let child_pid = child_pid.unwrap_or_else(|| {
+            panic!(
+                "the child exited with code {} without reporting its PID; captured output: {:?}",
+                output.exit_code, output.stdout
+            )
+        });
+        assert_eq!(
+            probe,
+            Some(Probe::NotHeld),
+            "the child inherited a handle that is not one of its three capture ends"
+        );
+        assert_eq!(output.exit_code, 0);
+        assert!(
+            output.stdout.contains(&child_pid.to_string()),
+            "captured output {:?} lacks the child PID {child_pid}",
+            output.stdout
+        );
+        assert!(
+            output.stdout.contains("stderr-marker"),
+            "captured output {:?} lacks the stderr line",
+            output.stdout
+        );
+    }
+
+    /// Spawns a captured child from session 0 into a user's session, as the service does.
+    ///
+    /// Microsoft documents that handles cannot be inherited across sessions, yet the capture needs the child's std handles to reach it there.
+    ///
+    /// Requires LocalSystem in session 0 and a user logged on to an active session.
+    /// The CI step `Run cross-session capture test as LocalSystem` in `.github/workflows/ci.yml` runs it with PsExec and keeps its output.
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[test]
+    #[ignore = "requires LocalSystem in session 0 and a user logged on to an active session"]
+    fn local_system_captures_a_child_spawned_into_a_user_session() {
+        use win_api_wrappers::security::privilege;
+        use win_api_wrappers::wts;
+        use windows::Win32::Security::TOKEN_QUERY;
+
+        use super::super::privileges::SharedPrivileges;
+        use super::super::token::{detect_running_as_system, duplicate_as_primary, user_session_token};
+
+        assert!(detect_running_as_system(), "this test must run as LocalSystem");
+        let own_session = Process::current_process()
+            .token(TOKEN_QUERY)
+            .expect("open process token")
+            .session_id()
+            .expect("query own session id");
+        assert_eq!(own_session, 0, "this test must run in session 0, as the service does");
+
+        // These are the privileges `execute_as_system` enables for `WTSQueryUserToken` and `CreateProcessAsUserW`.
+        let _privileges = SharedPrivileges::acquire(&[
+            privilege::SE_TCB_NAME,
+            privilege::SE_ASSIGNPRIMARYTOKEN_NAME,
+            privilege::SE_INCREASE_QUOTA_NAME,
+        ])
+        .expect("enable privileges");
+
+        let session_id = wts::get_sessions()
+            .expect("enumerate sessions")
+            .iter()
+            .find(|session| session.session_id != 0 && session.state == wts::WTSConnectState::Active)
+            .map(|session| session.session_id)
+            .expect("no user is logged on to an active session");
+        let user_sid = Token::for_session(session_id)
+            .expect("query the session's user token")
+            .sid_and_attributes()
+            .expect("query the session's user")
+            .sid;
+
+        // This is the token `execute_as_system` prepares for a request that does not require elevation.
+        let session_token = user_session_token(session_id, &user_sid).expect("session token");
+        let mut token = duplicate_as_primary(&session_token).expect("duplicate as primary");
+        token.set_session_id(session_id).expect("set token session");
+        let elevated = elevated_environment_for(&token);
+
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let command = vec![
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            "[Console]::Out.WriteLine('session=' + [Diagnostics.Process]::GetCurrentProcess().SessionId); \
+             [Console]::Out.WriteLine('user=' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value); \
+             [Console]::Error.WriteLine('stderr-marker')"
+                .to_owned(),
+        ];
+        let output = create_process(
+            &token,
+            &command,
+            session_id,
+            OutputCapture::new(true, None),
+            child_environment(elevated.as_ref()),
+            None,
+            None,
+            None,
+        )
+        .expect("create_process");
+
+        let reported = |key: &str| {
+            output
+                .stdout
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .map(str::to_owned)
+        };
+        assert_eq!(output.exit_code, 0, "captured output: {:?}", output.stdout);
+        let child_session = reported("session=")
+            .unwrap_or_else(|| panic!("captured output {:?} lacks the child's session", output.stdout))
+            .parse::<u32>()
+            .expect("parse the child's session");
+        assert_ne!(child_session, 0, "the child must run outside session 0");
+        // oracle: spec Microsoft Learn "CreateProcessAsUserW function" §Parameters
+        assert_eq!(child_session, token.session_id().expect("query token session"));
+        assert_eq!(reported("user="), Some(user_sid.to_string()));
+        assert!(
+            output.stdout.contains("stderr-marker"),
+            "captured output {:?} lacks the stderr line",
+            output.stdout
+        );
+    }
+
+    // UNTESTED: A strict sink's post-exit drain against a real descendant holding an inherited write end.
+    // Only an in-process retained write end is exercised for a strict sink; a real descendant is exercised only for a plan with a job.
+    // Strict captured output is deliberately never completed (`STRICT_CAPTURE_COMPLETION_TRUSTED`).
+    // Without a strict sink or a job, the operation timeout bounds only the wait for the process, and the readers then block in `ReadFile`.
+    // Their join waits until every descendant holding a write end exits.
+    // Check these when changing handle inheritance, the reader threads, or the spawn/drain in `create_process`.
 
     fn grant(permissions: u32, sid: Sid) -> ExplicitAccess {
         ExplicitAccess {
@@ -1050,5 +1725,79 @@ mod tests {
             resolve_executable(path, &UserEnv::without_impersonation(&env), false)
                 .expect_err("non-local executables must be rejected");
         }
+    }
+
+    /// Variables a user can set under `HKCU\Environment` to make a process load their code or reach a server they pick.
+    const USER_SET_VARIABLES: [(&str, &str); 10] = [
+        ("COR_ENABLE_PROFILING", "1"),
+        ("COR_PROFILER", "{0A11CE00-0000-4000-8000-000000000509}"),
+        ("COR_PROFILER_PATH", r"C:\Users\Public\profiler.dll"),
+        ("DOTNET_STARTUP_HOOKS", r"C:\Users\Public\hook.dll"),
+        ("PSModulePath", r"C:\Users\Public\Modules"),
+        ("HTTP_PROXY", "http://127.0.0.1:8080"),
+        ("HTTPS_PROXY", "http://127.0.0.1:8080"),
+        ("ALL_PROXY", "http://127.0.0.1:8080"),
+        ("NO_PROXY", "*"),
+        ("NUGET_PLUGIN_PATHS", r"C:\Users\Public\plugins"),
+    ];
+
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_processes_get_none_of_the_variables_the_user_sets() {
+        let mut user_vars =
+            utils::environment_block(Some(&current_process_token()), false).expect("load the user environment block");
+        user_vars.extend(USER_SET_VARIABLES.map(|(name, value)| (name.to_owned(), value.to_owned())));
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(
+            Some(temp_dir.path()),
+            &token_user(&current_process_token()).lookup_account(None),
+        )
+        .expect("build the elevated environment");
+
+        let block = environment_block(ChildEnvironment::Elevated(&elevated), &user_vars);
+
+        for (name, value) in USER_SET_VARIABLES {
+            let received = block
+                .iter()
+                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+                .map(|(_, received)| received.as_str());
+            assert_ne!(received, Some(value), "the user's {name} reached the elevated process");
+        }
+    }
+
+    // oracle: regression DGW-509
+    #[test]
+    fn elevated_processes_are_created_with_the_elevated_environment() {
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query the token session");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let elevated = ElevatedEnvironment::create(
+            Some(temp_dir.path()),
+            &token_user(&current_process_token()).lookup_account(None),
+        )
+        .expect("build the elevated environment");
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
+        let cmd = format!(r"{system_root}\System32\cmd.exe");
+        // The output is decoded as UTF-8, so cmd switches to that code page first, as the broker's batch scripts do.
+        let command = [cmd.as_str(), "/d", "/c", "chcp 65001 > nul & echo %USERPROFILE%"].map(str::to_owned);
+
+        let output = create_process(
+            &token,
+            &command,
+            session_id,
+            OutputCapture::new(true, None),
+            ChildEnvironment::Elevated(&elevated),
+            None,
+            None,
+            None,
+        )
+        .expect("run cmd.exe");
+
+        assert_eq!(output.exit_code, 0, "{}", output.stdout);
+        assert_eq!(output.stdout.trim(), elevated.profile().display().to_string());
+    }
+
+    fn token_user(token: &Token) -> Sid {
+        token.sid_and_attributes().expect("query the token user").sid
     }
 }

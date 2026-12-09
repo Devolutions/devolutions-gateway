@@ -78,6 +78,7 @@ pub struct FileOptions {
     read: bool,
     write: bool,
     share: Share,
+    exact_name: bool,
 }
 
 /// An entry of a directory, as [`Dir::entries`] lists it.
@@ -108,6 +109,7 @@ impl FileOptions {
             read: false,
             write: false,
             share: Share::Shared,
+            exact_name: false,
         }
     }
 
@@ -128,6 +130,18 @@ impl FileOptions {
         self.share = share;
         self
     }
+
+    /// Makes [`Dir::open_file`] open only an entry named exactly as given, and return `None` for an entry whose name
+    /// differs in case alone, which a file system that ignores case, such as NTFS or APFS, resolves the name to.
+    ///
+    /// On Windows, the name is compared on the open handle.
+    /// On Linux and macOS, the directory is listed after the open, and the file must still be the entry of that name;
+    /// another process that renames the directory's entries meanwhile can defeat that comparison.
+    #[must_use]
+    pub fn exact_name(mut self, exact_name: bool) -> Self {
+        self.exact_name = exact_name;
+        self
+    }
 }
 
 impl Default for FileOptions {
@@ -142,6 +156,8 @@ impl Dir {
     /// The first directory of `path` that exists, and every directory above it on its resolved path up to the root,
     /// must be owned by the system account, administrators or an account of `rule`, and no other account may be able
     /// to rename or replace them; being able to add an entry beside one does not count.
+    /// An account of `rule` is one it allows to own, or grants full or read-write access; a read or add-only grant
+    /// doesn't let its account replace what `rule` covers, so it doesn't let it replace a directory above either.
     /// That first directory and everything below it must not be a link.
     /// Each directory created has exactly `rule` from the moment it exists, and one that another process creates first
     /// counts as created only if it passes `rule`.
@@ -179,6 +195,12 @@ impl Dir {
         &self.path
     }
 
+    /// Returns whether both handles refer to the same directory, even if it has been renamed.
+    pub fn is_same_directory(&self, other: &Self) -> Result<bool> {
+        sys::is_same_directory(&self.inner, &other.inner)
+            .map_err(|error| Error::io(&self.path, "compare directories", error))
+    }
+
     /// Creates the directory `name` with exactly `rule` from the moment it exists, and makes its entry durable.
     pub fn create_dir(&self, name: &str, rule: &Rule, existing: Existing) -> Result<Self> {
         let path = self.child(name)?;
@@ -209,13 +231,24 @@ impl Dir {
     }
 
     /// Opens the file `name` once it passes `rule`, or creates it as [`Dir::create_file`] does when it doesn't exist.
+    ///
+    /// With [`FileOptions::exact_name`], an entry whose name differs in case alone fails every creation but never opens,
+    /// so the creation's error is returned after a few attempts.
     pub fn open_or_create_file(&self, name: &str, rule: &Rule, options: FileOptions) -> Result<File> {
+        const EXACT_NAME_ATTEMPTS: usize = 3;
+
+        let mut attempts = 0;
         loop {
             if let Some(file) = self.open_file(name, rule, options)? {
                 return Ok(file);
             }
             match self.create_file(name, rule, options) {
-                Err(error) if error.already_exists() => continue,
+                Err(error) if error.already_exists() => {
+                    attempts += 1;
+                    if options.exact_name && attempts == EXACT_NAME_ATTEMPTS {
+                        return Err(error);
+                    }
+                }
                 created => return created,
             }
         }
@@ -257,6 +290,27 @@ impl Dir {
         sys::remove_file(&self.inner, &path, name)
     }
 
+    /// Renames the entry named exactly `from` to `to`, both in this directory, and returns `false`, renaming nothing,
+    /// when no entry has exactly that name, even if one differs from it in case alone.
+    ///
+    /// On Windows, the name is compared on a handle that shares no deletion, through which the entry is then renamed,
+    /// so no other process can rename the entry in between.
+    /// On Linux and macOS, the directory is listed before the rename, which leaves that window open.
+    pub fn rename_exact(&self, from: &str, to: &str, replace: Replace) -> Result<bool> {
+        let path = self.child(from)?;
+        self.child(to)?;
+        sys::rename_exact(&self.inner, &path, from, to, replace)
+    }
+
+    /// Removes the file named exactly `name`, and returns `false`, removing nothing, when no entry has exactly that
+    /// name, even if one differs from it in case alone.
+    ///
+    /// The name is compared as [`Dir::rename_exact`] compares it.
+    pub fn remove_file_exact(&self, name: &str) -> Result<bool> {
+        let path = self.child(name)?;
+        sys::remove_file_exact(&self.inner, &path, name)
+    }
+
     /// Lists the entries of this directory, without `.` and `..`.
     pub fn entries(&self) -> Result<Vec<Entry>> {
         sys::entries(&self.inner, &self.path)
@@ -296,6 +350,17 @@ impl Dir {
         }
         Ok(path)
     }
+}
+
+/// Identifies a file for as long as it exists, across renames: its device or volume, and its number there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId(sys::FileId);
+
+/// Returns the identity of an open file, at `path`.
+pub fn file_id(file: &File, path: &Utf8Path) -> Result<FileId> {
+    sys::file_id(file)
+        .map(FileId)
+        .map_err(|error| Error::io(path, "read file ID", error))
 }
 
 /// Checks an open file, at `path`, against `rule`.

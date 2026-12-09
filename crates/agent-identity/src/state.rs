@@ -864,8 +864,7 @@ mod tests {
     use der::asn1::{Any, BitString, OctetString};
     use der::flagset::FlagSet;
     use der::{Decode as _, Encode as _, Tag};
-    use p256::ecdsa::{DerSignature, SigningKey};
-    use p256::pkcs8::EncodePublicKey as _;
+    use p384::pkcs8::EncodePublicKey as _;
     use serde_json::json;
     use sha2::{Digest, Sha256, Sha384};
     use signature::Keypair as _;
@@ -1817,9 +1816,9 @@ mod tests {
     }
 
     impl TestCertificate {
-        /// A self-signed CA certificate for a P-256 key.
+        /// A self-signed CA certificate for a P-384 key.
         fn root(seed: u8, name: &str) -> anyhow::Result<Self> {
-            Self::root_for(TestKey::p256(seed)?, name)
+            Self::root_for(TestKey::p384(seed)?, name)
         }
 
         /// A self-signed CA certificate for `key`.
@@ -1835,9 +1834,9 @@ mod tests {
             self.issue_with(seed, name, extensions)
         }
 
-        /// A certificate for a P-256 key that this one signs, with `extensions`.
+        /// A certificate for a P-384 key that this one signs, with `extensions`.
         fn issue_with(&self, seed: u8, name: &str, extensions: Vec<Extension>) -> anyhow::Result<Self> {
-            self.issue_for(TestKey::p256(seed)?, name, extensions)
+            self.issue_for(TestKey::p384(seed)?, name, extensions)
         }
 
         /// A certificate for `key` that this one signs, with `extensions`.
@@ -1848,21 +1847,15 @@ mod tests {
         }
     }
 
-    /// The key of a test certificate, which signs with the algorithm the contract pairs with its type.
+    /// The key of a test certificate, which signs with the algorithm usually paired with its type.
     enum TestKey {
-        /// Signs with `ecdsa-with-SHA256`.
-        P256(SigningKey),
-        /// Signs with `ecdsa-with-SHA384`.
+        /// Signs with `ecdsa-with-SHA384`, the only pairing the contract accepts.
         P384(p384::ecdsa::SigningKey),
         /// Signs with `sha256WithRSAEncryption`.
         Rsa(rsa::pkcs1v15::SigningKey<Sha256>),
     }
 
     impl TestKey {
-        fn p256(seed: u8) -> anyhow::Result<Self> {
-            Ok(Self::P256(SigningKey::from_slice(&[seed; 32])?))
-        }
-
         fn p384(seed: u8) -> anyhow::Result<Self> {
             Ok(Self::P384(p384::ecdsa::SigningKey::from_slice(&[seed; 48])?))
         }
@@ -1885,7 +1878,6 @@ mod tests {
 
         fn public_key(&self) -> anyhow::Result<SubjectPublicKeyInfoOwned> {
             let der = match self {
-                Self::P256(key) => key.verifying_key().to_public_key_der()?,
                 Self::P384(key) => key.verifying_key().to_public_key_der()?,
                 Self::Rsa(key) => key.verifying_key().to_public_key_der()?,
             };
@@ -1897,10 +1889,6 @@ mod tests {
         fn sign_ecdsa_digest<D: Digest>(&self, message: &[u8]) -> anyhow::Result<Vec<u8>> {
             let digest = D::digest(message);
             Ok(match self {
-                Self::P256(key) => {
-                    let signature: p256::ecdsa::Signature = key.sign_prehash(&digest)?;
-                    signature.to_der().as_bytes().to_vec()
-                }
                 Self::P384(key) => {
                     let signature: p384::ecdsa::Signature = key.sign_prehash(&digest)?;
                     signature.to_der().as_bytes().to_vec()
@@ -1910,34 +1898,36 @@ mod tests {
         }
     }
 
+    /// An algorithm identifier for `oid` without parameters, as [RFC 5758 §3.2] requires for `ecdsa-with-SHA*`.
+    ///
+    /// [RFC 5758 §3.2]: https://www.rfc-editor.org/rfc/rfc5758#section-3.2
+    fn ecdsa(oid: ObjectIdentifier) -> AlgorithmIdentifierOwned {
+        AlgorithmIdentifierOwned { oid, parameters: None }
+    }
+
     /// Returns `certificate` with its signed part naming `signed` as its signature algorithm, signed again by `sign`, and
     /// with `outer` as its signatureAlgorithm.
-    ///
-    /// `signed` must encode to the length of the algorithm it replaces, as every `ecdsa-with-SHA*` identifier does.
     fn re_signed(
         certificate: &str,
-        signed: ObjectIdentifier,
-        outer: ObjectIdentifier,
+        signed: AlgorithmIdentifierOwned,
+        outer: AlgorithmIdentifierOwned,
         sign: impl FnOnce(&[u8]) -> anyhow::Result<Vec<u8>>,
     ) -> anyhow::Result<String> {
-        let algorithm = |oid| AlgorithmIdentifierOwned { oid, parameters: None }.to_der();
         let certificate = Certificate::from_der(&STANDARD.decode(certificate)?)?;
-        let mut tbs = certificate.tbs_certificate().to_der()?;
         let current = certificate.tbs_certificate().signature().to_der()?;
-        let replacement = algorithm(signed)?;
-        ensure!(
-            replacement.len() == current.len(),
-            "the signature algorithms differ in length"
-        );
+        let mut contents = Any::from_der(&certificate.tbs_certificate().to_der()?)?
+            .value()
+            .to_vec();
         // The signature algorithm is the first algorithm identifier of the signed part, after its version and serial
         // number.
-        let position = tbs
+        let position = contents
             .windows(current.len())
             .position(|window| window == current)
             .context("signed part without its signature algorithm")?;
-        tbs[position..position + current.len()].copy_from_slice(&replacement);
+        contents.splice(position..position + current.len(), signed.to_der()?);
+        let tbs = Any::new(Tag::Sequence, contents)?.to_der()?;
         let signature = BitString::from_bytes(&sign(&tbs)?)?.to_der()?;
-        let contents = [tbs, algorithm(outer)?, signature].concat();
+        let contents = [tbs, outer.to_der()?, signature].concat();
         Ok(STANDARD.encode(Any::new(Tag::Sequence, contents)?.to_der()?))
     }
 
@@ -1998,7 +1988,6 @@ mod tests {
         );
         let builder = CertificateBuilder::new(profile, SerialNumber::from(1u64), validity, key.public_key()?)?;
         let certificate = match signer {
-            TestKey::P256(signer) => builder.build::<_, DerSignature>(signer)?,
             TestKey::P384(signer) => builder.build::<_, p384::ecdsa::DerSignature>(signer)?,
             TestKey::Rsa(signer) => builder.build::<_, rsa::pkcs1v15::Signature>(signer)?,
         };
@@ -2070,7 +2059,7 @@ mod tests {
             &held.key,
             &"CN=Other root".parse()?,
             &"CN=Claimed identity".parse()?,
-            &TestKey::p256(34)?,
+            &TestKey::p384(34)?,
             Vec::new(),
         )?;
         Ok(vec![leaf, held.der.clone()])
@@ -2119,16 +2108,16 @@ mod tests {
     }
 
     fn chain_with_a_leaf_naming_another_signature_algorithm(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
-        // The held root signs the leaf with `ecdsa-with-SHA256` (1.2.840.10045.4.3.2), whose DER is this; the last copy
-        // is the leaf's signatureAlgorithm, outside the signed part, and its last byte turns it into `ecdsa-with-SHA384`
-        // (1.2.840.10045.4.3.3).
-        const ECDSA_WITH_SHA256_DER: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+        // The held root signs the leaf with `ecdsa-with-SHA384` (1.2.840.10045.4.3.3), whose DER is this; the last copy
+        // is the leaf's signatureAlgorithm, outside the signed part, and its last byte turns it into `ecdsa-with-SHA256`
+        // (1.2.840.10045.4.3.2).
+        const ECDSA_WITH_SHA384_DER: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
         let mut leaf = STANDARD.decode(held.issue(52, "CN=Claimed identity", false)?.der)?;
         let algorithm = leaf
-            .windows(ECDSA_WITH_SHA256_DER.len())
-            .rposition(|window| window == ECDSA_WITH_SHA256_DER)
-            .context("leaf without ecdsa-with-SHA256")?;
-        leaf[algorithm + ECDSA_WITH_SHA256_DER.len() - 1] = 0x03;
+            .windows(ECDSA_WITH_SHA384_DER.len())
+            .rposition(|window| window == ECDSA_WITH_SHA384_DER)
+            .context("leaf without ecdsa-with-SHA384")?;
+        leaf[algorithm + ECDSA_WITH_SHA384_DER.len() - 1] = 0x02;
         Ok(vec![STANDARD.encode(leaf), held.der.clone()])
     }
 
@@ -2138,27 +2127,40 @@ mod tests {
         // The signature verifies under the algorithm the leaf's signatureAlgorithm names, not under the one its signed
         // part names.
         let leaf = held.issue(64, "CN=Claimed identity", false)?;
-        let leaf = re_signed(&leaf.der, ECDSA_WITH_SHA384, ECDSA_WITH_SHA256, |tbs| {
-            held.key.sign_ecdsa_digest::<Sha256>(tbs)
-        })?;
-        Ok(vec![leaf, held.der.clone()])
-    }
-
-    fn chain_with_a_leaf_the_held_p256_root_signs_with_sha384(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
-        let leaf = held.issue(60, "CN=Claimed identity", false)?;
-        let leaf = re_signed(&leaf.der, ECDSA_WITH_SHA384, ECDSA_WITH_SHA384, |tbs| {
+        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA256), ecdsa(ECDSA_WITH_SHA384), |tbs| {
             held.key.sign_ecdsa_digest::<Sha384>(tbs)
         })?;
         Ok(vec![leaf, held.der.clone()])
     }
 
-    fn chain_through_a_p384_intermediate_signing_with_sha256(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
-        let intermediate = held.issue_for(TestKey::p384(61)?, "CN=Intermediate", vec![ca(None)?])?;
-        let leaf = intermediate.issue(62, "CN=Claimed identity", false)?;
-        let leaf = re_signed(&leaf.der, ECDSA_WITH_SHA256, ECDSA_WITH_SHA256, |tbs| {
-            intermediate.key.sign_ecdsa_digest::<Sha256>(tbs)
+    fn chain_with_a_leaf_the_held_root_signs_with_sha256(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
+        let leaf = held.issue(62, "CN=Claimed identity", false)?;
+        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA256), ecdsa(ECDSA_WITH_SHA256), |tbs| {
+            held.key.sign_ecdsa_digest::<Sha256>(tbs)
         })?;
-        Ok(vec![leaf, intermediate.der, held.der.clone()])
+        Ok(vec![leaf, held.der.clone()])
+    }
+
+    fn chain_with_a_leaf_naming_sha256_over_a_sha384_signature(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
+        // The signature would verify as `ecdsa-with-SHA384`, so only the algorithm the leaf names refuses it.
+        let leaf = held.issue(68, "CN=Claimed identity", false)?;
+        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA256), ecdsa(ECDSA_WITH_SHA256), |tbs| {
+            held.key.sign_ecdsa_digest::<Sha384>(tbs)
+        })?;
+        Ok(vec![leaf, held.der.clone()])
+    }
+
+    fn chain_with_a_leaf_naming_sha384_with_null_parameters(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
+        // The signature verifies as `ecdsa-with-SHA384`, so only the parameters the leaf names refuse it.
+        let with_null = || AlgorithmIdentifierOwned {
+            oid: ECDSA_WITH_SHA384,
+            parameters: Some(Any::null()),
+        };
+        let leaf = held.issue(69, "CN=Claimed identity", false)?;
+        let leaf = re_signed(&leaf.der, with_null(), with_null(), |tbs| {
+            held.key.sign_ecdsa_digest::<Sha384>(tbs)
+        })?;
+        Ok(vec![leaf, held.der.clone()])
     }
 
     fn chain_through_an_rsa_intermediate(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
@@ -2191,11 +2193,13 @@ mod tests {
     #[case::with_a_signed_part_naming_another_signature_algorithm(
         chain_with_a_leaf_whose_signed_part_names_another_signature_algorithm
     )]
-    // A P-256 key signs only with `ecdsa-with-SHA256`, and a P-384 key only with `ecdsa-with-SHA384`.
+    // Every certificate is signed with `ecdsa-with-SHA384` by a P-384 key.
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
-    #[case::with_a_p256_key_signing_with_sha384(chain_with_a_leaf_the_held_p256_root_signs_with_sha384)]
+    #[case::with_a_p384_key_signing_with_sha256(chain_with_a_leaf_the_held_root_signs_with_sha256)]
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
-    #[case::with_a_p384_key_signing_with_sha256(chain_through_a_p384_intermediate_signing_with_sha256)]
+    #[case::naming_sha256_over_a_sha384_signature(chain_with_a_leaf_naming_sha256_over_a_sha384_signature)]
+    // oracle: spec RFC 5758 §3.2
+    #[case::naming_sha384_with_null_parameters(chain_with_a_leaf_naming_sha384_with_null_parameters)]
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     #[case::through_an_rsa_intermediate(chain_through_an_rsa_intermediate)]
     fn an_enrollment_claiming_a_held_authority_from_another_base_url_without_a_held_root_is_refused(
@@ -2323,26 +2327,6 @@ mod tests {
         ))
     }
 
-    fn chain_through_a_p384_intermediate_of_the_held_root(
-        store: &Store,
-        data_dir: &Utf8Path,
-    ) -> anyhow::Result<(StoredIdentity, Vec<String>)> {
-        let root = TestCertificate::root(10, HELD_ROOT)?;
-        let held = hold_identity_under(store, data_dir, &root)?;
-        let intermediate = root.issue_for(TestKey::p384(56)?, "CN=Intermediate", vec![ca(None)?])?;
-        let leaf = intermediate.issue(57, "CN=Claimed identity", false)?;
-        Ok((held, vec![leaf.der, intermediate.der, root.der]))
-    }
-
-    fn chain_from_a_held_p384_root(
-        store: &Store,
-        data_dir: &Utf8Path,
-    ) -> anyhow::Result<(StoredIdentity, Vec<String>)> {
-        let root = TestCertificate::root_for(TestKey::p384(58)?, HELD_ROOT)?;
-        let held = hold_identity_under(store, data_dir, &root)?;
-        Ok((held, vec![root.issue(59, "CN=Claimed identity", false)?.der, root.der]))
-    }
-
     // oracle: intent crates/agent-identity/INTENT.md §Pending-enrollment files
     #[rstest::rstest]
     #[case::from_the_held_root(chain_from_the_held_root)]
@@ -2357,11 +2341,6 @@ mod tests {
     #[case::from_a_cross_signed_new_root(chain_from_a_new_root_the_held_root_cross_signed)]
     #[case::from_the_root_of_the_previous_slot(chain_from_the_root_of_the_previous_slot)]
     #[case::from_the_root_of_the_pending_slot(chain_from_the_root_of_the_pending_slot)]
-    // A P-384 key signs with `ecdsa-with-SHA384`.
-    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
-    #[case::through_a_p384_intermediate(chain_through_a_p384_intermediate_of_the_held_root)]
-    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
-    #[case::from_a_held_p384_root(chain_from_a_held_p384_root)]
     fn an_enrollment_claiming_a_held_authority_from_another_base_url_through_a_held_root_replaces_it(
         #[case] held_and_chain: HeldAndVerifiedChain,
     ) -> anyhow::Result<()> {

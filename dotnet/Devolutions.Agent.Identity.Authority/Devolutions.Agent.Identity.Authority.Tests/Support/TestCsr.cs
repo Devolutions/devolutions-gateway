@@ -14,7 +14,7 @@ internal static class TestCsr
 {
     // RFC 5480 §2.1.1 and §2.1.1.1.
     public const string IdEcPublicKey = "1.2.840.10045.2.1";
-    public const string Secp256r1 = "1.2.840.10045.3.1.7";
+    public const string Secp384r1 = "1.3.132.0.34";
 
     // RFC 5758 §3.2.
     public const string EcdsaWithSha256 = "1.2.840.10045.4.3.2";
@@ -67,11 +67,11 @@ internal static class TestCsr
     }
 
     /// <summary>
-    /// The AlgorithmIdentifier of a P-256 key: <c>id-ecPublicKey</c> with the named curve <c>secp256r1</c>.
+    /// The AlgorithmIdentifier of a P-384 key: <c>id-ecPublicKey</c> with the named curve <c>secp384r1</c>.
     /// </summary>
-    public static byte[] P256Algorithm()
+    public static byte[] P384Algorithm()
     {
-        return Sequence(Oid(IdEcPublicKey), Oid(Secp256r1));
+        return Sequence(Oid(IdEcPublicKey), Oid(Secp384r1));
     }
 
     public static byte[] SubjectPublicKeyInfo(byte[] algorithm, byte[] publicKey, byte unusedBits = 0)
@@ -100,15 +100,15 @@ internal static class TestCsr
     }
 
     /// <summary>
-    /// The DER ECDSA-Sig-Value (RFC 3279 §2.2.3) of the request info, with SHA-256 unless stated otherwise.
+    /// The DER ECDSA-Sig-Value (RFC 3279 §2.2.3) of the request info, with SHA-384 unless stated otherwise.
     /// </summary>
     public static byte[] Sign(ECDsa key, byte[] requestInfo, HashAlgorithmName? hash = null)
     {
-        return key.SignData(requestInfo, hash ?? HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence);
+        return key.SignData(requestInfo, hash ?? HashAlgorithmName.SHA384, DSASignatureFormat.Rfc3279DerSequence);
     }
 
     /// <summary>
-    /// A request for the request info, signed by the key with <c>ecdsa-with-SHA256</c> unless stated otherwise.
+    /// A request for the request info, signed by the key with <c>ecdsa-with-SHA384</c> unless stated otherwise.
     /// </summary>
     public static byte[] Request(
         byte[] requestInfo,
@@ -118,7 +118,7 @@ internal static class TestCsr
     {
         return Sequence(
             requestInfo,
-            signatureAlgorithm ?? SignatureAlgorithm(EcdsaWithSha256),
+            signatureAlgorithm ?? SignatureAlgorithm(EcdsaWithSha384),
             BitString(Sign(signer, requestInfo, hash)));
     }
 

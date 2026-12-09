@@ -2,10 +2,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use axum::extract::ws::{CloseFrame, Utf8Bytes, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use axum::response::Response;
+use bytes::Bytes;
 use devolutions_gateway_task::{ChildTask, ShutdownSignal};
-use futures::{SinkExt, Stream, stream};
+use futures::channel::mpsc;
+use futures::stream::SplitSink;
+use futures::{Sink, SinkExt, Stream, StreamExt, stream};
 use terminal_streamer::terminal_stream;
 use tokio::fs::{File, OpenOptions};
 use tokio::sync::{Notify, watch};
@@ -14,6 +17,7 @@ use video_streamer::{
     RecordingClip, RecordingEvent, SHADOW_PROTOCOL_V2, SessionConfig, ShadowProtocolVersion, StartAt, stream_session,
 };
 
+use crate::recording::ShadowViewers;
 use crate::token::RecordingFileType;
 
 /// What viewers know about one recording session.
@@ -102,7 +106,7 @@ pub(crate) fn reject_shadow(ws: axum::extract::WebSocketUpgrade, code: ShadowClo
 
 async fn close_shadow(socket: &mut WebSocket, code: ShadowCloseCode) {
     let _ = socket
-        .send(axum::extract::ws::Message::Close(Some(CloseFrame {
+        .send(Message::Close(Some(CloseFrame {
             code: code as u16,
             reason: Utf8Bytes::from_static(""),
         })))
@@ -114,6 +118,7 @@ pub(crate) async fn stream_recording(
     ws: axum::extract::WebSocketUpgrade,
     shutdown_signal: ShutdownSignal,
     stream_state: watch::Receiver<RecordingStreamState>,
+    viewers: ShadowViewers,
     recording_id: Uuid,
 ) -> Response {
     // One read decides everything below, so a concurrent reconnection can’t mix two states.
@@ -164,12 +169,26 @@ pub(crate) async fn stream_recording(
                     () = opening_shutdown.wait() => return,
                 }
 
+                let _viewer = viewers.join();
                 let shutdown_notify = Arc::new(Notify::new());
                 let notify = Arc::clone(&shutdown_notify);
                 let data_appended = stream_state.clone();
                 let _shutdown_bridge = ChildTask::spawn(async move {
                     wait_for_terminal_stream_end(stream_state, index, shutdown_signal).await;
                     notify.notify_one();
+                });
+                let (socket, mut from_viewer) = socket.split();
+                let viewer_left = Arc::clone(&shutdown_notify);
+                // UNTESTED: the terminal stream only writes, so a viewer that leaves an idle recording is seen here.
+                // Producers show who watches from the viewer count, and no test opens `/shadow`, which needs the XMF library.
+                // When changing this, keep ending the stream as soon as the viewer's WebSocket closes.
+                let _viewer_watch = ChildTask::spawn(async move {
+                    while let Some(Ok(message)) = from_viewer.next().await {
+                        if matches!(message, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                    viewer_left.notify_one();
                 });
                 if let Err(error) =
                     setup_terminal_streaming(&path, input_type, socket, shutdown_notify, data_appended).await
@@ -182,7 +201,8 @@ pub(crate) async fn stream_recording(
             let (ws, version) = negotiate_shadow_protocol(ws);
             debug!(%recording_id, ?version, "Negotiated shadow protocol");
             ws.on_upgrade(move |socket| async move {
-                if let Err(error) = setup_webm_streaming(stream_state, socket, shutdown_signal, version).await {
+                if let Err(error) = setup_webm_streaming(stream_state, socket, shutdown_signal, version, viewers).await
+                {
                     error!(error = format!("{error:#}"), "WebM streaming failed");
                 }
             })
@@ -205,20 +225,18 @@ pub(crate) fn negotiate_shadow_protocol(
     (ws, version)
 }
 
-struct TerminalStreamSocketImpl(WebSocket);
+struct TerminalStreamSocketImpl(SplitSink<WebSocket, Message>);
 
 impl terminal_streamer::TerminalStreamSocket for TerminalStreamSocketImpl {
     async fn send(&mut self, value: String) -> Result<(), anyhow::Error> {
-        self.0
-            .send(axum::extract::ws::Message::Text(Utf8Bytes::from(value)))
-            .await?;
+        self.0.send(Message::Text(Utf8Bytes::from(value))).await?;
         Ok(())
     }
 
     async fn close(&mut self) {
         let _ = self
             .0
-            .send(axum::extract::ws::Message::Close(Some(CloseFrame {
+            .send(Message::Close(Some(CloseFrame {
                 code: 1000,
                 reason: Utf8Bytes::from_static("EOF"),
             })))
@@ -257,7 +275,7 @@ fn streaming_type_for_file_type(file_type: RecordingFileType) -> anyhow::Result<
 async fn setup_terminal_streaming(
     path: &camino::Utf8Path,
     input_type: terminal_streamer::InputStreamType,
-    socket: WebSocket,
+    socket: SplitSink<WebSocket, Message>,
     shutdown_notify: Arc<Notify>,
     data_appended: watch::Receiver<RecordingStreamState>,
 ) -> anyhow::Result<()> {
@@ -321,6 +339,7 @@ async fn setup_webm_streaming(
     socket: WebSocket,
     shutdown_signal: ShutdownSignal,
     version: ShadowProtocolVersion,
+    viewers: ShadowViewers,
 ) -> anyhow::Result<()> {
     let mut session_shutdown = shutdown_signal.clone();
     let (websocket_stream, close_handle) = crate::ws::handle_messages(
@@ -328,11 +347,35 @@ async fn setup_webm_streaming(
         crate::ws::KeepAliveShutdownSignal(shutdown_signal),
         Duration::from_secs(45),
     );
-    let start_source = move || async move { Ok(recording_event_stream(stream_state)) };
+    let (responses, mut from_viewer) = websocket_stream.split();
+    let (mut to_session, requests) = mpsc::channel(1);
+    let viewer_left = Arc::new(Notify::new());
+    let notify = Arc::clone(&viewer_left);
+    // The session does not read requests while it waits for recording data, so a viewer that leaves then is seen here.
+    let _viewer_watch = ChildTask::spawn(async move {
+        while let Some(request) = from_viewer.next().await {
+            if to_session.send(request).await.is_err() {
+                break;
+            }
+        }
+        notify.notify_one();
+    });
+    // UNTESTED: a WebM viewer is counted from its Start request until it leaves or its stream ends.
+    // Producers show who watches from this count, and no test opens a WebM `/shadow`, which needs the XMF library.
+    // When changing this, keep the `ShadowViewer` alive for as long as the session runs, and no longer.
+    let mut viewer = None;
+    let counted_viewer = &mut viewer;
+    let start_source = move || async move {
+        *counted_viewer = Some(viewers.join());
+        Ok(recording_event_stream(stream_state))
+    };
+    let transport = ViewerTransport { requests, responses };
     let streaming_result = tokio::select! {
-        result = stream_session(start_source, websocket_stream, SessionConfig::default(), version) => result,
+        result = stream_session(start_source, transport, SessionConfig::default(), version) => result,
+        () = viewer_left.notified() => Ok(()),
         () = session_shutdown.wait() => return Ok(()),
     };
+    drop(viewer);
 
     match streaming_result {
         Err(error) => {
@@ -343,6 +386,52 @@ async fn setup_webm_streaming(
             close_handle.normal_close().await;
             Ok(())
         }
+    }
+}
+
+/// A viewer's WebSocket whose requests another task reads ahead.
+struct ViewerTransport<W> {
+    requests: mpsc::Receiver<Result<Bytes, axum::Error>>,
+    responses: W,
+}
+
+impl<W: Unpin> Stream for ViewerTransport<W> {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.requests.poll_next_unpin(cx)
+    }
+}
+
+impl<W: Sink<Bytes, Error = axum::Error> + Unpin> Sink<Bytes> for ViewerTransport<W> {
+    type Error = axum::Error;
+
+    fn poll_ready(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.responses.poll_ready_unpin(cx)
+    }
+
+    fn start_send(mut self: std::pin::Pin<&mut Self>, item: Bytes) -> Result<(), Self::Error> {
+        self.responses.start_send_unpin(item)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.responses.poll_flush_unpin(cx)
+    }
+
+    fn poll_close(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.responses.poll_close_unpin(cx)
     }
 }
 
@@ -549,9 +638,7 @@ mod tests {
                                         ShadowProtocolVersion::V2 => "v2",
                                     };
                                     ws.on_upgrade(move |mut socket| async move {
-                                        let _ = socket
-                                            .send(axum::extract::ws::Message::Text(Utf8Bytes::from_static(version)))
-                                            .await;
+                                        let _ = socket.send(Message::Text(Utf8Bytes::from_static(version))).await;
                                     })
                                 }
                                 ShadowRoute::Reject => reject_shadow(ws, ShadowCloseCode::Forbidden),

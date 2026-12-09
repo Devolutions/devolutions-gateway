@@ -10,7 +10,7 @@ Later, features that authenticate as the device, such as Agent Tunnel, are expec
 ### Device key
 
 A device key is a key associated with a device.
-Device keys are ECDSA P-256 for now; other algorithms may come.
+Device keys are ECDSA P-384; other algorithms may come.
 A device key gives its public key.
 A device key must remain usable for TLS client authentication, so that features can authenticate the device over transports such as QUIC.
 
@@ -58,12 +58,14 @@ Opening a key that any other account can access fails, so a key created by a les
 - Listing and deleting treat a key that breaks the access rule like any other key: listing returns its name and deleting removes it, so that a caller can clean up a key it cannot open.
 - No leftover copy of a private key survives a later operation in the same key store.
   Another process's work in progress is never taken for a leftover, and the crate removes only files whose names follow its scheme for keys and their temporary and deleted copies, never anything else in the key store; within the key store the caller chose, a name in that scheme counts as the crate's own, whatever its prefix.
+- Operations act only on a key whose stored name equals the requested name exactly; a key whose name differs in case alone is another key.
+  Generating a key fails when an existing key's name differs from it in case alone.
 - An unexpected entry in a key store never makes an operation panic, block, or read without bound: listing skips it, and any other operation skips it or fails promptly, because a key store can be shared with other software.
 - Waiting for another process has a time limit; when it runs out, the operation fails.
 
 ## Signing
 
-- Signing takes the message and, for P-256, returns the raw signature; producing DER is the caller's job.
+- Signing takes the message and, for P-384, returns the raw 96-byte `r‖s` signature over its SHA-384 digest; producing DER is the caller's job.
 - Signing can fail, and never panics.
 - A backend may return different signatures for the same message.
 
@@ -88,4 +90,4 @@ The file backend is a supported backend, not a test stand-in.
 Its key files are PKCS#8.
 On Unix, the directories it creates for keys are `0700`, so the access rule holds before the first key exists.
 It needs only two rights on the ancestors of its key directory, traversing them and reading their permissions, not listing them, so a service can keep keys under a parent it cannot list.
-Opening refuses a key file larger than 64 KiB without reading past that bound; a P-256 key file is about 140 bytes.
+Opening refuses a key file larger than 64 KiB without reading past that bound; a P-384 key file is about 185 bytes.

@@ -95,7 +95,7 @@ internal sealed record TestRequest
                 ("expires", (created + 60).ToString(CultureInfo.InvariantCulture)),
                 ("nonce", $"\"{nonce}\""),
                 ("keyid", $"\"{key.Thumbprint}\""),
-                ("alg", "\"ecdsa-p256-sha256\""),
+                ("alg", "\"ecdsa-p384-sha384\""),
                 ("tag", $"\"{Tag(operation)}\""),
             ],
             Body = body,
@@ -146,7 +146,7 @@ internal sealed record TestRequest
 
         byte[] signature = privateKey.SignData(
             Encoding.UTF8.GetBytes(SignatureBase),
-            HashAlgorithmName.SHA256,
+            HashAlgorithmName.SHA384,
             DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
 
         return Convert.ToBase64String(signature);

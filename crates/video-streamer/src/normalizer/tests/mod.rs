@@ -205,20 +205,446 @@ where
     (normalizer, receiver)
 }
 
+struct Wall(Instant);
+
+impl Wall {
+    fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.0 + Duration::from_millis(ms)
+    }
+}
+
 #[test]
 fn adaptive_frame_skip_is_bounded() {
-    let (mut normalizer, _receiver) = live_edge_normalizer(Cursor::new(Vec::new()));
-    normalizer.config.adaptive_frame_skip = true;
-    normalizer.first_frame_timestamp = Some(0);
-    normalizer.processing_time = Duration::from_millis(100);
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::anchored_at(AbsoluteTime(0));
+    timeline.place(AbsoluteTime(0), wall.at(0));
+    let processing = Duration::from_millis(100);
 
-    assert!(normalizer.should_skip_encode(50));
-    normalizer.frames_since_last_encode = 1;
-    assert!(!normalizer.should_skip_encode(50));
+    assert!(timeline.should_skip_encode(AbsoluteTime(50), wall.at(50), processing, 0));
+    assert!(!timeline.should_skip_encode(AbsoluteTime(50), wall.at(50), processing, 1));
+}
 
-    normalizer.frames_since_last_encode = 0;
-    normalizer.config.adaptive_frame_skip = false;
-    assert!(!normalizer.should_skip_encode(50));
+// oracle: mutant adaptive frame skip dropping the first live frame or a recut click frame after a held frame
+#[test]
+fn adaptive_frame_skip_never_drops_first_live_or_recut_click_and_ignores_pre_join_stillness() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(1_000));
+    timeline.place(AbsoluteTime(1_000), wall.at(0));
+
+    // The first live frame must not be skipped even if processing time is higher than its output timestamp.
+    assert!(!timeline.should_skip_encode(AbsoluteTime(1_150), wall.at(18_000), Duration::from_millis(60), 0));
+    assert_eq!(
+        timeline.place(AbsoluteTime(1_150), wall.at(18_000)).timestamp,
+        RelativeTime(30)
+    );
+
+    // The fresh click frame after a held pending frame triggers a recut (projected output 34 ms < 64 ms processing),
+    // and must never be skipped because it carries the new live edge.
+    assert!(!timeline.should_skip_encode(AbsoluteTime(19_250), wall.at(18_004), Duration::from_millis(64), 0));
+    assert_eq!(
+        timeline.place(AbsoluteTime(19_250), wall.at(18_004)).timestamp,
+        RelativeTime(34)
+    );
+
+    // Subsequent ordinary frames still use output-timeline progress (not 18 s of pre-join stillness).
+    assert!(timeline.should_skip_encode(AbsoluteTime(19_283), wall.at(18_037), Duration::from_millis(100), 0));
+    assert!(!timeline.should_skip_encode(AbsoluteTime(19_283), wall.at(18_037), Duration::from_millis(100), 1));
+}
+
+// oracle: mutant cutting a live-edge segment on the stale preview timestamp instead of the first live frame
+#[test]
+fn a_live_edge_viewer_gets_the_first_new_frame_right_after_the_picture_it_joined_on() {
+    let wall = Wall::start();
+    // The screen was still for 27.3 s before the viewer joined.
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(31_300));
+
+    assert_eq!(
+        timeline.place(AbsoluteTime(31_300), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(58_600), wall.at(27_300)).timestamp,
+        RelativeTime(30)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(59_400), wall.at(28_100)).timestamp,
+        RelativeTime(830)
+    );
+}
+
+// oracle: mutant clamping a moving screen's short first live gap up to 30 ms
+#[test]
+fn a_live_edge_viewer_on_a_moving_screen_keeps_the_source_spacing() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(57_790));
+
+    assert_eq!(
+        timeline.place(AbsoluteTime(57_790), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(57_800), wall.at(10)).timestamp,
+        RelativeTime(10)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(57_833), wall.at(43)).timestamp,
+        RelativeTime(43)
+    );
+}
+
+// oracle: mutant the first live frame landing on the output time of the picture before it
+#[test]
+fn the_first_live_frame_is_always_later_than_the_joined_picture() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(500));
+
+    assert_eq!(timeline.place(AbsoluteTime(500), wall.at(0)).timestamp, RelativeTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(500), wall.at(0)).timestamp, RelativeTime(1));
+}
+
+// oracle: mutant a recorder's held pending frame locking the cut before a still screen
+#[test]
+fn a_held_frame_after_a_still_screen_does_not_replay_the_wait() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(110_875));
+
+    assert_eq!(
+        timeline.place(AbsoluteTime(110_875), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    // The recorder held 111_016 across an 18 s still screen, then flushed 129_250 190 ms later.
+    assert_eq!(
+        timeline.place(AbsoluteTime(111_016), wall.at(18_000)).timestamp,
+        RelativeTime(30)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(129_250), wall.at(18_190)).timestamp,
+        RelativeTime(220)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(129_350), wall.at(18_290)).timestamp,
+        RelativeTime(320)
+    );
+
+    // Same-millisecond flush of held + fresh frame stays strictly monotonic and keeps the next gap.
+    let mut same_ms = OutputTimeline::previewing(AbsoluteTime(110_875));
+    assert_eq!(
+        same_ms.place(AbsoluteTime(110_875), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    assert_eq!(
+        same_ms.place(AbsoluteTime(111_016), wall.at(18_000)).timestamp,
+        RelativeTime(30)
+    );
+    assert_eq!(
+        same_ms.place(AbsoluteTime(129_250), wall.at(18_000)).timestamp,
+        RelativeTime(31)
+    );
+    assert_eq!(
+        same_ms.place(AbsoluteTime(129_350), wall.at(18_100)).timestamp,
+        RelativeTime(130)
+    );
+}
+
+// oracle: mutant repeated burst recuts advancing the ceiling by 100 ms per pair of frames
+#[test]
+fn burst_recuts_never_push_output_far_ahead_of_the_ceiling() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(0));
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)).timestamp, RelativeTime(0));
+    assert_eq!(
+        timeline.place(AbsoluteTime(100), wall.at(0)).timestamp,
+        RelativeTime(30)
+    );
+
+    let mut last_output = RelativeTime(30);
+    for step in 1..=100u64 {
+        last_output = timeline.place(AbsoluteTime(100 + step * 100), wall.at(step)).timestamp;
+    }
+    // Ceiling at t=100 is 130 ms; with 100 ms lead, output stays bounded at <= 230 ms (not ~5,050 ms).
+    assert!(
+        last_output <= RelativeTime(230),
+        "burst recuts ran ahead of ceiling: {last_output:?}"
+    );
+}
+
+// oracle: mutant cutting a genuine still-screen gap after the segment is already live
+#[test]
+fn a_real_still_screen_after_going_live_keeps_its_gap() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::previewing(AbsoluteTime(110_875));
+
+    assert_eq!(
+        timeline.place(AbsoluteTime(110_875), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(111_016), wall.at(141)).timestamp,
+        RelativeTime(30)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(129_250), wall.at(18_375)).timestamp,
+        RelativeTime(18_264)
+    );
+}
+
+// oracle: mutant arrival jitter ratcheting the live stream slower than the recording
+#[test]
+fn frames_that_arrive_unevenly_do_not_slow_down_the_live_stream() {
+    let wall = Wall::start();
+
+    // Alternating 134/116 ms 8 fps timestamps read every 125 ms keep exact recorded places.
+    let mut alternating = OutputTimeline::previewing(AbsoluteTime(0));
+    assert_eq!(
+        alternating.place(AbsoluteTime(0), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    assert_eq!(
+        alternating.place(AbsoluteTime(30), wall.at(30)).timestamp,
+        RelativeTime(30)
+    );
+    let mut recorded = 30;
+    for frame in 1..=96u64 {
+        recorded += if frame % 2 == 1 { 134 } else { 116 };
+        assert_eq!(
+            alternating
+                .place(AbsoluteTime(recorded), wall.at(30 + frame * 125))
+                .timestamp,
+            RelativeTime(recorded)
+        );
+    }
+
+    // 10 fps over 60 s with 0..400 ms uniform arrival jitter loses zero ongoing time.
+    let mut jittered = OutputTimeline::previewing(AbsoluteTime(0));
+    assert_eq!(jittered.place(AbsoluteTime(0), wall.at(0)).timestamp, RelativeTime(0));
+    assert_eq!(
+        jittered.place(AbsoluteTime(30), wall.at(30)).timestamp,
+        RelativeTime(30)
+    );
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut prev_arrival = 30u64;
+    let mut last_output = RelativeTime(30);
+    for frame in 1..=600u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let delay = seed % 401;
+        let ts = 30 + frame * 100;
+        let arrival = prev_arrival.max(ts + delay);
+        prev_arrival = arrival;
+        last_output = jittered.place(AbsoluteTime(ts), wall.at(arrival)).timestamp;
+    }
+    assert_eq!(last_output, RelativeTime(60_030));
+
+    // When the first live frame itself arrives 400 ms late, the anchor aligns once and loses nothing afterward.
+    let mut late_anchor = OutputTimeline::previewing(AbsoluteTime(0));
+    assert_eq!(
+        late_anchor.place(AbsoluteTime(0), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    assert_eq!(
+        late_anchor.place(AbsoluteTime(200), wall.at(600)).timestamp,
+        RelativeTime(30)
+    );
+    let mut out_after_align = RelativeTime(30);
+    for frame in 2..=300u64 {
+        let ts = frame * 200;
+        out_after_align = late_anchor.place(AbsoluteTime(ts), wall.at(ts.max(600))).timestamp;
+    }
+    assert_eq!(out_after_align, RelativeTime(59_430));
+}
+
+// oracle: mutant a StartAt::Beginning clip compressing batched arrivals after CaughtUp
+#[test]
+fn anchored_second_clip_keeps_recorded_gaps_on_batched_arrivals() {
+    let wall = Wall::start();
+    let mut timeline =
+        OutputTimeline::opening_with(AbsoluteTime(0), FrameOrigin::Recorded, StartAt::Beginning, wall.at(0));
+
+    assert_eq!(timeline.place(AbsoluteTime(0), wall.at(0)).timestamp, RelativeTime(0));
+    assert_eq!(
+        timeline.place(AbsoluteTime(1_000), wall.at(10)).timestamp,
+        RelativeTime(1_000)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(2_000), wall.at(10)).timestamp,
+        RelativeTime(2_000)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(3_000), wall.at(10)).timestamp,
+        RelativeTime(3_000)
+    );
+}
+
+// oracle: mutant a live-edge mid-clip resize or empty-before-CaughtUp segment bypassing the live ceiling
+#[test]
+fn live_edge_segment_opened_by_recorded_frame_keeps_live_ceiling() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::opening_with(
+        AbsoluteTime(1_150),
+        FrameOrigin::Recorded,
+        StartAt::LiveEdge,
+        wall.at(18_000),
+    );
+
+    assert_eq!(
+        timeline.place(AbsoluteTime(1_150), wall.at(18_000)).timestamp,
+        RelativeTime(0)
+    );
+    // A held frame followed immediately by a fresh click after 18.1 s stillness must not replay 18.1 s.
+    assert_eq!(
+        timeline.place(AbsoluteTime(19_250), wall.at(18_000)).timestamp,
+        RelativeTime(1)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(19_350), wall.at(18_100)).timestamp,
+        RelativeTime(100)
+    );
+}
+
+// oracle: mutant a replayed segment being cut anywhere but at its first frame
+#[test]
+fn a_segment_that_starts_with_a_recorded_frame_keeps_every_gap() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::anchored_at(AbsoluteTime(1_000));
+
+    assert_eq!(
+        timeline.place(AbsoluteTime(1_000), wall.at(0)).timestamp,
+        RelativeTime(0)
+    );
+    assert_eq!(
+        timeline.place(AbsoluteTime(28_300), wall.at(0)).timestamp,
+        RelativeTime(27_300)
+    );
+}
+
+// oracle: mutant duplicate or backwards recorded timestamps emitting non-monotonic output PTS
+#[test]
+fn duplicate_and_backwards_timestamps_stay_strictly_monotonic() {
+    let wall = Wall::start();
+
+    let mut live = OutputTimeline::previewing(AbsoluteTime(1_000));
+    assert_eq!(live.place(AbsoluteTime(1_000), wall.at(0)).timestamp, RelativeTime(0));
+    assert_eq!(live.place(AbsoluteTime(1_010), wall.at(10)).timestamp, RelativeTime(10));
+    assert_eq!(live.place(AbsoluteTime(1_010), wall.at(20)).timestamp, RelativeTime(11));
+    assert_eq!(live.place(AbsoluteTime(1_005), wall.at(30)).timestamp, RelativeTime(12));
+    assert_eq!(live.place(AbsoluteTime(1_055), wall.at(80)).timestamp, RelativeTime(62));
+
+    // Backwards step after a >32.7 s cluster boundary must advance past the cluster rather than wrap behind it.
+    let mut replay = OutputTimeline::anchored_at(AbsoluteTime(1_000));
+    assert_eq!(replay.place(AbsoluteTime(1_000), wall.at(0)).timestamp, RelativeTime(0));
+    assert_eq!(
+        replay.place(AbsoluteTime(41_000), wall.at(0)).timestamp,
+        RelativeTime(40_000)
+    );
+    assert_eq!(
+        replay.place(AbsoluteTime(999), wall.at(0)).timestamp,
+        RelativeTime(40_001)
+    );
+    assert_eq!(
+        replay.place(AbsoluteTime(1_099), wall.at(0)).timestamp,
+        RelativeTime(40_101)
+    );
+}
+
+// oracle: mutant passing raw idle time or zero duration to the VP8 encoder
+#[test]
+fn frame_duration_is_bounded_for_first_frame_and_long_gaps() {
+    let wall = Wall::start();
+    let mut timeline = OutputTimeline::anchored_at(AbsoluteTime(1_000));
+
+    let first = timeline.place(AbsoluteTime(1_000), wall.at(0));
+    assert_eq!(
+        first,
+        PlacedFrame {
+            timestamp: RelativeTime(0),
+            duration: FIRST_FRAME_DURATION
+        }
+    );
+
+    let duplicate = timeline.place(AbsoluteTime(1_000), wall.at(0));
+    assert_eq!(
+        duplicate,
+        PlacedFrame {
+            timestamp: RelativeTime(1),
+            duration: MIN_FRAME_DURATION
+        }
+    );
+
+    let normal = timeline.place(AbsoluteTime(1_250), wall.at(0));
+    assert_eq!(
+        normal,
+        PlacedFrame {
+            timestamp: RelativeTime(250),
+            duration: FrameDuration(249)
+        }
+    );
+
+    let after_idle = timeline.place(AbsoluteTime(28_300), wall.at(0));
+    assert_eq!(
+        after_idle,
+        PlacedFrame {
+            timestamp: RelativeTime(27_300),
+            duration: MAX_FRAME_DURATION
+        }
+    );
+}
+
+// oracle: property monotonic
+#[test]
+fn output_timestamps_are_strictly_monotonic_for_any_input_sequence() {
+    let wall = Wall::start();
+    let max_lead_ms = u64::try_from(MAX_LIVE_LEAD.as_millis()).expect("small");
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_rand = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+
+    for trial in 0..100 {
+        let is_live_edge = trial % 2 == 0;
+        let mut timeline = if is_live_edge {
+            OutputTimeline::previewing(AbsoluteTime(50_000))
+        } else {
+            OutputTimeline::anchored_at(AbsoluteTime(50_000))
+        };
+        let mut now = 0u64;
+        let mut recorded = 50_000u64;
+        let mut previous = timeline.place(AbsoluteTime(recorded), wall.at(now)).timestamp;
+        let mut ceiling_origin: Option<(u64, u64)> = None;
+
+        for _ in 0..200 {
+            now += [0, 0, 1, 33, 100, 1_000, 30_000][usize::try_from(next_rand(7)).expect("small")];
+            let advance = [0, 1, 33, 90, 500, 60_000][usize::try_from(next_rand(6)).expect("small")];
+            let backtrack = [0, 0, 0, 20, 50_000][usize::try_from(next_rand(5)).expect("small")];
+            recorded = recorded.saturating_add(advance).saturating_sub(backtrack);
+
+            let placed = timeline.place(AbsoluteTime(recorded), wall.at(now));
+            assert!(
+                previous < placed.timestamp,
+                "{placed:?} did not advance past {previous:?}"
+            );
+            assert!(MIN_FRAME_DURATION <= placed.duration && placed.duration <= MAX_FRAME_DURATION);
+            if is_live_edge {
+                if let Some((start_now, start_out)) = ceiling_origin {
+                    let ceiling = start_out + (now - start_now);
+                    assert!(
+                        placed.timestamp.as_u64() <= ceiling + max_lead_ms || placed.timestamp == previous.next(),
+                        "{placed:?} exceeded live ceiling {ceiling} + {max_lead_ms}"
+                    );
+                } else {
+                    ceiling_origin = Some((now, placed.timestamp.as_u64()));
+                }
+            }
+            previous = placed.timestamp;
+        }
+    }
 }
 
 fn empty_clip_bytes() -> Vec<u8> {

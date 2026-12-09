@@ -1,6 +1,7 @@
 //! The remote-grant execution route.
 //!
 //! The grant authorizes one exact request for one pipe caller; local policy is deliberately not consulted.
+//! The grant does not lift the protection of the Devolutions Agent, which hosts the Broker, from uninstallation.
 //! Every rejection happens before the grant is consumed, so a rejected request spends nothing.
 
 use std::sync::Arc;
@@ -26,10 +27,24 @@ use super::{
 use crate::auth::PipeClient;
 use crate::command_builder::build_remote_grant_command;
 use crate::evaluator;
-use crate::executor::{ExecutionContext, TokenElevationCheck};
+use crate::executor::{ElevatedAccount, ExecutionContext, TokenElevationCheck};
 use crate::remote_grant::VerifiedCaller;
 
 pub(super) const GRANT_ROUTE: &str = "/v1/package-operations/execute-grant";
+
+/// The grant a request presents to the grant route: exactly one grant header on `POST` to that route.
+///
+/// This only classifies the request; the route validates the grant and everything else before consuming it.
+pub(crate) fn presented_grant<B>(request: &axum::http::Request<B>) -> Option<&str> {
+    if request.method() != Method::POST || request.uri().path() != GRANT_ROUTE {
+        return None;
+    }
+    let mut values = request.headers().get_all(api::PACKAGE_GRANT_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    }
+}
 const WINDOWS_MANAGERS: [ManagerName; 11] = [
     ManagerName::Winget,
     ManagerName::PowerShell,
@@ -96,12 +111,23 @@ pub(super) async fn execute_grant(
 ) -> Result<GrantExecutionResponse, Box<ErrorResponse>> {
     let received_at = Utc::now();
 
-    client
-        .validate_request(&request, state.skip_signature_validation)
-        .map_err(|error| {
-            warn!(error = format!("{error:#}"), "Rejected package broker grant request");
-            error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
-        })?;
+    // Resolving the request's account name may wait on a domain controller that nothing can interrupt.
+    // On a blocking thread, a stalled lookup holds neither a runtime worker nor, past the grant's expiry, a grant slot.
+    // A lookup still running when its connection ends is abandoned, and a lookup that returns after the grant expired finds it unconsumable.
+    // UNTESTED: authentication stays off the runtime's workers; no test can make the account lookup stall.
+    // Keep every call that may resolve an account name inside this blocking task when changing the checks before consumption.
+    let authentication = tokio::task::spawn_blocking({
+        let client = client.clone();
+        let request = request.clone();
+        let skip_signature_validation = state.skip_signature_validation;
+        move || client.validate_request(&request, skip_signature_validation)
+    })
+    .await
+    .unwrap_or_else(|error| Err(anyhow::Error::new(error).context("the authentication task failed")));
+    authentication.map_err(|error| {
+        warn!(error = format!("{error:#}"), "Rejected package broker grant request");
+        error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
+    })?;
 
     // The pipe's client security context and the connecting process must have the same SID.
     let caller_sid = identity
@@ -112,6 +138,8 @@ pub(super) async fn execute_grant(
     if let Err((code, message)) = check_request(&request) {
         return Err(Box::new(error_response(code, message)));
     }
+    // A grant bypasses local policy, not the protection of the Agent that hosts the Broker.
+    state.reject_agent_uninstall(&request)?;
 
     // Built before the grant is consumed, so a request the builder rejects spends nothing.
     let command = build_remote_grant_command(&request)
@@ -125,9 +153,14 @@ pub(super) async fn execute_grant(
         post_command: None,
         effective_user: request.client.effective_user.clone(),
         user_sid: caller_sid,
+        session_id: client.session_id(),
         elevation: request.client.requested_elevation,
         scope: request.options.scope,
         token_elevation_check: TokenElevationCheck::Exact,
+        // A grant binds the requester's elevation, and grants elevate only WinGet operations.
+        elevated_account: ElevatedAccount::RequesterLinkedToken,
+        custom_install_location: None,
+        machine_installation: None,
         capture_output: true,
         cancel_token: tokio_util::sync::CancellationToken::new(),
         event_sink: None,
@@ -191,7 +224,7 @@ pub(super) async fn execute_grant(
 }
 
 /// Checks everything a grant does not already bind, before the grant is consumed.
-fn check_request(request: &PackageRequest) -> Result<(), (ErrorCode, &'static str)> {
+pub(crate) fn check_request(request: &PackageRequest) -> Result<(), (ErrorCode, &'static str)> {
     if !request.capture_output || request.include_command_preview {
         return Err((
             ErrorCode::ValidationFailed,
@@ -249,10 +282,10 @@ mod tests {
     use win_api_wrappers::identity::sid::Sid;
 
     use super::*;
-    use crate::executor::{CommandExecutor, ExecutionOutput, ProcessStartedCallback};
+    use crate::executor::{CommandExecutor, ExecutionOutput, OperationCanceled, ProcessStartedCallback};
     use crate::operation_tracker::OperationTracker;
     use crate::policy_store::PolicyStore;
-    use crate::remote_grant::{GrantSpec, IssuedGrant, OutcomeSummary, RemoteGrantStore};
+    use crate::remote_grant::{GrantRequest, GrantSpec, IssuedGrant, OutcomeSummary, RemoteGrantStore};
     use crate::server::{PipeIdentity, build_router_for_client, build_router_for_pipe};
 
     /// Reports a start only when told to, then exits with a fixed code.
@@ -282,6 +315,31 @@ mod tests {
         }
     }
 
+    struct FailingExecutor {
+        reports_start: bool,
+        canceled: bool,
+    }
+
+    #[async_trait]
+    impl CommandExecutor for FailingExecutor {
+        async fn execute(
+            &self,
+            _ctx: &ExecutionContext,
+            process_started: Option<ProcessStartedCallback>,
+        ) -> anyhow::Result<ExecutionOutput> {
+            if self.reports_start
+                && let Some(process_started) = process_started
+            {
+                process_started(Utc::now());
+            }
+            if self.canceled {
+                Err(OperationCanceled.into())
+            } else {
+                anyhow::bail!("injected executor failure")
+            }
+        }
+    }
+
     // No policy is loaded: a grant must authorize without consulting local policy.
     fn state(reports_start: bool, exit_code: i32) -> Arc<BrokerState> {
         Arc::new(BrokerState {
@@ -295,6 +353,7 @@ mod tests {
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
             remote_grants: RemoteGrantStore::new(),
+            agent_product_code: || Ok(None),
         })
     }
 
@@ -304,16 +363,18 @@ mod tests {
 
     fn spec(client: &PipeClient) -> GrantSpec {
         GrantSpec {
-            operation: Operation::Install,
-            manager: ManagerName::Winget,
-            source_name: "winget".to_owned(),
-            source_url: None,
-            package_id: PackageIdentifier("Contoso.Tools".to_owned()),
-            version: None,
-            scope: Some(Scope::User),
-            requested_elevation: Elevation::Standard,
+            request: GrantRequest {
+                operation: Operation::Install,
+                manager: ManagerName::Winget,
+                source_name: "winget".to_owned(),
+                source_url: None,
+                package_id: PackageIdentifier("Contoso.Tools".to_owned()),
+                version: None,
+                scope: Some(Scope::User),
+                requested_elevation: Elevation::Standard,
+                no_upgrade: true,
+            },
             target_sid: client.user_sid().clone(),
-            no_upgrade: true,
         }
     }
 
@@ -323,20 +384,20 @@ mod tests {
             request_version: api::API_VERSION_STR.into(),
             request_id: api::ResourceId::from(issued.request_id.to_string().as_str()),
             created_at: Utc::now(),
-            operation: spec.operation,
-            manager: spec.manager,
+            operation: spec.request.operation,
+            manager: spec.request.manager,
             source: api::RequestSource {
-                name: spec.source_name.clone(),
-                url: spec.source_url.clone(),
+                name: spec.request.source_name.clone(),
+                url: spec.request.source_url.clone(),
             },
             package: api::RequestPackage {
-                id: spec.package_id.clone(),
+                id: spec.request.package_id.clone(),
                 version: None,
                 architecture: None,
                 channel: None,
             },
             options: api::RequestOptions {
-                scope: spec.scope,
+                scope: spec.request.scope,
                 interactive: false,
                 skip_hash_check: false,
                 pre_release: false,
@@ -346,11 +407,11 @@ mod tests {
                 post_operation_command: None,
                 kill_before_operation: Vec::new(),
                 uninstall_previous: false,
-                no_upgrade: spec.no_upgrade,
+                no_upgrade: spec.request.no_upgrade,
             },
             client: api::ClientContext {
                 transport: Transport::HttpNamedPipe,
-                requested_elevation: spec.requested_elevation,
+                requested_elevation: spec.request.requested_elevation,
                 effective_user: client.display_name().expect("resolve test account"),
                 client_executable_path: client.executable_path().to_string_lossy().into_owned(),
                 client_version: "1.0.0".to_owned(),
@@ -415,6 +476,48 @@ mod tests {
             ("accept", "application/json"),
             (GRANT_HEADER, grant),
         ]
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
+    #[test]
+    fn only_a_post_to_the_grant_route_with_one_grant_header_presents_a_grant() {
+        let request = |method: &str, path: &str, grants: &[&[u8]]| {
+            let mut builder = Request::builder().method(method).uri(path);
+            for grant in grants {
+                builder = builder.header(
+                    GRANT_HEADER,
+                    axum::http::HeaderValue::from_bytes(grant).expect("valid header value"),
+                );
+            }
+            builder.body(()).expect("valid test request")
+        };
+
+        assert_eq!(presented_grant(&request("POST", GRANT_ROUTE, &[b"abc"])), Some("abc"));
+        assert_eq!(
+            presented_grant(&request("GET", GRANT_ROUTE, &[b"abc"])),
+            None,
+            "another method"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", "/v1/package-operations/execute", &[b"abc"])),
+            None,
+            "another route"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", GRANT_ROUTE, &[])),
+            None,
+            "no grant header"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", GRANT_ROUTE, &[b"abc", b"abc"])),
+            None,
+            "two grant headers"
+        );
+        assert_eq!(
+            presented_grant(&request("POST", GRANT_ROUTE, &[b"caf\xe9"])),
+            None,
+            "a grant header that is not visible ASCII"
+        );
     }
 
     async fn execute(
@@ -497,10 +600,10 @@ mod tests {
         let state = state(true, 0);
         let client = client();
         let mut spec = spec(&client);
-        spec.operation = Operation::Update;
-        spec.manager = ManagerName::PowerShell7;
-        spec.source_name = String::new();
-        spec.no_upgrade = false;
+        spec.request.operation = Operation::Update;
+        spec.request.manager = ManagerName::PowerShell7;
+        spec.request.source_name = String::new();
+        spec.request.no_upgrade = false;
         let issued = state.remote_grants.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
@@ -531,6 +634,66 @@ mod tests {
         assert_eq!(
             silent.remote_grants.outcome(&issued.grant, &issued.request_id),
             OutcomeSummary::Consumed
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn executor_failure_ends_the_broker_wait() {
+        let mut state = state(true, 0);
+        Arc::get_mut(&mut state).expect("state is not shared").executor = Arc::new(FailingExecutor {
+            reports_start: true,
+            canceled: false,
+        });
+        let client = client();
+        let spec = spec(&client);
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let (_, response) = execute(&state, &client, &spec, &issued).await;
+        wait_until_finished(&state, &response).await;
+
+        assert_eq!(
+            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            OutcomeSummary::Unobservable { started: true }
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn canceled_execution_ends_the_broker_wait_with_start_evidence() {
+        let mut state = state(true, 0);
+        Arc::get_mut(&mut state).expect("state is not shared").executor = Arc::new(FailingExecutor {
+            reports_start: true,
+            canceled: true,
+        });
+        let client = client();
+        let spec = spec(&client);
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let (_, response) = execute(&state, &client, &spec, &issued).await;
+        wait_until_finished(&state, &response).await;
+
+        assert_eq!(
+            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            OutcomeSummary::Unobservable { started: true }
+        );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn executor_failure_before_start_does_not_claim_a_start() {
+        let mut state = state(true, 0);
+        Arc::get_mut(&mut state).expect("state is not shared").executor = Arc::new(FailingExecutor {
+            reports_start: false,
+            canceled: false,
+        });
+        let client = client();
+        let spec = spec(&client);
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let (_, response) = execute(&state, &client, &spec, &issued).await;
+        wait_until_finished(&state, &response).await;
+
+        assert_eq!(
+            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            OutcomeSummary::Unobservable { started: false }
         );
     }
 
@@ -645,7 +808,7 @@ mod tests {
         let spec = spec(&client);
         let issued = state.remote_grants.issue(spec.clone()).expect("issue");
         let mut other = spec.clone();
-        other.package_id = PackageIdentifier("Contoso.Other".to_owned());
+        other.request.package_id = PackageIdentifier("Contoso.Other".to_owned());
 
         let body = body_for(&other, &issued, &client);
         let (status, _) = send(
@@ -702,13 +865,13 @@ mod tests {
         let base = spec(&client);
 
         let mut user_elevated = base.clone();
-        user_elevated.requested_elevation = Elevation::Elevated;
+        user_elevated.request.requested_elevation = Elevation::Elevated;
 
         let mut other_manager = base.clone();
-        other_manager.scope = Some(Scope::Machine);
-        other_manager.requested_elevation = Elevation::Elevated;
-        other_manager.manager = ManagerName::Npm;
-        other_manager.no_upgrade = false;
+        other_manager.request.scope = Some(Scope::Machine);
+        other_manager.request.requested_elevation = Elevation::Elevated;
+        other_manager.request.manager = ManagerName::Npm;
+        other_manager.request.no_upgrade = false;
 
         for rejected in [user_elevated, other_manager] {
             let issued = state.remote_grants.issue(rejected.clone()).expect("issue");
@@ -723,8 +886,8 @@ mod tests {
         }
 
         let mut machine_install = base;
-        machine_install.scope = Some(Scope::Machine);
-        machine_install.requested_elevation = Elevation::Elevated;
+        machine_install.request.scope = Some(Scope::Machine);
+        machine_install.request.requested_elevation = Elevation::Elevated;
         let issued = state.remote_grants.issue(machine_install.clone()).expect("issue");
 
         assert_eq!(
@@ -738,12 +901,12 @@ mod tests {
     fn standard_powershell_update_may_target_a_machine_scope() {
         let client = client();
         let mut spec = spec(&client);
-        spec.operation = Operation::Update;
-        spec.manager = ManagerName::PowerShell7;
-        spec.source_name = String::new();
-        spec.scope = Some(Scope::Machine);
-        spec.requested_elevation = Elevation::Standard;
-        spec.no_upgrade = false;
+        spec.request.operation = Operation::Update;
+        spec.request.manager = ManagerName::PowerShell7;
+        spec.request.source_name = String::new();
+        spec.request.scope = Some(Scope::Machine);
+        spec.request.requested_elevation = Elevation::Standard;
+        spec.request.no_upgrade = false;
         let issued = RemoteGrantStore::new().issue(spec.clone()).expect("issue");
         let request: PackageRequest = serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("request");
 
@@ -755,11 +918,11 @@ mod tests {
     fn winget_machine_uninstall_with_empty_source_passes_the_authorization_checks() {
         let client = client();
         let mut spec = spec(&client);
-        spec.operation = Operation::Uninstall;
-        spec.scope = Some(Scope::Machine);
-        spec.requested_elevation = Elevation::Elevated;
-        spec.source_name = String::new();
-        spec.no_upgrade = false;
+        spec.request.operation = Operation::Uninstall;
+        spec.request.scope = Some(Scope::Machine);
+        spec.request.requested_elevation = Elevation::Elevated;
+        spec.request.source_name = String::new();
+        spec.request.no_upgrade = false;
         let issued = RemoteGrantStore::new().issue(spec.clone()).expect("issue");
         let request: PackageRequest = serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("request");
 
@@ -840,7 +1003,7 @@ mod tests {
         let state = state(true, 0);
         let client = client();
         let mut spec = spec(&client);
-        spec.source_name = " winget".to_owned();
+        spec.request.source_name = " winget".to_owned();
         let issued = state.remote_grants.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
@@ -851,5 +1014,189 @@ mod tests {
             state.remote_grants.outcome(&issued.grant, &issued.request_id),
             OutcomeSummary::Unknown
         );
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn chocolatey_source_type_name_is_rejected_without_spending_the_grant() {
+        let state = state(true, 0);
+        let client = client();
+        let base = spec(&client);
+        let spec = GrantSpec {
+            request: GrantRequest {
+                manager: ManagerName::Chocolatey,
+                source_name: "Python".to_owned(),
+                scope: Some(Scope::Machine),
+                no_upgrade: false,
+                ..base.request
+            },
+            ..base
+        };
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+
+        let (status, response) = execute(&state, &client, &spec, &issued).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response["Code"], "ValidationFailed");
+        assert_eq!(
+            response["Message"],
+            "Chocolatey package source name 'Python' selects a Chocolatey source type, not a configured source"
+        );
+        assert_unspent(&state, &client, &spec, &issued);
+    }
+
+    fn uninstall_spec(client: &PipeClient, package_id: &str) -> GrantSpec {
+        let base = spec(client);
+        GrantSpec {
+            request: GrantRequest {
+                operation: Operation::Uninstall,
+                source_name: String::new(),
+                package_id: PackageIdentifier(package_id.to_owned()),
+                no_upgrade: false,
+                ..base.request
+            },
+            ..base
+        }
+    }
+
+    /// Consumes the grant for its own request, which only a grant the route left unspent allows.
+    fn assert_unspent(state: &BrokerState, client: &PipeClient, spec: &GrantSpec, issued: &IssuedGrant) {
+        assert_eq!(
+            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            OutcomeSummary::Unknown
+        );
+        let request: PackageRequest = serde_json::from_slice(&body_for(spec, issued, client)).expect("package request");
+        state
+            .remote_grants
+            .consume(
+                issued.grant.expose_secret(),
+                &VerifiedCaller::new(client.user_sid().clone()),
+                &request,
+            )
+            .expect("the rejected request left the grant usable");
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
+    #[tokio::test]
+    async fn agent_uninstall_is_rejected_without_spending_the_grant() {
+        let state = state(true, 0);
+        let client = client();
+        let user = uninstall_spec(&client, "Devolutions.Agent");
+        let machine = GrantSpec {
+            request: GrantRequest {
+                scope: Some(Scope::Machine),
+                requested_elevation: Elevation::Elevated,
+                ..user.request.clone()
+            },
+            ..user.clone()
+        };
+
+        for spec in [user, machine] {
+            let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+
+            let (status, response) = execute(&state, &client, &spec, &issued).await;
+
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", spec.request.scope);
+            assert_eq!(response["Code"], "ValidationFailed");
+            assert_eq!(
+                response["Message"],
+                "the package broker does not uninstall the Devolutions Agent"
+            );
+            assert_unspent(&state, &client, &spec, &issued);
+        }
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
+    #[tokio::test]
+    async fn agent_uninstall_by_installed_product_code_is_rejected_without_spending_the_grant() {
+        let mut state = state(true, 0);
+        Arc::get_mut(&mut state)
+            .expect("state is not shared")
+            .agent_product_code = || Ok(Some(uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")));
+        let client = client();
+        // A request cannot carry the `ARP\...` spelling, whose backslashes its package identifier rejects, so the
+        // product code alone stands for an identifier that contains it.
+        let base = uninstall_spec(&client, "{0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}");
+        let spec = GrantSpec {
+            request: GrantRequest {
+                scope: Some(Scope::Machine),
+                requested_elevation: Elevation::Elevated,
+                ..base.request
+            },
+            ..base
+        };
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+
+        let (status, response) = execute(&state, &client, &spec, &issued).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response["Code"], "ValidationFailed");
+        assert_eq!(
+            response["Message"],
+            "the package broker does not uninstall the Devolutions Agent"
+        );
+        assert_unspent(&state, &client, &spec, &issued);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn uninstall_is_rejected_without_spending_the_grant_when_the_agent_product_code_is_unreadable() {
+        let mut state = state(true, 0);
+        Arc::get_mut(&mut state)
+            .expect("state is not shared")
+            .agent_product_code = || anyhow::bail!("injected registry failure");
+        let client = client();
+        let spec = uninstall_spec(&client, "Contoso.Tools");
+        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+
+        let (status, response) = execute(&state, &client, &spec, &issued).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response["Code"], "ValidationFailed");
+        assert_eq!(
+            response["Message"],
+            "the package broker cannot verify that the request does not uninstall the Devolutions Agent"
+        );
+        assert_unspent(&state, &client, &spec, &issued);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn only_an_uninstall_that_names_the_agent_is_rejected_by_the_agent_rule() {
+        let mut state = state(true, 0);
+        Arc::get_mut(&mut state)
+            .expect("state is not shared")
+            .agent_product_code = || Ok(Some(uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")));
+        let client = client();
+        let base = spec(&client);
+        let agent_install = GrantSpec {
+            request: GrantRequest {
+                package_id: PackageIdentifier("Devolutions.Agent".to_owned()),
+                ..base.request
+            },
+            ..base
+        };
+        let agent_update = GrantSpec {
+            request: GrantRequest {
+                operation: Operation::Update,
+                no_upgrade: false,
+                ..agent_install.request.clone()
+            },
+            ..agent_install.clone()
+        };
+
+        for (case, spec) in [
+            ("uninstall of another package", uninstall_spec(&client, "Contoso.Tools")),
+            ("update of the Agent", agent_update),
+            ("install of the Agent", agent_install),
+        ] {
+            let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+
+            let (status, _) = execute(&state, &client, &spec, &issued).await;
+
+            assert_eq!(status, StatusCode::OK, "{case}");
+        }
     }
 }

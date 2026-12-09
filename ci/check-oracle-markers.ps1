@@ -18,9 +18,9 @@ param(
     [switch] $DriftReport,
 
     # Calls the GitHub REST API: takes an endpoint and an Accept header, returns its status and body.
-    # UNTESTED: the tests replace this block, so nothing checks that it sends the token and returns
-    # an error status instead of throwing; after changing it, run a pinned marker against a public repository
-    # with a valid token, an invalid one, and none.
+    # UNTESTED: a test mocks Invoke-WebRequest, so nothing checks that GitHub accepts these headers or that the
+    # switches behave as named; after changing it, run a pinned marker against a public repository with a valid
+    # token, an invalid one, and none, and against a renamed one such as Devolutions/now-proto with a valid token.
     [scriptblock] $GitHubApi = {
         param([string] $Endpoint, [string] $Accept)
         $Headers = @{ Accept = $Accept; 'X-GitHub-Api-Version' = '2022-11-28' }
@@ -28,7 +28,23 @@ param(
         if ($Token) {
             $Headers.Authorization = "Bearer $Token"
         }
-        $Response = Invoke-WebRequest -Uri "https://api.github.com/$Endpoint" -Headers $Headers -SkipHttpErrorCheck
+        # GitHub redirects a request for a renamed repository to its new API path.
+        # Without the token, it would count against the runner's shared unauthenticated rate limit and could not read a
+        # private repository, so redirects are followed here, and only within api.github.com, the one host given the token.
+        # A redirect anywhere else is returned as is, and its status then stops the check.
+        $Uri = [uri] "https://api.github.com/$Endpoint"
+        for ($Redirects = 0; $true; $Redirects++) {
+            $Response = Invoke-WebRequest -Uri $Uri -Headers $Headers -SkipHttpErrorCheck -MaximumRedirection 0 -ErrorAction SilentlyContinue
+            $Location = @($Response.Headers['Location'])[0]
+            if ([int] $Response.StatusCode -notin 301, 302, 307, 308 -or -not $Location -or $Redirects -ge 5) {
+                break
+            }
+            $Next = [uri]::new($Uri, $Location)
+            if ($Next.Scheme -ne 'https' -or $Next.Host -ne 'api.github.com') {
+                break
+            }
+            $Uri = $Next
+        }
         [pscustomobject]@{
             Status = [int] $Response.StatusCode
             Body = [System.Text.Encoding]::UTF8.GetString($Response.RawContentStream.ToArray())

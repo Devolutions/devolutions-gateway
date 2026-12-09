@@ -236,8 +236,8 @@ async fn stream_clip(clip: Vec<u8>, visible_at_join: usize, start_at: StartAt) -
     segment
 }
 
-/// Every output frame must decode in order from a fresh decoder, starting with the first key frame.
-fn assert_decodes_from_scratch(frames: &[OutputFrame]) {
+/// Decodes every output frame in order from a fresh decoder and returns each picture's average Y luma.
+fn decode_mean_lumas(frames: &[OutputFrame]) -> Vec<u8> {
     let mut decoder = VpxDecoder::builder()
         .threads(1)
         .width(0)
@@ -245,6 +245,7 @@ fn assert_decodes_from_scratch(frames: &[OutputFrame]) {
         .codec(VpxCodec::VP8)
         .build()
         .expect("build decoder");
+    let mut lumas = Vec::with_capacity(frames.len());
     for (index, frame) in frames.iter().enumerate() {
         decoder
             .decode(&frame.data)
@@ -258,6 +259,30 @@ fn assert_decodes_from_scratch(frames: &[OutputFrame]) {
                 u32::try_from(WIDTH).expect("small"),
                 u32::try_from(HEIGHT).expect("small")
             )
+        );
+        let planes = picture.i420_planes().expect("I420 planes");
+        let (sum, count) = planes.y.rows().fold((0u64, 0u64), |(sum, count), row| {
+            (
+                sum + row.iter().map(|&pixel| u64::from(pixel)).sum::<u64>(),
+                count + u64::try_from(row.len()).expect("small"),
+            )
+        });
+        lumas.push(u8::try_from(sum / count).expect("luma fits in u8"));
+    }
+    lumas
+}
+
+fn assert_lumas_close(actual: &[u8], expected: &[u8]) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "frame count mismatch: {actual:?} vs {expected:?}"
+    );
+    for (index, (&got, &want)) in actual.iter().zip(expected).enumerate() {
+        let diff = got.abs_diff(want);
+        assert!(
+            diff <= 15,
+            "frame {index} luma {got} does not match expected {want} (diff {diff})"
         );
     }
 }
@@ -273,23 +298,27 @@ async fn live_edge_viewer_starts_at_the_live_picture() {
     assert_eq!(source_timestamps.len(), usize::try_from(SECONDS).expect("small"));
     let join_offset = block_offset(&clip, FRAMES_BEFORE_JOIN);
 
+    let joined_at = std::time::Instant::now();
     let segment = stream_clip(clip, join_offset, StartAt::LiveEdge).await;
+    let streamed_for = i64::try_from(joined_at.elapsed().as_millis()).expect("short test");
 
     // The viewer starts at the last frame recorded before it joined, not at the group of pictures behind it.
+    // The first frame recorded after that follows it by one frame time, however old the joined picture was.
     let frames = output_frames(&segment);
     let timestamps: Vec<i64> = frames.iter().map(|frame| frame.timestamp).collect();
-    let live_picture = source_timestamps[FRAMES_BEFORE_JOIN - 1];
-    let expected: Vec<i64> = source_timestamps[FRAMES_BEFORE_JOIN - 1..]
-        .iter()
-        .map(|timestamp| timestamp - live_picture)
-        .collect();
-    assert_eq!(timestamps, expected);
-    assert!(frames[0].key_frame, "the first output frame must be a key frame");
+    assert_eq!(timestamps.len(), 1 + source_timestamps.len() - FRAMES_BEFORE_JOIN);
+    assert_eq!(timestamps[..2], [0, 30]);
+    assert!(timestamps.is_sorted_by(|a, b| a < b), "{timestamps:?}");
+    let last = timestamps.last().expect("frames");
     assert!(
-        frames[1..].iter().all(|frame| !frame.key_frame),
-        "later frames reference the new key frame"
+        *last <= 30 + streamed_for + 100,
+        "{timestamps:?} after {streamed_for} ms"
     );
-    assert_decodes_from_scratch(&frames);
+    assert!(frames[0].key_frame, "the first output frame must be a key frame");
+    let expected_lumas: Vec<u8> = ((FRAMES_BEFORE_JOIN - 1)..usize::try_from(SECONDS).expect("small"))
+        .map(|second| u8::try_from(20 + second * 20).expect("small value"))
+        .collect();
+    assert_lumas_close(&decode_mean_lumas(&frames), &expected_lumas);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -305,7 +334,14 @@ async fn beginning_viewer_gets_every_frame() {
     let segment = stream_clip(clip, join_offset, StartAt::Beginning).await;
 
     let frames = output_frames(&segment);
+    let timestamps: Vec<i64> = frames.iter().map(|frame| frame.timestamp).collect();
     assert_eq!(frames.len(), source_timestamps.len());
     assert!(frames[0].key_frame);
-    assert_decodes_from_scratch(&frames);
+    let origin = source_timestamps[0];
+    let expected: Vec<i64> = source_timestamps.iter().map(|&ts| ts - origin).collect();
+    assert_eq!(timestamps, expected);
+    let expected_lumas: Vec<u8> = (0..usize::try_from(SECONDS).expect("small"))
+        .map(|second| u8::try_from(20 + second * 20).expect("small value"))
+        .collect();
+    assert_lumas_close(&decode_mean_lumas(&frames), &expected_lumas);
 }

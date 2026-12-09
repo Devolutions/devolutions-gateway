@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use p256::ecdsa::{Signature, SigningKey as P256SigningKey, VerifyingKey};
-use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
+use p384::ecdsa::{Signature, SigningKey as P384SigningKey, VerifyingKey};
+use p384::pkcs8::DecodePrivateKey as _;
 use serde_json::Value;
 use signature::Verifier as _;
 use tower::ServiceExt as _;
@@ -10,7 +10,7 @@ use super::*;
 
 struct TestKey {
     name: String,
-    key: P256SigningKey,
+    key: P384SigningKey,
     fail_signing: bool,
 }
 
@@ -50,7 +50,7 @@ fn vector_signer(vectors: &Value, name: &str) -> anyhow::Result<(RequestSigner, 
         .and_then(|keys| keys.iter().find(|key| key["name"] == name))
         .ok_or_else(|| anyhow!("missing vector key {name}"))?;
     let private_key = general_purpose::STANDARD.decode(field(vector, "private_key_pkcs8")?)?;
-    let key = P256SigningKey::from_pkcs8_der(&private_key).context("decode vector device key")?;
+    let key = P384SigningKey::from_pkcs8_der(&private_key).context("decode vector device key")?;
     let public_key = *key.verifying_key();
     let certificate = general_purpose::STANDARD.decode(field(vector, "certificate")?)?;
     let signer = RequestSigner::new(
@@ -169,50 +169,66 @@ fn signs_all_four_profile_tags_exactly_as_vectored() -> anyhow::Result<()> {
     Ok(())
 }
 
-// oracle: spec RFC 9421 §B.2.4
+// A signature half below 2^376 keeps its leading zero bytes, so the signature stays 96 bytes and verifies.
 #[test]
-fn builds_and_signs_rfc_9421_b_2_4_response_base() -> anyhow::Result<()> {
+fn signs_zero_padded_halves_exactly_as_vectored() -> anyhow::Result<()> {
     let vectors = vectors()?;
-    let vector = &vectors["rfc9421_b_2_4"];
-    let components = [
-        ("@status", "200"),
-        ("content-type", "application/json"),
-        (
-            "content-digest",
-            "sha-512=:mEWXIS7MaLRuGgxOBdODa3xqM1XdEvxoYhvlCFJ41QJgJc4GTsPp29l5oGX69wWdXymyU0rjJuahq4l5aGgfLQ==:",
-        ),
-        ("content-length", "23"),
-    ]
-    .into_iter()
-    .map(|(name, value)| {
-        let id = HttpMessageComponentId::try_from(name)?;
-        let values = [value.to_owned()];
-        HttpMessageComponent::try_from((&id, values.as_slice()))
-    })
-    .collect::<HttpSigResult<Vec<_>>>()?;
-    let covered = components
-        .iter()
-        .map(|component| component.id.clone())
-        .collect::<Vec<_>>();
-    let mut params = HttpSignatureParams::try_new(&covered)?;
-    params.set_created(1_618_884_473).set_keyid("test-key-ecc-p256");
-    let base = HttpSignatureBase::try_new(&components, &params)?;
-    assert_eq!(base.to_string(), field(vector, "signature_base")?);
+    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §signatures
+    for name in [
+        "valid_renew_r_zero_padded",
+        "valid_renew_r_zero_padded_low_byte",
+        "valid_connect_s_zero_padded",
+    ] {
+        let vector = vectors["http_signature"]["cases"]
+            .as_array()
+            .and_then(|cases| cases.iter().find(|vector| vector["name"] == name))
+            .ok_or_else(|| anyhow!("missing vector case {name}"))?;
+        let (signer, _) = vector_signer(&vectors, "device-a")?;
+        let signing_key = DeviceSigningKey(signer.key.as_ref(), &signer.keyid);
 
-    // RFC 9421 Appendix B.1.3 publishes this test private scalar in its JWK.
-    let private_key = general_purpose::URL_SAFE_NO_PAD.decode("UpuF81l-kOxbjf7T4mNSv0r5tN67Gim7rnf6EFpcYDs")?;
-    let signing_key = P256SigningKey::from_slice(&private_key)?;
+        let signature = signing_key.sign(field(vector, "signature_base")?.as_bytes())?;
+
+        // oracle: spec RFC 6979 §3.2
+        // The test key signs deterministically, as the vectors' generator did, so the signature bytes match.
+        assert_eq!(
+            format!("sig=:{}:", general_purpose::STANDARD.encode(&signature)),
+            field(&vector["headers"], "signature")?,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+// The device-key adapter returns r‖s, each half 48 big-endian bytes, as RFC 6979 prints them.
+// oracle: spec RFC 6979 §A.2.6
+#[test]
+fn signs_the_rfc_6979_p384_known_answers() -> anyhow::Result<()> {
+    let vectors = vectors()?;
+    let vector = &vectors["rfc6979_a_2_6"];
+    let x = field(vector, "x")?;
+    let private_key = (0..x.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&x[index..index + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()?;
     let key = TestKey {
-        name: "test-key-ecc-p256".to_owned(),
-        key: signing_key,
+        name: "rfc6979".to_owned(),
+        key: P384SigningKey::from_slice(&private_key)?,
         fail_signing: false,
     };
-    let public_key_der = general_purpose::STANDARD.decode(field(vector, "public_key_spki")?)?;
-    let public_key = VerifyingKey::from_public_key_der(&public_key_der)?;
-    let signature = base.build_raw_signature(&DeviceSigningKey(&key, "test-key-ecc-p256"))?;
-    public_key.verify(&base.as_bytes(), &Signature::from_slice(&signature)?)?;
-    let published_signature = general_purpose::STANDARD.decode(field(vector, "signature")?)?;
-    public_key.verify(&base.as_bytes(), &Signature::from_slice(&published_signature)?)?;
+    let cases = vector["cases"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing RFC 6979 cases"))?;
+    for case in cases {
+        let message = field(case, "message")?;
+
+        let signature = DeviceSigningKey(&key, "rfc6979").sign(message.as_bytes())?;
+
+        assert_eq!(
+            general_purpose::STANDARD.encode(&signature),
+            field(case, "signature")?,
+            "{message}"
+        );
+    }
     Ok(())
 }
 
@@ -223,7 +239,7 @@ fn signing_failure_is_returned_instead_of_panicking() -> anyhow::Result<()> {
     let vectors = vectors()?;
     let vector = &vectors["keys"][0];
     let key_bytes = general_purpose::STANDARD.decode(field(vector, "private_key_pkcs8")?)?;
-    let key = P256SigningKey::from_pkcs8_der(&key_bytes)?;
+    let key = P384SigningKey::from_pkcs8_der(&key_bytes)?;
     let leaf = general_purpose::STANDARD.decode(field(vector, "certificate")?)?;
     let signer = RequestSigner::new(
         Arc::new(TestKey {
@@ -481,7 +497,7 @@ fn channel_service_is_not_ready_before_its_inner_service() -> anyhow::Result<()>
 async fn channel_opening_is_not_sent_when_signing_fails() -> anyhow::Result<()> {
     let key = TestKey {
         name: "failing".to_owned(),
-        key: P256SigningKey::from_slice(&[1; 32])?,
+        key: P384SigningKey::from_slice(&[1; 48])?,
         fail_signing: true,
     };
     let signer = RequestSigner::new(Arc::new(key), b"leaf certificate");

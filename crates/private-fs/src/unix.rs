@@ -41,6 +41,17 @@ pub(crate) struct Dir {
     file: File,
 }
 
+pub(crate) fn is_same_directory(first: &Dir, second: &Dir) -> io::Result<bool> {
+    Ok(file_id(&first.file)? == file_id(&second.file)?)
+}
+
+pub(crate) type FileId = (u64, u64);
+
+pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Directory,
@@ -66,7 +77,8 @@ impl Kind {
 
 /// The accounts that may own a directory above a base directory, or be able to rename or replace it.
 pub(crate) struct Allowed {
-    /// The effective user ID, when the rule names [`Account::CurrentUser`].
+    /// The effective user ID, when the rule allows [`Account::CurrentUser`] to own, or grants it full or read-write
+    /// access.
     current_user: Option<libc::uid_t>,
 }
 
@@ -256,6 +268,9 @@ pub(crate) fn open_file(
     let Some(file) = open_at(parent, path, name, flags, Kind::File)? else {
         return Ok(None);
     };
+    if options.exact_name && !is_entry_named_exactly(parent, path, name, &file)? {
+        return Ok(None);
+    }
     check_item(&file, path, rule, Kind::File)?;
     Ok(Some(file))
 }
@@ -356,6 +371,51 @@ pub(crate) fn remove_file(parent: &Dir, path: &Utf8Path, name: &str) -> Result<b
 /// Removes the file `name`, which `file` was created as, unless the name now holds another file.
 pub(crate) fn discard(parent: &Dir, path: &Utf8Path, file: &File, name: &str) -> Result<()> {
     discard_entry(parent, path, &c_name(path, name)?, file, 0)
+}
+
+// UNTESTED: on a file system that ignores case, such as APFS, an entry renamed to a case variant of `name` between the
+// listing and the action is still renamed, removed or, by an exact-name open, accepted.
+// A test can't schedule another process's renames between two calls, and Linux and macOS can neither rename nor remove
+// through a handle.
+// Only an account that can rename entries of the directory can do that, and it can remove or replace them as well.
+// When changing these functions, keep the exact-name listing before each action.
+pub(crate) fn rename_exact(parent: &Dir, path: &Utf8Path, from: &str, to: &str, replace: Replace) -> Result<bool> {
+    if !is_listed(parent, path, from)? {
+        return Ok(false);
+    }
+    rename(parent, path, from, to, replace)?;
+    Ok(true)
+}
+
+pub(crate) fn remove_file_exact(parent: &Dir, path: &Utf8Path, name: &str) -> Result<bool> {
+    if !is_listed(parent, path, name)? {
+        return Ok(false);
+    }
+    remove_file(parent, path, name)
+}
+
+/// Reports whether `parent` lists an entry named exactly `name`.
+fn is_listed(parent: &Dir, path: &Utf8Path, name: &str) -> Result<bool> {
+    Ok(entries(parent, parent_path(path))?
+        .iter()
+        .any(|entry| entry.name == name))
+}
+
+/// Reports whether `file` is the entry of `parent` named exactly `name`.
+///
+/// A file system that ignores case lists no case variant of `name` beside an entry named exactly `name`, so `name` then
+/// resolves to that entry unless the directory changes between the listing and the lookup.
+fn is_entry_named_exactly(parent: &Dir, path: &Utf8Path, name: &str, file: &File) -> Result<bool> {
+    if !is_listed(parent, path, name)? {
+        return Ok(false);
+    }
+    let entry = match stat_at(&parent.file, &c_name(path, name)?) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::io(path, "inspect file", error)),
+    };
+    let opened = fstat(file).map_err(|error| Error::io(path, "inspect file", error))?;
+    Ok(same_file(&entry, &opened))
 }
 
 pub(crate) fn entries(dir: &Dir, path: &Utf8Path) -> Result<Vec<Entry>> {
@@ -713,17 +773,23 @@ fn check_creatable(path: &Utf8Path, rule: &Rule, kind: Kind) -> Result<()> {
 /// Fails when this platform can't enforce a grant of `rule` on an item owned by `owner`, and the grant states no
 /// usable fallback.
 fn check_rule(path: &Utf8Path, rule: &Rule, owner: libc::uid_t, euid: libc::uid_t, kind: Kind) -> Result<()> {
-    let mut owner_access = None;
+    let mut owner_accesses = Vec::new();
     for grant in &rule.grants {
         let uid = account_uid(grant.account, euid);
         let Some(access) = effective_access(path, grant, uid, owner, kind)? else {
             continue;
         };
-        if uid == owner {
-            owner_access = Some(owner_access.map_or(access, |current| broader(current, access)));
+        if uid == Some(owner) {
+            owner_accesses.push(access);
         }
     }
-    if owner == 0 || owner_access == Some(Access::Full) {
+    // Root has every access whatever the mode, so the grants to it need no merging.
+    if owner == 0 {
+        return Ok(());
+    }
+    let owner_access =
+        Access::union(owner_accesses).map_err(|access| Error::unsupported(path, Account::CurrentUser, access))?;
+    if owner_access == Some(Access::Full) {
         return Ok(());
     }
     // The owner keeps full access whatever the rule gives it, which only an owner fallback to full access accepts.
@@ -742,7 +808,7 @@ fn check_rule(path: &Utf8Path, rule: &Rule, owner: libc::uid_t, euid: libc::uid_
 fn effective_access(
     path: &Utf8Path,
     grant: &Grant,
-    uid: libc::uid_t,
+    uid: Option<libc::uid_t>,
     owner: libc::uid_t,
     kind: Kind,
 ) -> Result<Option<Access>> {
@@ -760,30 +826,27 @@ fn effective_access(
 /// Reports whether this platform can give `uid` exactly `access` on an item owned by `owner`.
 ///
 /// Root has every access, so a grant to root needs nothing on disk, and an owner always has full access.
-fn supported(access: Access, uid: libc::uid_t, owner: libc::uid_t, kind: Kind) -> bool {
+/// An account with no user ID, such as [`Account::Users`], gets nothing here.
+fn supported(access: Access, uid: Option<libc::uid_t>, owner: libc::uid_t, kind: Kind) -> bool {
     if access == Access::AddOnly && kind == Kind::File {
         return false;
     }
-    uid == 0 || (uid == owner && access == Access::Full)
-}
-
-fn broader(left: Access, right: Access) -> Access {
-    let rank = |access| match access {
-        Access::AddOnly => 0,
-        Access::ReadWrite => 1,
-        Access::Full => 2,
-    };
-    if rank(left) < rank(right) { right } else { left }
+    uid.is_some_and(|uid| uid == 0 || (uid == owner && access == Access::Full))
 }
 
 fn owner_allowed(rule: &Rule, owner: libc::uid_t, euid: libc::uid_t) -> bool {
-    rule.owners.iter().any(|&account| account_uid(account, euid) == owner)
+    rule.owners
+        .iter()
+        .any(|&account| account_uid(account, euid) == Some(owner))
 }
 
-fn account_uid(account: Account, euid: libc::uid_t) -> libc::uid_t {
+/// Returns the user ID an account maps to, or `None` for [`Account::Users`], a group of every user that no user ID or
+/// permission bit names alone.
+fn account_uid(account: Account, euid: libc::uid_t) -> Option<libc::uid_t> {
     match account {
-        Account::CurrentUser => euid,
-        Account::System | Account::Administrators => 0,
+        Account::CurrentUser => Some(euid),
+        Account::System | Account::Administrators => Some(0),
+        Account::Users => None,
     }
 }
 
@@ -1072,6 +1135,37 @@ mod tests {
             Access::Full,
             Fallback::NoAccess,
         );
+        assert!(check(&rule, 0, USER, Kind::Directory).is_ok());
+    }
+
+    // Mode 0700 or 0600 gives every user but the owner nothing, so a read grant to Users is not enforced.
+    // oracle: mutant a read grant to Users counted as enforced by an owner-only mode
+    #[test]
+    fn a_read_grant_to_users_needs_a_fallback() {
+        let rule = Rule::new()
+            .owner(Account::CurrentUser)
+            .grant(Account::CurrentUser, Access::Full)
+            .grant(Account::Users, Access::Read);
+        assert_eq!(
+            unsupported(check(&rule, USER, USER, Kind::File)),
+            Some((Account::Users, Access::Read))
+        );
+
+        let rule = Rule::new()
+            .owner(Account::CurrentUser)
+            .grant(Account::CurrentUser, Access::Full)
+            .grant_or(Account::Users, Access::Read, Fallback::NoAccess);
+        assert!(check(&rule, USER, USER, Kind::File).is_ok());
+    }
+
+    // Root has every access whatever the rule gives it, so read and add-only grants that both map to root are enforced.
+    // oracle: intent crates/private-fs/INTENT.md §rules
+    #[test]
+    fn read_and_add_only_grants_to_root_on_an_item_root_owns_are_supported() {
+        let rule = Rule::new()
+            .owner(Account::System)
+            .grant(Account::System, Access::Read)
+            .grant(Account::Administrators, Access::AddOnly);
         assert!(check(&rule, 0, USER, Kind::Directory).is_ok());
     }
 

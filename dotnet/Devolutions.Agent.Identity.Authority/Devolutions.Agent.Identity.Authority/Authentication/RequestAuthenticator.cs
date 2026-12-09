@@ -33,8 +33,8 @@ public sealed class RequestAuthenticator
     // The pair is kept this much longer, so that such a copy still finds it.
     private static readonly TimeSpan NonceRetentionMargin = TimeSpan.FromSeconds(60);
 
-    // RFC 5480 §2.1.1.1: the DER encoding of the namedCurve secp256r1, which is P-256.
-    private static readonly byte[] P256CurveParameters = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    // RFC 5480 §2.1.1.1: the DER encoding of the namedCurve secp384r1, which is P-384.
+    private static readonly byte[] P384CurveParameters = [0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
 
     private readonly ICertificateRegistry _certificateRegistry;
     private readonly INonceStore _nonceStore;
@@ -84,7 +84,7 @@ public sealed class RequestAuthenticator
     /// </exception>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The registry returned a certificate with another thumbprint, or one whose key is not a P-256 key.
+    /// The registry returned a certificate with another thumbprint, or one whose key is not a P-384 key.
     /// </exception>
     public async ValueTask<AuthenticationResult> AuthenticateAsync(
         AgentOperation operation,
@@ -144,7 +144,7 @@ public sealed class RequestAuthenticator
     /// <exception cref="ArgumentNullException">An argument is null.</exception>
     /// <exception cref="ArgumentException">A metadata entry is null.</exception>
     /// <exception cref="InvalidOperationException">
-    /// The registry returned a certificate with another thumbprint, or one whose key is not a P-256 key.
+    /// The registry returned a certificate with another thumbprint, or one whose key is not a P-384 key.
     /// </exception>
     public async ValueTask<ChannelOpeningResult> AuthenticateChannelOpeningAsync(
         string method,
@@ -292,7 +292,7 @@ public sealed class RequestAuthenticator
 
         using ECDsa publicKey = LoadPublicKey(certificate);
 
-        if (!EcdsaP256Signature.Verify(publicKey, signatureBase, fields.Signature))
+        if (!EcdsaP384Signature.Verify(publicKey, signatureBase, fields.Signature))
         {
             return Verification.Reject(
                 AgentIdentityErrorCode.SignatureInvalid,
@@ -386,11 +386,11 @@ public sealed class RequestAuthenticator
         byte[]? curve = publicKey.EncodedParameters?.RawData;
         if (publicKey.Oid.Value != EcPublicKeyOid
             || curve is null
-            || !curve.AsSpan().SequenceEqual(P256CurveParameters))
+            || !curve.AsSpan().SequenceEqual(P384CurveParameters))
         {
             certificate.Dispose();
             throw new InvalidOperationException(
-                "The certificate registry returned a certificate whose key is not a P-256 key.");
+                "The certificate registry returned a certificate whose key is not a P-384 key.");
         }
 
         return certificate;
@@ -407,7 +407,7 @@ public sealed class RequestAuthenticator
         catch (CryptographicException exception)
         {
             throw new InvalidOperationException(
-                "The certificate registry returned a certificate whose P-256 key cannot be loaded.",
+                "The certificate registry returned a certificate whose P-384 key cannot be loaded.",
                 exception);
         }
     }

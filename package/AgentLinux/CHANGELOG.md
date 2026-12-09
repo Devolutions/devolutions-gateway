@@ -1,5 +1,9 @@
 # Packaging changelog
 
+## 2027.1.0 (2026-12-09)
+
+- No changes.
+
 ## 2026.3.3 (2026-10-14)
 
 - No changes.

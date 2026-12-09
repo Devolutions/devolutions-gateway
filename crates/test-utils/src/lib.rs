@@ -167,21 +167,54 @@ pub async fn read_assert_payload<R: AsyncRead + Unpin>(reader: &mut R, expected_
     Ok(())
 }
 
+/// Returns `number` distinct ports that are free for TCP and UDP on loopback when probed.
+///
+/// The ports are released before returning, so another socket could claim one before the intended process binds it.
+/// The OS gives every bind to port 0 and every outgoing connection a port from its ephemeral range, so these ports come from below it.
+/// All calls in a process share one cursor, so concurrent tests never receive the same port.
 pub fn find_unused_ports(number: usize) -> Vec<u16> {
-    // UNTESTED: ports are probed on loopback only.
-    // On Windows, a listener on a wildcard address makes the firewall ask for elevation once per executable path,
-    // and every worktree builds new paths.
-    // When changing this probe, keep binding to 127.0.0.1.
-    //
-    // Every listener stays open until all ports are known, so the OS hands out distinct ports.
-    let listeners = (0..number)
-        .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind an ephemeral loopback port"))
-        .collect::<Vec<_>>();
+    use std::hash::{BuildHasher as _, RandomState};
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    listeners
-        .iter()
-        .map(|listener| listener.local_addr().expect("read the bound address").port())
-        .collect()
+    // UNTESTED: the range stays below the default ephemeral ranges, which start at 32768 on Linux and 49152 on macOS and Windows.
+    // A port inside them can be taken by any bind to port 0 or outgoing connection before its listener binds it.
+    // When changing the range, check it against the ephemeral range of every CI platform.
+    const FIRST_PORT: u16 = 20000;
+    const PORT_COUNT: u16 = 32768 - FIRST_PORT;
+
+    // A random start keeps test processes running at the same time on one machine from walking the same sequence.
+    static CURSOR: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(RandomState::new().hash_one(())));
+
+    let mut ports = Vec::with_capacity(number);
+    let mut probed = 0;
+
+    while ports.len() < number {
+        assert!(probed < PORT_COUNT, "fewer than {number} loopback ports are unused");
+        probed += 1;
+
+        let offset = CURSOR.fetch_add(1, Ordering::Relaxed) % u64::from(PORT_COUNT);
+        let port = FIRST_PORT + u16::try_from(offset).expect("offset is below PORT_COUNT");
+
+        // UNTESTED: ports are probed on loopback only.
+        // On Windows, a listener on a wildcard address makes the firewall ask for elevation once per executable path,
+        // and every worktree builds new paths.
+        // When changing this probe, keep binding to 127.0.0.1.
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+
+        // Unlike std's listener on Unix, this socket does not set SO_REUSEADDR, just as the Devolutions Gateway listener,
+        // so a port still held by a connection in TIME_WAIT counts as used.
+        let tcp_is_free = tokio::net::TcpSocket::new_v4()
+            .and_then(|socket| socket.bind(addr))
+            .is_ok();
+
+        if tcp_is_free && UdpSocket::bind(addr).is_ok() {
+            ports.push(port);
+        }
+    }
+
+    ports
 }
 
 pub fn websocket_compat_read<S>(stream: S) -> impl AsyncRead + Unpin + Send + 'static
