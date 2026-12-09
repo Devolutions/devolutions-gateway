@@ -14,13 +14,14 @@ This document provides a list of notable changes introduced in Devolutions Gatew
 
   The installers now refuse an install, upgrade, repair or feature change, before changing anything, when `%ProgramData%\Devolutions` or the product folder below it is a link or a file, can't be read, or is owned by an account other than SYSTEM, TrustedInstaller or an administrator, or when another account can replace `%ProgramData%\Devolutions` or an entry in it.
   The Agent installer also refuses when a file or folder inside its data folder has such an owner, and a full uninstall is never refused.
-  They reset the folder's owner and permissions without following links, give LOCAL SERVICE no access, and no longer let `BUILTIN\Users` read the Gateway folder, which holds recordings and private keys.
+  They reset the folder's owner and permissions without following links and remove the write access they gave LOCAL SERVICE.
+  The Gateway installer also no longer lets `BUILTIN\Users` read the Gateway folder, which holds recordings and private keys; the Agent folder stays readable by Users.
 
 - _agent_: [**breaking**] restrict PEDM and package broker pipe access ([#2086](https://github.com/Devolutions/devolutions-gateway/issues/2086)) ([028630738e](https://github.com/Devolutions/devolutions-gateway/commit/028630738e8f824513fc3d1196ad0e8d33f05dcf)) ([#2029](https://github.com/Devolutions/devolutions-gateway/issues/2029)) ([6f0de8992e](https://github.com/Devolutions/devolutions-gateway/commit/6f0de8992ece6cdeb4c245801991d3bc05f7a7f9)) ([DGW-541](https://devolutions.atlassian.net/browse/DGW-541))
 
   The PEDM and package broker pipes now grant clients only the access they need, and PEDM clients shipped with the Agent check that the pipe is served by the Devolutions Agent service.
   Remote Desktop Manager must be updated to keep using PEDM, and package broker clients must open the pipe with `GENERIC_READ | FILE_WRITE_DATA`, as `Devolutions.Now.Policy.Client` does starting with the release that includes Devolutions/now-libraries#114.
-  When every connection slot is in use, the package broker replies `503 Service Unavailable` with a `Retry-After` header instead of leaving the pipe busy.
+  When every connection slot is in use, the package broker replies `503 Service Unavailable` with a `Retry-After` header instead of leaving the pipe busy; past 16 pending busy replies, it disconnects further clients without a reply, and they should retry later.
 
 - _agent_: secure DesktopAgent single-instance messaging ([#2085](https://github.com/Devolutions/devolutions-gateway/issues/2085)) ([0fedb2c720](https://github.com/Devolutions/devolutions-gateway/commit/0fedb2c72022aea412c31878e1e6c457dff7919c)) ([DGW-542](https://devolutions.atlassian.net/browse/DGW-542))
 
