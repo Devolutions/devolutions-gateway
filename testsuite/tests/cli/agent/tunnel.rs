@@ -33,6 +33,8 @@ const DOCKER_WILDCARD_TARGET: &str = "child.wild.route.test";
 const DOCKER_GATEWAY_HOST: &str = "gateway.test";
 const AGENT_BINARY: &str = "/opt/devolutions/agent/devolutions-agent";
 const POWERSHELL_BINARY: &str = "/var/lib/devolutions-agent/.pwsh/bin/pwsh";
+/// Names a Linux build of Devolutions Agent that runs in the image's `debian:trixie-slim` runtime.
+const PREBUILT_AGENT_VARIABLE: &str = "TESTSUITE_DOCKER_AGENT_BIN";
 
 fn docker<I, S>(args: I) -> anyhow::Result<Output>
 where
@@ -108,16 +110,45 @@ impl DockerEnvironment {
             ip_agent_ip: String::new(),
         };
 
-        docker([
-            OsStr::new("build"),
-            OsStr::new("--build-arg"),
-            OsStr::new("BUILD_TARGET=local"),
-            OsStr::new("--file"),
-            repo_root.join("package/AgentLinux/Dockerfile").as_os_str(),
-            OsStr::new("--tag"),
-            environment.image.as_ref(),
-            repo_root.as_os_str(),
-        ])?;
+        // A prebuilt agent goes into the image through the Dockerfile's `artifact` target, whose build context holds only
+        // the binary and the entrypoint, as in a release.
+        // Without one, the `local` target compiles the agent from this checkout, which takes minutes.
+        let prebuilt_agent = std::env::var_os(PREBUILT_AGENT_VARIABLE).map(PathBuf::from);
+        let artifact_context = prebuilt_agent
+            .map(|agent| -> anyhow::Result<tempfile::TempDir> {
+                anyhow::ensure!(
+                    agent.is_file(),
+                    "{PREBUILT_AGENT_VARIABLE} names {}, which is not a file",
+                    agent.display()
+                );
+                let context = tempfile::tempdir()?;
+                std::fs::copy(&agent, context.path().join("devolutions-agent"))?;
+                std::fs::copy(
+                    repo_root.join("devolutions-agent/docker/devolutions-agent-entrypoint.sh"),
+                    context.path().join("devolutions-agent-entrypoint.sh"),
+                )?;
+                Ok(context)
+            })
+            .transpose()?;
+        let (build_target, context) = match &artifact_context {
+            Some(context) => ("BUILD_TARGET=artifact", context.path()),
+            None => ("BUILD_TARGET=local", repo_root),
+        };
+        let mut build_args = vec![
+            OsString::from("build"),
+            OsString::from("--build-arg"),
+            OsString::from(build_target),
+            OsString::from("--file"),
+            repo_root.join("package/AgentLinux/Dockerfile").into_os_string(),
+            OsString::from("--tag"),
+            OsString::from(&environment.image),
+        ];
+        // The image build installs PowerShell through the GitHub API, whose anonymous rate limit fails builds on shared runners.
+        if std::env::var_os("GITHUB_TOKEN").is_some() {
+            build_args.extend(["--secret", "id=github_token,env=GITHUB_TOKEN"].map(OsString::from));
+        }
+        build_args.push(context.as_os_str().to_owned());
+        docker(build_args)?;
 
         docker([
             "network",

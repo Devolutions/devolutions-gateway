@@ -49,7 +49,11 @@ RUN apt-get update \
     && install -m 0755 /tmp/multi-pwsh/multi-pwsh /usr/local/bin/multi-pwsh \
     && rm -rf /tmp/multi-pwsh /tmp/multi-pwsh.zip /var/lib/apt/lists/*
 
-RUN useradd --system --create-home --home-dir /var/lib/devolutions-agent --shell /usr/sbin/nologin devolutions-agent \
+# multi-pwsh lists PowerShell releases through the GitHub API, whose anonymous rate limit is shared by every build on a host.
+# An optional `github_token` build secret authenticates that call without storing the token in a layer.
+RUN --mount=type=secret,id=github_token \
+    export GITHUB_TOKEN="$(cat /run/secrets/github_token 2>/dev/null || true)" \
+    && useradd --system --create-home --home-dir /var/lib/devolutions-agent --shell /usr/sbin/nologin devolutions-agent \
     && mkdir -p "${DAGENT_CONFIG_PATH}" \
     && runuser -u devolutions-agent -- env HOME="${HOME}" multi-pwsh install "${MULTI_PWSH_POWERSHELL_VERSION}" \
     && runuser -u devolutions-agent -- env HOME="${HOME}" multi-pwsh alias set pwsh "${MULTI_PWSH_POWERSHELL_VERSION}" \

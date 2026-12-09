@@ -68,7 +68,8 @@ jobs:
       jetsocat-build-matrix: ${{ steps.setup-matrix.outputs.jetsocat-build-matrix }}
       gateway-build-matrix: ${{ steps.setup-matrix.outputs.gateway-build-matrix }}
       agent-build-matrix: ${{ steps.setup-matrix.outputs.agent-build-matrix }}
-      docs-only: ${{ steps.docs-only.outputs.docs-only }}
+      docs-only: ${{ steps.changes.outputs.docs-only }}
+      agent-image-from-source: ${{ steps.changes.outputs.agent-image-from-source }}
 
     steps:
       - name: Setup matrix
@@ -154,11 +155,19 @@ jobs:
       # a crate's README.md becomes its rustdoc, CHANGELOG.md feeds the Linux packages,
       # and the packaging, PowerShell module, web app and OpenAPI folders are copied or generated as a whole.
       # The repository checks never skip: oracle markers read Markdown sections, skill links read the skill folders, and the Agent Identity vectors and dependency review are cheap.
-      # UNTESTED: no run checks that a diff failure, a called run or a manual run yields 'false';
-      # a wrong 'true' would let a code change merge without being built or tested.
-      # When changing this step, check that every path out of it other than an all-inert pull request diff writes 'false'.
-      - name: Detect a docs-only pull request
-        id: docs-only
+      #
+      # The Agent Linux image compiles the agent from source with the Rust image and Debian packages the Dockerfile pins,
+      # not the repository toolchain, so a pull request builds it only when it changes what that build reads besides Rust source:
+      # the Dockerfile and its publishing script, the entrypoint the image copies, the build context filter,
+      # the dependency graph and its features (any Cargo.toml, Cargo.lock), Cargo configuration, build scripts,
+      # which run in the image with its system tools, the repository toolchain, whose bump is when newer language features
+      # start to appear, and this workflow, which defines the job.
+      # Rust source alone can still break it by using a feature newer than the pinned Rust image; the nightly run catches that.
+      # UNTESTED: no run checks that a diff failure, a called run or a manual run yields 'false' for docs-only and 'true' for
+      # agent-image-from-source; a wrong value would let a code change merge without being built or tested.
+      # When changing this step, check that every path out of it other than a classified pull request diff writes those values.
+      - name: Classify the pull request's changed files
+        id: changes
         run: |
           function Test-Inert([string] $Path) {
             if ($Path -cmatch '^\.(agents|claude)/skills/') { return $true }
@@ -170,7 +179,15 @@ jobs:
             return $true
           }
 
+          function Test-AgentImageInput([string] $Path) {
+            if ($Path -cmatch '^(package/AgentLinux|devolutions-agent/docker|\.cargo)/') { return $true }
+            if ($Path -cmatch '^(\.dockerignore|Cargo\.lock|rust-toolchain\.toml|\.github/workflows/ci\.yml)$') { return $true }
+            $Name = ($Path -split '/')[-1]
+            return $Name -ceq 'Cargo.toml' -Or $Name -ceq 'build.rs'
+          }
+
           $DocsOnly = 'false'
+          $AgentImage = 'true'
           if ('${{ github.event_name }}' -Eq 'pull_request' -And -Not '${{ inputs.dispatch }}') {
             # Without renames, a file moved into the documentation still lists its old path.
             $Files = @(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)
@@ -189,9 +206,19 @@ jobs:
                 Write-Host "Files outside documentation and agent skills:"
                 $Product | ForEach-Object { Write-Host "  $_" }
               }
+
+              $ImageInputs = @($Files | Where-Object { Test-AgentImageInput $_ })
+              if ($ImageInputs.Count -eq 0) {
+                $AgentImage = 'false'
+                Write-Host "::notice::No input of the Agent Linux image build changed besides Rust source; skipping its from-source build"
+              } else {
+                Write-Host "Inputs of the Agent Linux image build:"
+                $ImageInputs | ForEach-Object { Write-Host "  $_" }
+              }
             }
           }
           echo "docs-only=$DocsOnly" >> $Env:GITHUB_OUTPUT
+          echo "agent-image-from-source=$AgentImage" >> $Env:GITHUB_OUTPUT
         shell: pwsh
 
       - name: Get version
@@ -590,9 +617,22 @@ jobs:
           (cd crates/device-key && sudo "$DEVICE_KEY_LIB_TESTS_BIN" root_only_)
           (cd testsuite && sudo "$INTEGRATION_TESTS_BIN" private_fs::unix::root_only_)
 
-  agent-tunnel-e2e:
-    name: agent tunnel end-to-end test
-    if: ${{ needs.preflight.outputs.docs-only != 'true' }}
+      # The image packages the agent "Build tests" built through the Dockerfile's `artifact` target, as a release does,
+      # instead of compiling it again from source; the agent-image-from-source job checks that build.
+      # The runner's glibc must not be newer than that of the image's Debian runtime, or the agent fails to start in it.
+      - name: Agent tunnel Docker test
+        if: ${{ matrix.os == 'linux' }}
+        working-directory: testsuite
+        run: |
+          TESTSUITE_DOCKER_AGENT_BIN="$TESTSUITE_AGENT_BIN" "$INTEGRATION_TESTS_BIN" cli::agent::tunnel::docker_isolates_real_agent_dns_and_ip_routes --ignored --exact --nocapture
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  # The Agent Linux image as BuildAndPublishContainer.ps1 builds it, compiling the agent from source in the Rust image.
+  # `tests [linux x64]` tests the tunnel behaviour of an agent in the same image with an agent it built itself.
+  agent-image-from-source:
+    name: Agent Linux image from source
+    if: ${{ needs.preflight.outputs.agent-image-from-source == 'true' }}
     needs: [preflight]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -603,14 +643,10 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Configure runner
-        run: docker info
-
-      - name: Test agent tunnel
-        shell: pwsh
-        run: cargo test --locked -p testsuite --test integration_tests cli::agent::tunnel::docker_isolates_real_agent_dns_and_ip_routes -- --ignored --exact --nocapture
+      - name: Build the image
+        run: docker build --build-arg BUILD_TARGET=local --secret id=github_token,env=GITHUB_TOKEN --file package/AgentLinux/Dockerfile --tag devolutions-agent:from-source .
         env:
-          AWS_LC_SYS_NO_ASM: true
+          GITHUB_TOKEN: ${{ github.token }}
 
   check-dependencies:
     name: Check no ${{ matrix.banned }} in ${{ matrix.package }} [${{ matrix.target }}]
@@ -1999,21 +2035,25 @@ jobs:
   success:
     name: Success
     if: ${{ always() }}
-    needs: [preflight, tests, agent-tunnel-e2e, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, dependency-review, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
+    needs: [preflight, tests, agent-image-from-source, agent-policy-e2e, lints, oracle-markers, oracle-markers-tests, skill-links, check-dependencies, dependency-review, jetsocat-lipo, devolutions-gateway-powershell, gateway-service-account-tests, devolutions-gateway, devolutions-gateway-merge, devolutions-pedm-desktop, devolutions-agent, devolutions-agent-merge, devolutions-pedm-client, dotnet-utils-tests, agent-identity-vectors, agent-installer-event-log-tests, gateway-installer-tests, winapi-sanitizer-tests, winapi-miri, pedm-simulator, secure-memory-verifier]
     runs-on: ubuntu-latest
 
     steps:
       - name: Check success
         run: |
           $needs = '${{ toJSON(needs) }}' | ConvertFrom-Json
-          # A docs-only pull request skips the product jobs; a job skipped in any other run is a failure.
+          # A docs-only pull request skips the product jobs, and a pull request that changes no input of the Agent Linux image
+          # build other than Rust source skips its from-source build; a job skipped in any other run is a failure.
           # The jobs that never skip need only preflight, so with preflight required to succeed, none of them can be skipped here.
           # UNTESTED: no run checks that a skipped job fails the gate when preflight does not report a docs-only pull request;
           # accepting it would pass a run whose product jobs never ran.
-          # When changing this check, make sure a skip is accepted only on preflight's 'docs-only' output.
+          # When changing this check, make sure a skip is accepted only on preflight's 'docs-only' output,
+          # or for agent-image-from-source on its own output.
           $DocsOnly = '${{ needs.preflight.outputs.docs-only }}' -Eq 'true'
           $failed = @($needs.PSObject.Properties | Where-Object {
             if ($_.Name -Eq 'dependency-review' -And '${{ github.event_name }}' -Ne 'pull_request') {
+              $_.Value.result -Ne 'skipped'
+            } elseif ($_.Name -Eq 'agent-image-from-source' -And '${{ needs.preflight.outputs.agent-image-from-source }}' -Ne 'true') {
               $_.Value.result -Ne 'skipped'
             } elseif ($DocsOnly -And $_.Name -Ne 'preflight') {
               $_.Value.result -NotIn 'success', 'skipped'
