@@ -8,8 +8,8 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
-      sccache:
-        description: Enable sccache for Rust compilation caching
+      rust-cache:
+        description: Use the Rust dependency cache
         required: false
         type: boolean
         default: true
@@ -19,8 +19,8 @@ on:
         description: The commit SHA to build
         required: false
         type: string
-      sccache:
-        description: Enable sccache for Rust compilation caching
+      rust-cache:
+        description: Use the Rust dependency cache
         required: false
         type: boolean
         default: true
@@ -33,7 +33,8 @@ jobs:
       ref: ${{ steps.get-commit.outputs.ref }}
       version: ${{ steps.get-version.outputs.version }}
       rust-profile: ${{ steps.rust-profile.outputs.rust-profile }}
-      sccache: ${{ steps.sccache.outputs.enabled }}
+      rust-cache: ${{ steps.rust-cache.outputs.enabled }}
+      rust-cache-save: ${{ steps.rust-cache.outputs.save }}
       jetsocat-build-matrix: ${{ steps.setup-matrix.outputs.jetsocat-build-matrix }}
       gateway-build-matrix: ${{ steps.setup-matrix.outputs.gateway-build-matrix }}
       agent-build-matrix: ${{ steps.setup-matrix.outputs.agent-build-matrix }}
@@ -144,13 +145,16 @@ jobs:
           echo "rust-profile=$CargoProfile" >> $Env:GITHUB_OUTPUT
         shell: pwsh
 
-      - name: Configure sccache
-        id: sccache
+      - name: Configure Rust cache
+        id: rust-cache
         run: |
-          # Enable sccache by default; only disable if explicitly set to false
-          # This handles push/pull_request triggers where inputs.sccache is undefined
-          $Enabled = if ("${{ inputs.sccache }}" -eq "false") { "false" } else { "true" }
+          # The input is undefined on push and pull_request, which use the cache.
+          $Enabled = if ("${{ inputs.rust-cache }}" -eq "false") { "false" } else { "true" }
+          # Pull requests restore the entries that pushes to master save, and save none of their own,
+          # so the repository holds one entry per cached job rather than one per pull request and job.
+          $Save = if ($Enabled -eq "true" -and "${{ github.event_name }}" -eq "push") { "true" } else { "false" }
           echo "enabled=$Enabled" >> $Env:GITHUB_OUTPUT
+          echo "save=$Save" >> $Env:GITHUB_OUTPUT
         shell: pwsh
 
       - name: Upload version artifact
@@ -197,7 +201,9 @@ jobs:
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          enabled: ${{ needs.preflight.outputs.rust-cache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: clippy
 
       - name: Check clippy
         shell: pwsh
@@ -207,11 +213,6 @@ jobs:
               Write-Output "::error::Clippy warnings detected, please run 'cargo clippy --workspace --all-targets' and fix all warnings"
               exit 1
           }
-
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
   oracle-markers:
     name: oracle markers
@@ -352,7 +353,9 @@ jobs:
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          enabled: ${{ needs.preflight.outputs.rust-cache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: dev
 
       - name: Configure Linux runner
         if: ${{ matrix.os == 'linux' }}
@@ -425,11 +428,6 @@ jobs:
         env:
           AWS_LC_SYS_NO_ASM: true
 
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   agent-tunnel-e2e:
     name: agent tunnel end-to-end test
     needs: [preflight]
@@ -445,7 +443,9 @@ jobs:
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          enabled: ${{ needs.preflight.outputs.rust-cache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: dev
 
       - name: Configure runner
         run: docker info
@@ -455,11 +455,6 @@ jobs:
         run: cargo test --locked -p testsuite --test integration_tests cli::agent::tunnel::docker_isolates_real_agent_dns_and_ip_routes -- --ignored --exact --nocapture
         env:
           AWS_LC_SYS_NO_ASM: true
-
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
   check-dependencies:
     name: Check no ${{ matrix.banned }} in ${{ matrix.package }} [${{ matrix.target }}]
@@ -531,11 +526,6 @@ jobs:
           bash "$RUNNER_TEMP/rustup-init.sh" -y --default-toolchain none --no-modify-path --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
-
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
 
       - name: Setup LLVM
         if: ${{ runner.os == 'Linux' }}
@@ -626,11 +616,6 @@ jobs:
 
           echo "staging-path=$StagingPath" >> $Env:GITHUB_OUTPUT
         shell: pwsh
-
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -898,9 +883,12 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust cache
+        id: rust-cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          enabled: ${{ needs.preflight.outputs.rust-cache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: release-${{ matrix.arch }}
 
       - name: Download webapp-client
         if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -1048,6 +1036,15 @@ jobs:
           }
 
           ./ci/tlk.ps1 build -Product gateway -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile ${{ needs.preflight.outputs.rust-profile }}
+
+          # Pull requests build the release profile, whose dependencies share no artifacts with the production profile's.
+          # A job that saves a new cache entry also builds the release profile, with the same environment, so that the
+          # entry holds the dependencies pull requests need; nothing from this build is staged.
+          if ('${{ needs.preflight.outputs.rust-cache-save == 'true' && steps.rust-cache.outputs.cache-hit != 'true' && needs.preflight.outputs.rust-profile != 'release' }}' -Eq 'true') {
+            Remove-Item Env:DGATEWAY_EXECUTABLE -ErrorAction Ignore
+            $Env:TARGET_OUTPUT_PATH = Join-Path $Env:RUNNER_TEMP 'release-cache'
+            ./ci/tlk.ps1 build -Product gateway -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile release
+          }
         shell: pwsh
         env:
           CARGO_PACKAGE: devolutions-gateway
@@ -1093,11 +1090,6 @@ jobs:
         env:
           DGATEWAY_EXECUTABLE: ${{ steps.load-variables.outputs.dgateway-executable }}
           TARGET_OUTPUT_PATH: ${{ steps.load-variables.outputs.target-output-path }}
-
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -1171,9 +1163,12 @@ jobs:
         shell: bash
 
       - name: Setup Rust cache
+        id: rust-cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          enabled: ${{ needs.preflight.outputs.rust-cache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: release-${{ matrix.arch }}
 
       - name: Load dynamic variables
         id: load-variables
@@ -1376,6 +1371,15 @@ jobs:
           }
 
           ./ci/tlk.ps1 build -Product agent -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile ${{ needs.preflight.outputs.rust-profile }}
+
+          # Pull requests build the release profile, whose dependencies share no artifacts with the production profile's.
+          # A job that saves a new cache entry also builds the release profile, with the same environment, so that the
+          # entry holds the dependencies pull requests need; nothing from this build is staged.
+          if ('${{ needs.preflight.outputs.rust-cache-save == 'true' && steps.rust-cache.outputs.cache-hit != 'true' && needs.preflight.outputs.rust-profile != 'release' }}' -Eq 'true') {
+            Remove-Item Env:DAGENT_* -ErrorAction Ignore
+            $Env:TARGET_OUTPUT_PATH = Join-Path $Env:RUNNER_TEMP 'release-cache'
+            ./ci/tlk.ps1 build -Product agent -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile release
+          }
         shell: pwsh
         env:
           CARGO_PACKAGE: devolutions-agent
@@ -1432,11 +1436,6 @@ jobs:
             }
           }
         shell: pwsh
-
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -1577,11 +1576,6 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
-
       - name: Prepare runner
         run: |
           $VSInstallationPath = $(vswhere.exe -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
@@ -1612,11 +1606,6 @@ jobs:
           cargo +nightly test --target x86_64-pc-windows-msvc -p win-api-wrappers -p devolutions-pedm
         shell: pwsh
 
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   winapi-miri:
     name: Windows API miri tests [${{ matrix.os }}][${{ matrix.mode }}]
     needs: [preflight]
@@ -1644,11 +1633,6 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
-
       # NOTE: Pinned to a specific nightly version for reproducibility.
       # Update this manually on a regular basis.
       - name: Prepare runner
@@ -1660,11 +1644,6 @@ jobs:
           $Env:MIRIFLAGS = "${{ matrix.miriflags }}"
           cargo +nightly-2026-02-11 miri test -p win-api-wrappers
         shell: pwsh
-
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
   pedm-simulator:
     name: PEDM simulator
@@ -1738,7 +1717,9 @@ jobs:
       - name: Setup Rust cache
         uses: ./.github/actions/setup-rust-cache
         with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
+          enabled: ${{ needs.preflight.outputs.rust-cache }}
+          save: ${{ needs.preflight.outputs.rust-cache-save }}
+          key: dev
 
       # Keep this installation aligned with the PEDM simulator job.
       - name: Install PsExec
@@ -1846,11 +1827,6 @@ jobs:
         shell: pwsh
         run: ./ci/agent-service-standard-user-probe.ps1 -AgentPath ./target/debug/devolutions-agent.exe
 
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
-
   secure-memory-verifier:
     name: secure-memory-verifier
     runs-on: windows-2022
@@ -1862,19 +1838,9 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Setup Rust cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          sccache-enabled: ${{ needs.preflight.outputs.sccache }}
-
       - name: Run secure-memory-verifier
         run: cargo run -p secure-memory-verifier -- all
         shell: pwsh
-
-      - name: Show sccache stats
-        if: ${{ env.RUSTC_WRAPPER == 'sccache' && !cancelled() }}
-        shell: pwsh
-        run: sccache --show-stats
 
   success:
     name: Success
