@@ -201,8 +201,8 @@ mod tests {
     /// An attribute whose length takes 5 bytes in the long form, which BER allows and the reader doesn't frame.
     const FIVE_BYTE_LONG_FORM_LENGTH: &[u8] = &[0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00];
 
-    /// secp256r1 (RFC 5480), a curve the contract refuses.
-    const SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+    /// secp521r1 (RFC 5480), a curve the contract refuses.
+    const SECP521R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
     /// id-ecDH (RFC 5480): an EC key restricted to key agreement.
     const ID_EC_DH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.1.12");
     /// ecdsa-with-SHA256 (RFC 5758), a signature algorithm the contract refuses.
@@ -444,8 +444,8 @@ mod tests {
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §conventions
     // oracle: spec RFC 2986 §4
     #[rstest]
-    // The P-384 point under the P-256 curve OID, so that only the named curve is wrong.
-    #[case::wrong_curve(Csr { public_key: public_key(ID_EC_PUBLIC_KEY, SECP256R1, false), ..Csr::valid() })]
+    // The P-384 point under the P-521 curve OID, so that only the named curve is wrong.
+    #[case::wrong_curve(Csr { public_key: public_key(ID_EC_PUBLIC_KEY, SECP521R1, false), ..Csr::valid() })]
     #[case::wrong_key_algorithm(Csr { public_key: public_key(ID_EC_DH, SECP384R1, false), ..Csr::valid() })]
     #[case::bad_self_signature(Csr { signer: SigningKey::from_slice(&[2; 48]).expect("valid P-384 scalar"), ..Csr::valid() })]
     // Signed with SHA-384, so that only the algorithm identifier is wrong.

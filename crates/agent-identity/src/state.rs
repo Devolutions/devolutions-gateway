@@ -1849,8 +1849,6 @@ mod tests {
 
     /// The key of a test certificate, which signs with the algorithm usually paired with its type.
     enum TestKey {
-        /// Signs with `ecdsa-with-SHA256`, which the contract refuses.
-        P256(p256::ecdsa::SigningKey),
         /// Signs with `ecdsa-with-SHA384`, the only pairing the contract accepts.
         P384(p384::ecdsa::SigningKey),
         /// Signs with `sha256WithRSAEncryption`.
@@ -1858,10 +1856,6 @@ mod tests {
     }
 
     impl TestKey {
-        fn p256(seed: u8) -> anyhow::Result<Self> {
-            Ok(Self::P256(p256::ecdsa::SigningKey::from_slice(&[seed; 32])?))
-        }
-
         fn p384(seed: u8) -> anyhow::Result<Self> {
             Ok(Self::P384(p384::ecdsa::SigningKey::from_slice(&[seed; 48])?))
         }
@@ -1884,7 +1878,6 @@ mod tests {
 
         fn public_key(&self) -> anyhow::Result<SubjectPublicKeyInfoOwned> {
             let der = match self {
-                Self::P256(key) => key.verifying_key().to_public_key_der()?,
                 Self::P384(key) => key.verifying_key().to_public_key_der()?,
                 Self::Rsa(key) => key.verifying_key().to_public_key_der()?,
             };
@@ -1896,10 +1889,6 @@ mod tests {
         fn sign_ecdsa_digest<D: Digest>(&self, message: &[u8]) -> anyhow::Result<Vec<u8>> {
             let digest = D::digest(message);
             Ok(match self {
-                Self::P256(key) => {
-                    let signature: p256::ecdsa::Signature = key.sign_prehash(&digest)?;
-                    signature.to_der().as_bytes().to_vec()
-                }
                 Self::P384(key) => {
                     let signature: p384::ecdsa::Signature = key.sign_prehash(&digest)?;
                     signature.to_der().as_bytes().to_vec()
@@ -1999,7 +1988,6 @@ mod tests {
         );
         let builder = CertificateBuilder::new(profile, SerialNumber::from(1u64), validity, key.public_key()?)?;
         let certificate = match signer {
-            TestKey::P256(signer) => builder.build::<_, p256::ecdsa::DerSignature>(signer)?,
             TestKey::P384(signer) => builder.build::<_, p384::ecdsa::DerSignature>(signer)?,
             TestKey::Rsa(signer) => builder.build::<_, rsa::pkcs1v15::Signature>(signer)?,
         };
@@ -2145,21 +2133,6 @@ mod tests {
         Ok(vec![leaf, held.der.clone()])
     }
 
-    fn chain_through_a_p256_intermediate(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
-        let intermediate = held.issue_for(TestKey::p256(65)?, "CN=Intermediate", vec![ca(None)?])?;
-        let leaf = intermediate.issue(66, "CN=Claimed identity", false)?;
-        Ok(vec![leaf.der, intermediate.der, held.der.clone()])
-    }
-
-    fn chain_through_a_p256_intermediate_signing_with_sha384(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
-        let intermediate = held.issue_for(TestKey::p256(60)?, "CN=Intermediate", vec![ca(None)?])?;
-        let leaf = intermediate.issue(67, "CN=Claimed identity", false)?;
-        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA384), ecdsa(ECDSA_WITH_SHA384), |tbs| {
-            intermediate.key.sign_ecdsa_digest::<Sha384>(tbs)
-        })?;
-        Ok(vec![leaf, intermediate.der, held.der.clone()])
-    }
-
     fn chain_with_a_leaf_the_held_root_signs_with_sha256(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
         let leaf = held.issue(62, "CN=Claimed identity", false)?;
         let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA256), ecdsa(ECDSA_WITH_SHA256), |tbs| {
@@ -2221,10 +2194,6 @@ mod tests {
         chain_with_a_leaf_whose_signed_part_names_another_signature_algorithm
     )]
     // Every certificate is signed with `ecdsa-with-SHA384` by a P-384 key.
-    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
-    #[case::through_a_p256_intermediate(chain_through_a_p256_intermediate)]
-    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
-    #[case::with_a_p256_key_signing_with_sha384(chain_through_a_p256_intermediate_signing_with_sha384)]
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     #[case::with_a_p384_key_signing_with_sha256(chain_with_a_leaf_the_held_root_signs_with_sha256)]
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates

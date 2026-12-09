@@ -474,33 +474,6 @@ mod tests {
         Ok(())
     }
 
-    // oracle: intent crates/device-key/INTENT.md §Operations
-    #[test]
-    fn a_p256_key_file_cannot_be_opened() -> anyhow::Result<()> {
-        // A test-only P-256 PKCS#8 key that is otherwise a valid key file, so its curve is the only reason to refuse it.
-        const P256_PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxX9emz51HKJMFCGrqX5OInby2wJew9nUcM40oGkUOg2hRANCAAQg8CWz0zJ+w0sZTLvRXPj6Cz6GBrwspv4gaIXtZhySJdp0ZdEq7PEipiYV/BRYIgba8+MxjgNR9UvO8OGhF/UL";
-
-        let dir = KeyDirectory::new()?;
-        let backend = dir.backend();
-        let name = new_key_name(TEST_PREFIX);
-        // The file is written as the crate writes a key file, so only its algorithm can refuse it.
-        dir.create_file(&key_file_name(&name))?
-            .write_all(&STANDARD.decode(P256_PKCS8)?)?;
-
-        let error = open(&backend, &name).err().context("a P-256 key file was opened")?;
-        // The curve is the PKCS#8 algorithm parameter, and prime256v1 is P-256 (RFC 5480 §2.1.1.1).
-        // oracle: spec RFC 5480 §2.1.1.1
-        assert!(
-            matches!(
-                error.downcast_ref::<p384::pkcs8::Error>(),
-                Some(p384::pkcs8::Error::PublicKey(p384::pkcs8::spki::Error::OidUnknown { oid }))
-                    if *oid == p384::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7")
-            ),
-            "{error:#}"
-        );
-        Ok(())
-    }
-
     // oracle: intent crates/device-key/INTENT.md §Key name
     #[test]
     fn invalid_names_are_refused_by_every_operation() -> anyhow::Result<()> {

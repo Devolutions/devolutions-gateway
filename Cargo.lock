@@ -145,7 +145,6 @@ dependencies = [
  "http-client-proxy",
  "httpdate",
  "libc",
- "p256 0.14.0-rc.14",
  "p384 0.14.0-rc.14",
  "private-fs",
  "reqwest 0.13.5",

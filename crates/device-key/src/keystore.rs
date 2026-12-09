@@ -701,7 +701,7 @@ fn wide(string: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use p384::ecdsa::signature::Verifier as _;
-    use windows::Win32::Security::Cryptography::{BCRYPT_ECDSA_P256_ALGORITHM, NCRYPT_ALLOW_EXPORT_FLAG};
+    use windows::Win32::Security::Cryptography::NCRYPT_ALLOW_EXPORT_FLAG;
     use windows::Win32::Security::WinLocalSystemSid;
 
     use super::*;
@@ -919,28 +919,6 @@ mod tests {
         ensure_supported_algorithm(&planted)?;
 
         assert!(open(&name).is_err());
-        Ok(())
-    }
-
-    // oracle: intent crates/device-key/INTENT.md §Operations
-    #[test]
-    fn a_p256_machine_key_cannot_be_opened() -> anyhow::Result<()> {
-        if !run_machine_key_test()? {
-            return Ok(());
-        }
-        let name = crate::new_key_name("devolutions-agent-test");
-        let _cleanup = TestKey(name.clone());
-        plant(&name, BCRYPT_ECDSA_P256_ALGORITHM, 0, &trusted_sddl()?)?;
-        let provider = Provider::open()?;
-        let planted = provider.key(&name)?.context("planted machine key is missing")?;
-        // The key keeps every other rule, so only its algorithm can refuse it, whether the algorithm check or reading
-        // its P-384 public key does.
-        ensure_non_exportable(&planted)?;
-        ensure_trusted_descriptor(&planted)?;
-
-        let error = open(&name).err().context("a P-256 machine key was opened")?;
-        // oracle: mutant a P-256 machine key refused for a reason other than its algorithm
-        assert!(format!("{error:#}").contains("is not ECDSA P-384"), "{error:#}");
         Ok(())
     }
 

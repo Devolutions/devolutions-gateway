@@ -54,7 +54,6 @@ windows = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-p256 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
 rsa = { version = "=0.10.0-rc.18", features = ["sha2"] }
 rstest = "0.25"
 tokio = { version = "1.52", features = ["macros", "net", "rt"] }
