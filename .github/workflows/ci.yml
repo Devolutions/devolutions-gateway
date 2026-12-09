@@ -432,6 +432,16 @@ jobs:
             runner: macos-15
             target: aarch64-apple-darwin
 
+    # Debug info is most of the cost of linking the test executables and a quarter of the cached dependencies.
+    # The same tests pass without it, and a failing test still prints its panic location, which comes from the compiler, not from debug info.
+    # A backtrace, which CI does not request, loses the source lines of its frames and shows wrong function names.
+    # A job-level variable reaches every Cargo invocation of the job, "Build tests" and `tlk.ps1` alike, so none rebuilds.
+    # UNTESTED: every Cargo invocation of this job sees this setting.
+    # One that did not would rebuild the whole dependency graph, so after changing the steps of the job, check that the log
+    # of "Tests" has no `Compiling` line.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: none
+
     steps:
       - name: Checkout ${{ github.repository }}
         uses: actions/checkout@v6
@@ -456,31 +466,10 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           save: ${{ needs.preflight.outputs.rust-cache-save }}
-          # The key names the debug info below, because Cargo rebuilds the cached dependencies when it changes,
-          # and an entry restored with the wrong setting would match exactly and so never be saved again.
-          key: dev-lean-debug
-
-      # Debug info is most of the linking and caching cost of this job, and a test failure needs only the source lines of
-      # the workspace crates: the panic message gives the location, and the backtrace gives the frames in our code.
-      # Workspace crates keep line tables, and dependencies, which are rebuilt only when the cache misses, keep none,
-      # so a backtrace through a dependency shows function names without source lines.
-      # A user-level Cargo configuration reaches every Cargo invocation of the job, whereas `--config` or an environment
-      # variable would reach only those we edit, and `CARGO_PROFILE_DEV_PACKAGE_*` does not exist.
-      # UNTESTED: every Cargo invocation of this job sees this configuration.
-      # One that did not would rebuild the whole dependency graph, so after changing the job's steps, check that the log of
-      # "Tests" has no `Compiling` line.
-      - name: Configure debug info
-        shell: pwsh
-        run: |
-          $CargoHome = if ($Env:CARGO_HOME) { $Env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-          New-Item -ItemType Directory -Force $CargoHome | Out-Null
-          Add-Content -Path (Join-Path $CargoHome 'config.toml') -Value @'
-          [profile.dev]
-          debug = "line-tables-only"
-
-          [profile.dev.package."*"]
-          debug = "none"
-          '@
+          # The key names the debug info setting of the job, because Cargo rebuilds the cached dependencies when it changes,
+          # and an entry restored under the wrong setting would match exactly and so never be saved again.
+          # UNTESTED: nothing checks that the key follows the setting; when changing `CARGO_PROFILE_DEV_DEBUG`, change the key.
+          key: dev-no-debug
 
       - name: Configure Linux runner
         if: ${{ matrix.os == 'linux' }}
