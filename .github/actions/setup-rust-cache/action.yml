@@ -3,9 +3,6 @@ description: Restore a job's Rust dependency cache, holding the Cargo registry a
 author: Devolutions Architecture Team
 
 inputs:
-  enabled:
-    description: Restore the cache; when false, the job neither restores nor saves it
-    default: 'true'
   save:
     description: Save the cache at the end of the job, unless the restored entry already matched exactly
     default: 'false'
@@ -21,7 +18,6 @@ runs:
     # Its key covers the toolchain, Cargo manifests and lockfile, so an entry that misses still restores the closest one.
     # Saving only where asked keeps the number of entries, and the space they take, small enough not to be evicted.
     - name: Setup Rust cache
-      if: ${{ inputs.enabled == 'true' }}
       uses: Swatinem/rust-cache@v2.9.1
       with:
         key: ${{ inputs.key }}

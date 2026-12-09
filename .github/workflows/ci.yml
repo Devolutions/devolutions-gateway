@@ -227,10 +227,11 @@ jobs:
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
         shell: bash
 
+      # The condition is here rather than in the action, which comes from the commit being built and may predate it.
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          enabled: ${{ needs.preflight.outputs.rust-cache }}
           save: ${{ needs.preflight.outputs.rust-cache-save }}
           key: clippy
 
@@ -380,9 +381,9 @@ jobs:
         shell: bash
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          enabled: ${{ needs.preflight.outputs.rust-cache }}
           save: ${{ needs.preflight.outputs.rust-cache-save }}
           key: dev
 
@@ -470,9 +471,9 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          enabled: ${{ needs.preflight.outputs.rust-cache }}
           save: ${{ needs.preflight.outputs.rust-cache-save }}
           key: dev
 
@@ -912,9 +913,9 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          enabled: ${{ needs.preflight.outputs.rust-cache }}
           save: ${{ needs.preflight.outputs.rust-cache-save }}
           key: release-${{ matrix.arch }}
 
@@ -1183,9 +1184,9 @@ jobs:
         shell: bash
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          enabled: ${{ needs.preflight.outputs.rust-cache }}
           save: ${{ needs.preflight.outputs.rust-cache-save }}
           key: release-${{ matrix.arch }}
 
@@ -1726,9 +1727,9 @@ jobs:
           ref: ${{ env.AGENT_POLICY_TEST_SHA }}
 
       - name: Setup Rust cache
+        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
         uses: ./.github/actions/setup-rust-cache
         with:
-          enabled: ${{ needs.preflight.outputs.rust-cache }}
           save: ${{ needs.preflight.outputs.rust-cache-save }}
           key: dev
 
