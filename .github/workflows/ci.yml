@@ -1045,6 +1045,10 @@ jobs:
 
           if ($Env:RUNNER_OS -eq "Windows") {
             $Env:WindowsSdkVerBinPath = '${{ steps.find_mc.outputs.windows_sdk_ver_bin_path }}'
+            # Cargo passes rustc one path per dependency under the build folder, so a short build folder keeps rustc command lines well below the Windows limit of 32,767 characters.
+            # sccache relaunches rustc with extra arguments and no argument file, so a command Cargo launches just under that limit fails once sccache relaunches it.
+            # Binaries and symbols stay under target/, where tlk.ps1 reads them.
+            $Env:CARGO_BUILD_BUILD_DIR = Join-Path $Env:RUNNER_TEMP 'cargo'
           }
 
           ./ci/tlk.ps1 build -Product gateway -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile ${{ needs.preflight.outputs.rust-profile }}
