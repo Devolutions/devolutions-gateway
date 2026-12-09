@@ -155,7 +155,7 @@ This document provides a list of notable changes introduced in Devolutions Gatew
 
   mio 1.2.4 fixes a Windows named pipe use-after-free that could crash the Agent or Jetsocat, and the Agent's process image path lookup no longer retries forever on failure.
 
-- _session_: skip stale MSI product codes when detecting installed products ([#2228](https://github.com/Devolutions/devolutions-gateway/issues/2228)) ([938b80d451](https://github.com/Devolutions/devolutions-gateway/commit/938b80d45137377be4ce645efd3c67090e70793c))
+- _agent_: skip stale MSI product codes when detecting installed products ([#2228](https://github.com/Devolutions/devolutions-gateway/issues/2228)) ([938b80d451](https://github.com/Devolutions/devolutions-gateway/commit/938b80d45137377be4ce645efd3c67090e70793c))
 
   An orphaned MSI entry, for example from an interrupted uninstall, no longer makes jump sessions report Remote Desktop Manager as not installed.
 
