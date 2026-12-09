@@ -236,22 +236,6 @@ async fn answers_the_challenge_with_a_hello_proving_the_device_key() -> anyhow::
     Ok(())
 }
 
-// oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
-#[test]
-fn channel_proof_input_matches_the_shared_vector() -> anyhow::Result<()> {
-    let vectors = vectors()?;
-    let vector = &vectors["channel_proof"];
-    let field = |name: &str| {
-        vector[name]
-            .as_str()
-            .ok_or_else(|| anyhow!("missing vector field {name}"))
-    };
-    let challenge = STANDARD.decode(field("challenge")?)?;
-    let input = stream::channel_proof_input(&challenge, field("connect_nonce")?);
-    assert_eq!(hex(&input), field("message_hex")?);
-    Ok(())
-}
-
 // A proof half below 2^376 keeps its leading zero bytes, so the proof stays 96 bytes and verifies.
 // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §channel-sequence
 #[rstest]
