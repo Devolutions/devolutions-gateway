@@ -721,7 +721,35 @@ mod tests {
         );
     }
 
-    /// Release a job that holds a leftover the plan keeps, with its deadline passed, and whose first listing also finds a Chocolatey run that refuses termination, which the test ends `end_run_after` that listing if given; return the leftover.
+    /// Calls back on each log of the termination of a leftover Chocolatey run, which the release writes right before it terminates the run.
+    struct OnTerminationLog(std::sync::mpsc::Sender<()>);
+
+    impl tracing::Subscriber for OnTerminationLog {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            // That log is the only one that names the image of a process.
+            if event.metadata().fields().field("image").is_some() {
+                let _ = self.0.send(());
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Release a job that holds a leftover the plan keeps, with its deadline passed, and whose first listing also finds a Chocolatey run that refuses termination, which the test ends `end_run_after` the release logs that it terminates the run, if given; return the leftover.
     ///
     /// The run refuses termination because the release gets no right to terminate it, as Windows refuses to terminate a process that is already exiting.
     fn release_with_a_run_that_refuses_termination(
@@ -730,44 +758,57 @@ mod tests {
     ) -> Arc<Process> {
         let job = PlanJob::create().expect("create the job");
         let kept = reaper.push(start_in_job(&job, &ping(), SLEEP_SECONDS).expect("start the leftover the plan keeps"));
+        let child = std::process::Command::new(ping())
+            .args(["-n", &SLEEP_SECONDS.to_string(), "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start the run");
+        let run = reaper.adopt(child.id());
+        let (logged, termination_logs) = std::sync::mpsc::channel();
+        // The run is ended once the release has tried to terminate it, which follows the log at once, rather than at a time the release may not have reached.
+        let ender = end_run_after.map(|delay| {
+            let run = Arc::clone(&run);
+            std::thread::spawn(move || {
+                let attempted = termination_logs.recv().is_ok();
+                if attempted {
+                    std::thread::sleep(delay);
+                    let _ = run.terminate(TERMINATED_EXIT_CODE);
+                }
+                attempted
+            })
+        });
         let started = Instant::now();
-        let mut run: Option<Arc<Process>> = None;
+        let mut listed = false;
 
-        job.release_listing_with(
-            started,
-            started + Duration::from_secs(60),
-            &CancellationToken::new(),
-            &mut |job| {
-                let mut listing = job.listing()?;
-                if run.is_none() {
-                    // Started at the first listing, so that the run is still going when the release checks it.
-                    let child = std::process::Command::new(ping())
-                        .args(["-n", &SLEEP_SECONDS.to_string(), "127.0.0.1"])
-                        .stdout(std::process::Stdio::null())
-                        .spawn()
-                        .context("start the run")?;
-                    let started_run = run.insert(reaper.adopt(child.id()));
-                    if let Some(delay) = end_run_after {
-                        // Ended by the test rather than on its own, so that a slow start of the run can't keep it going past the release's wait.
-                        let started_run = Arc::clone(started_run);
-                        std::thread::spawn(move || {
-                            std::thread::sleep(delay);
-                            let _ = started_run.terminate(TERMINATED_EXIT_CODE);
+        tracing::subscriber::with_default(OnTerminationLog(logged), || {
+            job.release_listing_with(
+                started,
+                started + Duration::from_secs(60),
+                &CancellationToken::new(),
+                &mut |job| {
+                    let mut listing = job.listing()?;
+                    if !listed {
+                        listed = true;
+                        listing.members.push(Member {
+                            process: Process::get_by_pid(
+                                run.process_id()?,
+                                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                            )?,
+                            may_be_chocolatey: true,
                         });
                     }
-                    listing.members.push(Member {
-                        process: Process::get_by_pid(
-                            started_run.process_id()?,
-                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-                        )?,
-                        may_be_chocolatey: true,
-                    });
-                }
-                Ok(listing)
-            },
-        )
+                    Ok(listing)
+                },
+            )
+        })
         .expect("release the job");
 
+        if let Some(ender) = ender {
+            assert!(
+                ender.join().expect("the thread that ends the run"),
+                "the release did not log that it terminates the run, so the test could not end the run after the release tried to"
+            );
+        }
         kept
     }
 
@@ -777,7 +818,7 @@ mod tests {
         let mut reaper = Reaper(Vec::new());
 
         // The run stands for one that Windows is still ending at the deadline, which refuses termination and exits shortly after.
-        // A second is well within the release's wait for the runs it terminated.
+        // A second after the release tried to terminate it is well within the release's wait for the runs it terminated.
         let kept = release_with_a_run_that_refuses_termination(&mut reaper, Some(Duration::from_secs(1)));
 
         assert!(
