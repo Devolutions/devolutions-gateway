@@ -629,7 +629,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
 
   # The Agent Linux image as BuildAndPublishContainer.ps1 builds it, compiling the agent from source in the Rust image.
-  # The dev profile checks the same build faster; the release profile differs only by optimization.
+  # The dev profile checks the same build faster; the production profile the image ships adds optimization, link-time
+  # optimization and stripping, which the product jobs check on the host in production runs.
   # `tests [linux x64]` tests the tunnel behaviour of an agent in the same image with an agent it built itself.
   agent-image-from-source:
     name: Agent Linux image from source

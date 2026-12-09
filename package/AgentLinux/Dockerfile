@@ -12,8 +12,9 @@ RUN apt-get update \
 
 COPY . .
 
-# A test of the image build can choose `dev`, which compiles faster than the `release` profile the image ships with.
-ARG CARGO_PROFILE=release
+# The image ships the `production` profile, like the release binaries; a test of the image build can choose `dev`,
+# which compiles much faster.
+ARG CARGO_PROFILE=production
 
 RUN rm -f rust-toolchain.toml \
     && cargo build --package devolutions-agent --profile "${CARGO_PROFILE}" \
