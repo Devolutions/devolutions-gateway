@@ -508,6 +508,7 @@ jobs:
             TESTSUITE_AGENT_BIN = Select-Executable $Artifacts 'devolutions-agent' $false
             TESTSUITE_AGENT_IDENTITY_MOCK_BIN = Select-Executable $Artifacts 'agent-identity-mock' $false
             TESTSUITE_AGENT_IDENTITY_CONFORMANCE_BIN = Select-Executable $Artifacts 'agent-identity-conformance' $false
+            TESTSUITE_CREDENTIAL_INJECTION_MOCK_BIN = Select-Executable $Artifacts 'credential-injection-mock' $false
             TESTSUITE_JETSOCAT_BIN = Select-Executable $Artifacts 'jetsocat' $false
             INTEGRATION_TESTS_BIN = Select-Executable $Artifacts 'integration_tests' $true
             DEVICE_KEY_LIB_TESTS_BIN = Select-Executable $Artifacts 'device_key' $true

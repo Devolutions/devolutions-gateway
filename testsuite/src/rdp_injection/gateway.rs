@@ -87,7 +87,7 @@ impl GatewayProc {
         spawn_stdio_collector(process.stdout.take(), Arc::clone(&logs.0));
         spawn_stdio_collector(process.stderr.take(), Arc::clone(&logs.0));
 
-        wait_for_tcp_port(config.http_port())
+        wait_for_tcp_port(&mut process, config.http_port())
             .await
             .context("wait for gateway HTTP port")?;
 
