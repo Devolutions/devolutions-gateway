@@ -139,7 +139,7 @@ jobs:
       # Markdown is inert except where a build reads it:
       # a crate's README.md becomes its rustdoc, CHANGELOG.md feeds the Linux packages,
       # and the packaging, PowerShell module, web app and OpenAPI folders are copied or generated as a whole.
-      # The repository checks that read Markdown or skills (oracle markers, skill links, Agent Identity vectors) never skip.
+      # The repository checks never skip: oracle markers read Markdown sections, skill links read the skill folders, and the Agent Identity vectors and dependency review are cheap.
       # UNTESTED: no run checks that a diff failure, a called run or a manual run yields 'false';
       # a wrong 'true' would let a code change merge without being built or tested.
       # When changing this step, check that every path out of it other than an all-inert pull request diff writes 'false'.
