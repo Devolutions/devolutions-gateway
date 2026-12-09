@@ -629,6 +629,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
 
   # The Agent Linux image as BuildAndPublishContainer.ps1 builds it, compiling the agent from source in the Rust image.
+  # The dev profile checks the same build faster; the release profile differs only by optimization.
   # `tests [linux x64]` tests the tunnel behaviour of an agent in the same image with an agent it built itself.
   agent-image-from-source:
     name: Agent Linux image from source
@@ -644,7 +645,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Build the image
-        run: docker build --build-arg BUILD_TARGET=local --secret id=github_token,env=GITHUB_TOKEN --file package/AgentLinux/Dockerfile --tag devolutions-agent:from-source .
+        run: docker build --build-arg BUILD_TARGET=local --build-arg CARGO_PROFILE=dev --secret id=github_token,env=GITHUB_TOKEN --file package/AgentLinux/Dockerfile --tag devolutions-agent:from-source .
         env:
           GITHUB_TOKEN: ${{ github.token }}
 

@@ -12,8 +12,13 @@ RUN apt-get update \
 
 COPY . .
 
+# A test of the image build can choose `dev`, which compiles faster than the `release` profile the image ships with.
+ARG CARGO_PROFILE=release
+
 RUN rm -f rust-toolchain.toml \
-    && cargo build --package devolutions-agent --release
+    && cargo build --package devolutions-agent --profile "${CARGO_PROFILE}" \
+    && case "${CARGO_PROFILE}" in dev|test) profile_dir=debug ;; *) profile_dir="${CARGO_PROFILE}" ;; esac \
+    && cp "target/${profile_dir}/devolutions-agent" /workspace/devolutions-agent-binary
 
 FROM debian:trixie-slim AS runtime-base
 
@@ -67,7 +72,7 @@ COPY devolutions-agent-entrypoint.sh /usr/local/bin/devolutions-agent-entrypoint
 
 FROM runtime-base AS runtime-local
 
-COPY --from=build /workspace/target/release/devolutions-agent /opt/devolutions/agent/devolutions-agent
+COPY --from=build /workspace/devolutions-agent-binary /opt/devolutions/agent/devolutions-agent
 COPY devolutions-agent/docker/devolutions-agent-entrypoint.sh /usr/local/bin/devolutions-agent-entrypoint.sh
 
 FROM runtime-${BUILD_TARGET}

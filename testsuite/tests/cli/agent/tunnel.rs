@@ -112,7 +112,7 @@ impl DockerEnvironment {
 
         // A prebuilt agent goes into the image through the Dockerfile's `artifact` target, whose build context holds only
         // the binary and the entrypoint, as in a release.
-        // Without one, the `local` target compiles the agent from this checkout, which takes minutes.
+        // Without one, the `local` target compiles the agent from this checkout, with the dev profile, which compiles fastest.
         let prebuilt_agent = std::env::var_os(PREBUILT_AGENT_VARIABLE).map(PathBuf::from);
         let artifact_context = prebuilt_agent
             .map(|agent| -> anyhow::Result<tempfile::TempDir> {
@@ -138,6 +138,8 @@ impl DockerEnvironment {
             OsString::from("build"),
             OsString::from("--build-arg"),
             OsString::from(build_target),
+            OsString::from("--build-arg"),
+            OsString::from("CARGO_PROFILE=dev"),
             OsString::from("--file"),
             repo_root.join("package/AgentLinux/Dockerfile").into_os_string(),
             OsString::from("--tag"),
