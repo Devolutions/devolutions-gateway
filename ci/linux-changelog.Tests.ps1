@@ -45,7 +45,7 @@ Describe 'Format-EntryLine' {
         $Actual | Should -Be $Expected
     }
 
-    It 'Keeps underscores and asterisks inside monospace' {
+    It 'Keeps underscores and asterisks inside monospace' { # oracle: spec CommonMark 0.31.2 §6.1
         $Input = 'open it with `GENERIC_READ | FILE_WRITE_DATA`, set `SSL_CERT_FILE`, or use `*`'
         $Expected = 'open it with GENERIC_READ | FILE_WRITE_DATA, set SSL_CERT_FILE, or use *'
         $Actual = Format-EntryLine -Line $Input
