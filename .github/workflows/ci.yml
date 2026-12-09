@@ -1833,6 +1833,13 @@ jobs:
             throw 'the cross-session capture test did not run'
           }
 
+      # The script changes machine ACLs and Chocolatey sources; only safe on this disposable hosted runner.
+      - name: Run elevated Chocolatey plan as LocalSystem
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./ci/broker-local-system-chocolatey-e2e.ps1
+
       # Installs the real `devolutions-agent` SCM service; only safe on this disposable hosted runner.
       - name: Probe standard-user access to the LocalSystem Agent service
         if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}

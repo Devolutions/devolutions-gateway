@@ -51,9 +51,9 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT, SE_REGISTRY_KEY,
 };
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, INHERIT_ONLY_ACE,
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, WinBuiltinAdministratorsSid,
-    WinCreatorOwnerSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
+    INHERIT_ONLY_ACE, IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    TOKEN_QUERY, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD,
@@ -927,7 +927,7 @@ pub(crate) fn verify_elevated_executable_security(
 /// A handle opened earlier with delete access, for example while the folder's permissions were looser, makes the open fail.
 /// The caller keeps them until the package manager has finished.
 // UNTESTED: The elevated Chocolatey command keeps the returned handles until it exits, so no folder on the path can be renamed or replaced during the run.
-// Tests can't create administrator-owned files, so this function never returns handles to them; check that `PreparedCommand` still holds them when changing how the command is prepared.
+// Only the ignored LocalSystem end-to-end test builds a command with these handles, and it doesn't check that they are kept; check that `PreparedCommand` still holds them when changing how the command is prepared.
 pub(crate) fn verify_elevated_configuration_file(
     opener: &dyn PathOpener,
     path: &Path,
@@ -1048,14 +1048,25 @@ pub(crate) fn verify_elevated_module_folder(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verify that only administrators can change the folder `handle`, opened from `path`, or any entry below it, as [`verify_elevated_cache_folder`] checks except for the folder's ancestors.
+///
+/// For a folder whose parent the caller trusts, so that the folder can be verified through a handle that keeps it from being renamed meanwhile.
+///
+/// The machine `TEMP` securing deadline depends on this waiting on other processes only in synchronous file I/O; see `secure_cleanup_folders_in` in `executor/windows/machine_temp.rs`.
+pub(crate) fn verify_admin_only_folder_tree(handle: &File, path: &Path, subject: &str) -> anyhow::Result<()> {
+    verify_admin_only_folder(handle, path, subject, TrustedWriters::InstallLocation)?;
+
+    // Only administrators can add entries to the verified folder, so the entries checked here can't change after.
+    // Securing stops through `CancelSynchronousIo` rather than between entries, so that a stop at the deadline keeps the check's own error and isn't reported as a cancellation.
+    verify_folder_contents(path, subject, TrustedWriters::InstallLocation, &|| false)
+}
+
 /// Verify the folder at `path`, but not its entries, as [`verify_elevated_cache_folder`] describes, and return the handle it was verified through.
 fn verify_elevated_folder_itself(path: &Path, subject: &str, trusted_writers: TrustedWriters) -> anyhow::Result<File> {
     let handle = install_location_pin_options()
         .open(path)
         .with_context(|| format!("failed to open {subject}"))?;
-    verify_local_plain_directory(&handle, path, subject)?;
-    verify_handle_security(&handle, subject, trusted_writers, INSTALL_LOCATION_TAMPER_MASK)
-        .with_context(|| format!("{subject} is writable by non-administrators"))?;
+    verify_admin_only_folder(&handle, path, subject, trusted_writers)?;
     retain_ancestor_directories(
         path.parent(),
         TrustedWriters::AdminOrTrustedInstaller,
@@ -1064,6 +1075,18 @@ fn verify_elevated_folder_itself(path: &Path, subject: &str, trusted_writers: Tr
     )?;
 
     Ok(handle)
+}
+
+/// Verify that the folder `handle`, opened from `path`, is a local folder that only `trusted_writers` can change, not a reparse point.
+fn verify_admin_only_folder(
+    handle: &File,
+    path: &Path,
+    subject: &str,
+    trusted_writers: TrustedWriters,
+) -> anyhow::Result<()> {
+    verify_local_plain_directory(handle, path, subject)?;
+    verify_handle_security(handle, subject, trusted_writers, INSTALL_LOCATION_TAMPER_MASK)
+        .with_context(|| format!("{subject} is writable by non-administrators"))
 }
 
 /// Verify that no entry below `folder` is a reparse point or can be changed by principals other than `trusted_writers`.
@@ -1962,7 +1985,7 @@ fn verify_directory_chain(
     Ok(())
 }
 
-fn is_reparse_point(file: &File) -> anyhow::Result<bool> {
+pub(crate) fn is_reparse_point(file: &File) -> anyhow::Result<bool> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
     let size = u32::try_from(size_of::<FILE_ATTRIBUTE_TAG_INFO>()).expect("attribute info size fits u32");
     // SAFETY: The file handle and correctly sized output buffer are valid for the call.
@@ -2249,6 +2272,16 @@ unsafe fn verify_owner_and_dacl(
                 // On objects created by the administrator token, `CREATOR OWNER` grants that owner.
                 // SAFETY: `SidStart` is the first DWORD of the trustee SID stored inline in the ACE.
                 if inherit_only && unsafe { IsWellKnownSid(trustee, WinCreatorOwnerSid) }.as_bool() {
+                    continue;
+                }
+
+                // `OWNER RIGHTS` on this object alone grants its owner, verified trusted above.
+                // An entry passed on to other objects would grant their owners, which this check doesn't see.
+                let passed_on = u32::from(header.AceFlags)
+                    & (OBJECT_INHERIT_ACE.0 | CONTAINER_INHERIT_ACE.0 | INHERIT_ONLY_ACE.0)
+                    != 0;
+                // SAFETY: `SidStart` is the first DWORD of the trustee SID stored inline in the ACE.
+                if !passed_on && unsafe { IsWellKnownSid(trustee, WinCreatorOwnerRightsSid) }.as_bool() {
                     continue;
                 }
 
@@ -2749,6 +2782,30 @@ mod tests {
         ] {
             let sd = SddlDescriptor::parse(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){ace}"));
             assert!(sd.verify_as_install_location().is_err(), "{ace}");
+        }
+    }
+
+    #[test]
+    fn owner_rights_are_trusted_only_for_a_trusted_owner() {
+        // oracle: reference Microsoft's "Well-known SIDs", where OWNER RIGHTS (S-1-3-4) represents the current owner of the object
+        let trusted_owner = SddlDescriptor::parse("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)");
+        trusted_owner
+            .verify_as_install_location()
+            .expect("OWNER RIGHTS grants the trusted owner");
+        trusted_owner
+            .verify_as_managed_policy(WRITE_ACCESS_MASK)
+            .expect("OWNER RIGHTS grants the trusted owner");
+        let untrusted_owner = SddlDescriptor::parse("O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;OW)");
+        assert!(untrusted_owner.verify_as_install_location().is_err());
+        // An entry passed on to the objects created in the folder grants their owners, whom the folder's owner doesn't choose.
+        for passed_on in [
+            "(A;OI;FA;;;OW)",
+            "(A;CI;FA;;;OW)",
+            "(A;OICI;FA;;;OW)",
+            "(A;OICIIO;FA;;;OW)",
+        ] {
+            let descriptor = SddlDescriptor::parse(&format!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){passed_on}"));
+            assert!(descriptor.verify_as_install_location().is_err(), "{passed_on}");
         }
     }
 

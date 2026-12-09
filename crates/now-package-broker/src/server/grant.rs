@@ -27,7 +27,7 @@ use super::{
 use crate::auth::PipeClient;
 use crate::command_builder::build_remote_grant_command;
 use crate::evaluator;
-use crate::executor::{ExecutionContext, TokenElevationCheck};
+use crate::executor::{ElevatedAccount, ExecutionContext, TokenElevationCheck};
 use crate::remote_grant::VerifiedCaller;
 
 pub(super) const GRANT_ROUTE: &str = "/v1/package-operations/execute-grant";
@@ -157,6 +157,8 @@ pub(super) async fn execute_grant(
         elevation: request.client.requested_elevation,
         scope: request.options.scope,
         token_elevation_check: TokenElevationCheck::Exact,
+        // A grant binds the requester's elevation, and grants elevate only WinGet operations.
+        elevated_account: ElevatedAccount::RequesterLinkedToken,
         custom_install_location: None,
         machine_installation: None,
         capture_output: true,

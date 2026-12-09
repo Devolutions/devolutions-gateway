@@ -33,7 +33,7 @@ use win_api_wrappers::identity::sid::Sid;
 use crate::auth::PipeClient;
 use crate::command_builder::build_command;
 use crate::evaluator;
-use crate::executor::{CommandExecutor, ExecutionContext, MachineInstallation, TokenElevationCheck};
+use crate::executor::{CommandExecutor, ElevatedAccount, ExecutionContext, MachineInstallation, TokenElevationCheck};
 use crate::operation_tracker::OperationTracker;
 use crate::policy_store::PolicyStore;
 use crate::remote_grant::RemoteGrantStore;
@@ -816,6 +816,7 @@ impl BrokerState {
                 elevation: evaluator::effective_execution_elevation(&request),
                 scope: request.options.scope,
                 token_elevation_check: TokenElevationCheck::Unchecked,
+                elevated_account: local_policy_elevated_account(request.manager),
                 custom_install_location: evaluator::custom_install_location(&request).map(PathBuf::from),
                 machine_installation: MachineInstallation::required_by(&request),
                 capture_output: request.capture_output,
@@ -1004,6 +1005,22 @@ impl BrokerState {
             return Err(Box::new(error_response(
                 ErrorCode::ValidationFailed,
                 "pre/post operation commands are only allowed for non-elevated execution",
+            )));
+        }
+
+        // An elevated Chocolatey plan runs as LocalSystem in session 0, where nobody sees an installer's window, so an interactive installer would wait until the operation is canceled.
+        // Like the gates above, this is not bypassable by policy rules, `defaultDecision`, or audit mode.
+        if request.options.interactive
+            && execution_elevation == Elevation::Elevated
+            && local_policy_elevated_account(request.manager) == ElevatedAccount::LocalSystem
+        {
+            warn!(
+                request_id = %request.request_id,
+                "Rejecting request: interactive elevated Chocolatey operation"
+            );
+            return Err(Box::new(error_response(
+                ErrorCode::ValidationFailed,
+                "interactive elevated Chocolatey operations are not supported",
             )));
         }
 
@@ -1197,6 +1214,17 @@ trait PackageRequestClientOwner {
 impl PackageRequestClientOwner for PackageRequest {
     fn client_owner_key(&self) -> String {
         self.client.owner_key()
+    }
+}
+
+/// Account that runs an elevated plan of `manager` on the local-policy route.
+///
+/// SECURITY: Chocolatey copies the variables of the requester's `HKCU\Environment` into its own process and its package scripts, unless it runs as LocalSystem.
+/// Those variables make processes load code the requester chose, so an elevated Chocolatey plan runs as LocalSystem.
+fn local_policy_elevated_account(manager: ManagerName) -> ElevatedAccount {
+    match manager {
+        ManagerName::Chocolatey => ElevatedAccount::LocalSystem,
+        _ => ElevatedAccount::RequesterLinkedToken,
     }
 }
 
@@ -2011,6 +2039,48 @@ mod tests {
     }
 
     #[test]
+    fn interactive_elevated_chocolatey_requests_are_refused() {
+        // oracle: regression DGW-535
+        let state = state();
+        // Chocolatey acts machine-wide, so its requests name the machine scope, which elevates them.
+        let request_for = |manager: ManagerName, source: &str, id: &str, interactive: bool| {
+            let mut request = request();
+            request.manager = manager;
+            request.source.name = source.to_owned();
+            request.package.id = api::PackageIdentifier(id.to_owned());
+            request.options.scope = Some(Scope::Machine);
+            request.options.interactive = interactive;
+            request
+        };
+
+        let refused = request_for(ManagerName::Chocolatey, "chocolatey", "contoso", true);
+        let Err(error) = state.evaluate_request(&refused) else {
+            panic!("expected an interactive elevated Chocolatey request to be refused");
+        };
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert_eq!(
+            error.message,
+            "interactive elevated Chocolatey operations are not supported"
+        );
+
+        for (name, accepted) in [
+            (
+                "silent elevated Chocolatey",
+                request_for(ManagerName::Chocolatey, "chocolatey", "contoso", false),
+            ),
+            (
+                "interactive elevated WinGet",
+                request_for(ManagerName::Winget, "winget", "Contoso.Tools", true),
+            ),
+        ] {
+            let evaluated = state
+                .evaluate_request(&accepted)
+                .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            assert!(evaluated.would_execute, "{name}");
+        }
+    }
+
+    #[test]
     fn unacceptable_kill_process_names_are_rejected_even_under_permissive_policy() {
         // oracle: mutant Allowing wildcard kill targets under a permissive policy.
         for name in [
@@ -2039,6 +2109,56 @@ mod tests {
                 state().evaluate_request(&normalize_request(request)).is_ok(),
                 "{name:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn elevated_chocolatey_plans_run_as_local_system_and_others_with_the_linked_token() {
+        // oracle: mutant running an elevated Chocolatey plan with the requester's linked token, or another manager's as LocalSystem
+        let executor = Arc::new(CapturingExecutor::default());
+        let state = state_with_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+        // Uninstall is the only elevated PowerShell 7 operation the broker accepts.
+        let cases = [
+            (
+                ManagerName::Chocolatey,
+                api::Operation::Install,
+                "chocolatey",
+                "contoso",
+                ElevatedAccount::LocalSystem,
+            ),
+            (
+                ManagerName::Winget,
+                api::Operation::Install,
+                "winget",
+                "Contoso.Tools",
+                ElevatedAccount::RequesterLinkedToken,
+            ),
+            (
+                ManagerName::PowerShell7,
+                api::Operation::Uninstall,
+                "PSGallery",
+                "Pester",
+                ElevatedAccount::RequesterLinkedToken,
+            ),
+        ];
+        for (index, (manager, operation, source, id, _)) in cases.iter().enumerate() {
+            let mut request = request();
+            request.request_id = api::ResourceId::from(format!("req-{index}"));
+            request.manager = *manager;
+            request.operation = *operation;
+            request.source.name = (*source).to_owned();
+            request.package.id = api::PackageIdentifier((*id).to_owned());
+            request.options.scope = Some(Scope::Machine);
+
+            let operation = submit_operation(&state, &request).await;
+            wait_for_status(&state, &request, &operation.operation_id).await;
+        }
+
+        let contexts = executor.contexts.lock().expect("contexts lock");
+        assert_eq!(contexts.len(), cases.len());
+        for (context, (manager, _, _, _, account)) in contexts.iter().zip(cases) {
+            assert!(context.requires_elevation(), "{manager:?}");
+            assert_eq!(context.elevated_account, account, "{manager:?}");
         }
     }
 
