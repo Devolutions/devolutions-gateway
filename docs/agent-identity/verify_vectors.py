@@ -9,8 +9,11 @@ which are exactly what §6 step 1 must reject. Each negative case is also checke
 with its failing step bypassed, the request must not fail later for another reason.
 --table prints one row per case. --self-test builds, from the file's positive cases and test keys,
 the step-1 violations that no vector covers yet.
-The csr entries, except the pinned valid_with_empty_extension_request, are what cryptography's CSR builder
-generates from seeded keys; --print-csr prints them, and the checks read each CSR with a DER parser of their own.
+Request signatures, channel proofs, CSRs and certificates are ECDSA P-384 with SHA-384, and signatures are raw
+96-byte r||s with each half left-padded to 48 bytes (CONTRACT.agent-identity.md §4, §6, §7.3).
+The csr entries, except the pinned valid_with_empty_extension_request, are generated from seeded keys by
+cryptography's CSR builder or, for key encodings it cannot emit, by a DER encoder of this script; --print-csr
+prints them, and the checks read each CSR with a DER parser of their own.
 Requires the `cryptography` package.
 """
 import argparse, base64, hashlib, json, os, re, sys
@@ -39,32 +42,52 @@ def b64(b): return base64.b64encode(b).decode()
 def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def sec1(pub): return pub.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
 def cn(cert): return cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
-def raw_to_der(raw): return encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+HALF = 48  # bytes in each of r and s for P-384 (CONTRACT.agent-identity.md §6)
+P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551  # SEC 2 §2.4.2
+P384_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973  # SEC 2 §2.5.1
 
 
-def der_to_raw(der):
+def raw_to_der(raw): return encode_dss_signature(int.from_bytes(raw[:len(raw) // 2], "big"), int.from_bytes(raw[len(raw) // 2:], "big"))
+
+
+def der_to_raw(der, half=HALF):
     r, s = decode_dss_signature(der)
-    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return r.to_bytes(half, "big") + s.to_bytes(half, "big")
 
 
 def verify_raw(pub, msg, raw):
-    """ECDSA P-256 / SHA-256, raw 64-byte r||s (CONTRACT.agent-identity.md §6, §7.3)."""
-    if len(raw) != 64:
+    """ECDSA P-384 / SHA-384, raw 96-byte r||s (CONTRACT.agent-identity.md §6, §7.3)."""
+    if len(raw) != 2 * HALF or not isinstance(pub.curve, ec.SECP384R1):
         return False
     try:
-        pub.verify(raw_to_der(raw), msg, ec.ECDSA(hashes.SHA256()))
+        pub.verify(raw_to_der(raw), msg, ec.ECDSA(hashes.SHA384()))
         return True
     except (InvalidSignature, ValueError):
         return False
 
 
 def sign_raw(key, msg):
-    return der_to_raw(key.sign(msg, ec.ECDSA(hashes.SHA256(), deterministic_signing=True)))
+    return der_to_raw(key.sign(msg, ec.ECDSA(hashes.SHA384(), deterministic_signing=True)))
+
+
+def p256_key():
+    """A P-256 test key, d = SHA-256(seed) mod n: the vectors' 64-byte signatures are what it signs, as a P-256 signer would."""
+    seed = b"agent-identity test vector p256-signer"
+    return ec.derive_private_key(int.from_bytes(hashlib.sha256(seed).digest(), "big") % P256_ORDER, ec.SECP256R1())
+
+
+def is_p256_signature(msg, raw):
+    """Whether `raw` is p256_key()'s RFC 6979 ECDSA P-256 / SHA-256 signature over `msg`, raw 64-byte r||s."""
+    der = p256_key().sign(msg, ec.ECDSA(hashes.SHA256(), deterministic_signing=True))
+    return raw == der_to_raw(der, 32)
 
 
 def signed_by(issuer_pub, cert):
+    """`cert` is signed with ecdsa-with-SHA384 by `issuer_pub` (CONTRACT.agent-identity.md §4)."""
+    if cert.signature_algorithm_oid != x509.SignatureAlgorithmOID.ECDSA_WITH_SHA384:
+        return False
     try:
-        issuer_pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(hashes.SHA256()))
+        issuer_pub.verify(cert.signature, cert.tbs_certificate_bytes, ec.ECDSA(hashes.SHA384()))
         return True
     except InvalidSignature:
         return False
@@ -385,7 +408,7 @@ OPERATIONS = {  # §6 table: endpoint -> (tag, covered components, accepted stat
     "connect": ("connect", ("@method",), ("current", "pending"), "unexpired"),
 }
 PARAMS = {"created": int, "expires": int, "nonce": str, "keyid": str, "alg": str, "tag": str}
-ALG = "ecdsa-p256-sha256"
+ALG = "ecdsa-p384-sha384"
 RULES = {  # rule -> (step, code)
     "parse": (1, SI), "dup": (1, SI), "label": (1, SI), "member": (1, SI), "member-param": (1, SI), "params": (1, SI),
     "param-type": (1, SI), "keyid-format": (1, SI), "nonce-format": (1, SI), "b64": (1, SI), "alg": (1, SI),
@@ -565,24 +588,35 @@ def signature_base(req, headers, inner, params, derived):
 
 def check_material(V):
     """Keys, root and registered certificates; returns the evaluator's registry and the test keys."""
-    keys = {}
+    keys, leaves = {}, []
     for k in V["keys"]:
         key = serialization.load_der_private_key(base64.b64decode(k["private_key_pkcs8"]), None)
         name = k["name"]
         check(b64(sec1(key.public_key())) == k["public_key_sec1"], f"key {name}: public_key_sec1 mismatch")
+        seed = f"agent-identity test vector key.{name}".encode()
+        check(isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.name == "secp384r1"
+              and key.private_numbers().private_value == int.from_bytes(hashlib.sha384(seed).digest(), "big") % P384_ORDER,
+              f"key {name}: not the P-384 key d = SHA-384({seed.decode()!r}) mod n")
         der = base64.b64decode(k["certificate"])
         cert = x509.load_der_x509_certificate(der)
         check(b64u(hashlib.sha256(der).digest()) == k["thumbprint"], f"key {name}: thumbprint != base64url(SHA-256(cert DER))")
         check(sec1(cert.public_key()) == sec1(key.public_key()), f"key {name}: certificate holds another public key")
         check(cn(cert) == k["identity_id"], f"key {name}: CN != identity_id")
+        leaves.append((f"key {name}", cert, k["identity_id"]))
         keys[name] = {"name": name, "private": key, "public": key.public_key(), "thumbprint": k["thumbprint"],
                       "certificate": k["certificate"]}
 
     root_der = base64.b64decode(V["root"]["certificate"])
     root = x509.load_der_x509_certificate(root_der)
     rpub = root.public_key()
-    check(isinstance(rpub, ec.EllipticCurvePublicKey) and rpub.curve.name == "secp256r1", "root: not P-256")
-    check(signed_by(rpub, root), "root: self-signature does not verify")
+    check(isinstance(rpub, ec.EllipticCurvePublicKey) and rpub.curve.name == "secp384r1", "root: not P-384")
+    check(signed_by(rpub, root), "root: not self-signed with ecdsa-with-SHA384")
+    try:
+        ca = root.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+        cert_sign = root.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign
+    except x509.ExtensionNotFound:
+        ca = cert_sign = False
+    check(ca and cert_sign, "root: basicConstraints cA and key usage keyCertSign required (section 4)")
     check(b64u(hashlib.sha256(root_der).digest()) == V["root"]["thumbprint"], "root: thumbprint mismatch")
     check(b64(sec1(rpub)) == V["root"]["public_key_sec1"], "root: public_key_sec1 mismatch")
     years = (root.not_valid_after_utc - root.not_valid_before_utc).days / 365.25
@@ -596,14 +630,7 @@ def check_material(V):
         c = x509.load_der_x509_certificate(der)
         check(b64u(hashlib.sha256(der).digest()) == r["keyid"], f"registered {name}: keyid != base64url(SHA-256(cert DER))")
         check(b64(sec1(c.public_key())) == r["public_key_sec1"], f"registered {name}: public key mismatch")
-        check(cn(c) == r["identity_id"], f"registered {name}: CN {cn(c)} != identity_id")
-        san = c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        check(f"urn:uuid:{r['identity_id']}" in san.get_values_for_type(x509.UniformResourceIdentifier), f"registered {name}: SAN URI")
-        eku = c.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
-        check(ExtendedKeyUsageOID.CLIENT_AUTH in list(eku), f"registered {name}: EKU clientAuth")
-        check(c.extensions.get_extension_for_class(x509.KeyUsage).value.digital_signature, f"registered {name}: KU digitalSignature")
-        if c.issuer == root.subject:
-            check(signed_by(rpub, c), f"registered {name}: not signed by the root")
+        leaves.append((f"registered {name}", c, r["identity_id"]))
         check((int(c.not_valid_before_utc.timestamp()), int(c.not_valid_after_utc.timestamp())) == (r["not_before"], r["not_after"]),
               f"registered {name}: not_before/not_after differ from the certificate")
         check(r["certificate_status"] in ("current", "pending", "retired"), f"registered {name}: status {r['certificate_status']}")
@@ -611,8 +638,40 @@ def check_material(V):
             check(keys[name]["certificate"] == r["certificate"], f"registered {name}: certificate differs from keys[{name}]")
         registry[r["keyid"]] = {"name": name, "public_key": c.public_key(), "status": r["certificate_status"],
                                 "revoked": r["identity_revoked"], "not_before": r["not_before"], "not_after": r["not_after"]}
+    for what, c, identity_id in leaves:
+        check_leaf(what, c, identity_id, root)
     print("registered certs:", len(registry))
     return registry, keys
+
+
+LEAF_EXTENSIONS = {x509.SubjectAlternativeName.oid, x509.ExtendedKeyUsage.oid, x509.KeyUsage.oid,
+                   x509.AuthorityKeyIdentifier.oid, x509.SubjectKeyIdentifier.oid}
+
+
+def check_leaf(what, c, identity_id, root):
+    """Section 4 leaf profile: a P-384 key signed by the root with ecdsa-with-SHA384, CN and SAN URI naming the
+    identity, EKU clientAuth, KU digitalSignature, the enrollment URL extension once, and no other extension."""
+    pub = c.public_key()
+    check(isinstance(pub, ec.EllipticCurvePublicKey) and pub.curve.name == "secp384r1", f"{what}: not a P-384 key")
+    check(c.issuer == root.subject and signed_by(root.public_key(), c), f"{what}: not signed by the root with ecdsa-with-SHA384")
+    check(cn(c) == identity_id, f"{what}: CN {cn(c)} != identity_id")
+    exts = {}
+    for e in c.extensions:
+        exts.setdefault(e.oid.dotted_string, []).append(e)
+    def value(cls):
+        found = exts.get(cls.oid.dotted_string, [])
+        return found[0].value if found else None
+    san = value(x509.SubjectAlternativeName)
+    check(san is not None and f"urn:uuid:{identity_id}" in san.get_values_for_type(x509.UniformResourceIdentifier), f"{what}: SAN URI")
+    eku = value(x509.ExtendedKeyUsage)
+    check(eku is not None and ExtendedKeyUsageOID.CLIENT_AUTH in list(eku), f"{what}: EKU clientAuth")
+    ku = value(x509.KeyUsage)
+    check(ku is not None and ku.digital_signature, f"{what}: KU digitalSignature")
+    url = exts.get("1.3.6.1.4.1.32473.1.1", [])
+    check(len(url) == 1 and not url[0].critical and isinstance(url[0].value, x509.UnrecognizedExtension)
+          and url[0].value.value[:1] == b"\x16", f"{what}: the enrollment URL extension is not present once, non-critical, as an IA5String")
+    others = set(exts) - {o.dotted_string for o in LEAF_EXTENSIONS} - {"1.3.6.1.4.1.32473.1.1"}
+    check(not others, f"{what}: extensions section 4 does not allow on a leaf: {sorted(others)}")
 
 
 # ---------------------------------------------------------------------------- http_signature cases
@@ -682,7 +741,9 @@ def stated_signature(case, by_thumb, lenient_keyid=False):
     if lenient_keyid and claimed is not None and claimed["thumbprint"] != keyid:
         how = how + ["keyid decoded leniently"]
     msg = case.get("signature_base", "").encode()
-    if len(raw) != 64:
+    if len(raw) == 64 and is_p256_signature(msg, raw):
+        return False, None, claimed, how + ["64 bytes, the P-256 test key's signature"]
+    if len(raw) != 2 * HALF:
         try:
             raw, how = der_to_raw(raw), how + ["DER"]
         except (ValueError, OverflowError):
@@ -741,6 +802,8 @@ def check_negative(case, out, registry, by_thumb):
     claims = claimed["name"] if claimed else (keyid or "no keyid")
     iso.append((f"base signed by {signer}" + (" (claimed)" if claimed_ok else f" (claims {claims})")) if signer else "base: no test key verifies")
     iso += how + [f"{d} from signature_base" for d in derived]
+    if "P-256" in desc:
+        check(any("P-256 test key" in h for h in how), f"{name}: its signature is not the P-256 test key's over its signature_base")
     labels = every_label_verifies(case, by_thumb, derived)
     if len(labels) > 1:
         iso.append(f"{labels.count(True)}/{len(labels)} labelled signatures verify")
@@ -770,7 +833,14 @@ def check_positive(case, registry, by_thumb):
     check(claimed_ok, f"{name}: signature does not verify under the claimed key")
     params = dict(dict(parse_dictionary(case["headers"]["signature-input"]))["sig"][1])
     check(params["expires"] == params["created"] + 60, f"{name}: expires != created + 60 (section 6: the agent sets it)")
+    check_zero_padding(name, case["description"], lenient_view(case)[2])
     return "positive: base, signature, RFC 6979"
+
+
+def check_zero_padding(name, description, raw):
+    """A description saying `r is zero-padded` or `s is zero-padded` names a half below 2^376, whose first byte is 0 (section 6)."""
+    for half in re.findall(r"\b([rs]) is zero-padded\b", description):
+        check(raw[0 if half == "r" else HALF] == 0, f"{name}: {half} is not zero-padded")
 
 
 def check_http(V, registry, keys, show_table):
@@ -844,46 +914,83 @@ def check_channel_proof(V, keys, by_name):
     check(case_nonce == cp["connect_nonce"], "channel proof: nonce not the connect case nonce")
     device = keys[cp["device"]]
     check(keyid == device["thumbprint"], "channel proof: connect case not signed by the proof's device")
-    pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), base64.b64decode(cp["public_key_sec1"]))
+    pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), base64.b64decode(cp["public_key_sec1"]))
     check(sec1(pub) == sec1(device["public"]), "channel proof: public_key_sec1 is not the device's key")
     others = [k for k in keys.values() if k["name"] != cp["device"]]
+    # Isolation: each rejected proof is a well-formed proof over the input its description names, so it fails for
+    # that input alone.
+    altered = {
+        "wrong_challenge": domain + b"\x00" + challenge[:-1] + bytes([challenge[-1] ^ 1]) + nonce,
+        "wrong_nonce": domain + b"\x00" + challenge + lenient_view(by_name["valid_renew"])[1].encode(),
+        "missing_separator": domain + challenge + nonce,
+        "wrong_domain": b"devolutions-agent-identity/v2/channel-proof" + b"\x00" + challenge + nonce,
+    }
     for c in cp["cases"]:
-        raw = base64.b64decode(c["proof"])
+        name, raw = c["name"], base64.b64decode(c["proof"])
         got = verify_raw(pub, msg, raw)
-        check(got == c["expected_valid"], f"channel proof {c['name']}: verify={got}, expected {c['expected_valid']}")
-        if c["name"] == "valid":
+        check(got == c["expected_valid"], f"channel proof {name}: verify={got}, expected {c['expected_valid']}")
+        check_zero_padding(f"channel proof {name}", c["description"], raw)
+        if name == "valid":
             check_deterministic("channel proof valid", device["private"], msg, raw)
-        # Isolation: the rejected proof is otherwise well formed, wherever its altered input can be rebuilt.
-        elif c["name"] == "missing_separator":
-            check(verify_raw(pub, domain + challenge + nonce, raw), "channel proof missing_separator: not a proof over domain||challenge||nonce")
-        elif c["name"] == "wrong_key":
+        elif name in altered:
+            check(verify_raw(pub, altered[name], raw), f"channel proof {name}: not a proof over the input its description names")
+        elif name == "wrong_key":
             check(any(verify_raw(k["public"], msg, raw) for k in others), "channel proof wrong_key: no other test key signed the message")
-        elif c["name"] == "der_encoded":
+        elif name == "der_encoded":
             check(verify_raw(pub, msg, der_to_raw(raw)), "channel proof der_encoded: not the DER form of a valid proof")
-        elif c["name"] != "empty":
-            check(len(raw) == 64, f"channel proof {c['name']}: not a 64-byte r||s, so it fails for its form, not its input")
+        elif name == "p256_signature":
+            check(is_p256_signature(msg, raw), "channel proof p256_signature: not the P-256 test key's 64-byte signature over the message")
+        else:
+            check(name == "empty" and raw == b"", f"channel proof {name}: no isolation check")
     print("channel proof cases:", len(cp["cases"]))
 
 
 OID_EC_PUBLIC_KEY = bytes.fromhex("06072a8648ce3d0201")  # 1.2.840.10045.2.1
 OID_P256 = bytes.fromhex("06082a8648ce3d030107")  # 1.2.840.10045.3.1.7
+OID_P384 = bytes.fromhex("06052b81040022")  # 1.3.132.0.34, secp384r1 (RFC 5480 §2.1.1.1)
+OID_PRIME_FIELD = bytes.fromhex("06072a8648ce3d0101")  # 1.2.840.10045.1.1 (RFC 3279 §2.3.5)
 OID_ECDSA_SHA256 = bytes.fromhex("06082a8648ce3d040302")  # 1.2.840.10045.4.3.2
 OID_ECDSA_SHA384 = bytes.fromhex("06082a8648ce3d040303")  # 1.2.840.10045.4.3.3
 OID_EXTENSION_REQUEST = bytes.fromhex("06092a864886f70d01090e")  # 1.2.840.113549.1.9.14
 OID_ENROLLMENT_URL = bytes.fromhex("060a2b0601040181fd590101")  # 1.3.6.1.4.1.32473.1.1 (section 4)
 DIGESTS = {OID_ECDSA_SHA256: hashes.SHA256, OID_ECDSA_SHA384: hashes.SHA384}
-P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P384_P = 2**384 - 2**128 - 2**96 + 2**32 - 1  # SEC 2 §2.5.1
+P384_B = 0xB3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF
 CSR_ENROLLMENT_URL = "https://example.test/dvls"
-# The csr entries cryptography's CSR builder regenerates: signature algorithm, whether the signature's last byte is
-# altered, and the outcome of section 4's CSR checks.
+P256, P384 = ec.SECP256R1(), ec.SECP384R1()
+# The csr entries generated from seeded keys: curve, key encoding in the SubjectPublicKeyInfo, signature algorithm,
+# whether the signature's last byte is altered, and the section 4 CSR rules the entry fails. cryptography's CSR
+# builder emits the named-curve entries; build_csr emits the others, which that builder cannot.
 CSR_GENERATED = {
-    "valid": (OID_ECDSA_SHA256, False, "ok"),
-    "bad_self_signature": (OID_ECDSA_SHA256, True, "invalid_request"),
-    "ecdsa_with_sha384": (OID_ECDSA_SHA384, False, "invalid_request"),
+    "valid": (P384, "named", OID_ECDSA_SHA384, False, []),
+    "bad_self_signature": (P384, "named", OID_ECDSA_SHA384, True, ["self-signature"]),
+    "ecdsa_with_sha256": (P384, "named", OID_ECDSA_SHA256, False, ["signature algorithm"]),
+    "p256_key": (P256, "named", OID_ECDSA_SHA256, False, ["key", "signature algorithm"]),
+    "p256_key_ecdsa_with_sha384": (P256, "named", OID_ECDSA_SHA384, False, ["key"]),
+    "explicit_curve_parameters": (P384, "explicit", OID_ECDSA_SHA384, False, ["key"]),
+    "compressed_point": (P384, "compressed", OID_ECDSA_SHA384, False, ["key"]),
 }
 PINNED_CSR = "valid_with_empty_extension_request"
-# SHA-256 of the csr.valid_with_empty_extension_request DER, pinned because no generator here reproduces its key.
-PINNED_CSR_SHA256 = "356f2273ae4892c99bd9182db419a90f880958f30d56cc060f73f6e8625ee200"
+# SHA-256 of the csr.valid_with_empty_extension_request DER, pinned because cryptography's CSR builder cannot emit
+# an empty extensionRequest; build_csr regenerates it from csr_key(PINNED_CSR).
+PINNED_CSR_SHA256 = "2ff088499a77deaeff730605b60bbbc21f3c3d2ce6d5c63dfcb15c53f80632a1"
+
+
+def int_der(n):
+    return der(0x02, n.to_bytes(n.bit_length() // 8 + 1, "big"))
+
+
+def p384_explicit_parameters():
+    """P-384 as RFC 3279 §2.3.5 specifiedCurve ECParameters: version 1, prime field, a = p - 3, b, base point,
+    order and cofactor 1 (SEC 2 §2.5.1), the form section 4 refuses in favor of the named curve."""
+    g = ec.derive_private_key(1, P384).public_key()
+    x, y = g.public_numbers().x, g.public_numbers().y
+    check(y * y % P384_P == (x ** 3 - 3 * x + P384_B) % P384_P, "P-384 b: the base point is not on the curve")
+    minus_g = ec.derive_private_key(P384_ORDER - 1, P384).public_key().public_numbers()
+    check((minus_g.x, minus_g.y) == (x, P384_P - y), "P-384 order: (n - 1)G != -G")
+    field = der(0x30, OID_PRIME_FIELD + int_der(P384_P))
+    curve = der(0x30, der(0x04, (P384_P - 3).to_bytes(48, "big")) + der(0x04, P384_B.to_bytes(48, "big")))
+    return der(0x30, int_der(1) + field + curve + der(0x04, sec1(g)) + int_der(P384_ORDER) + int_der(1))
 
 
 def der_read(buf, i=0):
@@ -962,40 +1069,45 @@ def url_extension_request(url):
 
 
 def csr_key(name):
-    """The test key of csr entry `name`, d = SHA-256(seed) mod n, and its seed."""
+    """The test key of csr entry `name` on its curve, d = SHA-384(seed) mod n for P-384 and SHA-256(seed) mod n for
+    P-256, and its seed."""
     seed = f"agent-identity test vector csr.{name}".encode()
-    return ec.derive_private_key(int.from_bytes(hashlib.sha256(seed).digest(), "big") % P256_ORDER, ec.SECP256R1()), seed
+    curve = CSR_GENERATED.get(name, (P384,))[0]
+    digest, order = (hashlib.sha256, P256_ORDER) if isinstance(curve, ec.SECP256R1) else (hashlib.sha384, P384_ORDER)
+    return ec.derive_private_key(int.from_bytes(digest(seed).digest(), "big") % order, curve), seed
+
+
+def key_point(key, form):
+    """The SEC 1 point a CSR's SubjectPublicKeyInfo carries for `key` in `form`."""
+    compressed = serialization.PublicFormat.CompressedPoint
+    return key.public_key().public_bytes(serialization.Encoding.X962, compressed) if form == "compressed" else sec1(key.public_key())
 
 
 def generated_csr(name):
-    """csr entry `name` without its description, as cryptography's CSR builder encodes it with RFC 6979 nonces."""
-    alg, corrupt, expected = CSR_GENERATED[name]
+    """csr entry `name` without its description, encoded with RFC 6979 nonces by cryptography's CSR builder for a
+    named-curve key, by build_csr otherwise."""
+    curve, form, alg, corrupt, failing = CSR_GENERATED[name]
     key, _ = csr_key(name)
-    csr = (x509.CertificateSigningRequestBuilder()
-           .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ignored")]))
-           .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.32473.1.1"),
-                                                     der(0x16, CSR_ENROLLMENT_URL.encode("ascii"))), critical=False)
-           .sign(key, DIGESTS[alg](), ecdsa_deterministic=True)
-           .public_bytes(serialization.Encoding.DER))
-    if corrupt:
-        csr = csr[:-1] + bytes([csr[-1] ^ 1])
+    if form == "named":
+        csr = (x509.CertificateSigningRequestBuilder()
+               .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ignored")]))
+               .add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.32473.1.1"),
+                                                         der(0x16, CSR_ENROLLMENT_URL.encode("ascii"))), critical=False)
+               .sign(key, DIGESTS[alg](), ecdsa_deterministic=True)
+               .public_bytes(serialization.Encoding.DER))
+        if corrupt:
+            csr = csr[:-1] + bytes([csr[-1] ^ 1])
+    else:
+        csr = build_csr(key, alg=alg, key_form=form, corrupt=corrupt)
+    expected = "invalid_request" if failing else "ok"
     entry = {"enrollment_url": CSR_ENROLLMENT_URL}
     if name == "valid":
         entry["private_key_pkcs8"] = b64(key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
                                                            serialization.NoEncryption()))
     # A generated entry names its enrollment URL, so section 2.1 gives the CSR checks' outcome at both endpoints.
-    entry.update(csr=b64(csr), public_key_sec1=b64(sec1(key.public_key())), expected=expected,
+    entry.update(csr=b64(csr), public_key_sec1=b64(key_point(key, form)), expected=expected,
                  expected_at={"enroll": expected, "renew": expected})
     return entry
-
-
-def stated_csr_reason(name):
-    for words, rule in [(("self_signature", "self-signature"), "self-signature"),
-                        (("sha1", "sha384", "sha512", "alg"), "signature algorithm"),
-                        (("compressed", "curve", "p384", "key"), "key")]:
-        if any(w in name.lower() for w in words):
-            return rule
-    return None
 
 
 def check_csr_entry(name, e):
@@ -1012,9 +1124,11 @@ def check_csr_entry(name, e):
     except ValueError as err:
         need(e["expected"] != "ok", f"unparseable ({err}), but expected {e['expected']}")
         return found, deterministic
-    point = f["point"]
+    point, key_alg = f["point"], f["key_alg"]
+    # The curve to check the self-signature with, whatever form the parameters take.
+    curve = {OID_P256: P256, OID_P384: P384, p384_explicit_parameters(): P384}.get(key_alg[1] if len(key_alg) == 2 else None)
     try:
-        pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
+        pub = ec.EllipticCurvePublicKey.from_encoded_point(curve, point) if curve else None
     except ValueError:
         pub = None
     digest = DIGESTS.get(f["alg"][0] if len(f["alg"]) == 1 else None)
@@ -1022,9 +1136,11 @@ def check_csr_entry(name, e):
         self_signed = pub is not None and digest is not None and pub.verify(f["signature"], f["info_der"], ec.ECDSA(digest())) is None
     except (InvalidSignature, ValueError):
         self_signed = False
-    rules = {"key": f["key_alg"] == [OID_EC_PUBLIC_KEY, OID_P256] and pub is not None and len(point) == 65 and point[0] == 4,
+    # Section 4: id-ecPublicKey with the named curve secp384r1 and an uncompressed point; ecdsa-with-SHA384,
+    # parameters absent (RFC 5758 §3.2).
+    rules = {"key": key_alg == [OID_EC_PUBLIC_KEY, OID_P384] and pub is not None and len(point) == 97 and point[0] == 4,
              "self-signature": self_signed,
-             "signature algorithm": f["alg"] == [OID_ECDSA_SHA256]}  # RFC 5758 §3.2: parameters absent
+             "signature algorithm": f["alg"] == [OID_ECDSA_SHA384]}
     failing = [r for r, ok in rules.items() if not ok]
     url = requested_url(f["attributes"])
     named = url is not None and url == e.get("enrollment_url")
@@ -1034,10 +1150,11 @@ def check_csr_entry(name, e):
     need(outcome["renew"] == e["expected"], f"section 4 gives {outcome['renew']}, expected {e['expected']}: rules failing {failing}")
     need(outcome == e.get("expected_at"), f"sections 2.1 and 4 give {outcome}, expected_at {e.get('expected_at')}: "
          f"rules failing {failing}, enrollment_url {'named' if named else 'not named'} (CSR requests {url!r})")
-    stated = stated_csr_reason(name)
+    need(name in CSR_GENERATED or name == PINNED_CSR, "not a generated or pinned entry")
+    stated = CSR_GENERATED[name][4] if name in CSR_GENERATED else []
     if e["expected"] != "ok":
-        need(failing == [stated] and named, f"rules failing {failing}, enrollment_url {'named' if named else 'not named'}, "
-             f"want only its stated reason ({stated})")
+        need(failing == stated and named, f"rules failing {failing}, enrollment_url {'named' if named else 'not named'}, "
+             f"want only its stated reasons {stated}")
     need(base64.b64decode(e.get("public_key_sec1", "")) == point, "public_key_sec1 is not the CSR key")
     attrs = f["attributes"]
     if name == PINNED_CSR:
@@ -1056,19 +1173,21 @@ def check_csr_entry(name, e):
          "attributes are not one extensionRequest holding only the non-critical enrollment URL extension naming "
          f"enrollment_url: CertificationRequestInfo ends with {attrs[-1][2].hex() if attrs else 'no [0] attributes field'} (section 4)")
     key, seed = csr_key(name)
+    hash_name = "SHA-256" if isinstance(key.curve, ec.SECP256R1) else "SHA-384"
     need("private_key_pkcs8" in e or name != "valid", "no PKCS#8 key stored for csr.valid")
     if "private_key_pkcs8" in e:
         stored = serialization.load_der_private_key(base64.b64decode(e["private_key_pkcs8"]), None)
-        need(isinstance(stored, ec.EllipticCurvePrivateKey) and stored.curve.name == "secp256r1"
+        need(isinstance(stored, ec.EllipticCurvePrivateKey) and stored.curve.name == key.curve.name
              and stored.private_numbers().private_value == key.private_numbers().private_value,
-             f"private_key_pkcs8 is not d = SHA-256({seed.decode()!r}) mod n")
-    if need(sec1(key.public_key()) == point, f"the CSR key is not d = SHA-256({seed.decode()!r}) mod n") and digest is not None:
+             f"private_key_pkcs8 is not d = {hash_name}({seed.decode()!r}) mod n")
+    same_key = pub is not None and pub.public_numbers() == key.public_key().public_numbers()
+    if need(same_key, f"the CSR key is not d = {hash_name}({seed.decode()!r}) mod n") and digest is not None:
         signature = key.sign(f["info_der"], ec.ECDSA(digest(), deterministic_signing=True))
-        if stated == "self-signature":
+        if "self-signature" in stated:
             signature = signature[:-1] + bytes([signature[-1] ^ 1])
         deterministic = f["signature"] == signature
         need(deterministic, "signature is not the RFC 6979 deterministic signature"
-             + (" with its last byte altered" if stated == "self-signature" else ""))
+             + (" with its last byte altered" if "self-signature" in stated else ""))
     return found, deterministic
 
 
@@ -1083,16 +1202,8 @@ def check_csr(V):
     for name in CSR_GENERATED:
         e = V["csr"].get(name, {})
         for field, value in generated_csr(name).items():
-            check(e.get(field) == value, f"csr {name}: {field} is not what cryptography's CSR builder generates")
+            check(e.get(field) == value, f"csr {name}: {field} is not what its generator emits")
     print("csr cases:", len(V["csr"]))
-
-
-def check_rfc9421_b_2_4(V):
-    b = V["rfc9421_b_2_4"]
-    bpub = serialization.load_der_public_key(base64.b64decode(b["public_key_spki"]))
-    braw = base64.b64decode(b.get("signature") or b["signature_header"].split(":")[1])
-    check(verify_raw(bpub, b["signature_base"].encode(), braw) == b.get("expected_valid", True), "RFC 9421 B.2.4 does not verify")
-    print("rfc9421 B.2.4 base first line:", b["signature_base"].splitlines()[0])
 
 
 # ---------------------------------------------------------------------------- self-test
@@ -1151,9 +1262,9 @@ def mutations(case, registry, by_thumb):
         m = mutate(case, label, changes)
         out.append((label, rule, relaxed, resign(m, registry, by_thumb, resign_relaxing, signer) if resign_relaxing else m))
 
-    add("Signature: non-zero pad bits", "b64", {"signature": f"sig=:{with_pad_bit(sig)}:"})
-    add("Signature: padding missing", "b64", {"signature": f"sig=:{sig.rstrip('=')}:"})
-    add("Signature: repeated label", "dup", {"signature": f"sig=:{b64(bytes(range(64)))}:, {sg}"})
+    # A 96-byte signature has no padding, so its only non-canonical base64 forms add some.
+    add("Signature: excess padding", "b64", {"signature": f"sig=:{sig}==:"})
+    add("Signature: repeated label", "dup", {"signature": f"sig=:{b64(bytes(range(96)))}:, {sg}"})
     add("Signature: repeated label, same value", "dup", {"signature": f"{sg}, {sg}"})
     add("Signature-Input: repeated label", "dup", {"signature-input": f"{other_member}, {si}"}, {"dup"})
     add("Signature-Input: repeated label, original first", "dup", {"signature-input": f"{si}, {other_member}"}, {"dup"})
@@ -1255,14 +1366,17 @@ def boundary_tests(V, registry, by_thumb):
     return n
 
 
-def build_csr(key, attributes=None, alg=OID_ECDSA_SHA256, compressed=False, corrupt=False):
+def build_csr(key, attributes=None, alg=OID_ECDSA_SHA384, key_form="named", corrupt=False):
     """A PKCS#10 CSR assembled from DER by hand and signed deterministically by `key`; by default it requests
-    CSR_ENROLLMENT_URL as section 4 has the agent do."""
+    CSR_ENROLLMENT_URL as section 4 has the agent do. `key_form` is `named` (the curve's OID), `compressed` (the
+    named curve with a compressed point) or `explicit` (P-384 as specifiedCurve parameters)."""
     if attributes is None:
         attributes = url_extension_request(CSR_ENROLLMENT_URL)
-    fmt_ = serialization.PublicFormat.CompressedPoint if compressed else serialization.PublicFormat.UncompressedPoint
-    point = key.public_key().public_bytes(serialization.Encoding.X962, fmt_)
-    spki = der(0x30, der(0x30, OID_EC_PUBLIC_KEY + OID_P256) + der(0x03, b"\x00" + point))
+    if key_form == "explicit":
+        parameters = p384_explicit_parameters()
+    else:
+        parameters = OID_P256 if isinstance(key.curve, ec.SECP256R1) else OID_P384
+    spki = der(0x30, der(0x30, OID_EC_PUBLIC_KEY + parameters) + der(0x03, b"\x00" + key_point(key, key_form)))
     subject = der(0x30, der(0x31, der(0x30, bytes.fromhex("0603550403") + der(0x0C, b"ignored"))))
     info = der(0x30, b"\x02\x01\x00" + subject + spki + attributes)
     sig = key.sign(info, ec.ECDSA(DIGESTS[alg](), deterministic_signing=True))
@@ -1278,9 +1392,10 @@ def csr_self_test(V):
     accepted = [p for n, e in layout.items() for p in check_csr_entry(n, e)[0]]
     check(not accepted, f"self-test csr: the generated entries are rejected: {accepted}")
     # Two encoders agree: the DER assembled here by hand is what cryptography's CSR builder emits.
-    for name, (alg, corrupt, _) in CSR_GENERATED.items():
-        check(b64(build_csr(csr_key(name)[0], alg=alg, corrupt=corrupt)) == layout[name]["csr"],
-              f"self-test csr {name}: the hand-built DER is not what cryptography's CSR builder emits")
+    for name, (_, form, alg, corrupt, _) in CSR_GENERATED.items():
+        if form == "named":
+            check(b64(build_csr(csr_key(name)[0], alg=alg, corrupt=corrupt)) == layout[name]["csr"],
+                  f"self-test csr {name}: the hand-built DER is not what cryptography's CSR builder emits")
 
     def entry(name, csr, key=None, **changes):
         """layout[name] holding `csr` for `key`, with `changes`; a change to None removes the field."""
@@ -1294,7 +1409,8 @@ def csr_self_test(V):
     key_usage = der(0x30, bytes.fromhex("0603551d0f") + der(0x04, bytes.fromhex("03020780")))
     other_attribute = der(0x30, bytes.fromhex("06092a864886f70d010907") + der(0x31, der(0x30, b"")))  # challengePassword OID
     two_attributes = der(0xA0, ext_request(b"")[2:] + other_attribute)
-    valid, sha384, bad = csr_key("valid")[0], csr_key("ecdsa_with_sha384")[0], csr_key("bad_self_signature")[0]
+    valid, sha256, bad = csr_key("valid")[0], csr_key("ecdsa_with_sha256")[0], csr_key("bad_self_signature")[0]
+    p256, compressed = csr_key("p256_key")[0], csr_key("compressed_point")[0]
     other_url = url_extension_request("https://example.test/other")
     unkeyed = {k: v for k, v in layout["valid"].items() if k != "private_key_pkcs8"}
     layout_problem = "attributes are not one extensionRequest holding only"
@@ -1308,10 +1424,12 @@ def csr_self_test(V):
         ("valid", "another URL", entry("valid", build_csr(valid, attributes=other_url)), "enrollment_url not named"),
         ("valid", "enrollment_url with a trailing slash", entry("valid", build_csr(valid), enrollment_url=CSR_ENROLLMENT_URL + "/"), "enrollment_url not named"),
         ("valid", "no enrollment_url", entry("valid", build_csr(valid), enrollment_url=None), "no enrollment_url"),
-        ("valid", "ecdsa-with-SHA384", entry("valid", build_csr(valid, alg=OID_ECDSA_SHA384)), "rules failing ['signature algorithm']"),
+        ("valid", "ecdsa-with-SHA256", entry("valid", build_csr(valid, alg=OID_ECDSA_SHA256)), "rules failing ['signature algorithm']"),
         ("valid", "bad self-signature", entry("valid", build_csr(valid, corrupt=True)), "rules failing ['self-signature']"),
-        ("valid", "compressed point", entry("valid", build_csr(valid, compressed=True)), "rules failing ['key']"),
-        ("valid", "another key", entry("valid", build_csr(sha384), sha384), "is not d = SHA-256"),
+        ("valid", "compressed point", entry("valid", build_csr(valid, key_form="compressed")), "rules failing ['key']"),
+        ("valid", "explicit curve parameters", entry("valid", build_csr(valid, key_form="explicit")), "rules failing ['key']"),
+        ("valid", "a P-256 key", entry("valid", build_csr(p256), p256), "rules failing ['key']"),
+        ("valid", "another key", entry("valid", build_csr(sha256), sha256), "is not d = SHA-384"),
         ("valid", "no PKCS#8 key", unkeyed, "no PKCS#8 key stored"),
         ("valid", "expected refused", dict(layout["valid"], expected="invalid_request"), "section 4 gives"),
         ("valid", "no expected_at", {k: v for k, v in layout["valid"].items() if k != "expected_at"}, "sections 2.1 and 4 give"),
@@ -1321,12 +1439,14 @@ def csr_self_test(V):
         (PINNED_CSR, "another attribute type", entry(PINNED_CSR, build_csr(valid, attributes=der(0xA0, other_attribute)), valid), "the only attribute"),
         (PINNED_CSR, "a second attribute", entry(PINNED_CSR, build_csr(valid, attributes=two_attributes), valid), "the only attribute"),
         (PINNED_CSR, "regenerated", entry(PINNED_CSR, build_csr(valid, attributes=ext_request(b"")), valid), "byte-identical"),
-        ("bad_self_signature", "also SHA-384", entry("bad_self_signature", build_csr(bad, alg=OID_ECDSA_SHA384, corrupt=True)), "only its stated reason"),
-        ("bad_self_signature", "without the URL extension", entry("bad_self_signature", build_csr(bad, attributes=b"\xa0\x00", corrupt=True)), "only its stated reason"),
-        ("bad_self_signature", "naming another URL", entry("bad_self_signature", build_csr(bad, attributes=other_url, corrupt=True)), "only its stated reason"),
+        ("bad_self_signature", "also SHA-256", entry("bad_self_signature", build_csr(bad, alg=OID_ECDSA_SHA256, corrupt=True)), "only its stated reasons"),
+        ("bad_self_signature", "without the URL extension", entry("bad_self_signature", build_csr(bad, attributes=b"\xa0\x00", corrupt=True)), "only its stated reasons"),
+        ("bad_self_signature", "naming another URL", entry("bad_self_signature", build_csr(bad, attributes=other_url, corrupt=True)), "only its stated reasons"),
         ("bad_self_signature", "intact signature", entry("bad_self_signature", build_csr(bad)), "sections 2.1 and 4 give"),
-        ("ecdsa_with_sha384", "bad self-signature instead", entry("ecdsa_with_sha384", build_csr(sha384, corrupt=True)), "only its stated reason"),
-        ("ecdsa_with_sha384", "without the URL extension", entry("ecdsa_with_sha384", build_csr(sha384, attributes=b"\xa0\x00", alg=OID_ECDSA_SHA384)), "only its stated reason"),
+        ("ecdsa_with_sha256", "bad self-signature instead", entry("ecdsa_with_sha256", build_csr(sha256, corrupt=True)), "only its stated reasons"),
+        ("ecdsa_with_sha256", "without the URL extension", entry("ecdsa_with_sha256", build_csr(sha256, attributes=b"\xa0\x00", alg=OID_ECDSA_SHA256)), "only its stated reasons"),
+        ("p256_key", "signed with ecdsa-with-SHA384", entry("p256_key", build_csr(p256)), "only its stated reasons"),
+        ("compressed_point", "uncompressed", entry("compressed_point", build_csr(compressed)), "sections 2.1 and 4 give"),
     ]
     for name, label, e, want in mutations_:
         found = check_csr_entry(name, e)[0]
@@ -1388,7 +1508,6 @@ def main():
         check_sequences(V, registry, by_name, args.table)
         check_channel_proof(V, keys, by_name)
         check_csr(V)
-        check_rfc9421_b_2_4(V)
         print(f"deterministic RFC 6979 reproduced: {det['ok']}/{det['total']}")
     for n in notes:
         print("note:", n)
