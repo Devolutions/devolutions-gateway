@@ -45,6 +45,13 @@ Describe 'Format-EntryLine' {
         $Actual | Should -Be $Expected
     }
 
+    It 'Keeps underscores and asterisks inside monospace' {
+        $Input = 'open it with `GENERIC_READ | FILE_WRITE_DATA`, set `SSL_CERT_FILE`, or use `*`'
+        $Expected = 'open it with GENERIC_READ | FILE_WRITE_DATA, set SSL_CERT_FILE, or use *'
+        $Actual = Format-EntryLine -Line $Input
+        $Actual | Should -Be $Expected
+    }
+
     It 'Removes blockquote marker' {
         $Input = '> foo'
         $Expected = 'foo'

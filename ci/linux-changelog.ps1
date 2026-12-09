@@ -43,6 +43,15 @@ function Format-EntryLine {
         Hello world
     #>
     
+    # Set code spans aside so the rules below leave their contents alone:
+    # identifiers such as `GENERIC_READ` or `SSL_CERT_FILE` must stay copyable.
+    $codeSpans = [System.Collections.Generic.List[string]]::new()
+    $Line = [regex]::Replace($Line, '`([^`]*)`', {
+            param($m)
+            $codeSpans.Add($m.Groups[1].Value)
+            "`0$($codeSpans.Count - 1)`0"
+        })
+
     # remove markdown links enclosed in parantheses
     $Line = $Line -replace '\(\[.+?\]\(.*?\)\)', ''
     # remove links
@@ -52,12 +61,11 @@ function Format-EntryLine {
     # remove italics
     $Line = $Line -replace '_(.*?)_', '$1'
     $Line = $Line -replace '\*(.*?)\*', '$1'
-    # remove monospace
-    $Line = $Line -replace '`(.*?)`', '$1'
     # remove blockquote marker
     $Line = $Line -replace '> ', ''
+    # put the code span contents back, without their backticks
+    $Line = [regex]::Replace($Line, "`0(\d+)`0", { param($m) $codeSpans[[int]$m.Groups[1].Value] })
 
-    # remove 
     return $Line
 }
 
