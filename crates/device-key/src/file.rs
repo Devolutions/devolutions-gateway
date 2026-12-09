@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
 use camino::Utf8Path;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use p256::elliptic_curve::Generate as _;
-use p256::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p384::elliptic_curve::Generate as _;
+use p384::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use private_fs::{Access, Account, Dir, EntryKind, FileOptions, Replace, Rule, Share};
 use secure_memory::ProtectedBytes;
 use uuid::Uuid;
@@ -17,12 +17,12 @@ use crate::{DeviceKey, name_matches_prefix, validate_name};
 const LOCK_NAME: &str = ".device-key.lock";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
-/// A P-256 key file takes about 140 bytes, so a file past this bound is not a key the crate wrote.
+/// A P-384 key file takes about 185 bytes, so a file past this bound is not a key the crate wrote.
 const MAX_KEY_FILE_LEN: u64 = 64 * 1024;
 
 struct FileKey {
     name: String,
-    scalar: ProtectedBytes<32>,
+    scalar: ProtectedBytes<48>,
     public_key: VerifyingKey,
 }
 
@@ -92,7 +92,7 @@ pub(super) fn generate(dir: &Utf8Path, name: &str) -> anyhow::Result<Box<dyn Dev
     let key = SigningKey::generate_from_rng(&mut rand::rng());
     let pkcs8 = key.to_pkcs8_der().context("encode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; 48];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -147,7 +147,7 @@ pub(super) fn open(dir: &Utf8Path, name: &str) -> anyhow::Result<Option<Box<dyn 
     );
     let key = SigningKey::from_pkcs8_der(&pkcs8).context("decode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; 48];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -339,7 +339,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use camino::Utf8PathBuf;
-    use p256::ecdsa::signature::Verifier as _;
+    use p384::ecdsa::signature::Verifier as _;
 
     use super::*;
     use crate::{KeyBackend, delete, generate, list, new_key_name, open};
@@ -469,6 +469,23 @@ mod tests {
         let signature = key.try_sign(base.as_bytes())?;
         // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
         public_key.verify(base.as_bytes(), &signature)?;
+        Ok(())
+    }
+
+    // oracle: intent crates/device-key/INTENT.md §Operations
+    #[test]
+    fn a_p256_key_file_cannot_be_opened() -> anyhow::Result<()> {
+        // A test-only P-256 PKCS#8 key.
+        const P256_PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxX9emz51HKJMFCGrqX5OInby2wJew9nUcM40oGkUOg2hRANCAAQg8CWz0zJ+w0sZTLvRXPj6Cz6GBrwspv4gaIXtZhySJdp0ZdEq7PEipiYV/BRYIgba8+MxjgNR9UvO8OGhF/UL";
+
+        let dir = KeyDirectory::new()?;
+        let backend = dir.backend();
+        let name = new_key_name(TEST_PREFIX);
+        // The file is written as the crate writes a key file, so only its algorithm can refuse it.
+        dir.create_file(&key_file_name(&name))?
+            .write_all(&STANDARD.decode(P256_PKCS8)?)?;
+
+        assert!(open(&backend, &name).is_err());
         Ok(())
     }
 

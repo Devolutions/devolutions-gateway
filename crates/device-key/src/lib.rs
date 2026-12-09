@@ -6,7 +6,7 @@ mod windows_acl;
 
 use anyhow::ensure;
 use camino::Utf8PathBuf;
-use p256::ecdsa::{Signature, VerifyingKey};
+use p384::ecdsa::{Signature, VerifyingKey};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -34,7 +34,7 @@ impl std::fmt::Display for BackendUnavailable {
 
 impl std::error::Error for BackendUnavailable {}
 
-/// A device key exposes its public key and fallible raw P-256 signatures, but not its private key.
+/// A device key exposes its public key and fallible raw P-384 signatures, but not its private key.
 pub trait DeviceKey: Send + Sync {
     fn name(&self) -> &str;
     fn public_key(&self) -> VerifyingKey;
