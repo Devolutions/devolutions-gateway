@@ -19,6 +19,10 @@ use super::init_xmf;
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
 
+// Requests follow the player's order: `Start` first, then one `Pull` after each server message until `StreamEnded`.
+// The server answers `Start` with `Metadata` and returns after sending `StreamEnded`, dropping its request channel.
+// Queuing a `Pull` before `Metadata` arrives would put the server one answer ahead of the test, so the test's next
+// `Pull` could be sent to a channel the server already closed.
 const START: &[u8] = &[0];
 const PULL: &[u8] = &[1];
 const CHUNK: u8 = 0;
@@ -250,7 +254,6 @@ async fn stream_live_and_verify_before_eof(
         outgoing: server_sender,
     };
     client_sender.send(Ok(Bytes::from_static(START))).expect("send Start");
-    client_sender.send(Ok(Bytes::from_static(PULL))).expect("send Pull");
 
     let config = SessionConfig {
         encoder_threads: 1,
@@ -473,7 +476,6 @@ async fn live_edge_clip_empty_before_caught_up_still_cuts_held_frame_gap() {
         outgoing: server_sender,
     };
     client_sender.send(Ok(Bytes::from_static(START))).expect("send Start");
-    client_sender.send(Ok(Bytes::from_static(PULL))).expect("send Pull");
 
     let started = Instant::now();
     let server = tokio::spawn(stream_session(
@@ -638,7 +640,6 @@ async fn second_clip_starting_at_beginning_preserves_pacing_across_batched_arriv
         outgoing: server_sender,
     };
     client_sender.send(Ok(Bytes::from_static(START))).expect("send Start");
-    client_sender.send(Ok(Bytes::from_static(PULL))).expect("send Pull");
 
     let config = SessionConfig {
         encoder_threads: 1,
