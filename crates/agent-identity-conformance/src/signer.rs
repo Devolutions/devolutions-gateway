@@ -351,9 +351,6 @@ mod tests {
         let vectors: serde_json::Value =
             serde_json::from_str(include_str!("../../../docs/agent-identity/test-vectors.json"))?;
         let known = &vectors["rfc6979_a_2_6"];
-        fn text(value: &serde_json::Value) -> anyhow::Result<&str> {
-            value.as_str().context("RFC 6979 field")
-        }
         let pair = KeyPair {
             key: SigningKey::from_slice(&hex(text(&known["x"])?)?)?,
         };
@@ -372,7 +369,11 @@ mod tests {
             expected.extend(hex(text(&case["s"])?)?);
             assert_eq!(signature.to_bytes().to_vec(), expected, "{message} r||s");
         }
-        Ok(())
+        return Ok(());
+
+        fn text(value: &serde_json::Value) -> anyhow::Result<&str> {
+            value.as_str().context("RFC 6979 field")
+        }
     }
 
     fn hex(text: &str) -> anyhow::Result<Vec<u8>> {

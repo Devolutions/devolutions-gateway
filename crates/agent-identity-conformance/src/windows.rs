@@ -818,7 +818,7 @@ pub(crate) fn assert_machine_key_acl(name: &str) -> anyhow::Result<()> {
 /// A `BCRYPT_ECCPUBLIC_BLOB` is a `BCRYPT_ECCKEY_BLOB` header, the magic and the coordinate length as little-endian 32-bit integers, followed by X and Y, so a P-384 key exports 8 + 2 × 48 = 104 bytes.
 pub(crate) fn machine_public_key(name: &str) -> anyhow::Result<Vec<u8>> {
     const COORDINATE_LEN: usize = 48;
-    const BLOB_LEN: usize = 8 + 2 * COORDINATE_LEN;
+    const BLOB_LEN: usize = 4 /* dwMagic */ + 4 /* cbKey */ + COORDINATE_LEN /* X */ + COORDINATE_LEN /* Y */;
 
     let provider = Provider::open()?;
     let key = provider
@@ -838,7 +838,7 @@ pub(crate) fn machine_public_key(name: &str) -> anyhow::Result<Vec<u8>> {
         )
     };
     ensure!(
-        usize::try_from(needed)? >= BLOB_LEN,
+        BLOB_LEN <= usize::try_from(needed)?,
         "machine key has no P-384 public blob"
     );
     let mut bytes = vec![0u8; usize::try_from(needed)?];
@@ -862,7 +862,9 @@ pub(crate) fn machine_public_key(name: &str) -> anyhow::Result<Vec<u8>> {
             && usize::try_from(needed)? == BLOB_LEN,
         "machine key is not an ECDSA P-384 public key"
     );
-    let mut sec1 = Vec::with_capacity(1 + 2 * COORDINATE_LEN);
+    let mut sec1 = Vec::with_capacity(
+        1 /* uncompressed tag */ + COORDINATE_LEN /* X */ + COORDINATE_LEN, /* Y */
+    );
     sec1.push(4);
     sec1.extend_from_slice(&bytes[8..BLOB_LEN]);
     Ok(sec1)
