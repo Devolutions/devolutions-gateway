@@ -18,7 +18,7 @@ runs:
     # Its key covers the toolchain, Cargo manifests and lockfile, so an entry that misses still restores the closest one.
     # Saving only where asked keeps the number of entries, and the space they take, small enough not to be evicted.
     - name: Setup Rust cache
-      uses: Swatinem/rust-cache@v2.9.1
+      uses: Swatinem/rust-cache@v2.9.3
       with:
         key: ${{ inputs.key }}
         save-if: ${{ inputs.save }}
