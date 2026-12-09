@@ -101,7 +101,7 @@ async fn check_schema_is_blob(path: &Path) -> anyhow::Result<bool> {
 /// The gateway will use the default `traffic_audit.db` path within the config directory.
 /// Waits for the gateway to become ready by polling the HTTP port.
 async fn start_gateway(config_handle: &DgwConfigHandle) -> anyhow::Result<Child> {
-    let process = dgw_tokio_cmd()
+    let mut process = dgw_tokio_cmd()
         .env("DGATEWAY_CONFIG_PATH", config_handle.config_dir())
         .kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
@@ -110,7 +110,7 @@ async fn start_gateway(config_handle: &DgwConfigHandle) -> anyhow::Result<Child>
         .context("failed to start Devolutions Gateway")?;
 
     // Wait until the gateway is accepting connections on the HTTP port.
-    wait_for_tcp_port(config_handle.http_port()).await?;
+    wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
 
     Ok(process)
 }

@@ -950,6 +950,16 @@ mod tests {
                 .is_none(),
             "an expired bypass token"
         );
+        let last_moment = store.issue_at(start, spec()).expect("issue");
+        assert!(
+            store
+                .pending_at(
+                    start + BYPASS_TOKEN_LIFETIME - Duration::from_millis(1),
+                    last_moment.bypass_token.expose_secret()
+                )
+                .is_some(),
+            "a bypass token in its last moment"
+        );
 
         let revoked = store.issue(spec()).expect("issue");
         store.revoke(&revoked.bypass_token);

@@ -20,9 +20,9 @@ mod windows;
 
 pub use output::{ExecutionOutput, MAX_CAPTURED_OUTPUT_BYTES, describe_exit_code, tail_utf8};
 #[cfg(windows)]
-pub use windows::WindowsExecutor;
+pub use windows::{SessionUser, WindowsExecutor};
 #[cfg(windows)]
-pub(crate) use windows::ensure_session_user;
+pub(crate) use windows::{detect_running_as_system, ensure_session_user, lock_capture_spawns};
 #[cfg(all(test, windows))]
 pub(crate) use windows::{output_of_prepared_for_test, run_prepared_for_test};
 
@@ -37,6 +37,17 @@ pub enum TokenElevationCheck {
     /// The launching token must match the requested elevation, independently of the manager scope.
     /// A mismatch, including an already-elevated token with UAC disabled, fails before a process starts.
     Exact,
+}
+
+/// Account that runs a plan authorized to run elevated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedAccount {
+    /// The requester's linked administrator token, in the requester's session.
+    RequesterLinkedToken,
+    /// LocalSystem in session 0, once the requester's linked administrator token has been obtained.
+    ///
+    /// The executor accepts it only for an elevated Chocolatey plan.
+    LocalSystem,
 }
 
 /// Execution context passed from the server to the executor.
@@ -82,10 +93,18 @@ pub struct ExecutionContext {
     pub scope: Option<Scope>,
     /// Whether the actual launching token's elevation must match the requirement exactly.
     pub token_elevation_check: TokenElevationCheck,
+    /// Account that runs the plan when it requires elevation; a standard plan always runs with the requester's token.
+    ///
+    /// Either way the requester must hold a linked administrator token, so the account changes who runs an authorized elevated plan, never who gets one.
+    pub elevated_account: ElevatedAccount,
     /// Normalized custom install location, when the request selects a known one.
     ///
     /// Elevated execution requires it to be writable by administrators only.
     pub custom_install_location: Option<PathBuf>,
+    /// The WinGet package that an administrator must have installed machine-wide before the plan runs.
+    ///
+    /// The local-policy route sets it for an elevated WinGet update, so that an update rule neither installs a package nor elevates one that a user installed.
+    pub machine_installation: Option<MachineInstallation>,
     /// When true, capture the main command's combined stdout+stderr.
     ///
     /// Since API v0.3 this only controls whether output frames are pushed on the
@@ -117,6 +136,30 @@ impl ExecutionContext {
                 crate::evaluator::effective_elevation(self.elevation, self.scope) == Elevation::Elevated
             }
         }
+    }
+}
+
+/// A WinGet catalog package whose installation the executor proves before an elevated update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineInstallation {
+    /// The source the update names, or empty for every configured source.
+    pub source: String,
+    /// The catalog package ID, matched exactly as `winget upgrade --exact` matches it.
+    pub package_id: String,
+}
+
+impl MachineInstallation {
+    /// The installation that `request` must prove before it runs on the local-policy route, if any.
+    ///
+    /// An elevated WinGet update must prove it; every other request runs as it is.
+    pub fn required_by(request: &now_policy_api::PackageRequest) -> Option<Self> {
+        let required = request.manager == ManagerName::Winget
+            && request.operation == now_policy_api::Operation::Update
+            && crate::evaluator::effective_execution_elevation(request) == Elevation::Elevated;
+        required.then(|| Self {
+            source: request.source.name.clone(),
+            package_id: request.package.id.0.clone(),
+        })
     }
 }
 

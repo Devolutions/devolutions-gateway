@@ -22,6 +22,8 @@ pub mod executor;
 #[cfg(windows)]
 mod impersonation;
 #[cfg(windows)]
+pub mod machine_install;
+#[cfg(windows)]
 pub mod operation_tracker;
 #[cfg(windows)]
 pub mod pipe;
@@ -29,6 +31,11 @@ pub mod pipe;
 pub mod policy_loader;
 #[cfg(windows)]
 mod policy_security;
+#[cfg(windows)]
+pub use policy_security::{
+    MachineDirectory, MachineRegistryTrust, ResolvedDirectory, is_unaliased_directory, open_machine_directory,
+    open_user_entry, path_within, resolve_directory,
+};
 #[cfg(windows)]
 pub mod policy_store;
 #[cfg(windows)]

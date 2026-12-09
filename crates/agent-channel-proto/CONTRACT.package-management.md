@@ -65,6 +65,7 @@ When inventory is disabled, the Agent reports `SAFE_ENDPOINT_UNAVAILABLE` withou
 When writes are disabled, the Agent rejects a new operation without contacting UniGetUI or issuing a bypass token.
 Previously journaled operation IDs retain their recorded status.
 Neither switch disables discovery.
+Neither switch gates software catalog synchronization, because a catalog changes what users are offered but installs nothing by itself.
 
 <a id="instances"></a>
 ## Instance discovery and targeting
@@ -202,6 +203,43 @@ UniGetUI sends no other manager member, so executable paths, arguments and captu
 The `sources`, `installedPackages` and `updates` arrays use the item shapes of `GET /uniget/v1/sources`, `GET /uniget/v1/packages/installed` and `GET /uniget/v1/packages/updates`, respectively.
 The source-safety rules in `CONTRACT.package-management.md §inventory` apply.
 An installed-package item may omit `systemRestartPending` when no value was captured in memory.
+An installed-package item may carry an `installedEntry` member naming the installation the row describes, copied from the last completed installed scan.
+UniGetUI omits it when unknown, never sends it as null, and sends it on no `updates` item.
+It is evidence for the Agent only, which never forwards it to the Authority.
+
+| `kind` | Other members | Meaning |
+| --- | --- | --- |
+| `Arp` | `hive` (`Machine` or `User`), `view` (`Registry64` or `Registry32`), `key` (string) | The uninstall entry WinGet or the `installer` manager matched to the row, in the registry view that holds it. |
+| `Msix` | `packageFamilyName` (string), `packageFullName` (string) | The MSIX package WinGet matched to the row. |
+
+`view` is the registry view to open: WinGet's architecture `X64` or `Arm64` maps to `Registry64`, and `X86` to `Registry32`.
+WinGet lists no machine entry with the architecture `Arm` on a supported system, and UniGetUI sends no `installedEntry` for one.
+`key` is the uninstall subkey name, verbatim.
+UniGetUI sends `installedEntry` for every WinGet row whose matched installation it knows, including rows linked to a catalog package.
+When evidence members would make the response exceed the frame size in `CONTRACT.package-management.md §registration`, UniGetUI omits `installLocation` from every row instead of failing, and then `installedEntry` from every row if the response is still too large.
+The Agent treats an `installedEntry` as absent for that row, without failing the snapshot, when it is not an object, its `kind` is neither `Arp` nor `Msix`, or a member its `kind` requires is missing, not a string, or not one of the values above.
+For `Arp`, `key` must also be 1 to 255 characters with no backslash and no NUL; for `Msix`, both names must be nonempty with no backslash and no NUL.
+Other members are ignored.
+
+An installed-package item may also carry `installLocation`, an absolute local folder the manager reported for the package or derived from the root its listing read, without surrounding quotes.
+That folder may be shared by other packages of the same root.
+UniGetUI sends it on every row of a manager in the table below whose folder it knows, omits it when unknown, never sends it as null, and sends it on no `updates` item.
+It is evidence for the Agent only, which never forwards it to the Authority.
+For the managers below, `installLocation` is the folder that holds the package:
+
+| Manager | `installLocation` |
+| --- | --- |
+| `scoop` | `<root>\apps\<name>`, where `<root>` is the user or global Scoop root |
+| `pip` | the `site-packages` directory that holds the package's `<name>-<version>.dist-info` |
+| `uv` | the tool's environment, `<uv tool dir>\<tool>` |
+| `npm`, `bun` | `<prefix>\node_modules\<name>`, or `<prefix>\node_modules\@<scope>\<name>` for a scoped package |
+| `winps`, `pwsh` | the module's `InstalledLocation`, `...\<name>\<version>` |
+| `chocolatey` | `<ChocolateyInstall>\lib\<id>` |
+| `dotnet-tool` | `<tools root>\.store\<id>\<version>` for a global tool |
+
+For other managers, such as WinGet, the `installer` manager, Cargo (its root's `bin`) and vcpkg (`installed\<triplet>`), the folder is not specific to the package, so the Agent does not use it.
+The Agent treats an `installLocation` that is not a drive-letter path, `<letter>:\...` with no other `:` and no NUL, as absent for that row.
+This is looser than the plain local drive path rule for uninstall entries in §inventory, because the Agent compares the folder's resolved final path rather than the path as written.
 `GetInventorySnapshot` returns scan timestamps as RFC 3339 strings with UTC offset zero, at most nine fractional digits and no leap seconds.
 `installedPackages` lists packages only of managers whose `installedScan` is `Completed`, and `updates` lists updates only of managers whose `updatesCompletedAt` is a string.
 When UniGetUI cannot report its managers and copy their scans as `CONTRACT.package-management.md §inventory` requires, it answers `Failed` or `UnsupportedCommand` without a snapshot.
@@ -277,7 +315,110 @@ The Agent sets `available_version` only from an update whose installed version e
 The Authority does not treat an available version as proof or authorization.
 Every inventory request includes the target user UUID, as do install, update and uninstall requests.
 The ownership `scope` is `USER`, `MACHINE` or `UNKNOWN`.
-The Agent reports `UNKNOWN` for every installation.
+The Agent establishes ownership only from state it reads itself; no value UniGetUI sends, including `reported_scope`, the package ID, name, version, installed entry or install location, establishes it alone.
+
+The Agent opens every uninstall, Windows Installer registration and `ProfileList` key below without following a registry link at any level of its path; it reads `TSUserEnabled` through the system's own resolution of `CurrentControlSet`, which is itself a link.
+To tell whether two rows name the same installation, the Agent compares registry key names, MSIX package full names and package IDs after full Unicode uppercasing, which treats as one every pair of names the registry treats as one, and a few more, such as `ß` and `SS`.
+
+A trusted machine entry is a key `<key>` under `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall`, in the 64-bit or the 32-bit registry view, for which all of the following hold:
+
+- `<key>` contains no backslash and no NUL.
+- The key has a `REG_SZ` `DisplayName` and a `REG_SZ` `DisplayVersion`.
+- Only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` own the key or are granted a right to change its values or security descriptor or to delete it, apart from `TERMINAL SERVER USER`, which Windows adds to the tokens of Remote Desktop users who log on while `TSUserEnabled` under `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server` is nonzero.
+- `TSUserEnabled` is absent or zero.
+- The key belongs to the machine rather than to one user.
+  Windows Installer writes the uninstall key of a product installed for one user under `HKLM` too, with the same security, and registers the product under `HKLM\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\<SID>\Products\<packed code>` in the 64-bit view, with `S-1-5-18` for a machine-wide installation.
+  `<packed code>` is the product code with the digits of its first three groups reversed and the two digits of each byte of its last two groups swapped.
+  When `<key>` is a braced product code registered under any SID, it must be registered under `S-1-5-18` alone, and each registration must be reached without following a registry link and pass the ownership check above.
+  When `<key>` has a `WindowsInstaller` value, it must be such a product code.
+  When `<key>` has neither a `WindowsInstaller` value nor a registration, an elevated installer may still have written it for an installation in one user's profile, so it must have a `REG_SZ` `InstallLocation` that is a plain local drive path, optionally in double quotes: `<letter>:\` followed by components with no `:`, `/`, NUL or `~`, none of them empty or ending in `.` or a space, and an optional trailing `\`, since Windows resolves those spellings to other directories, and that path must lie outside the directory `ProfilesDirectory` names and outside every profile directory `ProfileImagePath` names under `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList` in the 64-bit view.
+  The Agent expands those values as Windows expands a `REG_EXPAND_SZ` value, compares paths as written with `CompareStringOrdinal` ignoring case, a path being inside a directory when it is that directory or continues it after a `\`, and requires the `ProfileList` key and each of its subkeys to be reached without a registry link and to pass the ownership check above.
+  The subkeys of `ProfileList` must not change while the Agent lists them, and when `ProfileList` or one of its subkeys changes between that listing and the end of the Agent's checks, every row is `UNKNOWN`.
+  The directory `InstallLocation` names must exist and be reached without a reparse point at any level, the Agent opening each component on its own without following one and holding it open with read sharing only until the check ends, and its final path must equal the `InstallLocation` path as written, ignoring a trailing `\`, so that no link, junction, mount point, drive mapping or short name can lead it into a profile.
+  Such an entry is machine-wide even when the installation's security lets only one user run it, because ownership is who installed the package and where, not who may run it.
+  A failure to read the `WindowsInstaller` value or a registration other than its absence, a registry link on the way to a registration, even one whose target is missing, and a change to the subkeys of `UserData` while the Agent lists them each count as a mismatch.
+  When the subkeys of `UserData`, of a SID key below it or of that SID's `Products` key change between that listing and the end of the Agent's checks, including when a `Products` key is created, every row is `UNKNOWN`.
+- The Agent reads `DisplayName`, `DisplayVersion`, `WindowsInstaller` and `InstallLocation` again after the ownership check, and they are unchanged.
+
+A trusted per-user product is a key that meets every condition of a trusted machine entry except one: its braced product code is registered under the target user's SID alone instead of `S-1-5-18`, and that registration passes the same checks.
+Windows Installer, running as SYSTEM, writes that registration.
+A user entry is a key `<key>` under `Software\Microsoft\Windows\CurrentVersion\Uninstall` in the target user's loaded hive with a `REG_SZ` `DisplayVersion`.
+
+A row names an installation through its `installedEntry`, when the Agent considers it, and a WinGet row also through its package ID when that ID is WinGet's local ID for an installation: `ARP\Machine\<architecture>\<key>` a machine entry, `ARP\User\<architecture>\<key>` a user entry and `MSIX\<package full name>` an MSIX package.
+The components before the key or package full name compare after full Unicode uppercasing.
+In a package ID, the architecture `X64` or `Arm64` selects the 64-bit view and `X86` the 32-bit view; any other architecture, or a key that is empty, longer than 255 characters or contains a backslash or NUL, names nothing, and the key is checked before its case is folded; an `MSIX\<package full name>` ID whose full name is empty or contains a backslash or NUL names nothing either.
+A machine entry's view is part of its identity.
+The Agent considers the `installedEntry` of WinGet and `installer` rows only.
+A row that names an installation another row of the same manager also names is `UNKNOWN`, and so is a WinGet row whose `installedEntry` names another installation than its package ID does.
+Within a row, an `installedEntry` and a package ID name the same installation only when they are of the same kind, name the same view for a machine entry, and their keys or package full names are equal ignoring ASCII case only, because full uppercasing also merges names the registry keeps apart.
+
+A row with an `installedEntry` the Agent considers is classified from it alone:
+
+- `Arp` with `hive` `Machine`: `MACHINE` when `key`, in the 64-bit view for `Registry64` and the 32-bit view for `Registry32`, is a trusted machine entry whose `DisplayVersion` equals the row's `version`, and `USER` when it is such a trusted per-user product instead.
+- `Arp` with `hive` `User`: `USER` when `key` is a user entry whose `DisplayVersion` equals the row's `version`, whatever the `view`.
+- `Msix`: `USER` when the package `packageFullName`, of family `packageFamilyName`, is registered for the target user, and the version field of `packageFullName` equals the row's `version`; a package an administrator provisioned for every user is registered per user, so it is `USER` too.
+
+A row of a manager in the `installLocation` table is classified from its `installLocation` when it has one.
+The Agent resolves the `installLocation` path with the rights of the user logged on to the endpoint's session, never its own, and requires that user to be the target user and the session to be active or disconnected.
+It resolves the folder's final path, after links and junctions, and reports `UNKNOWN` unless that path and the folder's contents hold the row's package and version:
+
+| Manager | The final path | The folder contains |
+| --- | --- | --- |
+| `scoop` | ends with `apps\<package ID>` | a file `<version>\scoop-manifest.json` or `<version>\manifest.json` |
+| `chocolatey` | ends with `lib\<package ID>` | a file `<package ID>.nuspec` declaring the row's version |
+| `uv` | ends with `<package ID>` | a file `uv-receipt.toml` and a file `Lib\site-packages\<name>-<version>.dist-info\METADATA` recording the package and version |
+| `npm`, `bun` | ends with `node_modules\<package ID>` and holds no other `node_modules` component, where `/` in a scoped package ID `@<scope>/<name>` separates two components | a file `package.json` whose `name` is the package ID and whose `version` is the row's version |
+| `winps`, `pwsh` | ends with `Modules\<package ID>\<version>` | a file `<package ID>.psd1` |
+| `dotnet-tool` | ends with `.store\<package ID>\<version>` | a file `<package ID>\<version>\<package ID>.nuspec` declaring the row's version |
+| `pip` | any | a file `<name>-<version>.dist-info\METADATA` recording the package and version |
+
+For `uv` and `pip`, `<name>` is the package ID lowercased with each run of `-`, `_` and `.` replaced by one `_`, or the package ID with each `-` replaced by `_`.
+A `METADATA` file records the package and version when, among the header lines before its first empty line, exactly one `Name` field and exactly one `Version` field appear, field names comparing ignoring ASCII case.
+The `Name` value must normalize as `<name>` does to the package ID's normalized name, and the trimmed `Version` value must equal the row's version.
+A `.nuspec` file declares the row's version when all of the following hold, reading it after skipping XML comments and processing instructions, and `CDATA` sections outside the `version` element.
+Its elements nest properly and are all closed, a `>` inside a quoted attribute value does not end a tag, and a comment or processing instruction ends only at a terminator after its whole opener.
+It holds exactly one `version` element and no prefixed one, such as `n:version`.
+That element is closed by `</version` with optional whitespace and `>`, holds neither a `CDATA` section nor another element, and its trimmed text equals the row's version.
+A manifest with a document type declaration declares no version.
+Path components compare ignoring ASCII case, and a file read for its content is at most 1 MiB.
+A package ID or version that is empty, `.` or `..`, or contains `\`, `/` (other than the one in a scoped npm or Bun package ID), `:` or NUL is never used, and its row is `UNKNOWN`; the Agent still resolves its folder to tell which installation the row names.
+
+The folder's owner then decides the row's scope, from the profile directories that `ProfileImagePath`, expanded as Windows expands a `REG_EXPAND_SZ` value, names in `HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList`.
+The profile directories are those read for trusted machine entries, from the same listing of `ProfileList`, so a change to it during the checks makes every row `UNKNOWN`.
+The Agent compares the folder's final path with each profile directory as written, without resolving the profile directory, because doing so with its own rights could follow a link to a remote share and with the user's rights could follow a drive letter that user redefined; a path is inside a directory when it is that directory or continues it after a `\`, comparing with `CompareStringOrdinal` ignoring case.
+A folder in a profile reached through a link is therefore outside every profile.
+
+- `USER` when the final path is inside the target user's profile directory and outside every other account's profile directory; the Agent checks the folder's contents with the target user's rights, and each entry it checks must resolve to exactly the folder's final path followed by the entry's relative path.
+- `MACHINE` when the final path is outside every profile directory, is in its manager's directory for every user, and the Agent, with its own rights, opens the same folder by its volume GUID path one directory at a time from the volume root, without following a link, and keeps each directory open so that it cannot be renamed or replaced; it opens each directory and file below the volume root relative to the handle of its held parent, so that no ancestor is resolved again, and each must resolve to exactly the volume GUID path it named.
+  No directory on the way may be a link, be owned by a principal other than SYSTEM, the Administrators group, `NT SERVICE\TrustedInstaller` or a Windows process trust label, or grant any other principal a right to delete, rename or re-permission it or to delete its entries; the folder also grants no other principal a right to add entries or write its attributes, since an empty folder whose attributes can be written could become a junction.
+  The Agent checks the folder's contents the same way: each subdirectory it opens below the folder must meet the folder's own rules, including granting no other principal a right to add entries or write its attributes, and each file it checks grants no other principal a right to change it.
+- `UNKNOWN` when the final path is inside another account's profile, even when it is also inside the target user's; when the folder is missing, unreadable or not on a local disk volume; when the Agent cannot act as the target user; or when the `ProfileList` key, one of its subkeys or the `TSUserEnabled` value cannot be read, or the `ProfileList` key or one of its subkeys, reached without a link, is not a trusted key as defined for trusted machine entries.
+
+A manager's directory for every user is, as the Agent's environment expands it, for `scoop` the folder's parent equal to `%SCOOP_GLOBAL%\apps`, or to `%ProgramData%\scoop\apps` when `SCOOP_GLOBAL` is unset; for `chocolatey` the parent equal to `%ChocolateyInstall%\lib`, or to `%ProgramData%\chocolatey\lib` when `ChocolateyInstall` is unset; for `winps` the grandparent equal to `%ProgramFiles%\WindowsPowerShell\Modules` or `%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules`; and for `pwsh` the grandparent equal to one of those or to `%ProgramFiles%\PowerShell\Modules` or `%ProgramFiles%\PowerShell\7\Modules`.
+The other managers have none.
+An application can ship its own copy of any manager's layout without it being a device-wide installation of the package, so a folder outside every profile and outside those directories is `UNKNOWN`.
+
+A row whose folder resolves but is inside another account's profile, or fails the machine checks, is `UNKNOWN` and still names the installation its final path identifies.
+A row whose folder identifies the same installation as another row of its manager, by its final path and, for `pip`, the package's normalized `<name>`, is `UNKNOWN`, whether or not either row's contents check passes.
+When the Agent's checks take longer than 20 seconds, or the checks of four earlier replies are still running, it reports `UNKNOWN` for every row of that reply; it starts no folder lookup for that reply after the 20 seconds, and discards checks that finish after them.
+
+A WinGet row without an `installedEntry` is `MACHINE` when its package ID is `ARP\Machine\<architecture>\<key>` and that key is a trusted machine entry whose `DisplayName` and `DisplayVersion` equal the row's `name` and `version`, and `USER` when that key is such a trusted per-user product instead.
+That is the ID WinGet gives an uninstall entry under `HKLM` it does not link to a catalog package, including one Windows Installer wrote for a product installed for one user.
+Every other row is `UNKNOWN`, including any row whose evidence disagrees with what the Agent reads.
+
+Names and versions compare exactly, including case.
+The Agent reads each `REG_SZ` value of an uninstall entry, `DisplayName`, `DisplayVersion` and `InstallLocation`, only up to 2,048 UTF-16 code units, trailing NULs included, and treats a longer value, or one whose data is an odd number of bytes, as absent; it ignores trailing NULs.
+An `installedEntry` is compared by version only, because a row linked to a catalog package carries the catalog's name.
+A scope proven from an `installedEntry` means that the installation the entry names exists, is owned as that scope says, and has the row's version; it does not prove that WinGet linked the row's package to that installation, which only WinGet's matching in the target user's session establishes and the Agent does not run.
+A forged `installedEntry` can therefore name any trusted machine entry with the row's version that no other row of its manager names.
+A row describes the one installation its `installedEntry` names.
+When the same package and version are installed both machine-wide and for the target user, UniGetUI may report one row that names either entry; its scope is that of the entry it names, and it says nothing about the other installation.
+When the Agent cannot read `TSUserEnabled`, no row is `MACHINE`, and no install location proves a scope.
+The Agent reads `TSUserEnabled` again once it has checked every row, and reports `UNKNOWN` for every row unless it is still absent or zero.
+A key whose `SymbolicLinkValue` the Agent cannot query, other than because it is absent, counts as a registry link.
+A key changed by a Remote Desktop user while `TSUserEnabled` was nonzero, or by a session that logged on then and has not logged off, can still prove a row.
+The Authority accepts `USER`, `MACHINE` and `UNKNOWN`, and rejects a collection containing any other scope value.
+An Authority that accepts only `UNKNOWN` rejects every collection that contains a `MACHINE` or `USER` row, so the Agent requires an Authority that accepts all three values.
 `reported_scope` preserves UniGetUI's raw `reportedScope` value separately from ownership.
 When `reportedScope` is null or absent, `reported_scope` is empty.
 UniGetUI aliases `Global` to `Machine` and `Local` to `User`, but those labels do not establish ownership across managers.
@@ -322,7 +463,7 @@ The Agent sends `InventoryUnavailable` as `DeviceManagementReport.inventory_unav
 The Authority maps `UNSPECIFIED` and unrecognized reasons to generic unavailability, never success or authorization.
 It stores or displays only an allowlisted reason or a generic label, not raw diagnostics.
 An unavailable result discards only that request's staged pages and preserves the last completed inventory and last-successful sync.
-The Agent and Authority must both understand unavailable reports, complete-page validation and per-manager scan states; mixed versions are unsupported.
+The Agent and Authority must both understand unavailable reports, complete-page validation, per-manager scan states and `USER` and `MACHINE` ownership; mixed versions are unsupported.
 
 Any refresh after a package operation uses a new `SyncInventory` request with its own correlation and generation.
 Such a refresh neither determines the operation's outcome nor retries the write.
@@ -376,6 +517,7 @@ When the Agent service stops during the wait, the Agent stops waiting, and the r
 UniGetUI rejects any other argument member before submitting the request to the Broker.
 The operation type is exactly one of `install`, `update` or `uninstall`.
 Remote writes allow install, update and uninstall for Broker-supported managers when they run unelevated with the target user's token.
+The Agent rejects every remote write for Chocolatey, because Chocolatey does not meet the exit-code condition below.
 An operation runs elevated only when its manager is WinGet and the administrator requests `Machine` execution scope.
 The Agent rejects `Machine` execution scope for other managers.
 When a Broker builder supports an installed-scope selector, it passes the selected row's reported scope to the manager.
@@ -384,7 +526,7 @@ An install may replace an existing installation when the manager cannot prevent 
 The Authority-to-Agent request contains an operation ID, operation type, manager, source, package ID, requested version when applicable, scope, target user UUID, registry epoch and selected row's reported scope when applicable, but no bypass token.
 An install requires a nonempty canonical Broker source name, not the inventory display label.
 An update may name its current execution feed or leave the source empty to use the manager's normal default feed.
-A Chocolatey update fails without installing the package when it is not installed, but may still install the dependencies its new version declares.
+Every Chocolatey update the Broker runs fails without installing the package when it is not installed, but may still install the dependencies its new version declares.
 Uninstall uses no feed and carries an empty source.
 For WinGet update and uninstall, the administrator selects the package by manager and package ID and chooses its execution scope independently of the row's reported scope.
 For other managers, update and uninstall identify the installed package by manager, package ID and the selected inventory row's raw `reported_scope` without proving its original source.
@@ -599,6 +741,55 @@ A lost or malformed response after submission is not evidence of failure.
 An unrecoverable record in an existing journal is `UNKNOWN`, and any UniGetUI recovery query uses the same resolved instance.
 Local broker policy is bypassed only for a valid DVLS-authorized operation; local policy continues to govern user self-service operations.
 The exact requested-version semantics for each operation are provisional as described in `CONTRACT.package-management.md §provisional-decisions`.
+
+<a id="local-elevated-updates"></a>
+## Local-policy elevated updates
+
+Local policy can allow elevated WinGet updates without naming packages, so the Broker proves before each one that an administrator installed the package machine-wide.
+The rule applies to a request on the local-policy route whose manager is WinGet, whose operation is `Update` and that runs elevated; audit mode does not lift it.
+Bypass requests follow `CONTRACT.package-management.md §operations` instead.
+When such a request selects no scope, neither typed nor through custom parameters, the Broker treats it as a request for the machine scope, both when it matches policy rules and in the `--scope machine` it passes to WinGet.
+
+Before the update starts, the Broker asks WinGet which installed package the update would act on.
+It takes `WindowsPackageManager.dll` from the folder of the `winget.exe` it resolved for the update, so the query correlates packages as that `winget.exe` does.
+The DLL must be `WindowsPackageManager.dll` directly in an App Installer package folder, `Microsoft.DesktopAppInstaller_<version>_<architecture>__8wekyb3d8bbwe` for the machine's architecture, and one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, with a valid Authenticode signature whose signing certificate's first organization (`O`) attribute is exactly `Microsoft Corporation` and whose chain ends at Microsoft Root Certificate Authority 2010 or 2011, in a folder every entry of which is one only those principals can change and is no reparse point, since the DLL loads its dependencies from it, and the Broker keeps it and that `winget.exe` pinned until the update ends; the update must run that `winget.exe`.
+For the DLL, its folder and the folder's entries, as for `winget.exe`, a write ACE for a process trust label SID (`S-1-19-...`) also counts as one of those principals, since Windows gives such ACEs to Store package files and grants those SIDs only to protected processes it signs.
+A child process running as SYSTEM checks the DLL again, loads it and asks WinGet's in-process API for the installed version of the catalog package whose ID equals the request's, including case, in the request's source as WinGet has it configured for SYSTEM, among machine-scope installations.
+The query accepts the source's agreements, as the update does with `--accept-source-agreements`.
+The query reads the sources as SYSTEM last stored them and never waits for WinGet to update them.
+The child writes only the WinGet local ID of that installed version followed by a line feed, and nothing when no installed package correlates; a local ID containing a carriage return or line feed, output that doesn't end in its line feed, and output the Broker can't read whole each fail the query.
+The query fails when the DLL lacks the in-process exports, when the child exits with a failure, writes anything else or runs longer than 60 seconds, or when the operation is cancelled.
+What the Broker checks is that installed version, as WinGet running as SYSTEM correlates it, in the registry view its local ID names.
+The local ID must be `ARP\Machine\<architecture>\<key>`, and the key must meet every condition `CONTRACT.package-management.md §inventory` sets for a `MACHINE` row, including those on its security, `TSUserEnabled`, its Windows Installer registration, its install location and profiles, and reading its values again after the ownership check, except the conditions that compare it with the row's name and version or with other rows.
+An update can run the previous version's uninstaller or files in its folder, so the Broker also checks these files before the update starts.
+An empty `InstallLocation` counts as none, and a recorded one that isn't a `REG_SZ` plain local drive path the Broker can read fails, whatever the key.
+When the key's `WindowsInstaller` value is a nonzero `REG_DWORD`, WinGet uninstalls it through Windows Installer, which runs the package it cached under the Windows folder; its custom actions can also run files the product installed, so a recorded `InstallLocation` must pass the first check below, and a product that records none relies on Windows Installer's own protection of what it installed.
+Any other key must pass every check below:
+
+- `InstallLocation`, without a trailing `\` except at a drive root, must name a folder that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, reached without a reparse point, whose ancestors no one else can rename or delete, whose parent gives no one else the right to create an entry in the root's place, and every entry below which passes the same owner and DACL check and is no reparse point.
+- `UninstallString` and `QuietUninstallString`, when present, must be `REG_SZ` values, and a present value of another type fails.
+  Each must name its executable by an absolute local drive path: the text between an opening double quote and the next one, or, without a quote, the text before the first space.
+  Either must end in `.exe`, since WinGet starts the command through `ShellExecuteExW`, which would open a shortcut's target or a document's handler instead.
+  Its arguments end at spaces outside double quotes, and a command with an unbalanced double quote fails.
+  An argument names a path when it contains a drive letter followed by `:\` that starts the argument or follows a character other than an ASCII letter or digit, and the path runs to the end of the argument; an argument containing `:/`, `\\` or any other `:\` fails, as does one whose text before that path, or whole text when it names none, holds a `\`, a `:`, or a `/` other than its first character.
+  That executable must not be in the Windows folder, which holds the interpreters and loaders that run whatever their arguments name.
+  Its file name must not start, ignoring ASCII case, with `python`, `py.exe`, `pyw.exe`, `pwsh`, `powershell`, `node`, `perl`, `ruby`, `java`, `php`, `autohotkey`, `bun`, `deno`, `lua`, `bash`, `sh.exe` or `zsh`, since such an interpreter runs a script and the modules it imports through options, search paths and environment the Broker can't check.
+  It, and every path in the command's arguments, must be a plain local drive path as `CONTRACT.package-management.md §inventory` defines one for `InstallLocation`, must exist and must be reached without a reparse point; a file must be one that only SYSTEM, the Administrators group and `NT SERVICE\TrustedInstaller` can change, in folders no one else can rename, and a file outside the install location must have its folder, or a folder outside it must itself, pass the first check above.
+
+The Broker pins none of these files, so the update can replace them, and once only administrators can change a file and the folders leading to it, no one else can replace it afterwards, except through a handle opened while someone else could still write it.
+The Broker first opens each of these paths as the requesting user, and keeps the verified folders leading to it in place while it checks below them, so a link it would refuse never leads the Broker's own account anywhere, such as to a network share.
+A cancellation during these checks stops them, and the operation reports the cancellation.
+Otherwise the operation fails before anything runs, including when WinGet finds no installed package, or the installation is MSIX, in a user profile or unproven.
+The proof rests on the installed entry itself, so WinGet may correlate it with the catalog package by product code or by name and publisher.
+
+The proof has four limits.
+When several installations correlate with one catalog package, WinGet reports only the highest installed version, so the Broker proves only that one.
+SYSTEM sees machine-wide installations and its own profile, not the requesting user's, so the `winget.exe` running as that user may correlate the package differently; `--scope machine` keeps the update away from installations in the user's profile.
+A session that logged on while `TSUserEnabled` was nonzero keeps `TERMINAL SERVER USER` in its token until it logs off, so until then it can still write machine uninstall entries that pass the proof; only an administrator can turn that legacy mode on.
+SYSTEM keeps its own WinGet sources, and opening them for the first time needs the network and can take several minutes.
+The Broker therefore opens them as SYSTEM in the same kind of child process 30 seconds after it starts and every hour after that, each source on its own so that one that fails doesn't keep the others from opening, letting WinGet update those that are out of date, with a 15-minute limit.
+After a failed attempt, it tries again after 1, 2, 5 and 15 minutes, then hourly.
+An update that arrives before the sources exist fails after the 60-second limit, with a message to try again shortly.
 
 <a id="broker-grant-response"></a>
 ## Broker 1.x bypass response

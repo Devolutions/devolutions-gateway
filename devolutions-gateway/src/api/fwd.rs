@@ -333,8 +333,8 @@ async fn fwd_http(
     // E.g.: VMware services are often using untrusted self-signed certificates.
     static DANGEROUS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
-            .danger_accept_invalid_hostnames(true)
-            .danger_accept_invalid_certs(true)
+            .tls_danger_accept_invalid_hostnames(true)
+            .tls_danger_accept_invalid_certs(true)
             .build()
             .expect("parameters known to be valid only")
     });

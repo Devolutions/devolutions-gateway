@@ -19,11 +19,13 @@ use win_api_wrappers::utils::{self, CommandLine, Pipe, WideString};
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_TIMEOUT};
 use windows::Win32::System::Pipes::PeekNamedPipe;
 use windows::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, NORMAL_PRIORITY_CLASS, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use super::elevated_env::ElevatedEnvironment;
+use super::plan_job::PlanJob;
 use super::user_env::UserEnv;
 use crate::event_channel::{OperationEventSink, OutputStream};
 use crate::executor::{
@@ -34,7 +36,7 @@ use crate::policy_security;
 
 /// How long a canceled process is given to exit after the graceful console
 /// ctrl event before it is forcefully terminated.
-const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(60);
+pub(super) const CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(60);
 
 /// Granularity of the wait loop used to observe cancellation requests.
 const WAIT_SLICE_MS: u32 = 500;
@@ -90,7 +92,15 @@ pub(super) enum ChildEnvironment<'a> {
 /// When `cancel` is provided and fires while the process is running, the process is
 /// stopped (gracefully first, forcefully after [`CANCEL_GRACE_PERIOD`]) and an error
 /// chain containing [`OperationCanceled`] is returned.
+///
+/// With a `job`, the process enters the job before it runs any code, so its descendants belong to the job too.
+/// Cancellation and the operation timeout then end the whole job, not only this process.
+/// A process that can't enter the job is ended and the call fails.
 #[allow(clippy::cast_possible_wrap)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent aspect of one spawn, and the callers pass them by name; grouping them would only move the list"
+)]
 pub(super) fn create_process(
     token: &Token,
     command: &[String],
@@ -99,6 +109,7 @@ pub(super) fn create_process(
     environment: ChildEnvironment<'_>,
     process_started: Option<ProcessStartedCallback>,
     cancel: Option<&CancellationToken>,
+    job: Option<&PlanJob>,
 ) -> anyhow::Result<ExecutionOutput> {
     let requires_elevation = matches!(environment, ChildEnvironment::Elevated(_));
 
@@ -135,7 +146,23 @@ pub(super) fn create_process(
     // `_exe_guard` keeps the executable opened as the target user pinned (and, when
     // elevation is required, verified) until this function returns, i.e. after the spawned
     // process has finished. The service account only launches the guard's final local path.
-    let (resolved_exe, _exe_guard) = resolve_executable(exe_name, &user_env, requires_elevation)?;
+    let (resolved_exe, _exe_guard) = match job {
+        // A plan with a job is a LocalSystem Chocolatey plan, which holds the turn of such plans, so another process that holds up the open, for example with an oplock on `cmd.exe`, which every user can read, must refuse the plan rather than keep later plans waiting.
+        // UNTESTED: The bound ends the wait only when `CancelSynchronousIo` reaches it, which held in every isolated run of its oplock test but not under the full suite's load, where the cancellation waited for the oplock's release; DGW-538 tracks giving up on a wait that can't be interrupted.
+        // The process creation's own open of the executable isn't held up, since Windows grants the oplocks that make an open wait only on a file nobody else has open, and the guard stays open until the process exists.
+        // When changing this, run `opening_the_executable_of_a_plan_with_a_job_returns_when_canceled` alone, and check that the guard is taken before the process is created and kept until then.
+        Some(_) => {
+            let never_canceled = CancellationToken::new();
+            super::interruptible::run_interruptible(
+                "open-local-system-executable",
+                || format!("opening the executable '{exe_name}' of the LocalSystem Chocolatey run"),
+                cancel.unwrap_or(&never_canceled),
+                super::LOCAL_SYSTEM_CHECK_DEADLINE,
+                |_| resolve_executable(exe_name, &user_env, requires_elevation),
+            )?
+        }
+        None => resolve_executable(exe_name, &user_env, requires_elevation)?,
+    };
 
     info!(
         exe = %resolved_exe.display(),
@@ -184,7 +211,20 @@ pub(super) fn create_process(
 
     // `CREATE_NEW_PROCESS_GROUP` makes the child's PID a process group ID so a
     // console ctrl event can later target the whole group for graceful cancellation.
-    let creation_flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP | NORMAL_PRIORITY_CLASS;
+    // A process that goes into a job starts suspended, so that it enters the job before it runs any code.
+    //
+    // UNTESTED: The process enters the job before it runs any code.
+    // A process that ran first could start a child that outlives the plan outside the job, and the plan would neither wait for it nor end it.
+    // A test can't tell: the assignment wins the race against the startup of the processes the tests use even without `CREATE_SUSPENDED`.
+    // When changing this, check that the flag is set whenever a job is given and that the thread is resumed only after the assignment.
+    let creation_flags = CREATE_NEW_CONSOLE
+        | CREATE_NEW_PROCESS_GROUP
+        | NORMAL_PRIORITY_CLASS
+        | if job.is_some() {
+            CREATE_SUSPENDED
+        } else {
+            PROCESS_CREATION_FLAGS(0)
+        };
 
     debug!("Calling process::create_process_as_user");
 
@@ -247,6 +287,9 @@ pub(super) fn create_process(
             });
         }
     };
+    if let Some(job) = job {
+        start_in_job(job, &process_info)?;
+    }
     let started_at = Utc::now();
     if let Some(process_started) = process_started {
         process_started(started_at);
@@ -277,8 +320,10 @@ pub(super) fn create_process(
         );
         completeness.mark_now();
     }
-    // Strict sinks use polling readers that can be stopped; a descendant that inherited a
-    // write end can otherwise keep a blocking read pending after the child exited.
+    // Strict sinks and plans with a job use polling readers that can be stopped, since a descendant that inherited a write end can otherwise keep a blocking read pending after the child exited.
+    // A plan with a job is a LocalSystem Chocolatey plan, which holds the lock that runs one such plan at a time, and usually the machine `TEMP` cleanup folders, until it ends, so a process it leaves running must not keep it waiting for output.
+    // The stopped readers close the read ends, so that process's later writes to its output fail and aren't captured.
+    let bounded_drain = strict_sink.is_some() || job.is_some();
     let reader_stop = ReaderStop::default();
     let _stop_on_drop = StopOnDrop(reader_stop.clone());
     let stdout_reader = stdout_read.map(|pipe| {
@@ -286,7 +331,7 @@ pub(super) fn create_process(
             pipe,
             event_sink.cloned(),
             OutputStream::Stdout,
-            strict_sink.map(|_| reader_stop.clone()),
+            bounded_drain.then(|| reader_stop.clone()),
         )
     });
     let stderr_reader = stderr_read.map(|pipe| {
@@ -294,18 +339,18 @@ pub(super) fn create_process(
             pipe,
             event_sink.cloned(),
             OutputStream::Stderr,
-            strict_sink.map(|_| reader_stop.clone()),
+            bounded_drain.then(|| reader_stop.clone()),
         )
     });
 
     let deadline = Instant::now() + OperationTracker::operation_timeout();
-    // Whenever the loop breaks, the process has exited (or was terminated). Readers then
-    // reach EOF unless a descendant retains a write end; strict sinks bound that wait below.
+    // Whenever the loop breaks, the process has exited or was terminated.
+    // The readers then reach EOF unless a descendant retains a write end, a wait that strict sinks and plans with a job bound below.
     let outcome = loop {
         if let Some(cancel) = cancel
             && cancel.is_cancelled()
         {
-            stop_canceled_process(&process_info, session_id)?;
+            stop_canceled_process(&process_info, session_id, job)?;
             break WaitOutcome::Canceled;
         }
 
@@ -324,20 +369,31 @@ pub(super) fn create_process(
                 pid = process_info.process_id,
                 "Process timed out; terminating"
             );
-            process_info
-                .process
-                .terminate(1)
-                .context("failed to terminate timed-out process")?;
+            // UNTESTED: The operation timeout ends the whole job of a plan that has one, and only the root process of a plan without one.
+            // The timeout is a constant that tests can't shorten, so no test reaches this branch; check that the two arms stay in step with `stop_canceled_process`, which ends the job for cancellation.
+            match job {
+                Some(job) => job
+                    .terminate()
+                    .context("failed to terminate the timed-out plan's job")?,
+                None => process_info
+                    .process
+                    .terminate(1)
+                    .context("failed to terminate timed-out process")?,
+            }
             let _ = process_info.process.wait(None);
             break WaitOutcome::TimedOut;
         }
     };
 
     // Join the reader threads on every outcome so they are never left detached.
-    let drain = strict_sink.map(|sink| PostExitDrain {
+    // UNTESTED: Only a plan with a job whose process exited on its own lets a cancellation end the drain early, so that its job, which the cancellation ends right after, doesn't keep running for the rest of the drain.
+    // Without a job, the cancellation has nothing left to end, and on a cancellation or a timeout the process, or the plan's job, is already ended, so the readers reach EOF unless a descendant outside a job keeps a write end; ending the drain at once in these cases would drop output still in the pipes.
+    // No test checks which runs pass the cancellation on; when changing this, check a cancellation after the exit with and without a job, and one that stops the process.
+    let drain = bounded_drain.then_some(PostExitDrain {
         stop: &reader_stop,
-        sink,
+        sink: event_sink,
         timeout: POST_EXIT_DRAIN_TIMEOUT,
+        cancel: cancel.filter(|_| job.is_some() && matches!(outcome, WaitOutcome::Exited)),
     });
     let (stdout_tail, stderr_tail) = drain_readers(stdout_reader, stderr_reader, drain);
     let readers_complete =
@@ -410,6 +466,11 @@ const STRICT_CAPTURE_COMPLETION_TRUSTED: bool = false;
 /// That limits what a child created elsewhere in the process with unrestricted inheritance can take.
 /// Concurrent capturing spawns cannot inherit each other's ends anyway, because each passes a handle list.
 static CAPTURE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Holds off capturing spawns, so that a process created with unrestricted inheritance meanwhile inherits none of their ends.
+pub(crate) fn lock_capture_spawns() -> std::sync::MutexGuard<'static, ()> {
+    CAPTURE_SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The pipes of one captured child: the broker's read ends and the child's ends.
 ///
@@ -559,7 +620,7 @@ fn join_output_reader(handle: std::thread::JoinHandle<ReaderResult>) -> ReaderRe
     })
 }
 
-/// How long a strict sink waits, after the process exited, for the readers to reach EOF.
+/// How long a strict sink, or a plan with a job, waits after the process exited for the readers to reach EOF.
 ///
 /// A descendant that inherited a write end can keep the pipe open indefinitely; output
 /// is then declared incomplete rather than waiting for it.
@@ -591,15 +652,16 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Post-exit wait configuration for strict sinks.
+/// Post-exit wait configuration for strict sinks and plans with a job.
 struct PostExitDrain<'a> {
     stop: &'a ReaderStop,
-    sink: &'a OperationEventSink,
+    sink: Option<&'a OperationEventSink>,
     timeout: Duration,
+    /// Ends the wait early, so that a plan's job, which a cancellation after the process exited ends, isn't kept running for the rest of `timeout`.
+    cancel: Option<&'a CancellationToken>,
 }
 
-/// Join both readers; with `drain`, first give them `timeout` to reach EOF and otherwise
-/// mark the output incomplete and stop them.
+/// Join both readers; with `drain`, first give them `timeout` to reach EOF, or until `cancel` fires, and otherwise mark the output incomplete and stop them.
 ///
 /// Stopping is race-free because polling readers check the request on every iteration
 /// instead of blocking inside `ReadFile`, so the joins below always return.
@@ -612,12 +674,15 @@ fn drain_readers(
         let deadline = Instant::now() + drain.timeout;
         let all_finished =
             || stdout.as_ref().is_none_or(|h| h.is_finished()) && stderr.as_ref().is_none_or(|h| h.is_finished());
-        while !all_finished() && Instant::now() < deadline {
+        let canceled = || drain.cancel.is_some_and(CancellationToken::is_cancelled);
+        while !all_finished() && Instant::now() < deadline && !canceled() {
             std::thread::sleep(READER_POLL_INTERVAL);
         }
         if !all_finished() {
             warn!("Output pipes stayed open after process exit; output is incomplete");
-            drain.sink.mark_incomplete();
+            if let Some(sink) = drain.sink {
+                sink.mark_incomplete();
+            }
             drain.stop.stop();
         }
     }
@@ -783,23 +848,57 @@ fn resolve_executable(
     bail!("trusted executable '{exe_name}' not found in target user PATH");
 }
 
+/// Make a process created suspended run, once it is in `job`.
+///
+/// A process that can't enter the job, or can't be resumed, is ended instead, because it would otherwise run outside the job or never run.
+fn start_in_job(job: &PlanJob, process_info: &process::ProcessInformation) -> anyhow::Result<()> {
+    let started = job
+        .assign(&process_info.process)
+        .context("failed to assign the process to the plan's job")
+        .and_then(|()| {
+            process_info
+                .thread
+                .resume()
+                .context("failed to resume the process in the plan's job")
+        });
+    if let Err(error) = started {
+        // UNTESTED: A process that can't be assigned to the job or resumed is ended, and the call fails.
+        // A process that kept running would run outside the job, or stay suspended and never exit, and tests can't make the assignment or the resume fail.
+        // When changing this, check that every failure path ends the process and returns the error.
+        // A suspended process that was not ended never exits, so waiting for it would hang.
+        match process_info.process.terminate(1) {
+            Ok(()) => {
+                let _ = process_info.process.wait(None);
+            }
+            Err(terminate_error) => {
+                warn!(
+                    error = format!("{terminate_error:#}"),
+                    "Failed to end a process that could not enter the plan's job"
+                );
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Stop a process whose operation was canceled.
 ///
 /// Attempts a graceful stop first by delivering a `CTRL_BREAK_EVENT` to the child's
 /// process group, then waits up to [`CANCEL_GRACE_PERIOD`] for the process to exit.
-/// If the event cannot be delivered or the grace period elapses, the root process is
-/// forcefully terminated.
 ///
-/// Only the root process is terminated on fallback — deliberately. Package managers
-/// spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install
-/// mid-way can corrupt the system; letting an in-flight installer finish is preferred
-/// over guaranteeing the whole tree dies (job-object based tree termination was
-/// considered and rejected for this reason).
-fn stop_canceled_process(process_info: &process::ProcessInformation, session_id: u32) -> anyhow::Result<()> {
+/// With a `job`, the whole job is then ended, whether or not the process exited after the event.
+/// Without one, only the root process is terminated, and only if the event could not be delivered or the grace period elapsed.
+/// Package managers spawn installer children (e.g. `msiexec`), and forcefully killing an MSI install mid-way can corrupt the system, so a plan without a job lets an in-flight installer finish rather than guaranteeing that the whole tree dies.
+fn stop_canceled_process(
+    process_info: &process::ProcessInformation,
+    session_id: u32,
+    job: Option<&PlanJob>,
+) -> anyhow::Result<()> {
     let pid = process_info.process_id;
     info!(session_id, pid, "Cancellation requested; stopping process");
 
-    match send_ctrl_break(pid) {
+    let exited_after_event = match send_ctrl_break(pid) {
         Ok(()) => {
             let grace_ms = u32::try_from(CANCEL_GRACE_PERIOD.as_millis()).expect("grace period fits into u32");
             if process_info
@@ -809,9 +908,11 @@ fn stop_canceled_process(process_info: &process::ProcessInformation, session_id:
                 != WAIT_TIMEOUT
             {
                 info!(session_id, pid, "Canceled process exited after ctrl event");
-                return Ok(());
+                true
+            } else {
+                warn!(session_id, pid, "Canceled process ignored ctrl event; terminating");
+                false
             }
-            warn!(session_id, pid, "Canceled process ignored ctrl event; terminating");
         }
         Err(error) => {
             warn!(
@@ -820,7 +921,28 @@ fn stop_canceled_process(process_info: &process::ProcessInformation, session_id:
                 error = format!("{error:#}"),
                 "Failed to deliver ctrl event to canceled process; terminating"
             );
+            false
         }
+    };
+
+    // UNTESTED: What a canceled plan leaves running differs between plans with a job and plans without one.
+    // A plan with a job ends every process it started, including an installer child that is mid-way, which can corrupt that installation.
+    // A package's MSI runs in the Windows Installer service, outside the job, so ending the job does not reach it.
+    // Only LocalSystem Chocolatey plans have a job, and tests can't obtain the elevated or LocalSystem token such a plan needs, so only the job mechanics are tested, not this choice.
+    // A plan without a job ends only its root process, so its installer children keep running.
+    // They run in the requester's session, where the user can answer an installer window or end it.
+    // An orphaned MSI installer also holds the Windows Installer mutex, which blocks later MSI installs until it exits or an administrator ends it.
+    // Check both cases when changing this function, and weigh interrupting an installation against orphaning it.
+    if let Some(job) = job {
+        job.terminate().context("failed to terminate the canceled plan's job")?;
+        if !exited_after_event {
+            let _ = process_info.process.wait(None);
+        }
+        info!(session_id, pid, "Canceled plan's processes terminated");
+        return Ok(());
+    }
+    if exited_after_event {
+        return Ok(());
     }
 
     process_info
@@ -886,7 +1008,7 @@ fn is_trusted_winget_path(candidate: &Path, env: &UserEnv<'_>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::executor::windows) mod tests {
     use std::collections::HashMap;
 
     use now_policy_api::event_channel::EventFrame;
@@ -953,8 +1075,9 @@ mod tests {
 
         let drain = PostExitDrain {
             stop: &stop,
-            sink: &sink,
+            sink: Some(&sink),
             timeout: Duration::from_secs(5),
+            cancel: None,
         };
         let (stdout, _) = drain_readers(Some(reader), None, Some(drain));
         assert!(stdout.expect("stdout result").complete);
@@ -988,8 +1111,9 @@ mod tests {
         let started = Instant::now();
         let drain = PostExitDrain {
             stop: &stop,
-            sink: &sink,
+            sink: Some(&sink),
             timeout: Duration::from_millis(300),
+            cancel: None,
         };
         // The write end stays open, as when a descendant inherited it: the join must
         // still return, with the reader stopped rather than blocked forever.
@@ -1003,6 +1127,87 @@ mod tests {
 
         assert_eq!(sink.next_frame().await, Some(EventFrame::Stdout("partial".to_owned())));
         assert_eq!(sink.next_frame().await, None, "no Finish may follow incomplete output");
+        drop(retained_write);
+    }
+
+    // oracle: regression DGW-535
+    #[test]
+    #[ignore = "reliable only when run alone: under the full suite's load, the cancellation can't interrupt the held open"]
+    fn opening_the_executable_of_a_plan_with_a_job_returns_when_canceled() {
+        use crate::executor::windows::machine_temp::tests::HeldFile;
+
+        let temp = tempfile::tempdir().expect("create the temporary folder");
+        let exe = temp.path().join("held.exe");
+        std::fs::write(&exe, "planted").expect("plant the executable");
+        let command = vec![exe.display().to_string()];
+        let held = HeldFile::new(&exe);
+        let token = current_process_token();
+        let session_id = token.session_id().expect("query token session id");
+        let elevated = elevated_environment_for(&token);
+        let cancel = CancellationToken::new();
+        let spawning = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                let job = PlanJob::create().expect("create the job");
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(false, None),
+                    child_environment(elevated.as_ref()),
+                    None,
+                    Some(&cancel),
+                    Some(&job),
+                )
+                .map(drop)
+            }
+        });
+
+        std::thread::sleep(Duration::from_secs(1));
+        cancel.cancel();
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !spawning.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let finished = spawning.is_finished();
+        // Releasing the oplock lets an open that ignores the cancellation go on, so the join below returns either way.
+        drop(held);
+        let outcome = spawning.join().expect("the spawning thread");
+        assert!(
+            finished,
+            "opening an executable held with an oplock kept a canceled plan waiting"
+        );
+        let error = outcome.expect_err("a canceled plan must not start");
+        assert!(error.chain().any(|cause| cause.is::<OperationCanceled>()), "{error:#}");
+    }
+
+    // oracle: mutant a post-exit drain that ignores a cancellation
+    #[test]
+    fn a_canceled_post_exit_drain_stops_the_readers_at_once() {
+        use std::io::Write as _;
+
+        let stop = ReaderStop::default();
+        let (read, mut retained_write) = Pipe::new_anonymous(None, 0).expect("create pipe");
+        retained_write.write_all(b"partial").expect("write to pipe");
+        let reader = spawn_output_reader(read, None, OutputStream::Stdout, Some(stop.clone()));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let started = Instant::now();
+        // The write end stays open, as when a descendant inherited it, so only the cancellation ends the wait before its timeout.
+        let drain = PostExitDrain {
+            stop: &stop,
+            sink: None,
+            timeout: Duration::from_secs(60),
+            cancel: Some(&cancel),
+        };
+        let (stdout, _) = drain_readers(Some(reader), None, Some(drain));
+
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a canceled drain waited for its timeout"
+        );
+        assert!(!stdout.expect("stdout result").complete);
         drop(retained_write);
     }
 
@@ -1085,14 +1290,16 @@ mod tests {
     }
 
     /// Returns the environment `create_process` requires for an elevated `token`, so these tests also run where the test's token is elevated, as for an administrator without UAC.
-    fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
-        token
-            .is_elevated()
-            .expect("query token elevation")
-            .then(|| ElevatedEnvironment::create(None, &token_user(token)).expect("build the elevated environment"))
+    pub(in crate::executor::windows) fn elevated_environment_for(token: &Token) -> Option<ElevatedEnvironment> {
+        token.is_elevated().expect("query token elevation").then(|| {
+            ElevatedEnvironment::create(None, &token_user(token).lookup_account(None))
+                .expect("build the elevated environment")
+        })
     }
 
-    fn child_environment(elevated: Option<&ElevatedEnvironment>) -> ChildEnvironment<'_> {
+    pub(in crate::executor::windows) fn child_environment(
+        elevated: Option<&ElevatedEnvironment>,
+    ) -> ChildEnvironment<'_> {
         elevated.map_or(ChildEnvironment::User, ChildEnvironment::Elevated)
     }
 
@@ -1127,6 +1334,7 @@ mod tests {
                     child_environment(elevated.as_ref()),
                     Some(process_started),
                     Some(&cancel),
+                    None,
                 )
             }
         });
@@ -1217,28 +1425,48 @@ mod tests {
         let token = current_process_token();
         let session_id = token.session_id().expect("query token session id");
         let elevated = elevated_environment_for(&token);
-        let spawned = std::thread::spawn(move || {
-            create_process(
-                &token,
-                &command,
-                session_id,
-                OutputCapture::new(true, None),
-                child_environment(elevated.as_ref()),
-                None,
-                None,
-            )
+        let cancel = CancellationToken::new();
+        let spawned = std::thread::spawn({
+            let cancel = cancel.clone();
+            move || {
+                create_process(
+                    &token,
+                    &command,
+                    session_id,
+                    OutputCapture::new(true, None),
+                    child_environment(elevated.as_ref()),
+                    None,
+                    Some(&cancel),
+                    None,
+                )
+            }
         });
 
         // Nothing below may panic before the release file exists, so a failure cannot leave the child waiting.
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // The wait ends when the child reports its PID, exits, or 5 minutes pass.
+        // PowerShell reported its PID within about 25 seconds in full-suite runs, so 5 minutes is about 12 times that, while still failing inside the CI job's time limit.
+        // With the test and its children capped to 0.1% of the machine's CPU in a job object, the whole test, which includes this wait, took between about 137 and 274 seconds over three runs, so this wait stayed at least about 26 seconds under the bound.
+        let wait_deadline = Instant::now() + Duration::from_secs(5 * 60);
+        let mut timed_out = false;
         let child_pid = loop {
+            // Sampled before the read, so that a child writing its PID and exiting in between is not reported as exiting without one.
+            let finished = spawned.is_finished();
             if let Some(pid) = std::fs::read_to_string(&pid_file)
                 .ok()
                 .and_then(|text| text.trim().parse::<u32>().ok())
             {
                 break Some(pid);
             }
-            if spawned.is_finished() || Instant::now() >= deadline {
+            if finished {
+                break None;
+            }
+            if wait_deadline <= Instant::now() {
+                // Canceling sends the child a console break, and `create_process` terminates it after `CANCEL_GRACE_PERIOD` if it still runs, whether or not the release file exists.
+                // A hung child therefore costs up to the bound plus the grace period.
+                // Sending the break detaches this process from its console (`FreeConsole`) without reattaching it, so a local run from a console may lose its output after a timeout.
+                // Only a run that has already failed pays that cost.
+                cancel.cancel();
+                timed_out = true;
                 break None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1280,9 +1508,19 @@ mod tests {
         });
 
         std::fs::write(&release_file, b"").expect("release the child");
-        let output = spawned.join().expect("spawn thread").expect("create_process");
+        let created = spawned.join().expect("spawn thread");
+        assert!(
+            !timed_out,
+            "the PowerShell child reported no PID within 5 minutes; create_process returned {created:?}"
+        );
+        let output = created.expect("create_process");
 
-        let child_pid = child_pid.expect("the child never reported its PID");
+        let child_pid = child_pid.unwrap_or_else(|| {
+            panic!(
+                "the child exited with code {} without reporting its PID; captured output: {:?}",
+                output.exit_code, output.stdout
+            )
+        });
         assert_eq!(
             probe,
             Some(Probe::NotHeld),
@@ -1371,6 +1609,7 @@ mod tests {
             child_environment(elevated.as_ref()),
             None,
             None,
+            None,
         )
         .expect("create_process");
 
@@ -1397,11 +1636,11 @@ mod tests {
         );
     }
 
-    // UNTESTED: the post-exit drain against a real descendant holding an inherited write end.
-    // Only an in-process retained write end is exercised.
+    // UNTESTED: A strict sink's post-exit drain against a real descendant holding an inherited write end.
+    // Only an in-process retained write end is exercised for a strict sink; a real descendant is exercised only for a plan with a job.
     // Strict captured output is deliberately never completed (`STRICT_CAPTURE_COMPLETION_TRUSTED`).
-    // The operation timeout bounds only the wait for the process, and non-strict sinks then join readers that block in `ReadFile`.
-    // Such a join waits until the descendant exits.
+    // Without a strict sink or a job, the operation timeout bounds only the wait for the process, and the readers then block in `ReadFile`.
+    // Their join waits until every descendant holding a write end exits.
     // Check these when changing handle inheritance, the reader threads, or the spawn/drain in `create_process`.
 
     fn grant(permissions: u32, sid: Sid) -> ExplicitAccess {
@@ -1509,8 +1748,11 @@ mod tests {
             utils::environment_block(Some(&current_process_token()), false).expect("load the user environment block");
         user_vars.extend(USER_SET_VARIABLES.map(|(name, value)| (name.to_owned(), value.to_owned())));
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &token_user(&current_process_token()))
-            .expect("build the elevated environment");
+        let elevated = ElevatedEnvironment::create(
+            Some(temp_dir.path()),
+            &token_user(&current_process_token()).lookup_account(None),
+        )
+        .expect("build the elevated environment");
 
         let block = environment_block(ChildEnvironment::Elevated(&elevated), &user_vars);
 
@@ -1529,8 +1771,11 @@ mod tests {
         let token = current_process_token();
         let session_id = token.session_id().expect("query the token session");
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &token_user(&current_process_token()))
-            .expect("build the elevated environment");
+        let elevated = ElevatedEnvironment::create(
+            Some(temp_dir.path()),
+            &token_user(&current_process_token()).lookup_account(None),
+        )
+        .expect("build the elevated environment");
         let system_root = std::env::var("SystemRoot").expect("SystemRoot is set");
         let cmd = format!(r"{system_root}\System32\cmd.exe");
         // The output is decoded as UTF-8, so cmd switches to that code page first, as the broker's batch scripts do.
@@ -1542,6 +1787,7 @@ mod tests {
             session_id,
             OutputCapture::new(true, None),
             ChildEnvironment::Elevated(&elevated),
+            None,
             None,
             None,
         )

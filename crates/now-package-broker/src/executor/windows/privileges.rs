@@ -109,35 +109,60 @@ fn adjust(names: &[&U16CStr], enable: bool) -> anyhow::Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use windows::Win32::Security::SE_PRIVILEGE_ENABLED;
+
     use super::*;
 
+    /// The state of the privilege `name` in the process token: `None` when the token doesn't hold it, otherwise whether it is enabled.
+    fn privilege_state(name: &U16CStr) -> Option<bool> {
+        let luid = privilege::lookup_privilege_value(None, name).unwrap();
+        let token = Process::current_process().token(TOKEN_QUERY).unwrap();
+        token
+            .privileges()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .find(|held| held.Luid == luid)
+            .map(|held| held.Attributes.0 & SE_PRIVILEGE_ENABLED.0 != 0)
+    }
+
+    // oracle: regression DGW-532
     #[test]
     fn nested_guards_keep_privilege_enabled_until_last_drop() {
-        // SeChangeNotify is available to any token, making the test runnable without elevation.
-        let name = privilege::SE_CHANGE_NOTIFY_NAME;
+        // Privileges are process-wide, so the test uses one that nothing else in the broker or its tests enables.
+        // SeChangeNotify (bypass traverse checking), for example, is enabled by default, and `GetFinalPathNameByHandleW` fails with access denied in concurrent tests while it is off.
+        // The privilege must start held and disabled: the last drop disables it, and that has to return the process to the state it started in, so that no concurrent test sees a change.
+        let name = privilege::SE_INC_WORKING_SET_NAME;
+        assert_eq!(
+            privilege_state(name),
+            Some(false),
+            "the test needs SeIncreaseWorkingSetPrivilege held and disabled in the process token"
+        );
 
+        // oracle: mutant the first guard doesn't enable the privilege
         let first = SharedPrivileges::acquire(&[name]).unwrap();
+        assert_eq!(privilege_state(name), Some(true));
         let second = SharedPrivileges::acquire(&[name]).unwrap();
+        assert_eq!(privilege_state(name), Some(true));
 
         drop(first);
 
+        // oracle: mutant dropping one guard disables the privilege while another guard lives
         {
             let guard = PRIVILEGE_REFCOUNTS.lock().unwrap();
             let refcounts = guard.as_ref().unwrap();
             assert_eq!(refcounts.get(&name.to_string_lossy()), Some(&1));
         }
+        assert_eq!(privilege_state(name), Some(true));
 
         drop(second);
 
+        // oracle: mutant the last drop leaves the privilege enabled
         {
             let guard = PRIVILEGE_REFCOUNTS.lock().unwrap();
             let refcounts = guard.as_ref().unwrap();
             assert_eq!(refcounts.get(&name.to_string_lossy()), Some(&0));
         }
-
-        // SeChangeNotify (bypass traverse checking) is enabled by default on every token;
-        // the last drop above disabled it process-wide, which breaks concurrent tests doing
-        // path normalization. Restore the default state.
-        adjust(&[name], true).unwrap();
+        assert_eq!(privilege_state(name), Some(false));
     }
 }

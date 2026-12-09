@@ -205,24 +205,26 @@ pub(crate) fn has_unacceptable_kill_process_name(request: &PackageRequest) -> bo
         .any(|process| !is_acceptable_kill_process_name(&normalize_kill_process_name(&process.0)))
 }
 
-/// Whether the request has a scope that its custom parameters leave unknown, or runs with the standard token
-/// and acts machine-wide without asking for the machine scope in its scope option.
+/// Whether the request has a scope that its custom parameters leave unknown.
 ///
-/// A request that runs with the standard token and acts machine-wide would install, update or uninstall
-/// machine-wide without saying so, as Chocolatey does when the scope is absent or WinGet does with
-/// `--scope machine` in its custom parameters.
 /// Custom parameters leave the scope unknown when they set it although the scope option is present, set it
 /// more than once, or give it an unrecognized value, and also when the reader cannot tell whether an option
 /// is a scope, as in `--verbose-logs --scope=user`.
 /// The request may then act machine-wide with the standard token, or, run as administrator, work for the user
 /// alone in folders that the user's non-elevated processes can change, whatever its elevation.
 /// The server rejects it before policy evaluation so audit mode cannot override the rejection.
-pub(crate) fn has_unannounced_or_unknown_scope(request: &PackageRequest) -> bool {
+pub(crate) fn has_unknown_custom_scope(request: &PackageRequest) -> bool {
     let custom = custom_options(request.manager, request.operation, &request.options.custom_parameters);
-    if custom_options::resolve(request.options.scope, &custom.scopes) == Some(None) {
-        return true;
-    }
+    custom_options::resolve(request.options.scope, &custom.scopes) == Some(None)
+}
 
+/// Whether the request runs with the standard token and acts machine-wide without asking for the machine scope
+/// in its scope option.
+///
+/// Such a request would install, update or uninstall machine-wide without saying so, as Chocolatey does when
+/// the scope is absent or WinGet does with `--scope machine` in its custom parameters.
+/// The server rejects it before policy evaluation so audit mode cannot override the rejection.
+pub(crate) fn has_unannounced_machine_scope(request: &PackageRequest) -> bool {
     effective_execution_elevation(request) == Elevation::Standard
         && matching::effective_scope(request) == Some(Scope::Machine)
 }
@@ -362,6 +364,11 @@ pub(crate) fn is_powershell_manager(manager: now_policy_api::ManagerName) -> boo
         manager,
         now_policy_api::ManagerName::PowerShell | now_policy_api::ManagerName::PowerShell7
     )
+}
+
+/// Installation scope that `request` selects, typed or through custom parameters, or `None` when the manager decides.
+pub(crate) fn effective_scope(request: &PackageRequest) -> Option<Scope> {
+    matching::effective_scope(request)
 }
 
 /// Elevation of the token that executes `request`.

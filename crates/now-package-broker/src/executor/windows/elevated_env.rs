@@ -1,18 +1,20 @@
 //! Environment of the processes the broker runs with an elevated token.
 //!
-//! The elevated token is the requesting user's linked token.
-//! The environment block Windows builds for it holds the variables the user sets under `HKCU\Environment` and `HKCU\Volatile Environment`, and several of those make a process load code the user chose: `COR_PROFILER` for .NET Framework, `DOTNET_STARTUP_HOOKS` for .NET, `PSModulePath` for PowerShell, `NUGET_PLUGIN_PATHS` for NuGet credential providers, and the proxy variables, which route downloads through a server the user picks.
+//! The elevated token is the requesting user's linked token, or a LocalSystem token for an elevated Chocolatey plan.
+//! The environment block Windows builds for the linked token holds the variables the user sets under `HKCU\Environment` and `HKCU\Volatile Environment`, and several of those make a process load code the user chose: `COR_PROFILER` for .NET Framework, `DOTNET_STARTUP_HOOKS` for .NET, `PSModulePath` for PowerShell, `NUGET_PLUGIN_PATHS` for NuGet credential providers, and the proxy variables, which route downloads through a server the user picks.
 //! An elevated process therefore gets the machine environment and a few variables the broker sets, with its profile folders in a folder that only administrators can write.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use tracing::warn;
-use win_api_wrappers::identity::sid::Sid;
+use win_api_wrappers::identity::account::AccountWithType;
 use win_api_wrappers::utils::{self, WideString};
 
 use super::OwnedSecurityDescriptor;
+use crate::policy_security;
 
 /// DACL of the profile folders of an elevated process.
 ///
@@ -29,12 +31,12 @@ pub(super) struct ElevatedEnvironment {
 }
 
 impl ElevatedEnvironment {
-    /// Builds the environment of a process elevated for `user`, with a new profile folder inside `parent`, or inside the broker's temporary folder.
+    /// Builds the environment of a process elevated for the user whose account is `account`, with a new profile folder inside `parent`, or inside the broker's temporary folder.
     ///
     /// The folder has a random name and gets its DACL at creation, so other users can't predict, enter or rename it, even when the parent folder lets them add entries, as SYSTEM's `Windows\Temp` does on older Windows versions.
     // UNTESTED: An elevated process can create files in these folders, and WinGet, Chocolatey and Windows PowerShell installs succeed with this profile.
     // Tests can't obtain an elevated token or create SYSTEM-owned folders, so a profile the elevated token can't write would break elevated runs; check an elevated install with each manager when changing the folders or their DACL.
-    pub(super) fn create(parent: Option<&Path>, user: &Sid) -> anyhow::Result<Self> {
+    pub(super) fn create(parent: Option<&Path>, account: &anyhow::Result<AccountWithType>) -> anyhow::Result<Self> {
         // SECURITY: Without a token, `CreateEnvironmentBlock` reads only the machine variables, so nothing from the user's registry hive or the broker's own environment reaches the elevated process.
         let machine = utils::environment_block(None, false).context("failed to load the machine environment block")?;
 
@@ -62,7 +64,7 @@ impl ElevatedEnvironment {
                 .with_context(|| format!("failed to create elevated profile folder {}", folder.display()))?;
         }
         environment.vars = elevated_variables(machine, &folders)?;
-        set_account_variables(&mut environment.vars, user);
+        set_account_variables(&mut environment.vars, account);
 
         Ok(environment)
     }
@@ -75,9 +77,36 @@ impl ElevatedEnvironment {
         var(&self.vars, name)
     }
 
-    #[cfg(test)]
     pub(super) fn profile(&self) -> &Path {
         &self.profile
+    }
+
+    /// Refuse to run LocalSystem Chocolatey with this environment if Chocolatey's `Update-SessionEnvironment` would move `TEMP` out of the run's profile.
+    ///
+    /// It skips the user variables, which keep `TEMP` in the profile, when `USERNAME` is `SYSTEM` or the computer account, and after a refresh that found `USERNAME` unset or empty; see [`set_account_variables`].
+    pub(super) fn verify_refresh_keeps_profile_temp(&self) -> anyhow::Result<()> {
+        // A refresh copies the machine's `USERNAME`, `SYSTEM`, into the process and puts back only a name that was set, so a later refresh would skip the user variables.
+        let user = self
+            .var("USERNAME")
+            .filter(|user| !user.is_empty())
+            .context("the requester's account name couldn't be looked up")?;
+        let computer_account = format!("{}$", self.var("COMPUTERNAME").unwrap_or_default());
+        // Chocolatey 2 compares ordinally, and Chocolatey 1 with PowerShell's `-notcontains`, under which every pair of ordinally equal names is equal too.
+        for reserved in ["SYSTEM", computer_account.as_str()] {
+            let equal = equal_as_powershell_compares(user, reserved)
+                .context("failed to compare the requester's account name as Chocolatey's environment refresh does")?;
+            if equal {
+                // Debug formatting shows the invisible characters that the comparison ignores.
+                bail!("Chocolatey's environment refresh treats the requester's account name, {user:?}, as SYSTEM");
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_var(&mut self, name: &str, value: &str) {
+        set_var(&mut self.vars, name, value);
     }
 }
 
@@ -173,7 +202,7 @@ fn windows_powershell_module_path(machine: &HashMap<String, String>) -> anyhow::
 }
 
 /// Expands each `%NAME%` reference in `value` that names a variable in `vars`, as the machine block can hold references to variables defined after the one that uses them.
-fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
+pub(super) fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
     let mut expanded = String::with_capacity(value.len());
     let mut rest = value;
 
@@ -201,11 +230,16 @@ fn expand_variables(value: &str, vars: &HashMap<String, String>) -> String {
     expanded
 }
 
-/// Sets `USERNAME` and `USERDOMAIN` to the account of `user`.
+/// Sets `USERNAME` and `USERDOMAIN` to the names of `account`, the user's account.
 ///
 /// The machine block names SYSTEM as the user, and the user's own block can set any name, which a package script that grants rights to `%USERNAME%` would then apply to an account the user chose.
-fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
-    match user.lookup_account(None) {
+///
+/// A LocalSystem plan gets the requester's names too, which keeps its `TEMP` in the run's profile.
+/// Chocolatey's `Update-SessionEnvironment`, which package scripts call, resets `TEMP` to the machine value, `C:\Windows\Temp`, where users can create entries, and reads the user value after it only when `USERNAME` is neither `SYSTEM` nor the computer account.
+/// SYSTEM's own value then expands into the run's profile, as long as it is Windows' default, `%USERPROFILE%\AppData\Local\Temp`, which only administrators and SYSTEM can change.
+/// A refresh leaves the machine's `SYSTEM` in an unset or empty `USERNAME`, so later refreshes skip the user value.
+fn set_account_variables(vars: &mut HashMap<String, String>, account: &anyhow::Result<AccountWithType>) {
+    match account {
         Ok(account) => {
             set_var(vars, "USERNAME", &account.name.to_string_lossy());
             set_var(vars, "USERDOMAIN", &account.domain_name.to_string_lossy());
@@ -215,21 +249,59 @@ fn set_account_variables(vars: &mut HashMap<String, String>, user: &Sid) {
                 error = format!("{error:#}"),
                 "Failed to look up the elevated user's account name"
             );
-            vars.retain(|name, _| !(name.eq_ignore_ascii_case("USERNAME") || name.eq_ignore_ascii_case("USERDOMAIN")));
+            vars.retain(|name, _| !(same_var_name(name, "USERNAME") || same_var_name(name, "USERDOMAIN")));
         }
     }
 }
 
-/// Environment variable names are case-insensitive on Windows.
+/// Whether PowerShell's `-contains` and `-notcontains` treat `left` and `right` as equal.
+///
+/// Windows PowerShell compares strings in the invariant culture ignoring case, which .NET Framework runs as `CompareStringEx` with these flags.
+/// That comparison ignores characters such as the soft hyphen and folds forms such as `ˢ` and `ﬆ`, which lowercasing leaves apart.
+fn equal_as_powershell_compares(left: &str, right: &str) -> windows::core::Result<bool> {
+    use windows::Win32::Globalization::{
+        CSTR_EQUAL, CompareStringEx, LOCALE_NAME_INVARIANT, NORM_IGNORECASE, NORM_LINGUISTIC_CASING,
+    };
+
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+
+    // SAFETY: Both slices outlive the call, which reads only their elements, and the invariant locale name is a static string.
+    let result = unsafe {
+        CompareStringEx(
+            LOCALE_NAME_INVARIANT,
+            NORM_IGNORECASE | NORM_LINGUISTIC_CASING,
+            &left,
+            &right,
+            None,
+            None,
+            None,
+        )
+    };
+
+    if result.0 == 0 {
+        return Err(windows::core::Error::from_win32());
+    }
+
+    Ok(result == CSTR_EQUAL)
+}
+
+/// Whether Windows treats `left` and `right` as the name of one environment variable.
+///
+/// Windows compares the names ignoring case with its uppercase table, which covers more than ASCII letters, so `%ÉTAPE%` expands to the value of `étape`.
+fn same_var_name(left: &str, right: &str) -> bool {
+    policy_security::os_strings_match_case_insensitive(OsStr::new(left), OsStr::new(right))
+}
+
 fn var<'a>(vars: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     vars.iter()
-        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+        .find(|(candidate, _)| same_var_name(candidate, name))
         .map(|(_, value)| value.as_str())
 }
 
 /// Sets `name` to `value`, replacing the variable under any casing of its name.
 fn set_var(vars: &mut HashMap<String, String>, name: &str, value: &str) {
-    vars.retain(|candidate, _| !candidate.eq_ignore_ascii_case(name));
+    vars.retain(|candidate, _| !same_var_name(candidate, name));
     vars.insert(name.to_owned(), value.to_owned());
 }
 
@@ -263,6 +335,8 @@ pub(super) fn create_directory_with_security_descriptor(
 
 #[cfg(test)]
 mod tests {
+    use win_api_wrappers::identity::sid::Sid;
+
     use super::*;
 
     /// Variables the broker sets in an elevated process instead of taking them from the machine.
@@ -282,7 +356,7 @@ mod tests {
     fn elevated_environment_is_the_machine_environment_with_an_admin_only_profile() {
         let machine = utils::environment_block(None, false).expect("load the machine environment block");
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
         let vars = elevated.vars();
 
@@ -317,11 +391,78 @@ mod tests {
         assert!(!profile.exists(), "the profile folder is removed with the environment");
     }
 
+    // oracle: reference chocolatey/choco@194ac6262ac75571c44aa0a431c3ab6f36fa73be:src/Chocolatey.PowerShell/Helpers/EnvironmentHelper.cs:220-232 and chocolatey/choco@d310003c28c8c152552dc9fa774f3cd63a5c7819:src/chocolatey.resources/helpers/functions/Update-SessionEnvironment.ps1:69-73 read the user variables unless USERNAME is SYSTEM or COMPUTERNAME followed by $
+    // oracle: reference the same files at EnvironmentHelper.cs:258-262 and Update-SessionEnvironment.ps1:93 put back only a USERNAME that was set, after copying the machine's USERNAME, SYSTEM
+    // oracle: reference Windows PowerShell 5.1.26100 evaluating the test at Update-SessionEnvironment.ps1:70 with COMPUTERNAME set to HOST-K: it skips the user scope for each name below marked refused, other than the missing and empty ones, and reads it for each marked allowed
+    #[test]
+    fn requesters_named_like_system_get_no_local_system_chocolatey_run() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
+            .expect("build the elevated environment");
+        elevated.set_var("COMPUTERNAME", "HOST-K");
+
+        for (user, refused) in [
+            (Some("SYSTEM"), true),
+            (Some("system"), true),
+            (Some("HOST-K$"), true),
+            (Some("host-k$"), true),
+            (Some(""), true),
+            (None, true),
+            // Kelvin sign.
+            (Some("host-\u{212A}$"), true),
+            // Soft hyphen.
+            (Some("SYS\u{AD}TEM"), true),
+            // Modifier letter small s.
+            (Some("\u{2E2}ystem"), true),
+            // `st` ligature.
+            (Some("SY\u{FB06}EM"), true),
+            // Zero-width joiner and soft hyphen.
+            (Some("HOST-K\u{200D}$"), true),
+            (Some("HOST-K\u{AD}$"), true),
+            (Some("alice"), false),
+            (Some("SYSTEM2"), false),
+            (Some("HOST-K"), false),
+            (Some("SYS-TEM"), false),
+            // Long s.
+            (Some("sy\u{17F}tem"), false),
+            // Zero-width space.
+            (Some("SYS\u{200B}TEM"), false),
+            // Full-width letters.
+            (Some("\u{FF33}\u{FF39}\u{FF33}\u{FF34}\u{FF25}\u{FF2D}"), false),
+        ] {
+            elevated.vars.retain(|name, _| !name.eq_ignore_ascii_case("USERNAME"));
+            if let Some(user) = user {
+                elevated.set_var("USERNAME", user);
+            }
+
+            assert_eq!(
+                elevated.verify_refresh_keeps_profile_temp().is_err(),
+                refused,
+                "{user:?}"
+            );
+        }
+    }
+
+    // oracle: mutant formatting the requester's name with `Display`, which prints the soft hyphen invisibly so that the name reads as `SYSTEM`
+    #[test]
+    fn the_refusal_shows_the_characters_the_comparison_ignores() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let mut elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
+            .expect("build the elevated environment");
+        elevated.set_var("USERNAME", "SYS\u{AD}TEM");
+
+        let error = elevated
+            .verify_refresh_keeps_profile_temp()
+            .expect_err("Chocolatey's comparison ignores the soft hyphen");
+
+        assert!(format!("{error:#}").contains(r"SYS\u{ad}TEM"), "{error:#}");
+    }
+
     // oracle: reference powershell.exe (Windows PowerShell 5.1), run live with the elevated environment
     #[test]
     fn windows_powershell_keeps_the_elevated_module_path() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
         let machine_folders = ["SystemRoot", "ProgramFiles"].map(|name| {
             PathBuf::from(
@@ -386,7 +527,7 @@ mod tests {
     #[test]
     fn elevated_environment_names_the_requesting_user() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user())
+        let elevated = ElevatedEnvironment::create(Some(temp_dir.path()), &current_user().lookup_account(None))
             .expect("build the elevated environment");
 
         // Windows sets these at logon for the account running the tests.
@@ -409,7 +550,7 @@ mod tests {
         .expect("parse the SID");
         let mut vars = HashMap::from([("USERNAME".to_owned(), "SYSTEM".to_owned())]);
 
-        set_account_variables(&mut vars, &unknown);
+        set_account_variables(&mut vars, &unknown.lookup_account(None));
 
         assert_eq!(
             var(&vars, "USERNAME"),

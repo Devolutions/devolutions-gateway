@@ -67,6 +67,11 @@ const REPAIR_OPTIONS: NTCREATEFILE_CREATE_OPTIONS =
 /// and FILE_READ_ATTRIBUTES, which a directory's parent grants with FILE_LIST_DIRECTORY.
 const REPAIR_ACCESS: FILE_ACCESS_RIGHTS = FILE_ACCESS_RIGHTS(READ_CONTROL.0 | WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0);
 
+/// The options of an open that only renames or deletes an entry: as [`REPAIR_OPTIONS`], asynchronous, so the open needs
+/// only DELETE, which FILE_DELETE_CHILD on the parent grants whatever the entry's own DACL withholds, such as SYNCHRONIZE.
+/// NtSetInformationFile waits for the operation itself on a handle opened this way.
+const DELETION_OPTIONS: NTCREATEFILE_CREATE_OPTIONS = REPAIR_OPTIONS;
+
 const SHARE_ALL: FILE_SHARE_MODE = FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
 
 #[derive(Debug)]
@@ -294,15 +299,15 @@ pub(crate) fn create_file(
 pub(crate) fn rename(parent: &Dir, path: &Utf8Path, from: &str, to: &str, replace: Replace) -> Result<()> {
     validate_name(path, from)?;
     validate_name(path, to)?;
-    let source = open_entry(
-        parent.handle(),
-        path,
-        from,
-        FILE_ACCESS_RIGHTS(DELETE.0 | SYNCHRONIZE.0),
-        SHARE_ALL,
-        "open entry",
-    )?
-    .ok_or_else(|| Error::io(path, "open entry", io::Error::from(io::ErrorKind::NotFound)))?;
+    let request = Request {
+        access: DELETE,
+        share: SHARE_ALL,
+        disposition: FILE_OPEN,
+        options: DELETION_OPTIONS,
+        attributes: FILE_FLAGS_AND_ATTRIBUTES(0),
+        descriptor: None,
+    };
+    let source = nt::create(parent.handle(), from, &request).map_err(|error| Error::io(path, "open entry", error))?;
     nt::rename(source.as_handle(), parent.handle(), to, replace == Replace::Allow)
         .map_err(|error| Error::io(path, "rename entry", error))
 }
@@ -330,12 +335,10 @@ pub(crate) fn persist(
 pub(crate) fn remove_file(parent: &Dir, path: &Utf8Path, name: &str) -> Result<bool> {
     validate_name(path, name)?;
     let request = Request {
-        access: FILE_ACCESS_RIGHTS(DELETE.0 | SYNCHRONIZE.0),
+        access: DELETE,
         share: SHARE_ALL,
         disposition: FILE_OPEN,
-        options: NTCREATEFILE_CREATE_OPTIONS(
-            FILE_NON_DIRECTORY_FILE.0 | FILE_OPEN_REPARSE_POINT.0 | FILE_SYNCHRONOUS_IO_NONALERT.0,
-        ),
+        options: NTCREATEFILE_CREATE_OPTIONS(DELETION_OPTIONS.0 | FILE_NON_DIRECTORY_FILE.0),
         attributes: FILE_FLAGS_AND_ATTRIBUTES(0),
         descriptor: None,
     };

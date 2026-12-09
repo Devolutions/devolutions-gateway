@@ -16,7 +16,7 @@ use now_policy_api::{
 
 mod receipt;
 mod validation;
-mod windows;
+pub(crate) mod windows;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ReloadCause {

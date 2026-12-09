@@ -432,7 +432,7 @@ impl PsuAgent {
 }
 
 fn psu_endpoint(server_url: &str, settings: &ConnectionSettings) -> Result<Endpoint, tonic::transport::Error> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // HTTP/2 PINGs detect a silently dropped connection (for example, after a NAT or firewall idle timeout)
     // even when no job is running, and make the pending stream read fail so the agent reconnects. No request timeout

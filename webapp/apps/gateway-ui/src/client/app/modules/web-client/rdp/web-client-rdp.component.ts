@@ -1,5 +1,12 @@
 import { Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
-import { Backend, displayControl, kdcProxyUrl, preConnectionBlob, RdpFile } from '@devolutions/iron-remote-desktop-rdp';
+import {
+  Backend,
+  type Credentials,
+  credentialsCallback,
+  displayControl,
+  preConnectionBlob,
+  RdpFile,
+} from '@devolutions/iron-remote-desktop-rdp';
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
@@ -7,16 +14,16 @@ import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { IronRDPConnectionParameters } from '@shared/interfaces/connection-params.interfaces';
 import { RdpFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { DesktopSize } from '@shared/models/desktop-size';
-import { ExtractedHostnamePort, ExtractedUsernameDomain } from '@shared/services/utils/string.service';
+import { ExtractedHostnamePort } from '@shared/services/utils/string.service';
 import { UtilsService } from '@shared/services/utils.service';
 import { DefaultRDPPort, WebClientService } from '@shared/services/web-client.service';
 import { WebSessionService } from '@shared/services/web-session.service';
 import { MessageService } from 'primeng/api';
-import { debounceTime, EMPTY, from, noop, Observable, of, Subscription, throwError } from 'rxjs';
+import { debounceTime, EMPTY, firstValueFrom, from, noop, Observable, of, Subscription, throwError } from 'rxjs';
 import { catchError, map, switchMap, takeUntil, tap } from 'rxjs/operators';
 import '@devolutions/iron-remote-desktop/iron-remote-desktop.js';
 import { ActivatedRoute } from '@angular/router';
-import { SessionTerminationInfo } from '@devolutions/iron-remote-desktop';
+import { type CredentialsRequirement, SessionTerminationInfo } from '@devolutions/iron-remote-desktop';
 import { DVL_RDP_ICON, JET_RDP_URL } from '@gateway/app.constants';
 import { AnalyticService, ProtocolString } from '@gateway/shared/services/analytic.service';
 import { ComponentResizeObserverService } from '@shared/services/component-resize-observer.service';
@@ -138,8 +145,7 @@ export class WebClientRdpComponent
     parameters
       .pipe(
         takeUntil(this.destroyed$),
-        switchMap((params) => this.fetchTokens(params)),
-        switchMap((params) => this.webClientService.generateKdcProxyUrl(params)),
+        switchMap((params) => this.webClientService.fetchRdpToken(params)),
         catchError((error) => {
           this.handleError(error.message);
           return EMPTY;
@@ -154,19 +160,15 @@ export class WebClientRdpComponent
     return from(this.webSessionService.getWebSession(this.webSessionId)).pipe(
       map((currentWebSession) => {
         this.formData = currentWebSession.data as RdpFormDataInput;
-        this.sessionInfoUsername = this.formData.username;
-        this.refreshSessionInfo();
       }),
     );
   }
 
   private fetchParameters(formData: RdpFormDataInput): Observable<IronRDPConnectionParameters> {
-    const { hostname, password, enableDisplayControl, preConnectionBlob, kdcUrl } = formData;
+    const { hostname, enableDisplayControl, preConnectionBlob, kdcUrl } = formData;
 
     const extractedHostData: ExtractedHostnamePort = this.utils.string.extractHostnameAndPort(hostname, DefaultRDPPort);
-    const extractedData: ExtractedUsernameDomain = this.utils.string.extractDomain(this.formData.username);
     const gatewayAddress = this.getGatewayWebSocketUrl(JET_RDP_URL);
-    this.sessionInfoUsername = extractedData.username;
     this.sessionInfoUrl = this.toUserFacingUrl(gatewayAddress);
     this.refreshSessionInfo();
 
@@ -174,11 +176,8 @@ export class WebClientRdpComponent
       this.webClientService.getDesktopSize(this.formData) ?? this.webSessionService.getWebSessionScreenSizeSnapshot();
 
     const connectionParameters: IronRDPConnectionParameters = {
-      username: extractedData.username,
-      password,
       host: extractedHostData.hostname,
       port: extractedHostData.port,
-      domain: extractedData.domain,
       gatewayAddress: gatewayAddress,
       screenSize: desktopScreenSize,
       enableDisplayControl,
@@ -210,8 +209,6 @@ export class WebClientRdpComponent
       return throwError(() => new Error('Invalid configuration: `ClearTextPassword` is not provided'));
     }
 
-    const extractedUsernameDomain: ExtractedUsernameDomain = this.utils.string.extractDomain(username);
-    this.sessionInfoUsername = extractedUsernameDomain.username;
     this.sessionInfoUrl = this.toUserFacingUrl(this.getWebSocketUrl());
     this.refreshSessionInfo();
 
@@ -219,11 +216,9 @@ export class WebClientRdpComponent
     const screenSize: DesktopSize = this.webSessionService.getWebSessionScreenSizeSnapshot();
 
     const connectionParameters: IronRDPConnectionParameters = {
-      username: extractedUsernameDomain.username,
-      password,
+      credentials: { username, password },
       host,
       port,
-      domain: extractedUsernameDomain.domain,
       gatewayAddress: this.getWebSocketUrl(),
       screenSize,
       kdcProxyUrl,
@@ -234,10 +229,38 @@ export class WebClientRdpComponent
     return of(connectionParameters);
   }
 
-  private fetchTokens(params: IronRDPConnectionParameters): Observable<IronRDPConnectionParameters> {
-    return this.webClientService
-      .fetchRdpToken(params)
-      .pipe(switchMap((updatedParams) => this.webClientService.fetchKdcToken(updatedParams)));
+  /**
+   * Returns the credentials to log on with, asking the user unless the `.rdp` file supplied them.
+   * With a KDC URL, the KDC token is fetched here: the gateway issues it for one realm, which is known only once the user has entered the domain.
+   */
+  private async logonCredentials(
+    params: IronRDPConnectionParameters,
+    requirement: CredentialsRequirement,
+  ): Promise<Credentials> {
+    const entered = params.credentials ?? (await this.promptCredentials(requirement, params.host));
+    const { username, domain } = this.utils.string.extractDomain(entered.username ?? '');
+    this.sessionInfoUsername = username;
+    this.refreshSessionInfo();
+
+    // An `.rdp` file names its KDC proxy URL; the form names a KDC, for which the gateway issues one.
+    let kdcProxyUrl = params.kdcProxyUrl;
+    if (params.kdcUrl) {
+      try {
+        const withKdcToken = await firstValueFrom(
+          this.webClientService
+            .fetchKdcToken({ ...params, domain })
+            .pipe(switchMap((updated) => this.webClientService.generateKdcProxyUrl(updated))),
+        );
+        kdcProxyUrl = withKdcToken.kdcProxyUrl;
+      } catch (error: unknown) {
+        // The request fails with an `HttpErrorResponse`, which is not an `Error`, so the RDP client would report only its type.
+        const reason =
+          typeof error === 'object' && error !== null && 'message' in error ? String(error.message) : String(error);
+        throw new Error(`Failed to fetch KDC token: ${reason}`);
+      }
+    }
+
+    return { username, password: entered.password ?? '', domain: domain || undefined, kdcProxyUrl };
   }
 
   private getWebSocketUrl(): string {
@@ -255,15 +278,10 @@ export class WebClientRdpComponent
   protected callConnect(connectionParameters: IronRDPConnectionParameters): void {
     const configBuilder = this.remoteClient
       .configBuilder()
-      .withUsername(connectionParameters.username)
-      .withPassword(connectionParameters.password)
       .withDestination(connectionParameters.host)
       .withProxyAddress(connectionParameters.gatewayAddress)
-      .withAuthToken(connectionParameters.token);
-
-    if (connectionParameters.domain != null) {
-      configBuilder.withServerDomain(connectionParameters.domain);
-    }
+      .withAuthToken(connectionParameters.token)
+      .withExtension(credentialsCallback((requirement) => this.logonCredentials(connectionParameters, requirement)));
 
     if (connectionParameters.screenSize != null) {
       configBuilder.withDesktopSize(connectionParameters.screenSize);
@@ -276,10 +294,6 @@ export class WebClientRdpComponent
 
     if (connectionParameters.preConnectionBlob != null) {
       configBuilder.withExtension(preConnectionBlob(connectionParameters.preConnectionBlob));
-    }
-
-    if (connectionParameters.kdcProxyUrl != null) {
-      configBuilder.withExtension(kdcProxyUrl(connectionParameters.kdcProxyUrl));
     }
 
     const config = configBuilder.build();

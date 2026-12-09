@@ -25,7 +25,8 @@ fastrand = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process"] }
+test-utils.path = "../crates/test-utils"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process", "io-util"] }
 tokio-util = "0.7"
 typed-builder = "0.21"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
@@ -35,6 +36,7 @@ agent-sysevent-codes.path = "../crates/agent-sysevent-codes"
 agent-tunnel = { path = "../crates/agent-tunnel", features = ["test-utils"] }
 agent-tunnel-proto = { path = "../crates/agent-tunnel-proto", features = ["serde"] }
 base64 = "0.23"
+bytes = "1"
 cadeau = { version = "0.5.4", features = ["dlopen"] }
 camino = "1"
 devolutions-gateway-task = { path = "../crates/devolutions-gateway-task" }
@@ -53,20 +55,19 @@ nonempty = "0.12"
 private-fs.path = "../crates/private-fs"
 picky = { version = "7.0.0-rc.25", default-features = false, features = ["jose"] }
 proxy-socks = { path = "../crates/proxy-socks" }
-quinn = "0.11"
-rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+quinn = { version = "0.11", default-features = false, features = ["bloom", "log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rstest = "0.25"
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 rustls-pemfile = "2"
 rustls-pki-types = "1"
 serde_json = "1"
 sysevent.path = "../crates/sysevent"
 sysevent-codes.path = "../crates/sysevent-codes"
 tempfile = "3"
-test-utils.path = "../crates/test-utils"
 time = { version = "0.3", default-features = false, features = ["std", "parsing"] }
-tokio-rustls = { version = "0.26", features = ["ring"] }
+tokio-rustls = "0.26"
 uuid = { version = "1", features = ["v4"] }
 video-streamer.path = "../crates/video-streamer"
 webm-iterable = "0.7"

@@ -6,6 +6,8 @@ use video_streamer::{CompactOutcome, SkipReason, compact_webm};
 use webm_iterable::WebmIterator;
 use webm_iterable::matroska_spec::{Master, MatroskaSpec, SimpleBlock};
 
+use super::init_xmf;
+
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
 
@@ -80,13 +82,6 @@ fn decode_all(path: &Path) -> usize {
         }
     }
     frame_count
-}
-
-/// These tests only run on request (`--ignored`), so a missing library is a setup error, not a reason to pass.
-fn init_xmf() {
-    let path = std::env::var("DGATEWAY_LIB_XMF_PATH").expect("DGATEWAY_LIB_XMF_PATH points at the XMF library");
-    // SAFETY: No initialisation or termination routine in the XMF library we should worry about for preconditions.
-    unsafe { cadeau::xmf::init(&path) }.expect("load XMF");
 }
 
 fn block_timestamps_ms(webm_bytes: &[u8]) -> Vec<u64> {

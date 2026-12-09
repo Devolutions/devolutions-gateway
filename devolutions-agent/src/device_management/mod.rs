@@ -1,10 +1,14 @@
 //! Handles device-management requests for UniGetUI discovery, package inventory and software catalogs.
 
+#[cfg(windows)]
+mod catalog;
 mod context;
 #[cfg(windows)]
 mod operation;
 #[cfg(any(windows, test))]
 mod operation_journal;
+#[cfg(windows)]
+mod ownership;
 #[cfg(any(windows, test))]
 mod rescan;
 #[cfg(any(windows, test))]
@@ -41,12 +45,23 @@ pub const CAPABILITY: &str = "device_management";
 const MAX_INVENTORY_PART_BYTES: usize = 60_000;
 const MAX_CHANNEL_ENVELOPE_BYTES: usize = 65_536;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Snapshot {
     packages: Vec<InstalledPackage>,
     managers: Vec<PackageManager>,
     sources: Vec<PackageSource>,
 }
+
+/// Longest wait for the ownership checks of one inventory reply.
+#[cfg(windows)]
+const OWNERSHIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Most ownership workers that may run at once, including workers whose request already timed out.
+#[cfg(windows)]
+const MAX_OWNERSHIP_WORKERS: usize = 4;
+
+#[cfg(windows)]
+static OWNERSHIP_WORKERS: Semaphore = Semaphore::const_new(MAX_OWNERSHIP_WORKERS);
 
 /// Maximum number of concurrent workers for each class of device-management request.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
@@ -132,7 +147,9 @@ pub(crate) fn handle(
         if *shutdown.borrow() {
             return;
         }
-        let is_operation = matches!(&request, Request::PackageOperation(_));
+        let settles_through_shutdown = settles_through_shutdown(&request);
+        #[cfg(windows)]
+        let catalog_shutdown = shutdown.clone();
         let processing = async move {
             match request {
                 Request::SyncInventory(request) => {
@@ -154,16 +171,36 @@ pub(crate) fn handle(
                     }
                 }
                 Request::CatalogSync(request) => {
-                    reporter.send(Some(id), catalog_unavailable_report(request.revision));
+                    // UNTESTED: revisions are kept for the sending authority, so this passes `authority_id`, never the
+                    // receiving identity, whose successor would otherwise accept a stale request the outgoing one left
+                    // queued.
+                    // Tests call `catalog::sync` directly; when changing this, keep the authority's ID here.
+                    #[cfg(windows)]
+                    let response = sync_catalog(authority_id, request, catalog_shutdown).await;
+                    #[cfg(not(windows))]
+                    let response = catalog_unavailable_report(request.revision);
+                    reporter.send(Some(id), response);
                 }
             }
         };
-        finish_request(is_operation, processing, shutdown).await;
+        finish_request(settles_through_shutdown, processing, shutdown).await;
     });
 }
 
-async fn finish_request(is_operation: bool, processing: impl Future<Output = ()>, mut shutdown: watch::Receiver<bool>) {
-    if is_operation {
+/// Reports whether a request runs to its end once started, even when its identity's workers are shutting down.
+///
+/// A package operation must settle its journal entry, and a catalog synchronization runs a blocking job that dropping its
+/// future would not stop, so its worker permit is held until that job ends.
+fn settles_through_shutdown(request: &Request) -> bool {
+    matches!(request, Request::PackageOperation(_) | Request::CatalogSync(_))
+}
+
+async fn finish_request(
+    settles_through_shutdown: bool,
+    processing: impl Future<Output = ()>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if settles_through_shutdown {
         processing.await;
     } else {
         tokio::select! {
@@ -219,6 +256,47 @@ fn report(report: Report) -> DeviceManagementReport {
     DeviceManagementReport { report: Some(report) }
 }
 
+/// Applies a catalog synchronization, and reports whether the catalog is left as it asks.
+///
+/// Dropping the returned future doesn't stop a synchronization already started, so it is cancelled once `shutdown`
+/// says the identity's workers are stopping, before it changes anything.
+#[cfg(windows)]
+async fn sync_catalog(
+    authority_id: Uuid,
+    request: agent_channel_proto::CatalogSync,
+    shutdown: watch::Receiver<bool>,
+) -> DeviceManagementReport {
+    let revision = request.revision;
+    let applied = tokio::task::spawn_blocking(move || {
+        let locations = catalog::Locations::system()?;
+        catalog::sync(&locations, &catalog::Rules::system(), authority_id, request, &|| {
+            *shutdown.borrow()
+        })
+    })
+    .await
+    .context("software catalog synchronization task failed")
+    .and_then(|applied| applied);
+    catalog_report(revision, applied)
+}
+
+/// Reports `applied`, the outcome of synchronizing `revision`, as the result that tells the authority whether to retry.
+#[cfg(any(windows, test))]
+fn catalog_report(revision: i64, applied: anyhow::Result<()>) -> DeviceManagementReport {
+    let (ok, error) = match applied {
+        Ok(()) => {
+            debug!(revision, "Applied software catalog");
+            (true, String::new())
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            warn!(revision, %error, "Software catalog synchronization failed");
+            (false, error)
+        }
+    };
+    report(Report::CatalogSyncResult(CatalogSyncResult { revision, ok, error }))
+}
+
+#[cfg(not(windows))]
 fn catalog_unavailable_report(revision: i64) -> DeviceManagementReport {
     report(Report::CatalogSyncResult(CatalogSyncResult {
         revision,
@@ -518,7 +596,38 @@ async fn collect_inventory(
         .request("GetInventorySnapshot", serde_json::json!({}))
         .await
         .context("safe UniGetUI inventory snapshot is unavailable")?;
-    unigetui::parse_snapshot(snapshot)
+    // UNTESTED: `parse_evidence` and `parse_snapshot` both keep the order of `installedPackages`, so each row's evidence lines up with that row; a parser that reorders or drops rows without changing the count would attach one row's installation to another.
+    // Tests cover each parser alone; check that neither sorts or filters rows when changing either.
+    let evidence = ownership::parse_evidence(&snapshot);
+    let snapshot = unigetui::parse_snapshot(snapshot)?;
+
+    // UNTESTED: Every inventory reply passes through the ownership proof, and a row keeps the unknown scope `parse_snapshot` gave it unless the proof replaces it.
+    // Tests reach neither UniGetUI nor the registry here; check that no other path builds an inventory reply when changing this function.
+    let user_sid = endpoint.user_sid().clone();
+    let session_id = endpoint.session_id();
+    let unproven = snapshot.clone();
+    // UNTESTED: An install folder behind a link to an unresponsive share can stall a worker past the request, so at most `MAX_OWNERSHIP_WORKERS` workers run at once, a worker starts no folder lookup once the timeout has passed, and a reply that finds no worker free or waits too long reports every row as unknown.
+    // Check that a worker keeps its slot until it exits and that the timeout still bounds the request when changing this function.
+    let Ok(slot) = OWNERSHIP_WORKERS.try_acquire() else {
+        warn!("Too many ownership checks are still running; every package reports an unknown scope");
+        return Ok(unproven);
+    };
+    let deadline = std::time::Instant::now() + OWNERSHIP_TIMEOUT;
+    let classified = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut snapshot = snapshot;
+        ownership::classify_device_rows(&user_sid, session_id, deadline, &mut snapshot.packages, &evidence);
+        // Rows checked after the deadline were skipped, so a later row could have shared an installation with a proven one.
+        (std::time::Instant::now() < deadline).then_some(snapshot)
+    });
+    match tokio::time::timeout(OWNERSHIP_TIMEOUT, classified).await {
+        Ok(Ok(Some(classified))) => Ok(classified),
+        Ok(Ok(None)) | Err(_) => {
+            warn!("Ownership checks timed out; every package reports an unknown scope");
+            Ok(unproven)
+        }
+        Ok(Err(error)) => Err(error).context("ownership worker failed"),
+    }
 }
 
 #[cfg(not(windows))]
@@ -759,7 +868,42 @@ mod tests {
         assert!(sent.is_empty());
     }
 
+    // An authority retries a revision until the Agent reports it applied, so a failure reported as success stops retries.
+    // oracle: reference Devolutions/RDM@90dbb49ba1ba:DVLS/Server/server/Common/V2/Infractructure/Persistence/DeviceManagementCatalogDeploymentDataStore.cs
+    #[test]
+    fn a_failed_catalog_synchronization_is_reported_as_failed_for_its_revision() {
+        let Some(Report::CatalogSyncResult(result)) =
+            catalog_report(42, Err(anyhow::anyhow!("catalog directory is locked"))).report
+        else {
+            panic!("expected a catalog synchronization result");
+        };
+        assert_eq!(result.revision, 42);
+        assert!(!result.ok);
+        assert!(result.error.contains("catalog directory is locked"));
+    }
+
+    // oracle: reference Devolutions/RDM@90dbb49ba1ba:DVLS/Server/server/Common/V2/Infractructure/Persistence/DeviceManagementCatalogDeploymentDataStore.cs
+    #[test]
+    fn an_applied_catalog_synchronization_is_reported_as_applied_for_its_revision() {
+        let Some(Report::CatalogSyncResult(result)) = catalog_report(43, Ok(())).report else {
+            panic!("expected a catalog synchronization result");
+        };
+        assert_eq!(result.revision, 43);
+        assert!(result.ok);
+        assert!(result.error.is_empty());
+    }
+
+    // A catalog synchronization's blocking job outlives a dropped future, so its permit must outlive the job.
+    // oracle: mutant a catalog synchronization dropped at shutdown while its blocking job still runs
+    #[test]
+    fn a_catalog_synchronization_runs_to_its_end_through_shutdown() {
+        assert!(settles_through_shutdown(&Request::CatalogSync(
+            agent_channel_proto::CatalogSync::default()
+        )));
+    }
+
     // oracle: mutant unavailable catalog synchronization is reported as successful
+    #[cfg(not(windows))]
     #[test]
     fn catalog_sync_is_reported_unavailable() {
         let response = catalog_unavailable_report(42);
