@@ -603,13 +603,6 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.ref }}
 
-      - name: Setup Rust cache
-        if: ${{ needs.preflight.outputs.rust-cache == 'true' }}
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          save: ${{ needs.preflight.outputs.rust-cache-save }}
-          key: dev
-
       - name: Configure runner
         run: docker info
 
