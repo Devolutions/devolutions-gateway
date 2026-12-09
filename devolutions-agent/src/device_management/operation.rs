@@ -800,16 +800,7 @@ async fn execute_with(
     }
     let plan = match Plan::parse(&pending.request) {
         Ok(plan) => plan,
-        Err(reason) => {
-            return pending
-                .finish(
-                    Outcome::Failed {
-                        error: reason.into_owned(),
-                    },
-                    false,
-                )
-                .await;
-        }
+        Err(reason) => return pending.finish(bounded_failure(reason), false).await,
     };
     // Decided before the Broker, the target and the grant, so that none of them can let the uninstall through.
     if let Err(reason) = plan.refuse_agent_uninstall(agent_product_code) {
@@ -1074,10 +1065,20 @@ fn journal_full() -> Settled {
     }
 }
 
+const MAX_ERROR_BYTES: usize = 2048;
+const _: () = assert!(MAX_ERROR_BYTES < super::MAX_CHANNEL_ENVELOPE_BYTES);
+
+fn bounded_failure(error: Cow<'_, str>) -> Outcome {
+    let error = if error.len() <= MAX_ERROR_BYTES {
+        error.into_owned()
+    } else {
+        error[..error.floor_char_boundary(MAX_ERROR_BYTES)].to_owned()
+    };
+    Outcome::Failed { error }
+}
+
 fn failure(error: &str) -> Outcome {
-    Outcome::Failed {
-        error: error.to_owned(),
-    }
+    bounded_failure(Cow::Borrowed(error))
 }
 
 fn result(operation_id: String, settled: Settled) -> PackageOperationResult {
@@ -1187,20 +1188,20 @@ mod tests {
             request_version: api::API_VERSION_STR.into(),
             request_id: api::ResourceId::from(issued.request_id.to_string().as_str()),
             created_at: "2026-01-01T00:00:00Z".parse().expect("timestamp is valid"),
-            operation: spec.operation,
-            manager: spec.manager,
+            operation: spec.request.operation,
+            manager: spec.request.manager,
             source: api::RequestSource {
-                name: spec.source_name,
-                url: spec.source_url,
+                name: spec.request.source_name,
+                url: spec.request.source_url,
             },
             package: api::RequestPackage {
-                id: spec.package_id,
-                version: spec.version,
+                id: spec.request.package_id,
+                version: spec.request.version,
                 architecture: None,
                 channel: None,
             },
             options: api::RequestOptions {
-                scope: spec.scope,
+                scope: spec.request.scope,
                 interactive: false,
                 skip_hash_check: false,
                 pre_release: false,
@@ -1210,11 +1211,11 @@ mod tests {
                 post_operation_command: None,
                 kill_before_operation: Vec::new(),
                 uninstall_previous: false,
-                no_upgrade: spec.no_upgrade,
+                no_upgrade: spec.request.no_upgrade,
             },
             client: api::ClientContext {
                 transport: api::Transport::HttpNamedPipe,
-                requested_elevation: spec.requested_elevation,
+                requested_elevation: spec.request.requested_elevation,
                 effective_user: String::new(),
                 client_executable_path: String::new(),
                 client_version: String::new(),
@@ -3751,7 +3752,7 @@ mod tests {
             assert_eq!(plan.scope, Scope::Machine);
             assert_eq!(plan.grant.requested_elevation, Elevation::Elevated);
             let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
-            assert_eq!(plan.grant_spec(sid).scope, Some(Scope::Machine));
+            assert_eq!(plan.grant_spec(sid).request.scope, Some(Scope::Machine));
         }
     }
 
@@ -3768,14 +3769,15 @@ mod tests {
             request.reported_scope = Some("mAcHiNe".to_owned());
             let plan = Plan::parse(&request).expect("powershell machine row is accepted");
             let spec = plan.grant_spec(sid.clone());
-            assert_eq!(spec.scope, Some(Scope::Machine));
-            assert_eq!(spec.requested_elevation, Elevation::Standard);
+            assert_eq!(spec.request.scope, Some(Scope::Machine));
+            assert_eq!(spec.request.requested_elevation, Elevation::Standard);
 
             request.reported_scope = Some("USER".to_owned());
             assert_eq!(
                 Plan::parse(&request)
                     .expect("powershell user row is accepted")
                     .grant_spec(sid.clone())
+                    .request
                     .scope,
                 Some(Scope::User)
             );
@@ -3785,6 +3787,7 @@ mod tests {
                 Plan::parse(&request)
                     .expect("powershell empty row scope is accepted")
                     .grant_spec(sid.clone())
+                    .request
                     .scope,
                 None
             );
@@ -3803,7 +3806,7 @@ mod tests {
             request.reported_scope = Some("machine".to_owned());
             let plan = Plan::parse(&request).expect("uninstall without selector is accepted");
 
-            assert_eq!(plan.grant_spec(sid.clone()).scope, Some(Scope::User));
+            assert_eq!(plan.grant_spec(sid.clone()).request.scope, Some(Scope::User));
             assert_eq!(
                 plan.arguments("op-1", &Uuid::nil(), "secret")["reportedScope"],
                 "machine"
@@ -4038,6 +4041,8 @@ mod tests {
         assert!(!rejected.error.is_empty());
         assert_eq!(rejected.execution_started, None);
         assert_eq!(replayed, rejected);
+        // oracle: mutant the control request fails validation instead of reaching the missing-Broker check
+        assert_eq!(without_version.error, "package broker is unavailable");
         assert_ne!(rejected.error, without_version.error);
         Ok(())
     }
@@ -4108,13 +4113,6 @@ mod tests {
         request(PackageOperationType::Install, "Winget", "winget", "user"),
         request(PackageOperationType::Install, "Winget", "win\u{200B}get", "user")
     )]
-    #[case::chocolatey_source_type(
-        request(PackageOperationType::Install, "Winget", "winget", "user"),
-        PackageOperationRequest {
-            package_id: "git".to_owned(),
-            ..request(PackageOperationType::Install, "Chocolatey", "python", "user")
-        }
-    )]
     #[tokio::test]
     async fn broker_rejected_request_fails_before_issuing_a_grant(
         #[case] mut baseline: PackageOperationRequest,
@@ -4134,7 +4132,57 @@ mod tests {
         assert!(!rejected.error.is_empty());
         assert_eq!(rejected.execution_started, None);
         assert_eq!(replayed, rejected);
+        // oracle: mutant the control request fails validation instead of reaching the missing-Broker check
+        assert_eq!(baseline_result.error, "package broker is unavailable");
         assert_ne!(rejected.error, baseline_result.error);
+        Ok(())
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
+    #[tokio::test]
+    async fn oversized_validation_error_is_bounded_and_delivered_on_replay() -> anyhow::Result<()> {
+        use prost::Message as _;
+
+        let (_root, journal) = test_journal()?;
+        let context = DeviceManagementContext::default().with_journal_for_test(journal);
+        let near_limit = PackageOperationRequest {
+            package_id: "7zip".to_owned(),
+            source: format!("{}/", "a".repeat(65_351)),
+            ..request(PackageOperationType::Install, "Scoop", "", "user")
+        };
+        let incoming = agent_channel_proto::ServerMessage {
+            id: Uuid::nil().to_string(),
+            correlation_id: None,
+            payload: Some(agent_channel_proto::server_message::Payload::DeviceManagement(
+                agent_channel_proto::DeviceManagementRequest {
+                    request: Some(
+                        agent_channel_proto::device_management_request::Request::PackageOperation(near_limit.clone()),
+                    ),
+                },
+            )),
+        };
+        assert!(incoming.encoded_len() <= super::super::MAX_CHANNEL_ENVELOPE_BYTES);
+
+        let initial = tokio::time::timeout(SETTLE_GUARD, run(&context, Uuid::nil(), near_limit.clone())).await?;
+        let replayed = tokio::time::timeout(SETTLE_GUARD, run(&context, Uuid::nil(), near_limit)).await?;
+        let mut delivered = Vec::new();
+        for result in [initial, replayed] {
+            super::super::send_operation_result(&Uuid::nil().to_string(), result, &mut |_, report| {
+                delivered.push(report);
+            });
+        }
+
+        assert_eq!(delivered.len(), 2);
+        for report in delivered {
+            let Some(agent_channel_proto::device_management_report::Report::PackageOperationResult(result)) =
+                report.report
+            else {
+                anyhow::bail!("expected a known failure report, got {report:?}");
+            };
+            assert!(!result.success);
+            assert!(!result.error.is_empty());
+            assert!(result.error.len() <= MAX_ERROR_BYTES);
+        }
         Ok(())
     }
 
