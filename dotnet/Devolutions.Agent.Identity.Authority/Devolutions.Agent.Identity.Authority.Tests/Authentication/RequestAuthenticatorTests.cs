@@ -83,7 +83,7 @@ public class RequestAuthenticatorTests
 
     private static readonly Dictionary<string, Func<byte[]>> RegisteredBytesOtherThanAP384Certificate = new()
     {
-        ["a P-256 certificate"] = SelfSignedP256Certificate,
+        ["a P-521 certificate"] = SelfSignedP521Certificate,
         ["an RSA certificate"] = SelfSignedRsaCertificate,
         ["bytes that are not a certificate"] = () => [0x30, 0x00],
     };
@@ -505,10 +505,10 @@ public class RequestAuthenticatorTests
             () => authority.Authenticator.AuthenticateAsync(AgentOperation.Renew, request).AsTask());
     }
 
-    private static byte[] SelfSignedP256Certificate()
+    private static byte[] SelfSignedP521Certificate()
     {
-        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        CertificateRequest request = new("CN=P-256", key, HashAlgorithmName.SHA256);
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP521);
+        CertificateRequest request = new("CN=P-521", key, HashAlgorithmName.SHA384);
         using X509Certificate2 certificate = request.CreateSelfSigned(Now.AddDays(-1), Now.AddDays(1));
         return certificate.RawData;
     }

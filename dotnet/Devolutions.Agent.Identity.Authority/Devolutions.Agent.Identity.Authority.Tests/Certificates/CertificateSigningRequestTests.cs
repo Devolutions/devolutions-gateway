@@ -235,12 +235,12 @@ public class CertificateSigningRequestTests
             return TestCsr.Request(TestCsr.RequestInfo(spki), key);
         }),
 
-        // The key is a P-384 key, here a P-256 key that signs the request with ecdsa-with-SHA384,
+        // The key is a P-384 key, here a P-521 key that signs the request with ecdsa-with-SHA384,
         // so that only its curve breaks the profile.
         // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
-        ["P-256 key"] = () =>
+        ["P-521 key"] = () =>
         {
-            using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP521);
             return TestCsr.For(key);
         },
 

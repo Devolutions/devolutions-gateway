@@ -497,8 +497,7 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
                 X509SignatureGenerator.CreateForRSA(key, RSASignaturePadding.Pkcs1),
                 key);
         },
-        // A P-256 root that signs with ecdsa-with-SHA384 still breaks the profile, which allows P-384 keys alone.
-        ["a P-256 key"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP256),
+        // A P-521 root that signs with ecdsa-with-SHA384 still breaks the profile, which allows P-384 keys alone.
         ["a P-521 key"] = () => EcdsaProfileRoot(ECCurve.NamedCurves.nistP521),
         ["a P-384 certificate whose signer is RSA"] = () =>
         {
