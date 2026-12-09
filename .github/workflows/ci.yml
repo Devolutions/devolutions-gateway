@@ -951,8 +951,8 @@ jobs:
 
   devolutions-gateway:
     name: devolutions-gateway [${{ matrix.os }} ${{ matrix.arch }}]
-    # Runs when the web app job is skipped for a fork, but not for a docs-only pull request.
-    if: ${{ always() && needs.preflight.outputs.docs-only != 'true' }}
+    # Runs when the web app job is skipped for a fork, but not for a docs-only pull request or a cancelled run.
+    if: ${{ !cancelled() && needs.preflight.outputs.docs-only != 'true' }}
     needs: [preflight, devolutions-gateway-powershell, devolutions-gateway-webapp]
     runs-on: ${{ matrix.runner }}
     strategy:
