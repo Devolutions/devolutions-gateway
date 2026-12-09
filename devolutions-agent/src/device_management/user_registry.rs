@@ -660,44 +660,36 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reopen_waits_for_a_child_that_still_holds_the_lock() {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::process::CommandExt as _;
-        use std::process::Command;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::process::{Command, Stdio};
 
         let dir = registry_dir();
         let registry = open(&dir).expect("open registry");
-        let (mut forked, forked_tx) = std::io::pipe().expect("forked pipe");
-        let (exec_gate, mut gate) = std::io::pipe().expect("gate pipe");
-        let (forked_fd, gate_fd) = (forked_tx.as_raw_fd(), exec_gate.as_raw_fd());
 
-        // The child stops between fork and exec, so it holds a copy of the lock's descriptor until the gate opens.
-        // The thread owns the notification writer, so a failure to spawn closes it and the read below reports EOF.
-        std::thread::spawn(move || {
-            let _notify = forked_tx;
-            let hook = move || {
-                let mut byte = 0u8;
-                // SAFETY: `byte` is one writable byte, and `write` is async-signal-safe.
-                unsafe { libc::write(forked_fd, (&raw const byte).cast(), 1) };
-                // SAFETY: `byte` is one writable byte, and `read` is async-signal-safe.
-                unsafe { libc::read(gate_fd, (&raw mut byte).cast(), 1) };
-                Ok(())
-            };
-            let mut command = Command::new("true");
-            // SAFETY: The hook only calls `write` and `read`, which are async-signal-safe.
-            unsafe { command.pre_exec(hook) };
-            command.status().expect("run child")
-        });
-        forked.read_exact(&mut [0]).expect("child forked");
-
+        // Unlike the registry's own descriptor, this duplicate stays open across `exec`, so the child keeps it.
+        // The child reads its standard input until it closes, and only this process holds that pipe's writer.
+        // SAFETY: `dup` has no memory-safety preconditions, and the registry's descriptor is open.
+        let raw = unsafe { libc::dup(registry._lock.as_raw_fd()) };
+        assert!(raw >= 0, "duplicate the lock descriptor");
+        // SAFETY: `raw` is a descriptor that `dup` just returned and nothing else owns.
+        let copy = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        drop(copy);
         drop(registry);
-        // The gate opens only once the lock was seen held, so the reopen succeeds only by retrying.
+
+        // The child exits only once the lock was seen held, so the reopen succeeds only by retrying.
         let mut conflicts = 0;
         reopen_with(&dir, || {
             conflicts += 1;
-            gate.write_all(&[0]).expect("open gate");
+            drop(child.stdin.take());
         })
-        .expect("reopen registry once the child has exec'd");
+        .expect("reopen registry once the child has exited");
         assert!(conflicts >= 1, "the child's copy kept the lock after the drop");
+        child.wait().expect("wait for child");
     }
 
     // oracle: spec MS-DTYP §2.4.2.1
