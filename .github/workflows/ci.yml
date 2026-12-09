@@ -433,6 +433,13 @@ jobs:
       # `cargo test --workspace`, so that the test run and the steps after it compile nothing again.
       # A per-package build, as `cargo test -p` or the testsuite's own fallback would do, resolves features differently
       # and compiles much of the dependency graph a second time.
+      # UNTESTED: behaviour that depends on the dependency features a product ships with.
+      # The binaries the testsuite drives get the features of the whole workspace, which add to those of the per-package builds
+      # that ship; Gateway, for example, gains the `ring` provider of rustls next to aws-lc-rs, and its own `openapi` feature.
+      # Only jetsocat on Windows is built here as it ships.
+      # Other jobs build the shipped feature sets, but the testsuite does not run against them.
+      # When a change depends on which features are enabled, such as the choice of TLS crypto provider, check it against a
+      # per-package build, and compare `cargo tree -e features -p <package>` with `cargo tree -e features --workspace`.
       - name: Build tests
         shell: pwsh
         env:
