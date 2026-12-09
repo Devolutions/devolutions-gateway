@@ -531,6 +531,19 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
                 new EcdsaWithSha256Generator(key),
                 key);
         },
+        // The root is signed over SHA-384 by its own key, but its signature AlgorithmIdentifier, in the
+        // TBSCertificate and after it, carries NULL parameters, which RFC 5758 §3.2 requires absent.
+        // oracle: spec RFC 5758 §3.2
+        ["a P-384 root whose ecdsa-with-SHA384 identifier carries NULL parameters"] = () =>
+        {
+            ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+            return new OwnedRootSigner(
+                ProfileRoot(
+                    new CertificateRequest(RootName, key, HashAlgorithmName.SHA384),
+                    signer: new EcdsaWithSha384NullParametersGenerator(key)),
+                X509SignatureGenerator.CreateForECDsa(key),
+                key);
+        },
         // Its signer holds another key than its certificate's, so the certificates it signs do not chain to it.
         // oracle: spec RFC 5280 §6.1
         ["a P-384 certificate whose signer holds another P-384 key"] = () =>
@@ -784,7 +797,11 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
 
     // A self-signed root with a subject key identifier and the given extensions,
     // by default those of a CA root: basicConstraints with cA set, and key usage with keyCertSign.
-    private static X509Certificate2 ProfileRoot(CertificateRequest request, X509Extension[]? extensions = null)
+    // A signer, when given, signs the root in place of the request's own key.
+    private static X509Certificate2 ProfileRoot(
+        CertificateRequest request,
+        X509Extension[]? extensions = null,
+        X509SignatureGenerator? signer = null)
     {
         foreach (X509Extension extension in extensions ?? [CaBasicConstraints(), CaKeyUsage()])
         {
@@ -793,7 +810,12 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
 
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
 
-        return request.CreateSelfSigned(Now.AddDays(-1), Now.AddYears(10));
+        if (signer is null)
+        {
+            return request.CreateSelfSigned(Now.AddDays(-1), Now.AddYears(10));
+        }
+
+        return request.Create(request.SubjectName, signer, Now.AddDays(-1), Now.AddYears(10), [0x01]);
     }
 
     private static OwnedRootSigner EcdsaProfileRoot(ECCurve curve, X509Extension[]? extensions = null)
@@ -842,6 +864,27 @@ public sealed class IdentityCertificateIssuerTests : IDisposable
         public override byte[] GetSignatureAlgorithmIdentifier(HashAlgorithmName hashAlgorithm)
         {
             return [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+        }
+
+        public override byte[] SignData(byte[] data, HashAlgorithmName hashAlgorithm)
+        {
+            return _inner.SignData(data, hashAlgorithm);
+        }
+
+        protected override PublicKey BuildPublicKey()
+        {
+            return _inner.PublicKey;
+        }
+    }
+
+    // An ECDSA generator whose ecdsa-with-SHA384 identifier (RFC 5758 §3.2) carries NULL parameters.
+    private sealed class EcdsaWithSha384NullParametersGenerator(ECDsa key) : X509SignatureGenerator
+    {
+        private readonly X509SignatureGenerator _inner = CreateForECDsa(key);
+
+        public override byte[] GetSignatureAlgorithmIdentifier(HashAlgorithmName hashAlgorithm)
+        {
+            return [0x30, 0x0C, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03, 0x05, 0x00];
         }
 
         public override byte[] SignData(byte[] data, HashAlgorithmName hashAlgorithm)

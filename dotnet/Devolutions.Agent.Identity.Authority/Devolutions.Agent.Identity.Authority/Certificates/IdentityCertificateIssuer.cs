@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -25,9 +26,7 @@ public static class IdentityCertificateIssuer
     // RFC 5480 §2.1.1.1: the DER encoding of the namedCurve secp384r1, which is P-384.
     private static readonly byte[] P384CurveParameters = [0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
 
-    // RFC 5758 §3.2: ecdsa-with-SHA384, and its DER AlgorithmIdentifier, whose parameters are absent.
-    private const string EcdsaWithSha384Oid = "1.2.840.10045.4.3.3";
-
+    // RFC 5758 §3.2: the DER AlgorithmIdentifier of ecdsa-with-SHA384, whose parameters are absent.
     private static readonly byte[] EcdsaWithSha384Identifier =
         [0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
 
@@ -151,10 +150,10 @@ public static class IdentityCertificateIssuer
         }
 
         // The rule covers the issuer certificate itself, so its own signature counts too.
-        if (issuerCertificate.SignatureAlgorithm.Value != EcdsaWithSha384Oid)
+        if (!SignatureAlgorithmIdentifier(issuerCertificate).Span.SequenceEqual(EcdsaWithSha384Identifier))
         {
             throw new ArgumentException(
-                "The issuer certificate is not signed with ecdsa-with-SHA384.",
+                "The issuer certificate is not signed with ecdsa-with-SHA384 without parameters.",
                 nameof(issuer));
         }
 
@@ -239,6 +238,16 @@ public static class IdentityCertificateIssuer
             notBefore,
             notAfter,
             NewSerialNumber(random));
+    }
+
+    // RFC 5280 §4.1: Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm AlgorithmIdentifier, ... }.
+    // BER reads any encoding the platform loaded; a non-DER identifier then fails the comparison with DER bytes.
+    private static ReadOnlyMemory<byte> SignatureAlgorithmIdentifier(X509Certificate2 certificate)
+    {
+        AsnReader fields = new AsnReader(certificate.RawData, AsnEncodingRules.BER).ReadSequence();
+        _ = fields.ReadEncodedValue();
+
+        return fields.ReadEncodedValue();
     }
 
     private static bool IsP384Key(PublicKey key)
