@@ -1909,34 +1909,36 @@ mod tests {
         }
     }
 
+    /// An algorithm identifier for `oid` without parameters, as [RFC 5758 §3.2] requires for `ecdsa-with-SHA*`.
+    ///
+    /// [RFC 5758 §3.2]: https://www.rfc-editor.org/rfc/rfc5758#section-3.2
+    fn ecdsa(oid: ObjectIdentifier) -> AlgorithmIdentifierOwned {
+        AlgorithmIdentifierOwned { oid, parameters: None }
+    }
+
     /// Returns `certificate` with its signed part naming `signed` as its signature algorithm, signed again by `sign`, and
     /// with `outer` as its signatureAlgorithm.
-    ///
-    /// `signed` must encode to the length of the algorithm it replaces, as every `ecdsa-with-SHA*` identifier does.
     fn re_signed(
         certificate: &str,
-        signed: ObjectIdentifier,
-        outer: ObjectIdentifier,
+        signed: AlgorithmIdentifierOwned,
+        outer: AlgorithmIdentifierOwned,
         sign: impl FnOnce(&[u8]) -> anyhow::Result<Vec<u8>>,
     ) -> anyhow::Result<String> {
-        let algorithm = |oid| AlgorithmIdentifierOwned { oid, parameters: None }.to_der();
         let certificate = Certificate::from_der(&STANDARD.decode(certificate)?)?;
-        let mut tbs = certificate.tbs_certificate().to_der()?;
         let current = certificate.tbs_certificate().signature().to_der()?;
-        let replacement = algorithm(signed)?;
-        ensure!(
-            replacement.len() == current.len(),
-            "the signature algorithms differ in length"
-        );
+        let mut contents = Any::from_der(&certificate.tbs_certificate().to_der()?)?
+            .value()
+            .to_vec();
         // The signature algorithm is the first algorithm identifier of the signed part, after its version and serial
         // number.
-        let position = tbs
+        let position = contents
             .windows(current.len())
             .position(|window| window == current)
             .context("signed part without its signature algorithm")?;
-        tbs[position..position + current.len()].copy_from_slice(&replacement);
+        contents.splice(position..position + current.len(), signed.to_der()?);
+        let tbs = Any::new(Tag::Sequence, contents)?.to_der()?;
         let signature = BitString::from_bytes(&sign(&tbs)?)?.to_der()?;
-        let contents = [tbs, algorithm(outer)?, signature].concat();
+        let contents = [tbs, outer.to_der()?, signature].concat();
         Ok(STANDARD.encode(Any::new(Tag::Sequence, contents)?.to_der()?))
     }
 
@@ -2137,7 +2139,7 @@ mod tests {
         // The signature verifies under the algorithm the leaf's signatureAlgorithm names, not under the one its signed
         // part names.
         let leaf = held.issue(64, "CN=Claimed identity", false)?;
-        let leaf = re_signed(&leaf.der, ECDSA_WITH_SHA256, ECDSA_WITH_SHA384, |tbs| {
+        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA256), ecdsa(ECDSA_WITH_SHA384), |tbs| {
             held.key.sign_ecdsa_digest::<Sha384>(tbs)
         })?;
         Ok(vec![leaf, held.der.clone()])
@@ -2152,7 +2154,7 @@ mod tests {
     fn chain_through_a_p256_intermediate_signing_with_sha384(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
         let intermediate = held.issue_for(TestKey::p256(60)?, "CN=Intermediate", vec![ca(None)?])?;
         let leaf = intermediate.issue(67, "CN=Claimed identity", false)?;
-        let leaf = re_signed(&leaf.der, ECDSA_WITH_SHA384, ECDSA_WITH_SHA384, |tbs| {
+        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA384), ecdsa(ECDSA_WITH_SHA384), |tbs| {
             intermediate.key.sign_ecdsa_digest::<Sha384>(tbs)
         })?;
         Ok(vec![leaf, intermediate.der, held.der.clone()])
@@ -2160,8 +2162,30 @@ mod tests {
 
     fn chain_with_a_leaf_the_held_root_signs_with_sha256(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
         let leaf = held.issue(62, "CN=Claimed identity", false)?;
-        let leaf = re_signed(&leaf.der, ECDSA_WITH_SHA256, ECDSA_WITH_SHA256, |tbs| {
+        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA256), ecdsa(ECDSA_WITH_SHA256), |tbs| {
             held.key.sign_ecdsa_digest::<Sha256>(tbs)
+        })?;
+        Ok(vec![leaf, held.der.clone()])
+    }
+
+    fn chain_with_a_leaf_naming_sha256_over_a_sha384_signature(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
+        // The signature would verify as `ecdsa-with-SHA384`, so only the algorithm the leaf names refuses it.
+        let leaf = held.issue(68, "CN=Claimed identity", false)?;
+        let leaf = re_signed(&leaf.der, ecdsa(ECDSA_WITH_SHA256), ecdsa(ECDSA_WITH_SHA256), |tbs| {
+            held.key.sign_ecdsa_digest::<Sha384>(tbs)
+        })?;
+        Ok(vec![leaf, held.der.clone()])
+    }
+
+    fn chain_with_a_leaf_naming_sha384_with_null_parameters(held: &TestCertificate) -> anyhow::Result<Vec<String>> {
+        // The signature verifies as `ecdsa-with-SHA384`, so only the parameters the leaf names refuse it.
+        let with_null = || AlgorithmIdentifierOwned {
+            oid: ECDSA_WITH_SHA384,
+            parameters: Some(Any::null()),
+        };
+        let leaf = held.issue(69, "CN=Claimed identity", false)?;
+        let leaf = re_signed(&leaf.der, with_null(), with_null(), |tbs| {
+            held.key.sign_ecdsa_digest::<Sha384>(tbs)
         })?;
         Ok(vec![leaf, held.der.clone()])
     }
@@ -2203,6 +2227,10 @@ mod tests {
     #[case::with_a_p256_key_signing_with_sha384(chain_through_a_p256_intermediate_signing_with_sha384)]
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     #[case::with_a_p384_key_signing_with_sha256(chain_with_a_leaf_the_held_root_signs_with_sha256)]
+    // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
+    #[case::naming_sha256_over_a_sha384_signature(chain_with_a_leaf_naming_sha256_over_a_sha384_signature)]
+    // oracle: spec RFC 5758 §3.2
+    #[case::naming_sha384_with_null_parameters(chain_with_a_leaf_naming_sha384_with_null_parameters)]
     // oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §certificates
     #[case::through_an_rsa_intermediate(chain_through_an_rsa_intermediate)]
     fn an_enrollment_claiming_a_held_authority_from_another_base_url_without_a_held_root_is_refused(

@@ -253,7 +253,7 @@ fn channel_proof_input_matches_the_shared_vector() -> anyhow::Result<()> {
 }
 
 // A proof half below 2^376 keeps its leading zero bytes, so the proof stays 96 bytes and verifies.
-// oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
+// oracle: contract docs/agent-identity/CONTRACT.agent-identity.md §channel-sequence
 #[rstest]
 #[case::r_zero_padded("valid")]
 #[case::r_zero_padded_low_byte("valid_r_zero_padded_low_byte")]
@@ -273,6 +273,7 @@ fn hello_proof_keeps_a_zero_padded_half_as_vectored(#[case] name: &str) -> anyho
     };
     let identity = Identity::from_vectors(field("device")?)?;
     let challenge = STANDARD.decode(field("challenge")?)?;
+    // oracle: intent docs/agent-identity/INTENT.agent-identity.md §Conformance
     assert_eq!(
         hex(&stream::channel_proof_input(&challenge, field("connect_nonce")?)),
         field("message_hex")?

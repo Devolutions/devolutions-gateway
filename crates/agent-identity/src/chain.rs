@@ -88,11 +88,13 @@ fn may_sign_certificates(certificate: &Certificate, intermediates: usize) -> boo
 /// Returns whether `signer` signed `certificate`: under the issuer name `certificate` gives, with `ecdsa-with-SHA384`
 /// and a P-384 signer key ([CONTRACT.agent-identity.md §4 "Certificates"]).
 ///
-/// Any other signature algorithm, or a signer key of another type or on another curve, does not verify.
+/// Any other signature algorithm, `ecdsa-with-SHA384` with parameters, which [RFC 5758 §3.2] requires to be absent,
+/// or a signer key of another type or on another curve, does not verify.
 /// The certificate's signatureAlgorithm must also be the one its signed part names ([RFC 5280 §4.1.1.2]), which is
 /// the only one the signer vouched for.
 ///
 /// [CONTRACT.agent-identity.md §4 "Certificates"]: ../../../docs/agent-identity/CONTRACT.agent-identity.md#certificates
+/// [RFC 5758 §3.2]: https://www.rfc-editor.org/rfc/rfc5758#section-3.2
 /// [RFC 5280 §4.1.1.2]: https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2
 fn is_signed_by(certificate: &Certificate, signer: &Certificate) -> bool {
     return certificate.tbs_certificate().issuer() == signer.tbs_certificate().subject()
@@ -103,7 +105,8 @@ fn is_signed_by(certificate: &Certificate, signer: &Certificate) -> bool {
         let key = signer.tbs_certificate().subject_public_key_info().to_der().ok()?;
         let message = certificate.tbs_certificate().to_der().ok()?;
         let signature = certificate.signature().as_bytes()?;
-        if certificate.signature_algorithm().oid != ECDSA_WITH_SHA384 {
+        let algorithm = certificate.signature_algorithm();
+        if !(algorithm.oid == ECDSA_WITH_SHA384 && algorithm.parameters.is_none()) {
             return None;
         }
         p384::ecdsa::VerifyingKey::from_public_key_der(&key)
