@@ -474,6 +474,37 @@ mod tests {
         Ok(())
     }
 
+    // oracle: intent crates/device-key/INTENT.md §Operations
+    #[test]
+    fn a_key_file_of_another_algorithm_cannot_be_opened() -> anyhow::Result<()> {
+        // A test-only P-521 PKCS#8 key that is otherwise a valid key file, so its curve is the only reason to refuse it.
+        // Made with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -pkeyopt ec_param_enc:named_curve
+        // -outform DER` (OpenSSL 4.1.0), then encoded as base64.
+        const P521_PKCS8: &str = "MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIAHCMSpcuZMqFUyi7+qi3Ua2yCnqm+NFsDpdbt1paZAv8E/PqtLX0wnq8hUpaeVp9hgzPNM7fva+SqKKQ316q1oSmhgYkDgYYABAG3+PXYqvy/8Bbh0+MtKDLFuhE3B+tUTrLJNL5Sr790Ro/WxS27n/N/DfYsFsadYIiM8af6Zk/Bas8biVhPqvp3xwGMTNSo/grBHvX5MvQLaQ5UjWuYgCb07UFdT5MzU51YvH/2cGb0m/S8zrdrW1VgTKXe+3bPEsZdcgdRGxcUA5P3yw==";
+
+        let dir = KeyDirectory::new()?;
+        let backend = dir.backend();
+        let name = new_key_name(TEST_PREFIX);
+        // The file is written as the crate writes a key file, so only its algorithm can refuse it.
+        dir.create_file(&key_file_name(&name))?
+            .write_all(&STANDARD.decode(P521_PKCS8)?)?;
+
+        let error = open(&backend, &name)
+            .err()
+            .context("a key file of another algorithm was opened")?;
+        // The curve is the PKCS#8 algorithm parameter, and secp521r1 is P-521 (RFC 5480 §2.1.1.1).
+        // oracle: spec RFC 5480 §2.1.1.1
+        assert!(
+            matches!(
+                error.downcast_ref::<p384::pkcs8::Error>(),
+                Some(p384::pkcs8::Error::PublicKey(p384::pkcs8::spki::Error::OidUnknown { oid }))
+                    if *oid == p384::pkcs8::ObjectIdentifier::new_unwrap("1.3.132.0.35")
+            ),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
     // oracle: intent crates/device-key/INTENT.md §Key name
     #[test]
     fn invalid_names_are_refused_by_every_operation() -> anyhow::Result<()> {
