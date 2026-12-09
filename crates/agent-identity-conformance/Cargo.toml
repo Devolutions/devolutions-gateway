@@ -16,7 +16,6 @@ base64 = "0.22"
 der = "0.8"
 futures = "0.3"
 http = "1"
-p256 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
 p384 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
 prost = "0.13"
 rand = "0.10"

@@ -15,7 +15,7 @@ use windows::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::Cryptography::{
-    BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, CERT_KEY_SPEC, CRYPT_INTEGER_BLOB,
+    BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_PUBLIC_P384_MAGIC, CERT_KEY_SPEC, CRYPT_INTEGER_BLOB,
     CRYPTPROTECT_LOCAL_MACHINE, CryptProtectData, CryptUnprotectData, MS_KEY_STORAGE_PROVIDER,
     NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_FLAGS, NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG,
     NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NCRYPT_PROV_HANDLE, NCRYPT_SECURITY_DESCR_PROPERTY, NCryptDeleteKey, NCryptEnumKeys,
@@ -813,7 +813,13 @@ pub(crate) fn assert_machine_key_acl(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The uncompressed SEC 1 point of the P-384 machine key `name`.
+///
+/// A `BCRYPT_ECCPUBLIC_BLOB` is a `BCRYPT_ECCKEY_BLOB` header, the magic and the coordinate length as little-endian 32-bit integers, followed by X and Y, so a P-384 key exports 8 + 2 × 48 = 104 bytes.
 pub(crate) fn machine_public_key(name: &str) -> anyhow::Result<Vec<u8>> {
+    const COORDINATE_LEN: usize = 48;
+    const BLOB_LEN: usize = 8 + 2 * COORDINATE_LEN;
+
     let provider = Provider::open()?;
     let key = provider
         .key(name)?
@@ -831,7 +837,10 @@ pub(crate) fn machine_public_key(name: &str) -> anyhow::Result<Vec<u8>> {
             NCRYPT_FLAGS(0),
         )
     };
-    ensure!(needed >= 72, "machine key has no P-256 public blob");
+    ensure!(
+        usize::try_from(needed)? >= BLOB_LEN,
+        "machine key has no P-384 public blob"
+    );
     let mut bytes = vec![0u8; usize::try_from(needed)?];
     // SAFETY: The buffer has the length NCrypt requested for the public blob.
     unsafe {
@@ -848,12 +857,14 @@ pub(crate) fn machine_public_key(name: &str) -> anyhow::Result<Vec<u8>> {
     let magic = u32::from_le_bytes(bytes[0..4].try_into()?);
     let coordinate_len = u32::from_le_bytes(bytes[4..8].try_into()?);
     ensure!(
-        magic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC && coordinate_len == 32 && needed == 72,
-        "machine key is not an ECDSA P-256 public key"
+        magic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC
+            && usize::try_from(coordinate_len)? == COORDINATE_LEN
+            && usize::try_from(needed)? == BLOB_LEN,
+        "machine key is not an ECDSA P-384 public key"
     );
-    let mut sec1 = Vec::with_capacity(65);
+    let mut sec1 = Vec::with_capacity(1 + 2 * COORDINATE_LEN);
     sec1.push(4);
-    sec1.extend_from_slice(&bytes[8..72]);
+    sec1.extend_from_slice(&bytes[8..BLOB_LEN]);
     Ok(sec1)
 }
 

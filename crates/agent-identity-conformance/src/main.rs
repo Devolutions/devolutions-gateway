@@ -891,7 +891,7 @@ const TESTS: &[Test] = &[
     p!(p_renew_digest_integrity),
     p!(p_signature_parameter_order_accepted_renew),
     p!(p_signature_parameter_order_accepted_connect).channel(),
-    p!(p_renew_rejects_sha384_csr),
+    p!(p_refused_csr_vectors_rejected),
     p!(p_same_tag_covered_components_rejected),
     p!(p_same_tag_connect_components_rejected).channel(),
     p!(p_extra_signature_parameters_rejected_renew),
