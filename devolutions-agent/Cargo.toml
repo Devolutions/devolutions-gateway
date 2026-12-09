@@ -1,3 +1,4 @@
+# Throwaway change: a Cargo.toml only.
 [package]
 name = "devolutions-agent"
 version.workspace = true
