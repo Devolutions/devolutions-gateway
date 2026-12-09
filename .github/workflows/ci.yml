@@ -1040,6 +1040,9 @@ jobs:
           # Pull requests build the release profile, whose dependencies share no artifacts with the production profile's.
           # A job that saves a new cache entry also builds the release profile, with the same environment, so that the
           # entry holds the dependencies pull requests need; nothing from this build is staged.
+          # UNTESTED: pull requests reuse these dependencies only if this build's environment matches theirs, and the
+          # shipped files come only from the production build; when changing this step or `tlk.ps1 build`, check that a
+          # pull request's build after a master run compiles only workspace crates, and that nothing here is staged.
           if ('${{ needs.preflight.outputs.rust-cache-save == 'true' && steps.rust-cache.outputs.cache-hit != 'true' && needs.preflight.outputs.rust-profile != 'release' }}' -Eq 'true') {
             Remove-Item Env:DGATEWAY_EXECUTABLE -ErrorAction Ignore
             $Env:TARGET_OUTPUT_PATH = Join-Path $Env:RUNNER_TEMP 'release-cache'
@@ -1375,6 +1378,9 @@ jobs:
           # Pull requests build the release profile, whose dependencies share no artifacts with the production profile's.
           # A job that saves a new cache entry also builds the release profile, with the same environment, so that the
           # entry holds the dependencies pull requests need; nothing from this build is staged.
+          # UNTESTED: pull requests reuse these dependencies only if this build's environment matches theirs, and the
+          # shipped files come only from the production build; when changing this step or `tlk.ps1 build`, check that a
+          # pull request's build after a master run compiles only workspace crates, and that nothing here is staged.
           if ('${{ needs.preflight.outputs.rust-cache-save == 'true' && steps.rust-cache.outputs.cache-hit != 'true' && needs.preflight.outputs.rust-profile != 'release' }}' -Eq 'true') {
             Remove-Item Env:DAGENT_* -ErrorAction Ignore
             $Env:TARGET_OUTPUT_PATH = Join-Path $Env:RUNNER_TEMP 'release-cache'
