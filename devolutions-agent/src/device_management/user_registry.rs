@@ -390,13 +390,21 @@ mod tests {
     /// because the child holds a copy of the descriptor until `exec` closes it.
     /// So a lock conflict is retried for a short time, and a lock still held after that is returned as the error.
     fn reopen(dir: &Utf8Path) -> anyhow::Result<UserRegistry> {
+        reopen_with(dir, || {})
+    }
+
+    /// Like [`reopen`], and calls `on_conflict` each time it finds the lock held and is about to retry.
+    fn reopen_with(dir: &Utf8Path, mut on_conflict: impl FnMut()) -> anyhow::Result<UserRegistry> {
         const PATIENCE: Duration = Duration::from_secs(5);
         const POLL: Duration = Duration::from_millis(10);
 
         let deadline = Instant::now() + PATIENCE;
         loop {
             match open(dir) {
-                Err(error) if is_lock_conflict(&error) && Instant::now() < deadline => std::thread::sleep(POLL),
+                Err(error) if is_lock_conflict(&error) && Instant::now() < deadline => {
+                    on_conflict();
+                    std::thread::sleep(POLL);
+                }
                 result => return result,
             }
         }
@@ -600,6 +608,7 @@ mod tests {
             panic!("opened a corrupt store");
         };
 
+        assert!(!is_lock_conflict(&error), "lock still held: {error:#}");
         assert!(!format!("{error:#}").contains(ALICE));
     }
 
@@ -679,13 +688,14 @@ mod tests {
         forked.read_exact(&mut [0]).expect("child forked");
 
         drop(registry);
-        assert!(
-            is_lock_conflict(&open(&dir).err().expect("the child holds the lock")),
-            "the child holding a copy keeps the lock"
-        );
-
-        gate.write_all(&[0]).expect("open gate");
-        reopen(&dir).expect("reopen registry once the child has exec'd");
+        // The gate opens only once the lock was seen held, so the reopen succeeds only by retrying.
+        let mut conflicts = 0;
+        reopen_with(&dir, || {
+            conflicts += 1;
+            gate.write_all(&[0]).expect("open gate");
+        })
+        .expect("reopen registry once the child has exec'd");
+        assert!(conflicts >= 1, "the child's copy kept the lock after the drop");
     }
 
     // oracle: spec MS-DTYP §2.4.2.1
