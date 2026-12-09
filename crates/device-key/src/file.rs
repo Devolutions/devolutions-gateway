@@ -19,10 +19,12 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// A P-384 key file takes about 185 bytes, so a file past this bound is not a key the crate wrote.
 const MAX_KEY_FILE_LEN: u64 = 64 * 1024;
+/// The length of a P-384 private scalar.
+const SCALAR_LEN: usize = 48;
 
 struct FileKey {
     name: String,
-    scalar: ProtectedBytes<48>,
+    scalar: ProtectedBytes<SCALAR_LEN>,
     public_key: VerifyingKey,
 }
 
@@ -92,7 +94,7 @@ pub(super) fn generate(dir: &Utf8Path, name: &str) -> anyhow::Result<Box<dyn Dev
     let key = SigningKey::generate_from_rng(&mut rand::rng());
     let pkcs8 = key.to_pkcs8_der().context("encode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 48];
+    let mut bytes = [0u8; SCALAR_LEN];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -147,7 +149,7 @@ pub(super) fn open(dir: &Utf8Path, name: &str) -> anyhow::Result<Option<Box<dyn 
     );
     let key = SigningKey::from_pkcs8_der(&pkcs8).context("decode device key")?;
     let public_key = *key.verifying_key();
-    let mut bytes = [0u8; 48];
+    let mut bytes = [0u8; SCALAR_LEN];
     bytes.copy_from_slice(&key.to_bytes());
     let scalar = ProtectedBytes::new(&mut bytes);
     drop(key);
@@ -475,7 +477,7 @@ mod tests {
     // oracle: intent crates/device-key/INTENT.md §Operations
     #[test]
     fn a_p256_key_file_cannot_be_opened() -> anyhow::Result<()> {
-        // A test-only P-256 PKCS#8 key.
+        // A test-only P-256 PKCS#8 key that is otherwise a valid key file, so its curve is the only reason to refuse it.
         const P256_PKCS8: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxX9emz51HKJMFCGrqX5OInby2wJew9nUcM40oGkUOg2hRANCAAQg8CWz0zJ+w0sZTLvRXPj6Cz6GBrwspv4gaIXtZhySJdp0ZdEq7PEipiYV/BRYIgba8+MxjgNR9UvO8OGhF/UL";
 
         let dir = KeyDirectory::new()?;
@@ -485,7 +487,17 @@ mod tests {
         dir.create_file(&key_file_name(&name))?
             .write_all(&STANDARD.decode(P256_PKCS8)?)?;
 
-        assert!(open(&backend, &name).is_err());
+        let error = open(&backend, &name).err().context("a P-256 key file was opened")?;
+        // The curve is the PKCS#8 algorithm parameter, and prime256v1 is P-256 (RFC 5480 §2.1.1.1).
+        // oracle: spec RFC 5480 §2.1.1.1
+        assert!(
+            matches!(
+                error.downcast_ref::<p384::pkcs8::Error>(),
+                Some(p384::pkcs8::Error::PublicKey(p384::pkcs8::spki::Error::OidUnknown { oid }))
+                    if *oid == p384::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7")
+            ),
+            "{error:#}"
+        );
         Ok(())
     }
 

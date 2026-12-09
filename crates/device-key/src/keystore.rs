@@ -938,7 +938,9 @@ mod tests {
         ensure_non_exportable(&planted)?;
         ensure_trusted_descriptor(&planted)?;
 
-        assert!(open(&name).is_err());
+        let error = open(&name).err().context("a P-256 machine key was opened")?;
+        // oracle: mutant a P-256 machine key refused for a reason other than its algorithm
+        assert!(format!("{error:#}").contains("is not ECDSA P-384"), "{error:#}");
         Ok(())
     }
 
