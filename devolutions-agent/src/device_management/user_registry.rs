@@ -671,7 +671,9 @@ mod tests {
         let (forked_fd, gate_fd) = (forked_tx.as_raw_fd(), exec_gate.as_raw_fd());
 
         // The child stops between fork and exec, so it holds a copy of the lock's descriptor until the gate opens.
+        // The thread owns the notification writer, so a failure to spawn closes it and the read below reports EOF.
         std::thread::spawn(move || {
+            let _notify = forked_tx;
             let hook = move || {
                 let mut byte = 0u8;
                 // SAFETY: `byte` is one writable byte, and `write` is async-signal-safe.
