@@ -17,8 +17,10 @@ runs:
     # The entry holds the dependencies, not the workspace crates, which every commit may change.
     # Its key covers the toolchain, Cargo manifests and lockfile, so an entry that misses still restores the closest one.
     # Saving only where asked keeps the number of entries, and the space they take, small enough not to be evicted.
+    # The organization allows this action only as v2, v2.7.3 or v2.9.1, and v2.9.1 deletes the profiles inside a
+    # target-triple folder before saving, which v2.9.2 fixed, so the major-version tag is used.
     - name: Setup Rust cache
-      uses: Swatinem/rust-cache@v2.9.3
+      uses: Swatinem/rust-cache@v2
       with:
         key: ${{ inputs.key }}
         save-if: ${{ inputs.save }}
