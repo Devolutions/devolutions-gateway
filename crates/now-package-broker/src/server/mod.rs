@@ -44,7 +44,7 @@ mod execution;
 mod pipe_identity;
 mod responses;
 
-pub(crate) use bypass::presented_bypass_token;
+pub(crate) use bypass::{check_request as check_bypass_request, presented_bypass_token};
 pub use connection::serve_connection;
 #[cfg(test)]
 pub(crate) use connection::serve_connection_with_header_timeout;

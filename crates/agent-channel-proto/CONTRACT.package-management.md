@@ -541,6 +541,7 @@ It rejects the operation unless exactly one listed installation matches the mana
 The installed list may omit an installation that the manager can act on, so the manager may affect another installation accessible to the target user's unelevated token.
 The Agent mints an opaque, short-lived, single-use bypass token, held in the Broker's memory.
 The bypass token binds the target user SID, operation type, manager, source, package ID, version, scope, requested elevation and Broker request ID.
+For an admitted operation while remote writes are enabled, when the Broker's source-name or bypass command validation rejects the bound request, the Agent records and reports a known failure without minting a bypass token or sending `ExecutePackageOperation`, even when the Broker, the target user or every UniGetUI instance is unavailable.
 UniGetUI sends `POST /v1/package-operations/execute-grant` over the Broker's named pipe while running unelevated as the target user.
 UniGetUI opens the execution pipe with `GENERIC_READ | FILE_WRITE_DATA` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, never `GENERIC_WRITE`, which includes `FILE_CREATE_PIPE_INSTANCE`; the Broker grants that right only to SYSTEM and Administrators, so an open requesting it fails for standard users.
 The request uses `Content-Type: application/json`, `Accept: application/json` and exactly one `X-Devolutions-Package-Grant` header.

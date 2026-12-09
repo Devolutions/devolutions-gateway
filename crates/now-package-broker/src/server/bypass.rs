@@ -226,7 +226,7 @@ pub(super) async fn execute_bypass(
 }
 
 /// Checks everything a bypass token does not already bind, before the bypass token is consumed.
-fn check_request(request: &PackageRequest) -> Result<(), (ErrorCode, &'static str)> {
+pub(crate) fn check_request(request: &PackageRequest) -> Result<(), (ErrorCode, &'static str)> {
     if !request.capture_output || request.include_command_preview {
         return Err((
             ErrorCode::ValidationFailed,
@@ -285,7 +285,7 @@ mod tests {
     use win_api_wrappers::identity::sid::Sid;
 
     use super::*;
-    use crate::bypass_token::{BypassTokenSpec, BypassTokenStore, IssuedBypassToken, OutcomeSummary};
+    use crate::bypass_token::{BypassRequest, BypassTokenSpec, BypassTokenStore, IssuedBypassToken, OutcomeSummary};
     use crate::executor::{CommandExecutor, ExecutionOutput, OperationCanceled, ProcessStartedCallback};
     use crate::operation_tracker::OperationTracker;
     use crate::policy_store::PolicyStore;
@@ -366,16 +366,18 @@ mod tests {
 
     fn spec(client: &PipeClient) -> BypassTokenSpec {
         BypassTokenSpec {
-            operation: Operation::Install,
-            manager: ManagerName::Winget,
-            source_name: "winget".to_owned(),
-            source_url: None,
-            package_id: PackageIdentifier("Contoso.Tools".to_owned()),
-            version: None,
-            scope: Some(Scope::User),
-            requested_elevation: Elevation::Standard,
+            request: BypassRequest {
+                operation: Operation::Install,
+                manager: ManagerName::Winget,
+                source_name: "winget".to_owned(),
+                source_url: None,
+                package_id: PackageIdentifier("Contoso.Tools".to_owned()),
+                version: None,
+                scope: Some(Scope::User),
+                requested_elevation: Elevation::Standard,
+                no_upgrade: true,
+            },
             target_sid: client.user_sid().clone(),
-            no_upgrade: true,
         }
     }
 
@@ -385,20 +387,20 @@ mod tests {
             request_version: api::API_VERSION_STR.into(),
             request_id: api::ResourceId::from(issued.request_id.to_string().as_str()),
             created_at: Utc::now(),
-            operation: spec.operation,
-            manager: spec.manager,
+            operation: spec.request.operation,
+            manager: spec.request.manager,
             source: api::RequestSource {
-                name: spec.source_name.clone(),
-                url: spec.source_url.clone(),
+                name: spec.request.source_name.clone(),
+                url: spec.request.source_url.clone(),
             },
             package: api::RequestPackage {
-                id: spec.package_id.clone(),
+                id: spec.request.package_id.clone(),
                 version: None,
                 architecture: None,
                 channel: None,
             },
             options: api::RequestOptions {
-                scope: spec.scope,
+                scope: spec.request.scope,
                 interactive: false,
                 skip_hash_check: false,
                 pre_release: false,
@@ -408,11 +410,11 @@ mod tests {
                 post_operation_command: None,
                 kill_before_operation: Vec::new(),
                 uninstall_previous: false,
-                no_upgrade: spec.no_upgrade,
+                no_upgrade: spec.request.no_upgrade,
             },
             client: api::ClientContext {
                 transport: Transport::HttpNamedPipe,
-                requested_elevation: spec.requested_elevation,
+                requested_elevation: spec.request.requested_elevation,
                 effective_user: client.display_name().expect("resolve test account"),
                 client_executable_path: client.executable_path().to_string_lossy().into_owned(),
                 client_version: "1.0.0".to_owned(),
@@ -604,10 +606,10 @@ mod tests {
         let state = state(true, 0);
         let client = client();
         let mut spec = spec(&client);
-        spec.operation = Operation::Update;
-        spec.manager = ManagerName::PowerShell7;
-        spec.source_name = String::new();
-        spec.no_upgrade = false;
+        spec.request.operation = Operation::Update;
+        spec.request.manager = ManagerName::PowerShell7;
+        spec.request.source_name = String::new();
+        spec.request.no_upgrade = false;
         let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
@@ -812,7 +814,7 @@ mod tests {
         let spec = spec(&client);
         let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let mut other = spec.clone();
-        other.package_id = PackageIdentifier("Contoso.Other".to_owned());
+        other.request.package_id = PackageIdentifier("Contoso.Other".to_owned());
 
         let body = body_for(&other, &issued, &client);
         let (status, _) = send(
@@ -869,13 +871,13 @@ mod tests {
         let base = spec(&client);
 
         let mut user_elevated = base.clone();
-        user_elevated.requested_elevation = Elevation::Elevated;
+        user_elevated.request.requested_elevation = Elevation::Elevated;
 
         let mut other_manager = base.clone();
-        other_manager.scope = Some(Scope::Machine);
-        other_manager.requested_elevation = Elevation::Elevated;
-        other_manager.manager = ManagerName::Npm;
-        other_manager.no_upgrade = false;
+        other_manager.request.scope = Some(Scope::Machine);
+        other_manager.request.requested_elevation = Elevation::Elevated;
+        other_manager.request.manager = ManagerName::Npm;
+        other_manager.request.no_upgrade = false;
 
         for rejected in [user_elevated, other_manager] {
             let issued = state.bypass_tokens.issue(rejected.clone()).expect("issue");
@@ -890,8 +892,8 @@ mod tests {
         }
 
         let mut machine_install = base;
-        machine_install.scope = Some(Scope::Machine);
-        machine_install.requested_elevation = Elevation::Elevated;
+        machine_install.request.scope = Some(Scope::Machine);
+        machine_install.request.requested_elevation = Elevation::Elevated;
         let issued = state.bypass_tokens.issue(machine_install.clone()).expect("issue");
 
         assert_eq!(
@@ -905,12 +907,12 @@ mod tests {
     fn standard_powershell_update_may_target_a_machine_scope() {
         let client = client();
         let mut spec = spec(&client);
-        spec.operation = Operation::Update;
-        spec.manager = ManagerName::PowerShell7;
-        spec.source_name = String::new();
-        spec.scope = Some(Scope::Machine);
-        spec.requested_elevation = Elevation::Standard;
-        spec.no_upgrade = false;
+        spec.request.operation = Operation::Update;
+        spec.request.manager = ManagerName::PowerShell7;
+        spec.request.source_name = String::new();
+        spec.request.scope = Some(Scope::Machine);
+        spec.request.requested_elevation = Elevation::Standard;
+        spec.request.no_upgrade = false;
         let issued = BypassTokenStore::new().issue(spec.clone()).expect("issue");
         let request: PackageRequest = serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("request");
 
@@ -922,11 +924,11 @@ mod tests {
     fn winget_machine_uninstall_with_empty_source_passes_the_authorization_checks() {
         let client = client();
         let mut spec = spec(&client);
-        spec.operation = Operation::Uninstall;
-        spec.scope = Some(Scope::Machine);
-        spec.requested_elevation = Elevation::Elevated;
-        spec.source_name = String::new();
-        spec.no_upgrade = false;
+        spec.request.operation = Operation::Uninstall;
+        spec.request.scope = Some(Scope::Machine);
+        spec.request.requested_elevation = Elevation::Elevated;
+        spec.request.source_name = String::new();
+        spec.request.no_upgrade = false;
         let issued = BypassTokenStore::new().issue(spec.clone()).expect("issue");
         let request: PackageRequest = serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("request");
 
@@ -1007,7 +1009,7 @@ mod tests {
         let state = state(true, 0);
         let client = client();
         let mut spec = spec(&client);
-        spec.source_name = " winget".to_owned();
+        spec.request.source_name = " winget".to_owned();
         let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
@@ -1025,12 +1027,16 @@ mod tests {
     async fn chocolatey_source_type_name_is_rejected_without_spending_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
+        let base = spec(&client);
         let spec = BypassTokenSpec {
-            manager: ManagerName::Chocolatey,
-            source_name: "Python".to_owned(),
-            scope: Some(Scope::Machine),
-            no_upgrade: false,
-            ..spec(&client)
+            request: BypassRequest {
+                manager: ManagerName::Chocolatey,
+                source_name: "Python".to_owned(),
+                scope: Some(Scope::Machine),
+                no_upgrade: false,
+                ..base.request
+            },
+            ..base
         };
         let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
@@ -1046,12 +1052,16 @@ mod tests {
     }
 
     fn uninstall_spec(client: &PipeClient, package_id: &str) -> BypassTokenSpec {
+        let base = spec(client);
         BypassTokenSpec {
-            operation: Operation::Uninstall,
-            source_name: String::new(),
-            package_id: PackageIdentifier(package_id.to_owned()),
-            no_upgrade: false,
-            ..spec(client)
+            request: BypassRequest {
+                operation: Operation::Uninstall,
+                source_name: String::new(),
+                package_id: PackageIdentifier(package_id.to_owned()),
+                no_upgrade: false,
+                ..base.request
+            },
+            ..base
         }
     }
 
@@ -1080,8 +1090,11 @@ mod tests {
         let client = client();
         let user = uninstall_spec(&client, "Devolutions.Agent");
         let machine = BypassTokenSpec {
-            scope: Some(Scope::Machine),
-            requested_elevation: Elevation::Elevated,
+            request: BypassRequest {
+                scope: Some(Scope::Machine),
+                requested_elevation: Elevation::Elevated,
+                ..user.request.clone()
+            },
             ..user.clone()
         };
 
@@ -1090,7 +1103,7 @@ mod tests {
 
             let (status, response) = execute(&state, &client, &spec, &issued).await;
 
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", spec.scope);
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", spec.request.scope);
             assert_eq!(response["Code"], "ValidationFailed");
             assert_eq!(
                 response["Message"],
@@ -1111,10 +1124,14 @@ mod tests {
         let client = client();
         // A request cannot carry the `ARP\...` spelling, whose backslashes its package identifier rejects, so the
         // product code alone stands for an identifier that contains it.
+        let base = uninstall_spec(&client, "{0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}");
         let spec = BypassTokenSpec {
-            scope: Some(Scope::Machine),
-            requested_elevation: Elevation::Elevated,
-            ..uninstall_spec(&client, "{0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}")
+            request: BypassRequest {
+                scope: Some(Scope::Machine),
+                requested_elevation: Elevation::Elevated,
+                ..base.request
+            },
+            ..base
         };
         let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
@@ -1159,13 +1176,20 @@ mod tests {
             .expect("state is not shared")
             .agent_product_code = || Ok(Some(uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")));
         let client = client();
+        let base = spec(&client);
         let agent_install = BypassTokenSpec {
-            package_id: PackageIdentifier("Devolutions.Agent".to_owned()),
-            ..spec(&client)
+            request: BypassRequest {
+                package_id: PackageIdentifier("Devolutions.Agent".to_owned()),
+                ..base.request
+            },
+            ..base
         };
         let agent_update = BypassTokenSpec {
-            operation: Operation::Update,
-            no_upgrade: false,
+            request: BypassRequest {
+                operation: Operation::Update,
+                no_upgrade: false,
+                ..agent_install.request.clone()
+            },
             ..agent_install.clone()
         };
 

@@ -2035,16 +2035,18 @@ mod tests {
 
     fn issue_bypass_token(store: &crate::bypass_token::BypassTokenStore) -> String {
         let spec = crate::bypass_token::BypassTokenSpec {
-            operation: now_policy_api::Operation::Uninstall,
-            manager: now_policy_api::ManagerName::Winget,
-            source_name: String::new(),
-            source_url: None,
-            package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
-            version: None,
-            scope: None,
-            requested_elevation: now_policy_api::Elevation::Standard,
+            request: crate::bypass_token::BypassRequest {
+                operation: now_policy_api::Operation::Uninstall,
+                manager: now_policy_api::ManagerName::Winget,
+                source_name: String::new(),
+                source_url: None,
+                package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
+                version: None,
+                scope: None,
+                requested_elevation: now_policy_api::Elevation::Standard,
+                no_upgrade: false,
+            },
             target_sid: current_user_sid(),
-            no_upgrade: false,
         };
 
         store
@@ -2106,16 +2108,18 @@ mod tests {
     /// A WinGet install for `user_sid` that the bypass route accepts.
     fn install_spec(user_sid: &Sid) -> crate::bypass_token::BypassTokenSpec {
         crate::bypass_token::BypassTokenSpec {
-            operation: now_policy_api::Operation::Install,
-            manager: now_policy_api::ManagerName::Winget,
-            source_name: "winget".to_owned(),
-            source_url: None,
-            package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
-            version: None,
-            scope: Some(now_policy_api::Scope::User),
-            requested_elevation: now_policy_api::Elevation::Standard,
+            request: crate::bypass_token::BypassRequest {
+                operation: now_policy_api::Operation::Install,
+                manager: now_policy_api::ManagerName::Winget,
+                source_name: "winget".to_owned(),
+                source_url: None,
+                package_id: now_policy_api::PackageIdentifier("Contoso.Tools".to_owned()),
+                version: None,
+                scope: Some(now_policy_api::Scope::User),
+                requested_elevation: now_policy_api::Elevation::Standard,
+                no_upgrade: true,
+            },
             target_sid: user_sid.clone(),
-            no_upgrade: true,
         }
     }
 
@@ -2130,20 +2134,20 @@ mod tests {
             request_version: now_policy_api::API_VERSION_STR.into(),
             request_id: now_policy_api::ResourceId::from(request_id.to_string().as_str()),
             created_at: chrono::Utc::now(),
-            operation: spec.operation,
-            manager: spec.manager,
+            operation: spec.request.operation,
+            manager: spec.request.manager,
             source: now_policy_api::RequestSource {
-                name: spec.source_name.clone(),
+                name: spec.request.source_name.clone(),
                 url: None,
             },
             package: now_policy_api::RequestPackage {
-                id: spec.package_id.clone(),
+                id: spec.request.package_id.clone(),
                 version: None,
                 architecture: None,
                 channel: None,
             },
             options: now_policy_api::RequestOptions {
-                scope: spec.scope,
+                scope: spec.request.scope,
                 interactive: false,
                 skip_hash_check: false,
                 pre_release: false,
@@ -2153,11 +2157,11 @@ mod tests {
                 post_operation_command: None,
                 kill_before_operation: Vec::new(),
                 uninstall_previous: false,
-                no_upgrade: spec.no_upgrade,
+                no_upgrade: spec.request.no_upgrade,
             },
             client: now_policy_api::ClientContext {
                 transport: now_policy_api::Transport::HttpNamedPipe,
-                requested_elevation: spec.requested_elevation,
+                requested_elevation: spec.request.requested_elevation,
                 effective_user: client.display_name().expect("resolve the test account"),
                 client_executable_path: client.executable_path().to_string_lossy().into_owned(),
                 client_version: "1.0.0".to_owned(),
