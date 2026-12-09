@@ -109,6 +109,10 @@ fn is_signed_by(certificate: &Certificate, signer: &Certificate) -> bool {
         if !(algorithm.oid == ECDSA_WITH_SHA384 && algorithm.parameters.is_none()) {
             return None;
         }
+        // UNTESTED: a signer key on an elliptic curve other than P-384 is refused.
+        // It matters because every certificate in a chain is signed by a P-384 key (CONTRACT.agent-identity.md §4
+        // "Certificates"), and no test plants a signer on another curve.
+        // When changing this, keep the verifying key typed to P-384, never a curve-generic ECDSA key.
         p384::ecdsa::VerifyingKey::from_public_key_der(&key)
             .ok()?
             .verify(&message, &p384::ecdsa::DerSignature::from_bytes(signature).ok()?)
