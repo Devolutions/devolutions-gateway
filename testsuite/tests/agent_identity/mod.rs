@@ -11,27 +11,23 @@ use testsuite::cli;
 use tokio::process::{Child, Command};
 
 static MOCK_BIN_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-    escargot::CargoBuild::new()
-        .manifest_path("../crates/agent-identity-mock/Cargo.toml")
-        .bin("agent-identity-mock")
-        .current_release()
-        .current_target()
-        .run()
-        .expect("build Agent Identity mock")
-        .path()
-        .to_path_buf()
+    cli::prebuilt_or_build("TESTSUITE_AGENT_IDENTITY_MOCK_BIN", || {
+        escargot::CargoBuild::new()
+            .manifest_path("../crates/agent-identity-mock/Cargo.toml")
+            .bin("agent-identity-mock")
+            .current_release()
+            .current_target()
+    })
 });
 
 static CONFORMANCE_BIN_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-    escargot::CargoBuild::new()
-        .manifest_path("../crates/agent-identity-conformance/Cargo.toml")
-        .bin("agent-identity-conformance")
-        .current_release()
-        .current_target()
-        .run()
-        .expect("build Agent Identity conformance tester")
-        .path()
-        .to_path_buf()
+    cli::prebuilt_or_build("TESTSUITE_AGENT_IDENTITY_CONFORMANCE_BIN", || {
+        escargot::CargoBuild::new()
+            .manifest_path("../crates/agent-identity-conformance/Cargo.toml")
+            .bin("agent-identity-conformance")
+            .current_release()
+            .current_target()
+    })
 });
 
 fn agent_identity_mock_path() -> &'static Path {
@@ -303,6 +299,12 @@ async fn start_mock(state_dir: &Path) -> anyhow::Result<Mock> {
     })
 }
 
+/// How many runners share the conformance tests that may run alongside others.
+///
+/// The runner runs its tests one at a time, and most of them wait on the agent or the mock rather than compute, so a
+/// few runners side by side take a fraction of the time one takes.
+const SHARDS: usize = 4;
+
 #[tokio::test(flavor = "multi_thread")]
 async fn conformance() -> anyhow::Result<()> {
     // oracle: intent crates/agent-identity-conformance/INTENT.md §Shape
@@ -325,12 +327,65 @@ async fn conformance() -> anyhow::Result<()> {
     let mut work_dir = tempfile::Builder::new()
         .prefix("agent-identity-integration-")
         .tempdir_in(work_parent)?;
-    let mut first_dir = tempfile::Builder::new().prefix("mock-1-").tempdir_in(work_dir.path())?;
-    let second_dir = tempfile::Builder::new().prefix("mock-2-").tempdir_in(work_dir.path())?;
-    let first = start_mock(first_dir.path()).await?;
-    let second = start_mock(second_dir.path()).await?;
-    let stdout_path = first_dir.path().join("runner-stdout.log");
-    let stderr_path = first_dir.path().join("runner-stderr.log");
+    // Each runner resets its mocks before every test, so runners side by side need mocks of their own.
+    // The tests marked serial run last, alone, because they change machine-wide state or bound a duration that the
+    // other runners' load would stretch.
+    let shards = futures_util::future::join_all((0..SHARDS).map(|index| {
+        run_lane(
+            work_dir.path(),
+            format!("shard-{index}"),
+            vec!["--shard".to_owned(), format!("{index}/{SHARDS}")],
+            agent_version,
+        )
+    }))
+    .await;
+    let serial = run_lane(
+        work_dir.path(),
+        "serial".to_owned(),
+        vec!["--serial-only".to_owned()],
+        agent_version,
+    )
+    .await;
+    let failed: Vec<String> = shards
+        .into_iter()
+        .chain([serial])
+        .filter_map(|lane| match lane {
+            Ok(None) => None,
+            Ok(Some(failure)) => Some(failure),
+            Err(error) => Some(format!("{error:#}")),
+        })
+        .collect();
+    if !failed.is_empty() {
+        work_dir.disable_cleanup(true);
+    }
+    ensure!(
+        failed.is_empty(),
+        "Agent Identity conformance failed: {}",
+        failed.join("; ")
+    );
+    Ok(())
+}
+
+/// Runs the conformance runner with `lane_args` against two mocks of its own, in a new directory under `work_dir`.
+///
+/// Returns why the runner failed, or `None` when it succeeded.
+async fn run_lane(
+    work_dir: &Path,
+    name: String,
+    lane_args: Vec<String>,
+    agent_version: &str,
+) -> anyhow::Result<Option<String>> {
+    let mut lane_dir = tempfile::Builder::new()
+        .prefix(&format!("{name}-"))
+        .tempdir_in(work_dir)?;
+    let first_dir = lane_dir.path().join("mock-1");
+    let second_dir = lane_dir.path().join("mock-2");
+    std::fs::create_dir(&first_dir)?;
+    std::fs::create_dir(&second_dir)?;
+    let first = start_mock(&first_dir).await?;
+    let second = start_mock(&second_dir).await?;
+    let stdout_path = lane_dir.path().join("runner-stdout.log");
+    let stderr_path = lane_dir.path().join("runner-stderr.log");
     let mut cmd = Command::new(agent_identity_conformance_path());
     // The secrets go through the environment, which keeps them off the runner's command line.
     cmd.args(["--target", "mock", "--base-url"])
@@ -356,29 +411,37 @@ async fn conformance() -> anyhow::Result<()> {
         .arg("--agent-version")
         .arg(agent_version)
         .arg("--work-dir")
-        .arg(first_dir.path().join("runner"))
+        .arg(lane_dir.path().join("runner"))
+        .args(&lane_args)
         .stdout(Stdio::from(std::fs::File::create(&stdout_path)?))
         .stderr(Stdio::from(std::fs::File::create(&stderr_path)?))
         .kill_on_drop(true);
     let mut runner = RunnerProcess::start(cmd).await?;
     let status = tokio::time::timeout(Duration::from_secs(15 * 60), runner.child.wait()).await;
-    if !matches!(&status, Ok(Ok(status)) if status.success()) {
-        // UNTESTED: a failed or timed-out runner leaves this directory, which holds the agent data directories it kept.
-        // Without it, the `KEPT` paths that the runner printed point to deleted directories.
+    let failure = match status {
+        Ok(Ok(status)) if status.success() => None,
+        Ok(Ok(status)) => Some(format!("{name} failed ({status})")),
+        Ok(Err(error)) => Some(format!("{name}: wait for the runner: {error}")),
+        Err(_) => Some(format!("{name} exceeded 15 minutes")),
+    };
+    drop(runner);
+    if failure.is_some() {
+        // UNTESTED: a failed or timed-out runner leaves its lane directory, which holds the agent data directories it
+        // kept, and the testsuite then keeps the work directory above it.
+        // Without them, the `KEPT` paths that the runner printed point to deleted directories.
         // No test fails the runner on purpose, so check by hand with a failing agent test when changing this.
-        first_dir.disable_cleanup(true);
-        work_dir.disable_cleanup(true);
+        lane_dir.disable_cleanup(true);
         eprintln!(
             "Kept the Agent Identity conformance directory {}",
-            first_dir.path().display()
+            lane_dir.path().display()
         );
     }
-    let status = status.context("Agent Identity conformance exceeded 15 minutes")?;
-    print!("{}", String::from_utf8_lossy(&std::fs::read(stdout_path)?));
-    eprint!("{}", String::from_utf8_lossy(&std::fs::read(stderr_path)?));
-    let status = status.context("wait for Agent Identity conformance")?;
-    ensure!(status.success(), "Agent Identity conformance failed ({})", status);
-    Ok(())
+    // The lanes run side by side, so each one prints its output in one piece, under its name.
+    let stdout = String::from_utf8_lossy(&std::fs::read(stdout_path)?).into_owned();
+    let stderr = String::from_utf8_lossy(&std::fs::read(stderr_path)?).into_owned();
+    print!("=== Agent Identity conformance {name} ===\n{stdout}");
+    eprint!("=== Agent Identity conformance {name} ===\n{stderr}");
+    Ok(failure)
 }
 
 #[test]

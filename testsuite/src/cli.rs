@@ -1,25 +1,55 @@
 #![allow(clippy::unwrap_used, reason = "test infrastructure can panic on errors")]
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
-static JETSOCAT_BIN_PATH: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
-    let mut build = escargot::CargoBuild::new()
-        .manifest_path("../jetsocat/Cargo.toml")
-        .bin("jetsocat")
-        .current_release()
-        .current_target();
+static JETSOCAT_BIN_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+    prebuilt_or_build("TESTSUITE_JETSOCAT_BIN", || {
+        let build = escargot::CargoBuild::new()
+            .manifest_path("../jetsocat/Cargo.toml")
+            .bin("jetsocat")
+            .current_release()
+            .current_target();
 
-    // Match CI: on Windows, build with native-tls instead of the default rustls.
-    if cfg!(windows) {
-        build = build.no_default_features().features("native-tls detect-proxy");
+        // Match CI: on Windows, build with native-tls instead of the default rustls.
+        if cfg!(windows) {
+            build.no_default_features().features("native-tls detect-proxy")
+        } else {
+            build
+        }
+    })
+});
+
+/// The binary at the path that the environment variable `variable` holds, or else the one `build` builds.
+///
+/// A per-package build resolves features differently from a workspace build, so it compiles much of the dependency
+/// graph again.
+/// CI builds each binary once, in the same Cargo invocation as the test binaries, and passes its path through the
+/// variable; without it, as in a local `cargo test -p testsuite`, the binary is built on first use.
+///
+/// # Panics
+/// Panics if the variable names no file, or if the build fails.
+pub fn prebuilt_or_build(variable: &str, build: fn() -> escargot::CargoBuild) -> PathBuf {
+    if let Some(path) = std::env::var_os(variable) {
+        let path = PathBuf::from(path);
+        assert!(
+            path.is_file(),
+            "{variable} names {}, which is not a file",
+            path.display()
+        );
+        return path;
     }
 
-    build.run().expect("build jetsocat").path().to_path_buf()
-});
+    build()
+        .run()
+        .unwrap_or_else(|error| panic!("build the binary that {variable} would name: {error}"))
+        .path()
+        .to_path_buf()
+}
 
 pub fn jetsocat_assert_cmd() -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::new(&*JETSOCAT_BIN_PATH);
@@ -39,16 +69,14 @@ pub fn jetsocat_tokio_cmd() -> tokio::process::Command {
     cmd
 }
 
-static DGW_BIN_PATH: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
-    escargot::CargoBuild::new()
-        .manifest_path("../devolutions-gateway/Cargo.toml")
-        .bin("devolutions-gateway")
-        .current_release()
-        .current_target()
-        .run()
-        .expect("build Devolutions Gateway")
-        .path()
-        .to_path_buf()
+static DGW_BIN_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+    prebuilt_or_build("TESTSUITE_DGW_BIN", || {
+        escargot::CargoBuild::new()
+            .manifest_path("../devolutions-gateway/Cargo.toml")
+            .bin("devolutions-gateway")
+            .current_release()
+            .current_target()
+    })
 });
 
 pub fn dgw_assert_cmd() -> assert_cmd::Command {
@@ -91,16 +119,14 @@ pub async fn start_dgw(config_handle: &crate::dgw_config::DgwConfigHandle) -> an
     Ok(process)
 }
 
-static AGENT_BIN_PATH: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
-    escargot::CargoBuild::new()
-        .manifest_path("../devolutions-agent/Cargo.toml")
-        .bin("devolutions-agent")
-        .current_release()
-        .current_target()
-        .run()
-        .expect("build Devolutions Agent")
-        .path()
-        .to_path_buf()
+static AGENT_BIN_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
+    prebuilt_or_build("TESTSUITE_AGENT_BIN", || {
+        escargot::CargoBuild::new()
+            .manifest_path("../devolutions-agent/Cargo.toml")
+            .bin("devolutions-agent")
+            .current_release()
+            .current_target()
+    })
 });
 
 pub fn agent_assert_cmd() -> assert_cmd::Command {
