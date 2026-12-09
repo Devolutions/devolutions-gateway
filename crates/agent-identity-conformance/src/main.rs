@@ -50,6 +50,9 @@ struct Test {
     needs: u8,
     /// Whether the test starts the agent, which then creates device keys.
     starts_agent: bool,
+    /// Whether the test must not run while another test runs, because it changes machine-wide state or bounds a
+    /// duration that load from concurrent tests would stretch.
+    serial: bool,
     run: TestFn,
 }
 
@@ -62,6 +65,7 @@ impl Test {
             needs_second: false,
             needs: 0,
             starts_agent: false,
+            serial: false,
             run,
         }
     }
@@ -74,6 +78,7 @@ impl Test {
             needs_second: false,
             needs: 0,
             starts_agent: true,
+            serial: false,
             run,
         }
     }
@@ -96,6 +101,12 @@ impl Test {
         self.need(Need::NoChannel)
     }
 
+    /// Marks a test that must not run alongside another test.
+    const fn serial(mut self) -> Self {
+        self.serial = true;
+        self
+    }
+
     /// Marks an agent test that only runs the agent's CLI.
     const fn cli_only(mut self) -> Self {
         self.starts_agent = false;
@@ -109,6 +120,34 @@ impl Test {
             .into_iter()
             .filter(|need| self.needs & need.bit() != 0 || rotation && *need == Need::Disposable)
             .collect()
+    }
+}
+
+/// Which of the selected tests a run executes, so that several runs against their own authorities can share the
+/// tests between them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// Every test.
+    All,
+    /// The tests not marked serial at positions `index`, `index + count`, `index + 2 * count`, and so on.
+    Shard { index: usize, count: usize },
+    /// The tests marked serial.
+    Serial,
+}
+
+impl Lane {
+    /// The tests of `tests` that run in this lane, in their order.
+    fn select<'a>(self, tests: impl Iterator<Item = &'a Test>) -> Vec<&'a Test> {
+        match self {
+            Self::All => tests.collect(),
+            Self::Serial => tests.filter(|test| test.serial).collect(),
+            Self::Shard { index, count } => tests
+                .filter(|test| !test.serial)
+                .enumerate()
+                .filter(|(position, _)| position % count == index)
+                .map(|(_, test)| test)
+                .collect(),
+        }
     }
 }
 
@@ -230,6 +269,7 @@ struct Options {
     key_backend: KeyBackend,
     work_dir: PathBuf,
     filter: String,
+    lane: Lane,
     list: bool,
     disposable_dvls_target: bool,
     /// `None` derives the window from `leaf_lifetime_secs`.
@@ -266,6 +306,7 @@ impl Default for Options {
             },
             work_dir: PathBuf::from("target").join("agent-identity-conformance"),
             filter: String::new(),
+            lane: Lane::All,
             list: false,
             disposable_dvls_target: profile.disposable,
             dvls_rotation_window_secs: profile.rotation_window_secs,
@@ -289,6 +330,14 @@ impl Options {
             }
             if flag == "--disposable-dvls-target" {
                 options.disposable_dvls_target = true;
+                continue;
+            }
+            if flag == "--serial-only" {
+                ensure!(
+                    options.lane == Lane::All,
+                    "--serial-only and --shard exclude each other"
+                );
+                options.lane = Lane::Serial;
                 continue;
             }
             if flag == "--allow-incomplete" {
@@ -356,6 +405,19 @@ impl Options {
                 }
                 "--work-dir" => options.work_dir = value()?.into(),
                 "--filter" => options.filter = value()?,
+                "--shard" => {
+                    ensure!(
+                        options.lane == Lane::All,
+                        "--serial-only and --shard exclude each other"
+                    );
+                    let shard = value()?;
+                    let (index, count) = shard
+                        .split_once('/')
+                        .and_then(|(index, count)| Some((index.parse().ok()?, count.parse().ok()?)))
+                        .context("--shard must be <index>/<count>")?;
+                    ensure!(index < count, "--shard index must be below its count");
+                    options.lane = Lane::Shard { index, count };
+                }
                 "--authority" => options.authorities.push(value()?),
                 _ => anyhow::bail!("argument {position} is not a known flag"),
             }
@@ -551,17 +613,16 @@ async fn run() -> anyhow::Result<()> {
         return system_probe::run(&request, &result);
     }
     let options = Options::parse(env::args().skip(1))?;
-    let selected: Vec<&Test> = TESTS
-        .iter()
-        .filter(|test| test.name.contains(&options.filter))
-        .collect();
+    let selected = options
+        .lane
+        .select(TESTS.iter().filter(|test| test.name.contains(&options.filter)));
     if options.list {
         for test in selected {
             println!("{}", test.name);
         }
         return Ok(());
     }
-    ensure!(!selected.is_empty(), "no tests match the filter");
+    ensure!(!selected.is_empty(), "no tests match the filter in this lane");
     let allow_incomplete = options.allow_incomplete;
     let start = Instant::now();
     let deadline = start + RUN_DEADLINE;
@@ -866,12 +927,14 @@ const TESTS: &[Test] = &[
     p!(p_delete_only_when_revoked_then_unknown),
     p!(p_deleted_certificate_cannot_connect).channel(),
     p!(p_channel_hello_updates_metadata_and_connected).channel(),
-    p!(p_channel_agent_message_refreshes_last_seen).channel(),
-    p!(p_handshake_barrier_holds_authentication, mock_only).channel(),
+    p!(p_channel_agent_message_refreshes_last_seen).channel().serial(),
+    p!(p_handshake_barrier_holds_authentication, mock_only)
+        .channel()
+        .serial(),
     p!(p_channel_proof_replay_fails).channel(),
     p!(p_channel_revoked_before_hello).channel(),
     p!(p_channel_deleted_before_hello).channel(),
-    p!(p_channel_no_hello_timeout).channel(),
+    p!(p_channel_no_hello_timeout).channel().serial(),
     p!(p_channel_hello_invalid_metadata_rejected).channel(),
     p!(p_channel_undecodable_first_message_rejected).channel(),
     p!(p_channel_undecodable_message_after_welcome_rejected).channel(),
@@ -884,10 +947,10 @@ const TESTS: &[Test] = &[
         .channel()
         .need(Need::ConfigChange),
     p!(p_config_update_pushes_higher_revision, mock_only).channel(),
-    p!(p_request_renewal_connected_and_on_connect).channel(),
+    p!(p_request_renewal_connected_and_on_connect).channel().serial(),
     p!(p_request_renewal_flag_cleared_only_on_confirm),
     p!(p_request_renewal_flag_cleared_after_new_cert).channel(),
-    p!(p_reconnect_push_and_handoff, mock_only).channel(),
+    p!(p_reconnect_push_and_handoff, mock_only).channel().serial(),
     p!(p_revocation_closes_stream).channel(),
     p!(p_stream_closes_at_not_after).channel().need(Need::ShortLeaves),
     p!(p_expired_certificate_refused_at_stream_open, mock_only).channel(),
@@ -905,10 +968,10 @@ const TESTS: &[Test] = &[
     p!(p_rotation_disposable_completes_before_future_deadline),
     p!(p_rotation_grace_renewal_after_early_completion, mock_only),
     p!(p_rotation_completes_early_at_certificate_expiry_via_freeze, mock_only),
-    p!(p_rotation_push_rate_survives_deadline, mock_only).channel(),
-    p!(p_rotation_deadline_removes_old_root),
+    p!(p_rotation_push_rate_survives_deadline, mock_only).channel().serial(),
+    p!(p_rotation_deadline_removes_old_root).serial(),
     p!(p_rotation_old_root_cert_renewable_after_deadline, mock_only),
-    p!(p_rotation_emergency_deadline),
+    p!(p_rotation_emergency_deadline).serial(),
     p!(p_rotation_request_renewal_pushed).channel(),
     p!(p_rotation_pending_only_old_root_receives_push, mock_only).channel(),
     p!(p_listing_pagination_stable_during_concurrent_enrollment),
@@ -975,8 +1038,11 @@ const TESTS: &[Test] = &[
     a!(a_metadata_invisible_format_characters_removed),
     a!(a_make_before_break_on_renewal).channel(),
     a!(a_old_key_deleted_after_confirm_without_channel, mock_only).channel(),
-    a!(a_request_renewal_connected).channel().need(Need::LongLeaves),
-    a!(a_renewal_waits_between_renewals, mock_only).channel(),
+    a!(a_request_renewal_connected)
+        .channel()
+        .need(Need::LongLeaves)
+        .serial(),
+    a!(a_renewal_waits_between_renewals, mock_only).channel().serial(),
     a!(a_request_renewal_while_offline).channel().need(Need::LongLeaves),
     a!(a_request_renewal_without_channel).without_channel(),
     a!(a_reconnect_make_before_break, mock_only).channel(),
@@ -993,7 +1059,7 @@ const TESTS: &[Test] = &[
     a!(a_config_unsupported_version_keeps_stored_config, mock_only),
     a!(a_config_unsupported_version_on_enroll_keeps_pending, mock_only),
     a!(a_multi_authority).second().channel().need(Need::LongLeaves),
-    a!(a_key_non_exportable),
+    a!(a_key_non_exportable).serial(),
     a!(a_file_backend_permissions),
     a!(a_rotation_migrates_connected_agent).channel().need(Need::LongLeaves),
     a!(a_rotation_migrates_through_check_in, mock_only),
@@ -1037,6 +1103,24 @@ mod tests {
                 error.as_ref().is_some_and(|error| !error.contains(secret)),
                 "{args:?} gave {error:?}"
             );
+        }
+    }
+
+    /// The testsuite runs the shards and the serial lane of one run side by side, so a test in no lane would go unchecked.
+    #[test]
+    fn shards_and_serial_lane_run_every_test_exactly_once() {
+        // oracle: intent crates/agent-identity-conformance/INTENT.md §Shape
+        let mut all: Vec<_> = TESTS.iter().map(|test| test.name).collect();
+        all.sort_unstable();
+        for count in 1..=5 {
+            let mut lanes: Vec<_> = (0..count)
+                .map(|index| Lane::Shard { index, count })
+                .chain([Lane::Serial])
+                .flat_map(|lane| lane.select(TESTS.iter()))
+                .map(|test| test.name)
+                .collect();
+            lanes.sort_unstable();
+            assert_eq!(lanes, all, "{count} shards");
         }
     }
 
