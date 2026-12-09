@@ -24,4 +24,3 @@ runs:
       with:
         key: ${{ inputs.key }}
         save-if: ${{ inputs.save }}
-        prefix-key: v1-rust # TEMPORARY validation: read the entries saved while validating
