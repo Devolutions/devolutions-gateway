@@ -22,3 +22,4 @@ runs:
       with:
         key: ${{ inputs.key }}
         save-if: ${{ inputs.save }}
+        prefix-key: v1-rust # TEMPORARY validation: ignore entries saved by rust-cache 2.9.1
