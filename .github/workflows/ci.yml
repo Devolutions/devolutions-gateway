@@ -2050,7 +2050,13 @@ jobs:
 
   upload-git-log:
     name: Upload git-log output
-    if: ${{ github.ref == 'refs/heads/master' }}
+    # Without a status function, a condition gets an implicit success(), which is false when any ancestor job was skipped, not only a direct need.
+    # The gate needs jobs that are skipped by design, such as dependency-review on a push, so the condition reads the gate's result instead.
+    # UNTESTED: no pull request run reaches this job or onedrive, so nothing checks that they run after a green push to master,
+    # or that they stay skipped when the gate fails or the run is cancelled.
+    # A wrong condition stops prerelease uploads without failing the run, or uploads a build that did not pass.
+    # When changing either condition or the jobs the gate needs, check on the next push to master that both jobs ran.
+    if: ${{ !cancelled() && needs.success.result == 'success' && github.ref == 'refs/heads/master' }}
     needs: [preflight, success]
     runs-on: ubuntu-latest
 
@@ -2074,7 +2080,8 @@ jobs:
   onedrive:
     name: OneDrive
     environment: onedrive-upload
-    if: ${{ github.ref == 'refs/heads/master' }}
+    # The skipped ancestors of the gate are ancestors of this job too; see upload-git-log.
+    if: ${{ !cancelled() && needs.upload-git-log.result == 'success' && github.ref == 'refs/heads/master' }}
     needs: [preflight, upload-git-log]
     runs-on: ubuntu-latest
 
