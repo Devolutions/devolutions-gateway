@@ -619,13 +619,55 @@ jobs:
       - name: Configure runner
         run: docker info
 
-      - name: Test agent tunnel
+      # One Cargo invocation builds the test binary and the Gateway it starts, so the test does not build Gateway again
+      # with its own feature resolution; the agent it drives is built inside the Docker image.
+      # The test then runs from the built binary, in the package directory as `cargo test` would, because `cargo test -p`
+      # would resolve features for one package and compile again.
+      # UNTESTED: behaviour that depends on the dependency features Gateway ships with.
+      # Gateway gets the features of the testsuite built with it, which add to those of the per-package build that ships.
+      # When a change depends on which features are enabled, such as the choice of TLS crypto provider, check it against a
+      # per-package build, as for the `tests` job.
+      - name: Build agent tunnel test
         shell: pwsh
-        run: cargo test --locked -p testsuite --test integration_tests cli::agent::tunnel::docker_isolates_real_agent_dns_and_ip_routes -- --ignored --exact --nocapture
         env:
           AWS_LC_SYS_NO_ASM: true
+        run: |
+          $Messages = cargo build --locked --message-format=json-render-diagnostics `
+            -p testsuite --test integration_tests -p devolutions-gateway --bin devolutions-gateway
+          if ($LASTEXITCODE -ne 0) {
+            throw 'cargo build failed'
+          }
+          $Artifacts = $Messages |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable }
+
+          function Select-Executable([string]$Name, [bool]$Test) {
+            $Path = $Artifacts |
+              Where-Object { $_.target.name -eq $Name -and [bool]$_.profile.test -eq $Test } |
+              Select-Object -ExpandProperty executable -Last 1
+            if (-not $Path) {
+              throw "cargo did not report the $Name executable"
+            }
+            [System.IO.Path]::GetFullPath($Path)
+          }
+
+          $Variables = [ordered]@{
+            TESTSUITE_DGW_BIN = Select-Executable 'devolutions-gateway' $false
+            INTEGRATION_TESTS_BIN = Select-Executable 'integration_tests' $true
+          }
+          $Variables.GetEnumerator() | ForEach-Object {
+            Write-Host "$($_.Key)=$($_.Value)"
+            "$($_.Key)=$($_.Value)" | Out-File -FilePath $Env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Test agent tunnel
+        shell: pwsh
+        working-directory: testsuite
+        env:
           # Authenticates the GitHub API call that installs PowerShell in the image build.
           GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          & $Env:INTEGRATION_TESTS_BIN cli::agent::tunnel::docker_isolates_real_agent_dns_and_ip_routes --ignored --exact --nocapture
 
   check-dependencies:
     name: Check no ${{ matrix.banned }} in ${{ matrix.package }} [${{ matrix.target }}]
