@@ -44,6 +44,7 @@ It's possible to run the individual workflows and generate a release manually.
 The "CI" workflow builds, tests and packages `devolutions-gateway` and builds `jetsocat`, for supported platforms. The workflow is run automatically for pull requests and merges, or may be run manually.
 Its `rust-profile` input selects the Cargo profile of the product builds: `release`, the default, which pull requests and pushes to `master` use, or `production`, which releases need.
 A nightly run builds `production` on `master`, so that a failure only that profile shows is caught before a release.
+Its products are uploaded to OneDrive as the prerelease; the "Nightly production build" workflow can also be run manually.
 
 The build artifacts are **not** code-signed and not suitable for distribution.
 
