@@ -12,8 +12,17 @@ RUN apt-get update \
 
 COPY . .
 
+# The image ships the `production` profile, like the release binaries; a test of the image build can choose `dev`,
+# which compiles much faster.
+# UNTESTED: CI builds this stage with `dev` only, so nothing checks that the default profile builds with the pinned Rust image.
+# A failure there, such as in link-time optimization, would show only when the image is published.
+# When changing this stage, build the `local` target once without CARGO_PROFILE.
+ARG CARGO_PROFILE=production
+
 RUN rm -f rust-toolchain.toml \
-    && cargo build --package devolutions-agent --release
+    && cargo build --package devolutions-agent --profile "${CARGO_PROFILE}" \
+    && case "${CARGO_PROFILE}" in dev|test) profile_dir=debug ;; *) profile_dir="${CARGO_PROFILE}" ;; esac \
+    && cp "target/${profile_dir}/devolutions-agent" /workspace/devolutions-agent-binary
 
 FROM debian:trixie-slim AS runtime-base
 
@@ -49,7 +58,15 @@ RUN apt-get update \
     && install -m 0755 /tmp/multi-pwsh/multi-pwsh /usr/local/bin/multi-pwsh \
     && rm -rf /tmp/multi-pwsh /tmp/multi-pwsh.zip /var/lib/apt/lists/*
 
-RUN useradd --system --create-home --home-dir /var/lib/devolutions-agent --shell /usr/sbin/nologin devolutions-agent \
+# multi-pwsh lists PowerShell releases through the GitHub API, whose anonymous rate limit is shared by every build on a host.
+# An optional `github_token` build secret authenticates that call without storing the token in a layer.
+# Without the secret, GITHUB_TOKEN stays unset, as before the secret existed.
+# UNTESTED: CI always passes the secret, while the release workflow and BuildAndPublishContainer.ps1 build without it.
+# A build without the secret that failed here would break publishing only.
+# When changing this step, build the `runtime-base` target once without the secret.
+RUN --mount=type=secret,id=github_token \
+    if [ -s /run/secrets/github_token ]; then export GITHUB_TOKEN="$(cat /run/secrets/github_token)"; fi \
+    && useradd --system --create-home --home-dir /var/lib/devolutions-agent --shell /usr/sbin/nologin devolutions-agent \
     && mkdir -p "${DAGENT_CONFIG_PATH}" \
     && runuser -u devolutions-agent -- env HOME="${HOME}" multi-pwsh install "${MULTI_PWSH_POWERSHELL_VERSION}" \
     && runuser -u devolutions-agent -- env HOME="${HOME}" multi-pwsh alias set pwsh "${MULTI_PWSH_POWERSHELL_VERSION}" \
@@ -63,7 +80,7 @@ COPY devolutions-agent-entrypoint.sh /usr/local/bin/devolutions-agent-entrypoint
 
 FROM runtime-base AS runtime-local
 
-COPY --from=build /workspace/target/release/devolutions-agent /opt/devolutions/agent/devolutions-agent
+COPY --from=build /workspace/devolutions-agent-binary /opt/devolutions/agent/devolutions-agent
 COPY devolutions-agent/docker/devolutions-agent-entrypoint.sh /usr/local/bin/devolutions-agent-entrypoint.sh
 
 FROM runtime-${BUILD_TARGET}
