@@ -1003,6 +1003,10 @@ pub mod dto {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub identity: Option<crate::identity::config::IdentityDebugConf>,
 
+        /// Agent tunnel test-only knobs.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub tunnel: Option<TunnelDebugConf>,
+
         /// Skip MSI installation in updater module
         ///
         /// Useful for debugging updater logic without actually changing the system.
@@ -1052,6 +1056,7 @@ pub mod dto {
             Self {
                 log_directives: None,
                 identity: None,
+                tunnel: None,
                 skip_msi_install: false,
                 enable_unstable: false,
                 productinfo_url: None,
@@ -1067,6 +1072,17 @@ pub mod dto {
         pub fn is_default(&self) -> bool {
             Self::default().eq(self)
         }
+    }
+
+    /// Agent tunnel test-only knobs, under `__debug__.tunnel`.
+    #[derive(PartialEq, Eq, Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct TunnelDebugConf {
+        /// QUIC idle timeout of the tunnel connection, in seconds, replacing the default of 120 seconds.
+        ///
+        /// A Gateway that crashes sends no close, so the agent notices only once this timeout elapses.
+        /// The keep-alive interval, 15 seconds by default, shrinks to a third of a shorter timeout.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub idle_timeout_secs: Option<std::num::NonZeroU64>,
     }
 
     /// Proxy mode for HTTP client configuration.
@@ -1170,6 +1186,39 @@ mod tests {
         let conf_file = serde_json::from_value(serde_json::json!({ "Tunnel": tunnel }))
             .context("deserialize test configuration")?;
         Conf::from_conf_file(&conf_file)
+    }
+
+    #[test]
+    fn tunnel_debug_idle_timeout_is_read_from_debug_section() -> anyhow::Result<()> {
+        // oracle: mutant `__debug__.tunnel.idle_timeout_secs` is ignored or read under another name
+        let conf_file: dto::ConfFile =
+            serde_json::from_value(serde_json::json!({ "__debug__": { "tunnel": { "idle_timeout_secs": 5 } } }))?;
+        let conf = Conf::from_conf_file(&conf_file)?;
+
+        let idle_timeout_secs = conf.debug.tunnel.and_then(|tunnel| tunnel.idle_timeout_secs);
+
+        assert_eq!(idle_timeout_secs.map(std::num::NonZeroU64::get), Some(5));
+        Ok(())
+    }
+
+    #[test]
+    fn tunnel_debug_idle_timeout_is_absent_by_default() -> anyhow::Result<()> {
+        // oracle: mutant a default configuration overrides the production idle timeout
+        let conf = Conf::from_conf_file(&serde_json::from_value(serde_json::json!({}))?)?;
+
+        assert_eq!(conf.debug.tunnel, None);
+        Ok(())
+    }
+
+    #[test]
+    fn tunnel_debug_zero_idle_timeout_is_rejected() {
+        // oracle: mutant zero is accepted
+        // Quinn reads a zero idle timeout as no timeout, which would leave the agent waiting forever on a Gateway that crashed.
+        let parsed = serde_json::from_value::<dto::ConfFile>(serde_json::json!({
+            "__debug__": { "tunnel": { "idle_timeout_secs": 0 } }
+        }));
+
+        assert!(parsed.is_err());
     }
 
     #[test]

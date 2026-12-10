@@ -33,6 +33,8 @@ const DOCKER_WILDCARD_TARGET: &str = "child.wild.route.test";
 const DOCKER_GATEWAY_HOST: &str = "gateway.test";
 const AGENT_BINARY: &str = "/opt/devolutions/agent/devolutions-agent";
 const POWERSHELL_BINARY: &str = "/var/lib/devolutions-agent/.pwsh/bin/pwsh";
+/// A killed Gateway sends no QUIC close, so the agents notice it only once this idle timeout elapses.
+const DOCKER_AGENT_IDLE_TIMEOUT_SECS: u64 = 5;
 
 fn docker<I, S>(args: I) -> anyhow::Result<Output>
 where
@@ -226,8 +228,13 @@ while ($true) {
             token_path.to_string_lossy()
         );
         let config_mount = format!("type=volume,src={volume},dst=/etc/devolutions-agent");
+        // Enrollment keeps the existing sections of agent.json, so the debug section written first survives it.
+        let debug_conf = serde_json::json!({
+            "__debug__": { "tunnel": { "idle_timeout_secs": DOCKER_AGENT_IDLE_TIMEOUT_SECS } }
+        });
         let command = format!(
-            "{AGENT_BINARY} up --enrollment-string \"$(cat /run/enrollment-token)\" {route_flag} '{routes}' && \
+            "printf '%s' '{debug_conf}' > /etc/devolutions-agent/agent.json && \
+             {AGENT_BINARY} up --enrollment-string \"$(cat /run/enrollment-token)\" {route_flag} '{routes}' && \
              chown -R devolutions-agent:devolutions-agent /etc/devolutions-agent"
         );
         docker([
@@ -862,16 +869,22 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
     wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("restarted gateway http port ready");
+    let restarted_at = Instant::now();
     wait_for_registered_agent(
         config.http_port(),
         &provisioner_key,
         dns_agent_name,
         &[],
         &[DOCKER_EXACT_ROUTE, DOCKER_WILDCARD_ROUTE],
-        Duration::from_secs(150),
+        Duration::from_secs(DOCKER_AGENT_IDLE_TIMEOUT_SECS + 40),
         || container_logs(&docker.dns_agent_container),
     )
     .await;
+    // The CI job runs with `--nocapture`, and this interval bounds how long the job takes.
+    eprintln!(
+        "agent re-registered {:?} after gateway restarted",
+        restarted_at.elapsed()
+    );
     wait_for_round_trip(
         config.http_port(),
         &provisioner_key,
