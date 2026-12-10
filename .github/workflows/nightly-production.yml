@@ -3,14 +3,17 @@ name: Nightly production build
 # Pushes to master build the products with the release profile, and only releases build production,
 # whose link-time optimization and stripping can fail where release succeeds.
 # Building production every night shows such a failure within a day rather than at release time.
-# The run saves no cache, and ci.yml uploads no prerelease for a scheduled run.
-# UNTESTED: only the schedule starts this workflow, so no pull request runs it; when changing it, or the conditions in
-# ci.yml that read the event name, check on the next nightly run that it built production, saved no cache entry,
-# skipped the prerelease upload and, on a failure, notified Slack.
+# Its products are the prerelease: what a release would ship, once a day rather than once a commit.
+# The run saves no cache.
+# UNTESTED: no pull request runs this workflow; when changing it, or the conditions in ci.yml that read the event name
+# or the profile, start it by hand on the branch and check that it built production and saved no cache entry.
+# The prerelease job runs on master only and the Slack notification for a scheduled run only, so check on the next
+# nightly run that the prerelease was uploaded and, on a failure, that Slack was notified.
 
 on:
   schedule:
     - cron: '23 4 * * *' # 4:23 AM UTC every day
+  workflow_dispatch:
 
 jobs:
   changes:
@@ -20,10 +23,14 @@ jobs:
       changed: ${{ steps.check.outputs.changed }}
 
     steps:
-      # A commit that already passed a nightly production build needs no other.
+      # A commit that already passed a nightly production build needs no other; a run started by hand builds regardless.
       - name: Check for new commits
         id: check
         run: |
+          if ('${{ github.event_name }}' -Ne 'schedule') {
+            echo "changed=true" >> $Env:GITHUB_OUTPUT
+            exit 0
+          }
           $Built = gh run list --workflow nightly-production.yml --status success --branch '${{ github.ref_name }}' --limit 1 --json headSha --jq '.[0].headSha' --repo $Env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -Ne 0) {
             exit $LASTEXITCODE
@@ -44,11 +51,196 @@ jobs:
       rust-profile: production
       rust-cache: false
 
+  # A branch can be built by hand to check a change to the workflows, but only master's products are a prerelease.
+  # UNTESTED: this job runs only on master, after the whole CI succeeded; a wrong condition stops prerelease uploads
+  # without failing the run, or uploads a build that did not pass.
+  # When changing it, check on the next run on master that it ran, and that it is skipped when CI fails.
+  prerelease:
+    name: Upload prerelease
+    environment: onedrive-upload
+    needs: [ci]
+    if: ${{ github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out Devolutions/actions
+        uses: actions/checkout@v6
+        with:
+          repository: Devolutions/actions
+          ref: v1
+          token: ${{ secrets.DEVOLUTIONSBOT_TOKEN }}
+          path: ./.github/workflows
+
+      - name: Get current timestamp
+        id: timestamp
+        run: echo "timestamp=$(date +'%Y%m%d%H%M')" >> $GITHUB_OUTPUT
+
+      - name: Install Devolutions Toolbox
+        uses: ./.github/workflows/toolbox-install
+        with:
+          github_token: ${{ secrets.DEVOLUTIONSBOT_TOKEN }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: jetsocat
+          path: ${{ runner.temp }}/artifacts_raw/jetsocat
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: devolutions-gateway
+          path: ${{ runner.temp }}/artifacts_raw/devolutions-gateway
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: devolutions-agent
+          path: ${{ runner.temp }}/artifacts_raw/devolutions-agent
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: version
+          path: ${{ runner.temp }}/version
+
+      # The checkout of Devolutions/actions occupies .github/workflows, so the repository goes to its own folder.
+      - name: Checkout ${{ github.repository }}
+        uses: actions/checkout@v6
+        with:
+          path: source
+          fetch-depth: 10
+
+      - name: Generate git-log.txt
+        run: |
+          New-Item -ItemType Directory -Path "${{ runner.temp }}/artifacts_raw/git-log" | Out-Null
+          git -C source log --max-count=10 > "${{ runner.temp }}/artifacts_raw/git-log/git-log.txt"
+        shell: pwsh
+
+      - name: Prepare upload
+        id: prepare
+        run: |
+          $version = Get-Content -Path "${{ runner.temp }}/version/VERSION" -TotalCount 1
+          $ref="${{ github.sha }}"
+          $shortRef=$ref.Substring(0, 8)
+          $sourceFolder = "${{ runner.temp }}/artifacts_raw"
+          $destinationFolder = "${{ runner.temp }}/artifacts"
+
+          Write-Host "version = $version"
+          Write-Host "ref = $ref"
+
+          echo "version=$version" >> $Env:GITHUB_OUTPUT
+          echo "short-ref=$shortRef" >> $Env:GITHUB_OUTPUT
+          echo "files-to-upload=$destinationFolder" >> $Env:GITHUB_OUTPUT
+
+          New-Item -Path "$destinationFolder" -ItemType "directory"
+
+          function MoveArtifact([string]$RelSource, [string]$DestName) {
+            $src = Join-Path $sourceFolder $RelSource
+            $dst = Join-Path $destinationFolder $DestName
+            Write-Host "$src --> $dst"
+            Move-Item -Path $src -Destination $dst
+          }
+
+          # Create symbols ZIPs from individual PDBs (package.yml signing hasn't run yet).
+          $SymbolProducts = @(
+            @{ Dir = 'devolutions-gateway'; Name = 'DevolutionsGateway'; Arches = @('x64') },
+            @{ Dir = 'devolutions-agent';   Name = 'DevolutionsAgent';   Arches = @('x64', 'arm64') },
+            @{ Dir = 'jetsocat';            Name = 'jetsocat';           Arches = @('x64', 'arm64') }
+          )
+          foreach ($P in $SymbolProducts) {
+            foreach ($Arch in $P.Arches) {
+              $ArchDir = Join-Path $sourceFolder $P.Dir windows $Arch
+              $Pdbs = Get-ChildItem -Path $ArchDir -Filter '*.pdb' -File -ErrorAction SilentlyContinue
+              if ($Pdbs) {
+                $Pdbs | Compress-Archive -DestinationPath (Join-Path $ArchDir "$($P.Name).symbols.zip") -CompressionLevel Optimal
+              }
+            }
+          }
+
+          # Gateway Windows MSI + symbols
+          MoveArtifact "devolutions-gateway/windows/x64/DevolutionsGateway.msi" "DevolutionsGateway-${version}-x64.msi"
+          MoveArtifact "devolutions-gateway/windows/x64/DevolutionsGateway.symbols.zip" "DevolutionsGateway-${version}-x64.symbols.zip"
+
+          # Gateway Linux DEB/RPM/changes
+          foreach ($Arch in @('x64', 'arm64')) {
+            MoveArtifact "devolutions-gateway/linux/${Arch}/devolutions-gateway.deb" "devolutions-gateway_${version}_${Arch}.deb"
+            MoveArtifact "devolutions-gateway/linux/${Arch}/devolutions-gateway.rpm" "devolutions-gateway_${version}_${Arch}.rpm"
+            MoveArtifact "devolutions-gateway/linux/${Arch}/devolutions-gateway.changes" "devolutions-gateway_${version}_${Arch}.changes"
+          }
+
+          # Agent Windows MSI + symbols.zip
+          foreach ($Arch in @('x64', 'arm64')) {
+            MoveArtifact "devolutions-agent/windows/${Arch}/DevolutionsAgent.msi" "DevolutionsAgent-${version}-${Arch}.msi"
+            MoveArtifact "devolutions-agent/windows/${Arch}/DevolutionsAgent.symbols.zip" "DevolutionsAgent-${version}-${Arch}.symbols.zip"
+          }
+
+          # Agent Linux DEB/RPM/changes
+          foreach ($Arch in @('x64', 'arm64')) {
+            MoveArtifact "devolutions-agent/linux/${Arch}/devolutions-agent.deb" "devolutions-agent_${version}_${Arch}.deb"
+            MoveArtifact "devolutions-agent/linux/${Arch}/devolutions-agent.rpm" "devolutions-agent_${version}_${Arch}.rpm"
+            MoveArtifact "devolutions-agent/linux/${Arch}/devolutions-agent.changes" "devolutions-agent_${version}_${Arch}.changes"
+          }
+
+          # Jetsocat archives: .tar.xz for Linux, .zip for Windows and macOS
+          $Platforms = @(
+            @{ OS = "windows"; Arch = "x64";       Ext = ".exe"; Archive = "zip" },
+            @{ OS = "windows"; Arch = "arm64";     Ext = ".exe"; Archive = "zip" },
+            @{ OS = "linux";   Arch = "x64";       Ext = "";     Archive = "tar.xz" },
+            @{ OS = "linux";   Arch = "arm64";     Ext = "";     Archive = "tar.xz" },
+            @{ OS = "macos";   Arch = "x64";       Ext = "";     Archive = "tar.xz" },
+            @{ OS = "macos";   Arch = "arm64";     Ext = "";     Archive = "tar.xz" },
+            @{ OS = "macos";   Arch = "universal"; Ext = "";     Archive = "tar.xz" }
+          )
+
+          foreach ($P in $Platforms) {
+            $BinaryPath = Join-Path $sourceFolder jetsocat $P.OS $P.Arch "jetsocat$($P.Ext)"
+            if (Test-Path $BinaryPath) {
+              $ArchiveDst = Join-Path $destinationFolder "jetsocat-${version}-$($P.OS)-$($P.Arch).$($P.Archive)"
+              $BinaryName = Split-Path $BinaryPath -Leaf
+              $StageDir = Join-Path $Env:RUNNER_TEMP "jetsocat-stage-$($P.OS)-$($P.Arch)"
+              New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+              Copy-Item -Path $BinaryPath -Destination (Join-Path $StageDir $BinaryName) -Force
+              if ($P.Archive -eq 'tar.xz') {
+                tar -cJf $ArchiveDst -C $StageDir .
+              } else {
+                # Compress-Archive preserves the source path structure inside the ZIP.
+                # Staging to a flat temp dir ensures the binary lands at the ZIP root.
+                Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $ArchiveDst -Force
+              }
+              Remove-Item -Path $StageDir -Recurse -Force
+              Write-Host "$BinaryPath --> $ArchiveDst"
+            } else {
+              throw "Jetsocat binary not found: $BinaryPath"
+            }
+          }
+
+          # Jetsocat Windows symbols
+          foreach ($Arch in @('x64', 'arm64')) {
+            $SymPath = Join-Path $sourceFolder jetsocat windows $Arch jetsocat.symbols.zip
+            if (Test-Path $SymPath) {
+              MoveArtifact "jetsocat/windows/${Arch}/jetsocat.symbols.zip" "jetsocat-${version}-windows-${Arch}.symbols.zip"
+            } else {
+              throw "Jetsocat Windows symbols not found: $SymPath"
+            }
+          }
+
+          # git-log
+          MoveArtifact "git-log/git-log.txt" "git-log.txt"
+        shell: pwsh
+
+      - name: Upload to OneDrive
+        uses: ./.github/workflows/onedrive-upload
+        with:
+          azure_client_id: ${{ secrets.ONEDRIVE_AUTOMATION_CLIENT_ID }}
+          azure_client_secret: ${{ secrets.ONEDRIVE_AUTOMATION_CLIENT_SECRET }}
+          conflict_behavior: replace
+          destination_path: /Gateway/${{ steps.prepare.outputs.version }}-${{ steps.timestamp.outputs.timestamp }}-${{ steps.prepare.outputs.short-ref }}
+          remote: prereleases
+          source_path: ${{ steps.prepare.outputs.files-to-upload }}
+
   notify:
     name: Notify failure
     runs-on: ubuntu-latest
-    if: ${{ always() && contains(needs.*.result, 'failure') }}
-    needs: [changes, ci]
+    # Whoever starts a run by hand watches it; only a scheduled run has nobody looking.
+    if: ${{ always() && github.event_name == 'schedule' && contains(needs.*.result, 'failure') }}
+    needs: [changes, ci, prerelease]
     env:
       SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_ARCHITECTURE }}
       SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
