@@ -4,6 +4,7 @@
 //! endpoint, advertises reachable subnets, and handles incoming TCP proxy requests.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -286,7 +287,12 @@ async fn run_single_connection(
         "Advertising subnets and domains"
     );
 
-    let (_endpoint, connection) = connect_to_gateway(tunnel_conf).await?;
+    let idle_timeout_override = agent_conf
+        .debug
+        .tunnel
+        .as_ref()
+        .and_then(|debug| debug.idle_timeout_secs);
+    let (_endpoint, connection) = connect_to_gateway(tunnel_conf, idle_timeout_override).await?;
 
     // -- Open control stream --
 
@@ -371,7 +377,10 @@ async fn run_single_connection(
 
 /// Build the mTLS client config, resolve the gateway endpoint, and perform the
 /// QUIC handshake, returning the live endpoint and connection.
-async fn connect_to_gateway(tunnel_conf: &EnabledTunnelConf) -> anyhow::Result<(quinn::Endpoint, quinn::Connection)> {
+async fn connect_to_gateway(
+    tunnel_conf: &EnabledTunnelConf,
+    idle_timeout_override: Option<NonZeroU64>,
+) -> anyhow::Result<(quinn::Endpoint, quinn::Connection)> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // -- Build rustls ClientConfig --
@@ -422,12 +431,11 @@ async fn connect_to_gateway(tunnel_conf: &EnabledTunnelConf) -> anyhow::Result<(
 
     client_crypto.alpn_protocols = vec![agent_tunnel_proto::ALPN_PROTOCOL.to_vec()];
 
+    let (idle_timeout, keep_alive_interval) = transport_timings(idle_timeout_override);
     let mut transport = quinn::TransportConfig::default();
     transport
-        .max_idle_timeout(Some(
-            Duration::from_secs(120).try_into().context("idle timeout conversion")?,
-        ))
-        .keep_alive_interval(Some(Duration::from_secs(15)))
+        .max_idle_timeout(Some(idle_timeout.try_into().context("idle timeout conversion")?))
+        .keep_alive_interval(Some(keep_alive_interval))
         .max_concurrent_bidi_streams(100u32.into());
 
     let mut client_config = quinn::ClientConfig::new(Arc::new(
@@ -476,6 +484,21 @@ async fn connect_to_gateway(tunnel_conf: &EnabledTunnelConf) -> anyhow::Result<(
     info!("QUIC connection established");
 
     Ok((endpoint, connection))
+}
+
+/// Returns the QUIC idle timeout and keep-alive interval of the tunnel connection.
+///
+/// Without an override, the idle timeout is 120 seconds and the keep-alive interval 15 seconds.
+/// The keep-alive interval never exceeds a third of the idle timeout, so a connection whose peer is alive
+/// keeps receiving packets well within the timeout even when one keep-alive is lost.
+fn transport_timings(idle_timeout_override: Option<NonZeroU64>) -> (Duration, Duration) {
+    const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+    const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+    let idle_timeout = idle_timeout_override.map_or(DEFAULT_IDLE_TIMEOUT, |secs| Duration::from_secs(secs.get()));
+    let keep_alive_interval = DEFAULT_KEEP_ALIVE_INTERVAL.min(idle_timeout / 3);
+
+    (idle_timeout, keep_alive_interval)
 }
 
 /// Reachability probe: confirm the gateway's QUIC/UDP endpoint answers within `timeout`.
@@ -992,5 +1015,36 @@ mod tests {
     #[test]
     fn disabled_auto_detection_advertises_no_domains() {
         assert!(resolve_advertise_domains(&[], false, None).is_empty());
+    }
+
+    #[test]
+    fn transport_timings_default_to_two_minutes_idle_and_fifteen_seconds_keep_alive() {
+        // oracle: mutant production idle timeout or keep-alive interval changes without an override
+        assert_eq!(
+            transport_timings(None),
+            (Duration::from_secs(120), Duration::from_secs(15))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::one_second(1)]
+    #[case::below_keep_alive(5)]
+    #[case::equal_to_keep_alive(15)]
+    #[case::near_keep_alive(30)]
+    #[case::above_three_keep_alives(300)]
+    fn transport_timings_keep_alive_stays_below_overridden_idle_timeout(#[case] idle_timeout_secs: u64) {
+        let idle_timeout_override = NonZeroU64::new(idle_timeout_secs).expect("case values are nonzero");
+
+        let (idle_timeout, keep_alive_interval) = transport_timings(Some(idle_timeout_override));
+
+        assert_eq!(idle_timeout, Duration::from_secs(idle_timeout_secs));
+        // oracle: spec RFC 9000 §10.1.2
+        // A healthy connection stays open only if the peer receives an ack-eliciting packet within the idle timeout.
+        assert!(
+            keep_alive_interval < idle_timeout,
+            "keep-alive {keep_alive_interval:?} would let a {idle_timeout:?} idle timeout expire"
+        );
+        // oracle: mutant keep-alive interval exceeds the production interval for long overrides
+        assert!(keep_alive_interval <= Duration::from_secs(15));
     }
 }
