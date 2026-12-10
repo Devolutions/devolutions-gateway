@@ -624,6 +624,8 @@ jobs:
         run: cargo test --locked -p testsuite --test integration_tests cli::agent::tunnel::docker_isolates_real_agent_dns_and_ip_routes -- --ignored --exact --nocapture
         env:
           AWS_LC_SYS_NO_ASM: true
+          # Authenticates the GitHub API call that installs PowerShell in the image build.
+          GITHUB_TOKEN: ${{ github.token }}
 
   check-dependencies:
     name: Check no ${{ matrix.banned }} in ${{ matrix.package }} [${{ matrix.target }}]

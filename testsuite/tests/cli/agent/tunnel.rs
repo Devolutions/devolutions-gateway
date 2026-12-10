@@ -108,16 +108,24 @@ impl DockerEnvironment {
             ip_agent_ip: String::new(),
         };
 
-        docker([
-            OsStr::new("build"),
-            OsStr::new("--build-arg"),
-            OsStr::new("BUILD_TARGET=local"),
-            OsStr::new("--file"),
-            repo_root.join("package/AgentLinux/Dockerfile").as_os_str(),
-            OsStr::new("--tag"),
-            environment.image.as_ref(),
-            repo_root.as_os_str(),
-        ])?;
+        // The test needs an agent that runs, not an optimized one, and the dev profile compiles much faster.
+        let mut build_args = vec![
+            OsString::from("build"),
+            OsString::from("--build-arg"),
+            OsString::from("BUILD_TARGET=local"),
+            OsString::from("--build-arg"),
+            OsString::from("CARGO_PROFILE=dev"),
+            OsString::from("--file"),
+            repo_root.join("package/AgentLinux/Dockerfile").into_os_string(),
+            OsString::from("--tag"),
+            OsString::from(&environment.image),
+        ];
+        // The image build installs PowerShell through the GitHub API, whose anonymous rate limit fails builds on shared runners.
+        if std::env::var_os("GITHUB_TOKEN").is_some() {
+            build_args.extend(["--secret", "id=github_token,env=GITHUB_TOKEN"].map(OsString::from));
+        }
+        build_args.push(repo_root.as_os_str().to_owned());
+        docker(build_args)?;
 
         docker([
             "network",
