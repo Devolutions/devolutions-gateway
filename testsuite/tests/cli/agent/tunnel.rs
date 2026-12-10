@@ -113,6 +113,7 @@ impl DockerEnvironment {
             OsString::from("build"),
             OsString::from("--build-arg"),
             OsString::from("BUILD_TARGET=local"),
+            OsString::from("--progress=plain"),
             OsString::from("--build-arg"),
             OsString::from("CARGO_PROFILE=dev"),
             OsString::from("--file"),
@@ -125,7 +126,10 @@ impl DockerEnvironment {
             build_args.extend(["--secret", "id=github_token,env=GITHUB_TOKEN"].map(OsString::from));
         }
         build_args.push(repo_root.as_os_str().to_owned());
-        docker(build_args)?;
+        eprintln!("TIMING image build start");
+        let build_output = docker(build_args)?;
+        eprintln!("TIMING image build end");
+        eprintln!("{}", String::from_utf8_lossy(&build_output.stderr));
 
         docker([
             "network",
@@ -160,6 +164,7 @@ impl DockerEnvironment {
         environment.ip_agent_ip = ip_agent_ip.to_string();
         docker(["volume", "create", &environment.dns_volume])?;
         docker(["volume", "create", &environment.ip_volume])?;
+        eprintln!("TIMING network and volumes ready");
         Ok(environment)
     }
 
@@ -765,6 +770,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         .parent()
         .expect("testsuite should have a repository parent")
         .to_owned();
+    eprintln!("TIMING test start");
     let docker = DockerEnvironment::create(&repo_root).expect("create Docker environment");
     let provisioner_key = PrivateKey::generate_rsa(2048).expect("generate provisioner key");
     let public_key_data = format!(
@@ -789,6 +795,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
     wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("gateway http port ready");
+    eprintln!("TIMING gateway ready");
 
     docker
         .start_target(&docker.dns_agent_ip)
@@ -895,6 +902,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         )
     });
 
+    eprintln!("TIMING dns phase done");
     remove_container(&docker.dns_agent_container);
     remove_container(&docker.target_container);
     docker
@@ -949,5 +957,8 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
             )
         });
 
+    eprintln!("TIMING ip phase done");
     gateway.kill().await.expect("stop gateway");
+    drop(docker);
+    eprintln!("TIMING teardown done");
 }
