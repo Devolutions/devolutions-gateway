@@ -801,6 +801,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         .start_target(&docker.dns_agent_ip)
         .expect("start dns target container");
     docker.wait_for_target().expect("wait for dns target container");
+    eprintln!("TIMING dns target ready");
     let exact_target =
         TargetAddr::from_components("tcp", DOCKER_EXACT_ROUTE, DOCKER_TARGET_PORT).expect("build exact dns target");
     assert!(
@@ -814,6 +815,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         .await
         .is_err()
     );
+    eprintln!("TIMING must-fail round trip done");
 
     let dns_agent_name = "docker-dns-agent";
     let dns_token = enrollment_token_file(&provisioner_key, config.http_port(), dns_agent_name);
@@ -826,9 +828,11 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
             &format!("{DOCKER_EXACT_ROUTE},{DOCKER_WILDCARD_ROUTE}"),
         )
         .expect("enroll dns-only agent");
+    eprintln!("TIMING dns agent enrolled");
     docker
         .start_agent(&docker.dns_agent_container, &docker.dns_volume, &docker.dns_agent_ip)
         .expect("start dns-only agent");
+    eprintln!("TIMING dns agent started");
     wait_for_registered_agent(
         config.http_port(),
         &provisioner_key,
@@ -839,6 +843,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         || container_logs(&docker.dns_agent_container),
     )
     .await;
+    eprintln!("TIMING dns agent registered");
     wait_for_round_trip(
         config.http_port(),
         &provisioner_key,
@@ -853,6 +858,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
             container_logs(&docker.target_container)
         )
     });
+    eprintln!("TIMING exact route round trip done");
     assert_container_running(&docker.target_container);
     let wildcard_target = TargetAddr::from_components("tcp", DOCKER_WILDCARD_TARGET, DOCKER_TARGET_PORT)
         .expect("build wildcard dns target");
@@ -871,12 +877,14 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         )
     });
 
+    eprintln!("TIMING wildcard route round trip done");
     gateway.kill().await.expect("stop gateway");
     gateway.wait().await.expect("wait for gateway shutdown");
     gateway = start_gateway(config.config_dir());
     wait_for_tcp_port(&mut gateway, config.http_port())
         .await
         .expect("restarted gateway http port ready");
+    eprintln!("TIMING gateway restarted");
     wait_for_registered_agent(
         config.http_port(),
         &provisioner_key,
@@ -887,6 +895,7 @@ async fn docker_isolates_real_agent_dns_and_ip_routes() {
         || container_logs(&docker.dns_agent_container),
     )
     .await;
+    eprintln!("TIMING dns agent re-registered after restart");
     wait_for_round_trip(
         config.http_port(),
         &provisioner_key,
