@@ -137,7 +137,9 @@ export class WebClientRdpComponent
     } else {
       parameters = this.getFormData().pipe(
         tap(() => this.setupClipboardHandling(this.formData.autoClipboard)),
-        switchMap(() => this.setScreenSizeScale(this.formData.screenSize)),
+        // UNTESTED: nothing slow may run between the click on Connect and this step, because browsers refuse full screen a few seconds after a click.
+        // When adding a step before it, check that the FullScreen screen size still opens in full screen.
+        switchMap(() => (this.formData.screenSize === ScreenSize.FullScreen ? this.enterFullScreen() : of(undefined))),
         switchMap(() => this.fetchParameters(this.formData)),
       );
     }
@@ -173,7 +175,7 @@ export class WebClientRdpComponent
     this.refreshSessionInfo();
 
     const desktopScreenSize: DesktopSize =
-      this.webClientService.getDesktopSize(this.formData) ?? this.webSessionService.getWebSessionScreenSizeSnapshot();
+      this.webClientService.getDesktopSize(this.formData) ?? this.sessionAreaSize();
 
     const connectionParameters: IronRDPConnectionParameters = {
       host: extractedHostData.hostname,
@@ -266,13 +268,6 @@ export class WebClientRdpComponent
   private getWebSocketUrl(): string {
     const gatewayHttpAddress: URL = new URL(JET_RDP_URL, window.location.href);
     return gatewayHttpAddress.toString().replace('http', 'ws');
-  }
-
-  private setScreenSizeScale(screenSize: ScreenSize): Observable<void> {
-    if (screenSize === ScreenSize.FullScreen) {
-      this.scaleTo(ScreenScale.Full);
-    }
-    return of(undefined);
   }
 
   protected callConnect(connectionParameters: IronRDPConnectionParameters): void {

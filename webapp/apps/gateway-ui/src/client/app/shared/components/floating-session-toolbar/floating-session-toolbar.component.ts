@@ -174,7 +174,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   @Output() readonly wheelSpeedChange = new EventEmitter<number>();
 
   // Window controls three-way toggle
-  screenMode: ScreenMode = 'fit';
+  screenMode: ScreenMode = document.fullscreenElement ? 'fullscreen' : 'fit';
 
   // More-options dropdown
   protected showMenu = false;

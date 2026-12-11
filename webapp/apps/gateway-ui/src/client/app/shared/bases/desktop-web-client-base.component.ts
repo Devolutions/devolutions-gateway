@@ -33,6 +33,7 @@ import {
 } from '@shared/interfaces/connection-params.interfaces';
 import { DesktopFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { ComponentStatus } from '@shared/models/component-status.model';
+import { DesktopSize } from '@shared/models/desktop-size';
 import { WebSessionService } from '@shared/services/web-session.service';
 import { Subject } from 'rxjs';
 import { takeUntil } from 'rxjs/operators';
@@ -149,6 +150,15 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
       this.isFullScreenMode = false;
       console.error(`Error attempting to enable fullscreen mode: ${err.message} (${err.name})`);
     }
+  }
+
+  /** The size of the area the session is shown in. */
+  protected sessionAreaSize(): DesktopSize {
+    if (document.fullscreenElement) {
+      const { offsetWidth, offsetHeight } = this.sessionsContainerElement.nativeElement;
+      return { width: offsetWidth, height: offsetHeight };
+    }
+    return this.webSessionService.getWebSessionScreenSizeSnapshot();
   }
 
   protected exitFullScreen(): void {
@@ -443,6 +453,7 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
 
   protected handleError(error: string): void {
     this.loading = false;
+    this.exitFullScreen();
     this.sessionTerminationMessage = {
       summary: 'Unexpected error occurred',
       detail: error,

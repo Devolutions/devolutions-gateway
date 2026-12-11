@@ -144,7 +144,9 @@ export class WebClientVncComponent
       .pipe(
         takeUntil(this.destroyed$),
         tap(() => this.setupClipboardHandling(this.formData.autoClipboard)),
-        switchMap(() => this.setScreenSizeScale(this.formData.screenSize)),
+        // UNTESTED: nothing slow may run between the click on Connect and this step, because browsers refuse full screen a few seconds after a click.
+        // When adding a step before it, check that the FullScreen screen size still opens in full screen.
+        switchMap(() => (this.formData.screenSize === ScreenSize.FullScreen ? this.enterFullScreen() : of(undefined))),
         switchMap(() => this.fetchParameters(this.formData)),
         switchMap((params) => this.fetchTokens(params)),
         catchError((error) => {
@@ -188,7 +190,7 @@ export class WebClientVncComponent
     this.refreshSessionInfo();
 
     const desktopScreenSize: DesktopSize =
-      this.webClientService.getDesktopSize(this.formData) ?? this.webSessionService.getWebSessionScreenSizeSnapshot();
+      this.webClientService.getDesktopSize(this.formData) ?? this.sessionAreaSize();
 
     const connectionParameters: IronVNCConnectionParameters = {
       host: extractedData.hostname,
@@ -209,13 +211,6 @@ export class WebClientVncComponent
 
   private fetchTokens(params: IronVNCConnectionParameters): Observable<IronVNCConnectionParameters> {
     return this.webClientService.fetchVncToken(params);
-  }
-
-  private setScreenSizeScale(screenSize: ScreenSize): Observable<void> {
-    if (screenSize === ScreenSize.FullScreen) {
-      this.scaleTo(ScreenScale.Full);
-    }
-    return of(undefined);
   }
 
   protected callConnect(connectionParameters: IronVNCConnectionParameters): void {
