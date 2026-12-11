@@ -717,7 +717,8 @@ When an operation's index entry survives but its record is missing or corrupt, t
 When the Agent detects an unindexed record, or a records directory or index that is missing, replaced, corrupt or inconsistent with its records, it refuses new remote package writes on that device and reports `UNKNOWN`.
 After detecting a missing index, the Agent does not recreate it during that process's lifetime.
 When an index write fails, the Agent also refuses new remote package writes.
-During refusal, a repeated delivery with the same payload and an intact, valid record returns its recorded status without dispatch.
+During refusal, a repeated delivery with the same payload and an intact, valid record returns its recorded status without dispatch, except when the Agent holds no journal.
+The Agent holds no journal when, at start, the record names it finds, unindexed ones included, do not fit the index budget, the journal cannot be opened for another reason, or the device-management user registry cannot be opened; for the life of the Agent process, it then dispatches no delivery and answers each delivery it answers with `UNKNOWN`.
 A delivery without a record, or with a missing or corrupt record, reports `UNKNOWN` without dispatch.
 An intact record without a recorded outcome reports `UNKNOWN` during refusal, unless this Agent process still has that operation in flight; a delivery with the same payload then attaches to it, and the most recent attachment receives its result without another dispatch.
 The refusal lasts for the life of the Agent process; a later Agent start that finds the index intact and listing every record accepts writes again.
