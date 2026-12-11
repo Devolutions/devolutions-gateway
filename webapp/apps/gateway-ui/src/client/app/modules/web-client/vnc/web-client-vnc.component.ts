@@ -2,7 +2,6 @@ import { Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
-import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { IronVNCConnectionParameters } from '@shared/interfaces/connection-params.interfaces';
 import { VncFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { DesktopSize } from '@shared/models/desktop-size';
@@ -144,9 +143,6 @@ export class WebClientVncComponent
       .pipe(
         takeUntil(this.destroyed$),
         tap(() => this.setupClipboardHandling(this.formData.autoClipboard)),
-        // UNTESTED: nothing slow may run between the click on Connect and this step, because browsers refuse full screen a few seconds after a click.
-        // When adding a step before it, check that the FullScreen screen size still opens in full screen.
-        switchMap(() => (this.formData.screenSize === ScreenSize.FullScreen ? this.enterFullScreen() : of(undefined))),
         switchMap(() => this.fetchParameters(this.formData)),
         switchMap((params) => this.fetchTokens(params)),
         catchError((error) => {

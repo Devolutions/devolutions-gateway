@@ -10,7 +10,6 @@ import {
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
-import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { IronRDPConnectionParameters } from '@shared/interfaces/connection-params.interfaces';
 import { RdpFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { DesktopSize } from '@shared/models/desktop-size';
@@ -137,9 +136,6 @@ export class WebClientRdpComponent
     } else {
       parameters = this.getFormData().pipe(
         tap(() => this.setupClipboardHandling(this.formData.autoClipboard)),
-        // UNTESTED: nothing slow may run between the click on Connect and this step, because browsers refuse full screen a few seconds after a click.
-        // When adding a step before it, check that the FullScreen screen size still opens in full screen.
-        switchMap(() => (this.formData.screenSize === ScreenSize.FullScreen ? this.enterFullScreen() : of(undefined))),
         switchMap(() => this.fetchParameters(this.formData)),
       );
     }
@@ -215,7 +211,7 @@ export class WebClientRdpComponent
     this.refreshSessionInfo();
 
     // TODO: Parse `DesktopSize` from config.
-    const screenSize: DesktopSize = this.webSessionService.getWebSessionScreenSizeSnapshot();
+    const screenSize: DesktopSize = this.sessionAreaSize();
 
     const connectionParameters: IronRDPConnectionParameters = {
       credentials: { username, password },

@@ -27,6 +27,7 @@ import { WebClientVncComponent } from '@gateway/modules/web-client/vnc/web-clien
 import { WasmInitResolver } from '@gateway/shared/resolvers/wasm-init.resolver';
 import { DynamicTabComponent } from '@shared/components/dynamic-tab/dynamic-tab.component';
 import { FloatingSessionToolbarComponent } from '@shared/components/floating-session-toolbar/floating-session-toolbar.component';
+import { FullScreenAlertsComponent } from '@shared/components/full-screen-alerts/full-screen-alerts.component';
 import { MainPanelComponent } from '@shared/components/main-panel/main-panel.component';
 import { TabViewComponent } from '@shared/components/tab-view/tab-view.component';
 import { Protocol } from '@shared/enums/web-client-protocol.enum';
@@ -80,6 +81,7 @@ const routes: Routes = [
     VncToolbarWrapperComponent,
     WebActiveDirectoryComponent,
     CredentialsPromptComponent,
+    FullScreenAlertsComponent,
   ],
   schemas: [CUSTOM_ELEMENTS_SCHEMA],
   declarations: [

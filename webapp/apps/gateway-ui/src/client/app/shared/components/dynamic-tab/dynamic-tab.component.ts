@@ -151,6 +151,7 @@ export class DynamicTabComponent<T extends SessionType>
     const formRef = this.container.createComponent(WebClientFormComponent);
     formRef.instance.isFormExists = true;
     formRef.instance.webSessionId = this.webSessionTab.id;
+    formRef.instance.sessionsContainerElement = this.sessionsContainerElement;
     formRef.instance.inputFormData = this.webSessionTab.data;
     formRef.instance.sessionTerminationMessage = status.terminationMessage;
 

@@ -69,7 +69,8 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
 
   clipboardActionButtons: ClipboardActionButton[] = [];
 
-  isFullScreenMode = false;
+  /** Whether this session is the one in full screen. A session opened in full screen is: it opens in the visible tab. */
+  isFullScreenMode = document.fullscreenElement !== null;
   cursorOverrideActive = false;
 
   @Input() webSessionId: string;
@@ -132,7 +133,6 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
   }
 
   protected toggleFullscreen(): void {
-    this.isFullScreenMode = !this.isFullScreenMode;
     !document.fullscreenElement ? this.enterFullScreen() : this.exitFullScreen();
 
     this.scaleTo(ScreenScale.Full);
@@ -146,8 +146,8 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
     try {
       const sessionsContainerElement = this.sessionsContainerElement.nativeElement;
       await sessionsContainerElement.requestFullscreen();
+      this.isFullScreenMode = true;
     } catch (err) {
-      this.isFullScreenMode = false;
       console.error(`Error attempting to enable fullscreen mode: ${err.message} (${err.name})`);
     }
   }
@@ -453,12 +453,12 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
 
   protected handleError(error: string): void {
     this.loading = false;
-    this.exitFullScreen();
     this.sessionTerminationMessage = {
       summary: 'Unexpected error occurred',
       detail: error,
       severity: 'error',
     };
+    this.endFullScreen();
 
     this.disableComponentStatus();
   }
@@ -475,11 +475,18 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
 
   protected handleSessionTerminated(): void {
     this.loading = false;
-    if (document.fullscreenElement) {
-      this.exitFullScreen();
-    }
+    this.endFullScreen();
 
     this.disableComponentStatus();
     super.webClientConnectionClosed();
+  }
+
+  private endFullScreen(): void {
+    if (this.isFullScreenMode) {
+      this.exitFullScreen();
+    } else if (document.fullscreenElement && this.sessionTerminationMessage.severity === 'error') {
+      const name = this.formData?.hostname ?? 'Another session';
+      this.webClientError(`${name}: ${this.sessionTerminationMessage.summary}`);
+    }
   }
 }
