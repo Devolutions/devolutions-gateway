@@ -276,7 +276,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   @HostListener('document:fullscreenchange')
   onFullscreenChange(): void {
     if (!document.fullscreenElement) {
-      this.screenMode = 'fit';
+      this.setScreenMode('fit');
     }
   }
 
