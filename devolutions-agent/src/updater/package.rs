@@ -3,7 +3,9 @@
 use std::ops::DerefMut;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use devolutions_agent_shared::windows::code_signing::validate_devolutions_authenticode_signature;
+use devolutions_agent_shared::windows::code_signing::{
+    certificate_sha1_thumbprint, validate_devolutions_authenticode_signature,
+};
 use uuid::Uuid;
 use win_api_wrappers::utils::WideString;
 
@@ -448,7 +450,8 @@ fn validate_msi(ctx: &UpdaterCtx, path: &Utf8Path) -> Result<(), UpdaterError> {
 
     if !validation_failed {
         // SAFETY: `cert_context.0` is not null if this block is reached.
-        validation_failed |= unsafe { (*cert_context.0).pbCertEncoded.is_null() };
+        validation_failed |=
+            unsafe { (*cert_context.0).pbCertEncoded.is_null() || (*cert_context.0).cbCertEncoded == 0 };
     }
 
     if validation_failed {
@@ -458,11 +461,62 @@ fn validate_msi(ctx: &UpdaterCtx, path: &Utf8Path) -> Result<(), UpdaterError> {
         });
     }
 
-    validate_devolutions_authenticode_signature(path.as_std_path()).map_err(|source| UpdaterError::MsiPublisher {
-        product: ctx.product,
-        msi_path: path.to_owned(),
-        source,
+    // Windows Installer checks the MSI's embedded signature before WinTrust applies the publisher policy.
+    // Bind both checks to the same signer so a matching catalog cannot authorize a different publisher.
+    let cert_data = unsafe { (*cert_context.0).pbCertEncoded };
+    let cert_len = unsafe { (*cert_context.0).cbCertEncoded };
+    // SAFETY: The certificate context is live, and its encoded data was checked above.
+    let encoded_cert = unsafe { core::slice::from_raw_parts(cert_data, cert_len as usize) };
+    let msi_signer_thumbprint =
+        certificate_sha1_thumbprint(encoded_cert).map_err(|source| UpdaterError::MsiPublisher {
+            product: ctx.product,
+            msi_path: path.to_owned(),
+            source,
+        })?;
+    let wintrust_signer_thumbprint =
+        validate_devolutions_authenticode_signature(path.as_std_path()).map_err(|source| {
+            UpdaterError::MsiPublisher {
+                product: ctx.product,
+                msi_path: path.to_owned(),
+                source,
+            }
+        })?;
+    validate_msi_signer_matches(&msi_signer_thumbprint, &wintrust_signer_thumbprint).map_err(|source| {
+        UpdaterError::MsiPublisher {
+            product: ctx.product,
+            msi_path: path.to_owned(),
+            source,
+        }
     })?;
 
     Ok(())
+}
+
+fn validate_msi_signer_matches(
+    msi_signer_thumbprint: &[u8; 20],
+    wintrust_signer_thumbprint: &str,
+) -> anyhow::Result<()> {
+    if hex::encode(msi_signer_thumbprint).eq_ignore_ascii_case(wintrust_signer_thumbprint) {
+        return Ok(());
+    }
+
+    anyhow::bail!("MSI and WinTrust signatures have different signers");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_matching_msi_and_wintrust_signers() {
+        // oracle: mutant rejecting an equal embedded and WinTrust signer.
+        let thumbprint = [0xabu8; 20];
+        assert!(validate_msi_signer_matches(&thumbprint, &hex::encode(thumbprint)).is_ok());
+    }
+
+    #[test]
+    fn rejects_different_msi_and_wintrust_signers() {
+        // oracle: mutant accepting a different MSI and WinTrust signer.
+        assert!(validate_msi_signer_matches(&[0xabu8; 20], &hex::encode([0xcdu8; 20])).is_err());
+    }
 }

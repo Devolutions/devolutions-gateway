@@ -328,8 +328,49 @@ impl Drop for CatalogAdminContext {
 #[cfg(test)]
 mod tests {
     use std::io::SeekFrom;
+    use std::ptr::NonNull;
+
+    use windows::Win32::Security::Cryptography::{
+        CertCreateCertificateContext, CertFreeCertificateContext, CertSetEnhancedKeyUsage, X509_ASN_ENCODING,
+    };
+    use windows::Win32::Security::WinTrust::{CRYPT_PROVIDER_SGNR, SGNR_TYPE_TIMESTAMP};
 
     use super::*;
+
+    struct OwnedCertificateContext(NonNull<CERT_CONTEXT>);
+
+    impl OwnedCertificateContext {
+        fn from_der(der: &[u8]) -> Self {
+            // SAFETY: `der` is a valid, immutable DER certificate for the duration of the call.
+            let context = unsafe { CertCreateCertificateContext(X509_ASN_ENCODING, der) };
+            Self(NonNull::new(context).expect("certificate fixture must be valid"))
+        }
+
+        fn as_ref(&self) -> &CERT_CONTEXT {
+            // SAFETY: `NonNull` is created from a live context and this wrapper owns it.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl Drop for OwnedCertificateContext {
+        fn drop(&mut self) {
+            // SAFETY: This wrapper uniquely owns the context returned by CertCreateCertificateContext.
+            let _ = unsafe { CertFreeCertificateContext(Some(self.0.as_ptr())) };
+        }
+    }
+
+    fn decode_hex(input: &str) -> Vec<u8> {
+        let bytes = input.as_bytes();
+        assert_eq!(bytes.len() % 2, 0);
+
+        bytes
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("hex fixture is ASCII"), 16)
+                    .expect("hex fixture contains only hexadecimal characters")
+            })
+            .collect()
+    }
 
     #[test]
     #[cfg_attr(miri, ignore)]
@@ -378,6 +419,75 @@ mod tests {
         let native = wintrust_file_info(&path, &file);
 
         assert_eq!(native.hFile, HANDLE(file.as_raw_handle().cast()));
+    }
+
+    #[test]
+    fn extension_eku_ignores_certificate_context_properties() {
+        // oracle: spec Microsoft Learn, "CertGetEnhancedKeyUsage function".
+        let der = decode_hex(include_str!(
+            "../../../../crates/devolutions-agent-shared/src/windows/microsoft-identity-verification-root-ca-2020.hex"
+        )
+        .trim());
+        let context = OwnedCertificateContext::from_der(&der);
+        let mut code_signing_oid = b"1.3.6.1.5.5.7.3.3\0".to_vec();
+        let mut oid_pointer = windows::core::PSTR(code_signing_oid.as_mut_ptr());
+        let usage = CTL_USAGE {
+            cUsageIdentifier: 1,
+            rgpszUsageIdentifier: &mut oid_pointer,
+        };
+
+        // SAFETY: `context` is live and `usage` and its OID remain valid during the call.
+        unsafe {
+            CertSetEnhancedKeyUsage(context.0.as_ptr(), Some(&usage as *const _))
+                .expect("setting the certificate context property should succeed");
+        }
+
+        let certificate =
+            CertificateContext::try_from(context.as_ref()).expect("root certificate context should convert");
+        assert_eq!(certificate.eku, ["1.3.6.1.5.5.7.3.3"]);
+        assert!(certificate.extension_eku.is_empty());
+        assert!(
+            certificate
+                .info
+                .extensions
+                .iter()
+                .all(|extension| extension.oid != "2.5.29.37")
+        );
+    }
+
+    #[test]
+    fn extension_eku_reads_artifact_signing_publisher_identity() {
+        // oracle: reference Devolutions/psign@b8ec64a6c88f:docs/artifact-signing-validation.md §Validation algorithm.
+        let der = decode_hex(
+            include_str!("../../../devolutions-agent-shared/src/windows/artifact-signing-publisher.der.hex").trim(),
+        );
+        let context = OwnedCertificateContext::from_der(&der);
+        let certificate =
+            CertificateContext::try_from(context.as_ref()).expect("publisher certificate context should convert");
+
+        assert!(certificate.extension_eku.contains(&"1.3.6.1.4.1.311.97.1.0".to_owned()));
+        assert!(certificate.extension_eku.contains(&"1.3.6.1.5.5.7.3.3".to_owned()));
+        assert!(
+            certificate
+                .extension_eku
+                .contains(&"1.3.6.1.4.1.311.97.285218949.549339218.252840042.443064405".to_owned())
+        );
+    }
+
+    #[test]
+    fn timestamp_counter_signer_does_not_require_a_cms_signer_pointer() {
+        // oracle: mutant requiring a non-null CMS signer pointer for a timestamp.
+        let provider_signer = CRYPT_PROVIDER_SGNR {
+            dwSignerType: SGNR_TYPE_TIMESTAMP,
+            dwError: 0,
+            ..Default::default()
+        };
+
+        let timestamp = CryptProviderCounterSigner::try_from(&provider_signer)
+            .expect("timestamp metadata must not require a CMS signer");
+        assert_eq!(timestamp.signer_type, SGNR_TYPE_TIMESTAMP);
+        assert_eq!(timestamp.error, 0);
+        assert!(timestamp.cert_chain.is_empty());
     }
 
     #[test]
@@ -561,13 +671,25 @@ pub struct CryptProviderCertificate {
     pub test_cert: bool,
 }
 
-/// https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-crypt_provider_sgnr
+/// WinTrust describes each signer with the [CRYPT_PROVIDER_SGNR structure].
+///
+/// [CRYPT_PROVIDER_SGNR structure]: https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-crypt_provider_sgnr
 #[derive(Debug)]
 pub struct CryptProviderSigner {
     pub signer: SignerInfo,
     pub cert_chain: Vec<CryptProviderCertificate>,
     pub error: u32,
-    pub counter_signers: Vec<CryptProviderSigner>,
+    pub counter_signers: Vec<CryptProviderCounterSigner>,
+}
+
+/// Windows reports countersigner metadata through the [CRYPT_PROVIDER_SGNR structure].
+///
+/// [CRYPT_PROVIDER_SGNR structure]: https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-crypt_provider_sgnr
+#[derive(Debug)]
+pub struct CryptProviderCounterSigner {
+    pub signer_type: u32,
+    pub cert_chain: Vec<CryptProviderCertificate>,
+    pub error: u32,
 }
 
 /// https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-crypt_provider_data
@@ -717,11 +839,29 @@ impl TryFrom<&CRYPT_PROVIDER_SGNR> for CryptProviderSigner {
             // SAFETY: We assume `value` is truthful and counter-signers remain valid during conversion.
             counter_signers: unsafe { slice_from_ptr(value.pasCounterSigners, value.csCounterSigners as usize) }
                 .iter()
-                .map(CryptProviderSigner::try_from)
+                .map(CryptProviderCounterSigner::try_from)
                 .collect::<Result<_>>()?,
         })
     }
 }
+
+impl TryFrom<&CRYPT_PROVIDER_SGNR> for CryptProviderCounterSigner {
+    type Error = anyhow::Error;
+
+    fn try_from(value: &CRYPT_PROVIDER_SGNR) -> Result<Self, Self::Error> {
+        Ok(Self {
+            signer_type: value.dwSignerType,
+            // SAFETY: We assume `value` is truthful.
+            cert_chain: unsafe { slice_from_ptr(value.pasCertChain, value.csCertChain as usize) }
+                .iter()
+                .map(CryptProviderCertificate::try_from)
+                .collect::<Result<_>>()?,
+            error: value.dwError,
+        })
+    }
+}
+
+const _: () = assert!(align_of::<CTL_USAGE>() <= align_of::<usize>());
 
 impl TryFrom<&CRYPT_PROVIDER_DATA> for CryptProviderData {
     type Error = anyhow::Error;
@@ -774,6 +914,11 @@ fn cert_ctx_eku_with_flags(ctx: &CERT_CONTEXT, flags: u32) -> Result<Vec<String>
     unsafe { CertGetEnhancedKeyUsage(ctx, flags, Some(raw_buf.as_mut_ptr().cast()), &mut required_size) }?;
 
     if required_size != expected_size {
+        bail!(Error::from_win32(ERROR_INCORRECT_SIZE));
+    }
+
+    // UNTESTED: This guards the structure read against undersized API buffers; recheck it if changing EKU buffer sizing.
+    if !(u32::try_from(size_of::<CTL_USAGE>())? <= required_size) {
         bail!(Error::from_win32(ERROR_INCORRECT_SIZE));
     }
 

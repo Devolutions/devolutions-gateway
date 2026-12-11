@@ -13,6 +13,7 @@ use win_api_wrappers::security::crypt::{
     authenticode_status, authenticode_status_for_file,
 };
 use windows::Win32::Security::Cryptography::{ALG_ID, CALG_SHA_256, CALG_SHA1, CryptHashCertificate};
+use windows::Win32::Security::WinTrust::SGNR_TYPE_TIMESTAMP;
 
 /// List of allowed thumbprints for Devolutions code signing certificates.
 pub const DEVOLUTIONS_CERT_THUMBPRINTS: &[&str] = &[
@@ -30,6 +31,7 @@ pub const DEVOLUTIONS_ARTIFACT_SIGNING_PUBLISHER_IDS: &[&str] = &[
 const ARTIFACT_SIGNING_EKU_PREFIX: &str = "1.3.6.1.4.1.311.97.";
 const ARTIFACT_SIGNING_PUBLIC_TRUST_MARKER: &str = "1.3.6.1.4.1.311.97.1.0";
 const CODE_SIGNING_EKU: &str = "1.3.6.1.5.5.7.3.3";
+const TIMESTAMPING_EKU: &str = "1.3.6.1.5.5.7.3.8";
 // Microsoft Identity Verification Root Certificate Authority 2020.
 const ARTIFACT_SIGNING_ROOT_SHA256: &str = "5367f20c7ade0e2bca790915056d086b720c33c1fa2a2661acf787e3292e1270";
 
@@ -153,7 +155,18 @@ fn is_devolutions_artifact_signer(signer: &CryptProviderSigner) -> anyhow::Resul
     let [timestamp] = signer.counter_signers.as_slice() else {
         return Ok(false);
     };
-    if timestamp.error != 0 {
+    if timestamp.signer_type != SGNR_TYPE_TIMESTAMP || timestamp.error != 0 {
+        return Ok(false);
+    }
+    let Some(timestamp_signer) = timestamp.cert_chain.first() else {
+        return Ok(false);
+    };
+    if !timestamp_signer
+        .cert
+        .extension_eku
+        .iter()
+        .any(|usage| usage == TIMESTAMPING_EKU)
+    {
         return Ok(false);
     }
     is_artifact_signing_root(&timestamp.cert_chain)
@@ -170,11 +183,12 @@ fn is_artifact_signing_root(chain: &[CryptProviderCertificate]) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use win_api_wrappers::security::crypt::{
         CertificateContext, CertificateEncodingType, CertificateInfo, CertificateVersion, CryptProviderCertificate,
-        CryptProviderData, CryptProviderSigner, SignerInfo,
+        CryptProviderCounterSigner, CryptProviderData, CryptProviderSigner, SignerInfo,
     };
+
+    use super::*;
 
     #[test]
     fn accepts_artifact_signing_publisher() {
@@ -279,6 +293,33 @@ mod tests {
     }
 
     #[test]
+    fn rejects_artifact_signing_with_root_only_timestamp_chain() {
+        // oracle: reference Devolutions/RDM@e4719782dcd6:RDM/Common/Authenticode/ArtifactSigning.cs.
+        let mut result = artifact_signing_result();
+        primary_signer(&mut result).counter_signers[0].cert_chain.remove(0);
+        assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
+    }
+
+    #[test]
+    fn rejects_artifact_signing_without_timestamping_eku() {
+        // oracle: reference Devolutions/psign@b8ec64a6c88f:docs/artifact-signing-validation.md §Validation algorithm.
+        let mut result = artifact_signing_result();
+        primary_signer(&mut result).counter_signers[0].cert_chain[0]
+            .cert
+            .extension_eku
+            .clear();
+        assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
+    }
+
+    #[test]
+    fn rejects_artifact_signing_with_non_timestamp_countersigner() {
+        // oracle: reference Devolutions/psign@b8ec64a6c88f:docs/artifact-signing-validation.md §Validation algorithm.
+        let mut result = artifact_signing_result();
+        primary_signer(&mut result).counter_signers[0].signer_type = 0;
+        assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
+    }
+
+    #[test]
     fn rejects_artifact_signing_with_failed_timestamp() {
         // oracle: reference Devolutions/psign@b8ec64a6c88f:docs/artifact-signing-validation.md §Validation algorithm.
         let mut result = artifact_signing_result();
@@ -292,7 +333,43 @@ mod tests {
         let mut result = artifact_signing_result();
         primary_signer(&mut result)
             .counter_signers
-            .push(test_signer(Vec::new()));
+            .push(test_counter_signer(Vec::new()));
+        assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
+    }
+
+    #[test]
+    fn rejects_artifact_signing_private_trust_profile() {
+        // oracle: reference Devolutions/RDM@e4719782dcd6:RDM/Common/Authenticode/ArtifactSigning.cs.
+        let mut result = artifact_signing_result();
+        signing_certificate(&mut result).extension_eku[2] =
+            "1.3.6.1.4.1.311.97.1.3.1.285218949.549339218.252840042.443064405".to_owned();
+        assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
+    }
+
+    #[test]
+    fn rejects_artifact_signing_ci_policy_profile() {
+        // oracle: reference Devolutions/RDM@e4719782dcd6:RDM/Common/Authenticode/ArtifactSigning.cs.
+        let mut result = artifact_signing_result();
+        signing_certificate(&mut result).extension_eku[2] =
+            "1.3.6.1.4.1.311.97.1.4.1.285218949.549339218.252840042.443064405".to_owned();
+        assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
+    }
+
+    #[test]
+    fn rejects_artifact_signing_bare_subtype() {
+        // oracle: reference Devolutions/RDM@e4719782dcd6:RDM/Common/Authenticode/ArtifactSigning.cs.
+        let mut result = artifact_signing_result();
+        signing_certificate(&mut result).extension_eku[2] = "1.3.6.1.4.1.311.97.1".to_owned();
+        assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
+    }
+
+    #[test]
+    fn rejects_mixed_artifact_signing_profiles() {
+        // oracle: reference Devolutions/RDM@e4719782dcd6:RDM/Common/Authenticode/ArtifactSigning.cs.
+        let mut result = artifact_signing_result();
+        signing_certificate(&mut result)
+            .extension_eku
+            .push("1.3.6.1.4.1.311.97.1.2.285218949.549339218.252840042.443064405".to_owned());
         assert!(validate_devolutions_authenticode_result(Path::new("signed.exe"), Ok(result)).is_err());
     }
 
@@ -316,8 +393,8 @@ mod tests {
         let root = hex::decode(include_str!("microsoft-identity-verification-root-ca-2020.hex").trim())
             .expect("Microsoft root fixture is hexadecimal");
         let mut signer = test_signer(vec![test_certificate(b"leaf"), test_certificate(&root)]);
-        signer.counter_signers = vec![test_signer(vec![
-            test_certificate(b"timestamp"),
+        signer.counter_signers = vec![test_counter_signer(vec![
+            test_certificate_with_ekus(b"timestamp", &[TIMESTAMPING_EKU]),
             test_certificate(&root),
         ])];
         WinVerifyTrustResult {
@@ -340,7 +417,26 @@ mod tests {
         }
     }
 
+    fn test_counter_signer(cert_chain: Vec<CryptProviderCertificate>) -> CryptProviderCounterSigner {
+        CryptProviderCounterSigner {
+            signer_type: SGNR_TYPE_TIMESTAMP,
+            error: 0,
+            cert_chain,
+        }
+    }
+
     fn test_certificate(encoded: &[u8]) -> CryptProviderCertificate {
+        test_certificate_with_ekus(
+            encoded,
+            &[
+                CODE_SIGNING_EKU,
+                ARTIFACT_SIGNING_PUBLIC_TRUST_MARKER,
+                "1.3.6.1.4.1.311.97.285218949.549339218.252840042.443064405",
+            ],
+        )
+    }
+
+    fn test_certificate_with_ekus(encoded: &[u8], ekus: &[&str]) -> CryptProviderCertificate {
         CryptProviderCertificate {
             cert: CertificateContext {
                 encoding_type: CertificateEncodingType::X509Asn,
@@ -353,11 +449,7 @@ mod tests {
                     extensions: Vec::new(),
                 },
                 eku: Vec::new(),
-                extension_eku: vec![
-                    "1.3.6.1.5.5.7.3.3".to_owned(),
-                    "1.3.6.1.4.1.311.97.1.0".to_owned(),
-                    "1.3.6.1.4.1.311.97.285218949.549339218.252840042.443064405".to_owned(),
-                ],
+                extension_eku: ekus.iter().map(|eku| (*eku).to_owned()).collect(),
             },
             commercial: false,
             trusted_root: false,
@@ -379,5 +471,15 @@ mod tests {
     #[test]
     fn rejects_unknown_certificate_thumbprint() {
         assert!(!is_devolutions_certificate_thumbprint(&[0u8; 20]));
+    }
+
+    #[test]
+    fn recognizes_classic_signing_certificate_fixture() {
+        // oracle: reference capture RemoteDesktopManager.exe signer certificate; Windows Get-AuthenticodeSignature reports SHA-1 thumbprint 50f753333811ff11f1920274afde3ffd4468b210.
+        let certificate = hex::decode(include_str!("devolutions-code-signing-cert.der.hex").trim())
+            .expect("classic signing certificate fixture is hexadecimal");
+        let thumbprint = certificate_sha1_thumbprint(&certificate).expect("certificate thumbprint");
+        assert_eq!(hex::encode(thumbprint), "50f753333811ff11f1920274afde3ffd4468b210");
+        assert!(is_devolutions_certificate_thumbprint(&thumbprint));
     }
 }
