@@ -10,7 +10,6 @@ import {
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
-import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { IronRDPConnectionParameters } from '@shared/interfaces/connection-params.interfaces';
 import { RdpFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { DesktopSize } from '@shared/models/desktop-size';
@@ -137,7 +136,6 @@ export class WebClientRdpComponent
     } else {
       parameters = this.getFormData().pipe(
         tap(() => this.setupClipboardHandling(this.formData.autoClipboard)),
-        switchMap(() => this.setScreenSizeScale(this.formData.screenSize)),
         switchMap(() => this.fetchParameters(this.formData)),
       );
     }
@@ -173,7 +171,7 @@ export class WebClientRdpComponent
     this.refreshSessionInfo();
 
     const desktopScreenSize: DesktopSize =
-      this.webClientService.getDesktopSize(this.formData) ?? this.webSessionService.getWebSessionScreenSizeSnapshot();
+      this.webClientService.getDesktopSize(this.formData) ?? this.sessionAreaSize();
 
     const connectionParameters: IronRDPConnectionParameters = {
       host: extractedHostData.hostname,
@@ -213,7 +211,7 @@ export class WebClientRdpComponent
     this.refreshSessionInfo();
 
     // TODO: Parse `DesktopSize` from config.
-    const screenSize: DesktopSize = this.webSessionService.getWebSessionScreenSizeSnapshot();
+    const screenSize: DesktopSize = this.sessionAreaSize();
 
     const connectionParameters: IronRDPConnectionParameters = {
       credentials: { username, password },
@@ -266,13 +264,6 @@ export class WebClientRdpComponent
   private getWebSocketUrl(): string {
     const gatewayHttpAddress: URL = new URL(JET_RDP_URL, window.location.href);
     return gatewayHttpAddress.toString().replace('http', 'ws');
-  }
-
-  private setScreenSizeScale(screenSize: ScreenSize): Observable<void> {
-    if (screenSize === ScreenSize.FullScreen) {
-      this.scaleTo(ScreenScale.Full);
-    }
-    return of(undefined);
   }
 
   protected callConnect(connectionParameters: IronRDPConnectionParameters): void {

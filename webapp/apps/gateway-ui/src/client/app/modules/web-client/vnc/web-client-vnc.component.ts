@@ -2,7 +2,6 @@ import { Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
-import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { IronVNCConnectionParameters } from '@shared/interfaces/connection-params.interfaces';
 import { VncFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { DesktopSize } from '@shared/models/desktop-size';
@@ -144,7 +143,6 @@ export class WebClientVncComponent
       .pipe(
         takeUntil(this.destroyed$),
         tap(() => this.setupClipboardHandling(this.formData.autoClipboard)),
-        switchMap(() => this.setScreenSizeScale(this.formData.screenSize)),
         switchMap(() => this.fetchParameters(this.formData)),
         switchMap((params) => this.fetchTokens(params)),
         catchError((error) => {
@@ -188,7 +186,7 @@ export class WebClientVncComponent
     this.refreshSessionInfo();
 
     const desktopScreenSize: DesktopSize =
-      this.webClientService.getDesktopSize(this.formData) ?? this.webSessionService.getWebSessionScreenSizeSnapshot();
+      this.webClientService.getDesktopSize(this.formData) ?? this.sessionAreaSize();
 
     const connectionParameters: IronVNCConnectionParameters = {
       host: extractedData.hostname,
@@ -209,13 +207,6 @@ export class WebClientVncComponent
 
   private fetchTokens(params: IronVNCConnectionParameters): Observable<IronVNCConnectionParameters> {
     return this.webClientService.fetchVncToken(params);
-  }
-
-  private setScreenSizeScale(screenSize: ScreenSize): Observable<void> {
-    if (screenSize === ScreenSize.FullScreen) {
-      this.scaleTo(ScreenScale.Full);
-    }
-    return of(undefined);
   }
 
   protected callConnect(connectionParameters: IronVNCConnectionParameters): void {

@@ -1,6 +1,7 @@
 import {
   ChangeDetectorRef,
   Component,
+  ElementRef,
   EventEmitter,
   Input,
   OnChanges,
@@ -11,6 +12,8 @@ import {
 } from '@angular/core';
 import { FormBuilder, FormGroup, Validators } from '@angular/forms';
 import { NetScanEntry, NetScanService } from '@gateway/shared/services/net-scan.services';
+import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
+import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { Protocol, WebClientProtocol } from '@shared/enums/web-client-protocol.enum';
 import { AutoCompleteInput, HostnameObject } from '@shared/interfaces/forms.interfaces';
 import { SelectItemWithTooltip } from '@shared/interfaces/select-item-tooltip.interface';
@@ -23,8 +26,11 @@ import { WebFormService } from '@shared/services/web-form.service';
 import { WebSessionService } from '@shared/services/web-session.service';
 import type { ToastMessageOptions } from 'primeng/api';
 import { AutoComplete } from 'primeng/autocomplete';
-import { EMPTY, forkJoin, Observable, of } from 'rxjs';
+import { EMPTY, forkJoin, from, Observable, of } from 'rxjs';
 import { catchError, startWith, switchMap, takeUntil } from 'rxjs/operators';
+
+const FullScreenRefusedMessage =
+  'Your browser refused full screen. Use the Full screen button in the session toolbar instead.';
 
 @Component({
   standalone: false,
@@ -35,6 +41,7 @@ import { catchError, startWith, switchMap, takeUntil } from 'rxjs/operators';
 export class WebClientFormComponent extends BaseSessionComponent implements OnInit, OnChanges {
   @Input() isFormExists = false;
   @Input() webSessionId: string | undefined;
+  @Input() sessionsContainerElement: ElementRef;
   @Input() inputFormData;
   @Input() sessionTerminationMessage: ToastMessageOptions;
 
@@ -55,6 +62,8 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
 
   formData: unknown;
 
+  private enteringFullScreen = false;
+
   private readonly hostnameLabels: Partial<Record<Protocol, string>> = {
     [Protocol.ActiveDirectory]: 'Domain Controller',
   };
@@ -66,6 +75,7 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
     private storageService: StorageService,
     private netscanService: NetScanService,
     protected utils: UtilsService,
+    private gatewayAlertMessageService: GatewayAlertMessageService,
     private cdr: ChangeDetectorRef,
   ) {
     super();
@@ -92,13 +102,19 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
   onConnectSession(): void {
     this.closeHostnameSuggestions();
 
-    this.webSessionService
-      .createWebSession(
-        this.connectSessionForm,
-        this.getSelectedProtocol(),
-        this.formService.getExtraSessionParameter(),
-      )
+    // UNTESTED: full screen must be requested here, before anything slow, because browsers refuse it a few seconds after a click.
+    // When adding a step before it, check that the FullScreen screen size still opens in full screen.
+    const fullScreen = this.connectSessionForm.value.screenSize === ScreenSize.FullScreen;
+
+    (fullScreen ? from(this.enterFullScreen()) : of(undefined))
       .pipe(
+        switchMap(() =>
+          this.webSessionService.createWebSession(
+            this.connectSessionForm,
+            this.getSelectedProtocol(),
+            this.formService.getExtraSessionParameter(),
+          ),
+        ),
         takeUntil(this.destroyed$),
         switchMap((webSession) => this.manageWebSessionSubject(webSession)),
         catchError((error) => {
@@ -109,6 +125,18 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
       .subscribe((webSession) => {
         this.addHostnameToStorage(webSession?.data?.hostname);
       });
+  }
+
+  private async enterFullScreen(): Promise<void> {
+    this.enteringFullScreen = true;
+    try {
+      await this.sessionsContainerElement.nativeElement.requestFullscreen();
+    } catch (error) {
+      console.error('Failed to enter full screen:', error);
+      this.gatewayAlertMessageService.addWarning(FullScreenRefusedMessage);
+    } finally {
+      this.enteringFullScreen = false;
+    }
   }
 
   isHostnamesExists(): boolean {
@@ -322,7 +350,7 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
   }
 
   canConnect(): boolean {
-    return this.formService.canConnect(this.connectSessionForm);
+    return !this.enteringFullScreen && this.formService.canConnect(this.connectSessionForm);
   }
 
   subscribeToNetscanFillEvent(): void {

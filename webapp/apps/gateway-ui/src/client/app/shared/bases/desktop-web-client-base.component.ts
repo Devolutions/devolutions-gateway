@@ -33,6 +33,7 @@ import {
 } from '@shared/interfaces/connection-params.interfaces';
 import { DesktopFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { ComponentStatus } from '@shared/models/component-status.model';
+import { DesktopSize } from '@shared/models/desktop-size';
 import { WebSessionService } from '@shared/services/web-session.service';
 import { Subject } from 'rxjs';
 import { takeUntil } from 'rxjs/operators';
@@ -68,7 +69,8 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
 
   clipboardActionButtons: ClipboardActionButton[] = [];
 
-  isFullScreenMode = false;
+  /** Whether this session is the one in full screen. A session opened in full screen is: it opens in the visible tab. */
+  isFullScreenMode = document.fullscreenElement !== null;
   cursorOverrideActive = false;
 
   @Input() webSessionId: string;
@@ -131,7 +133,6 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
   }
 
   protected toggleFullscreen(): void {
-    this.isFullScreenMode = !this.isFullScreenMode;
     !document.fullscreenElement ? this.enterFullScreen() : this.exitFullScreen();
 
     this.scaleTo(ScreenScale.Full);
@@ -145,10 +146,19 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
     try {
       const sessionsContainerElement = this.sessionsContainerElement.nativeElement;
       await sessionsContainerElement.requestFullscreen();
+      this.isFullScreenMode = true;
     } catch (err) {
-      this.isFullScreenMode = false;
       console.error(`Error attempting to enable fullscreen mode: ${err.message} (${err.name})`);
     }
+  }
+
+  /** The size of the area the session is shown in. */
+  protected sessionAreaSize(): DesktopSize {
+    if (document.fullscreenElement) {
+      const { offsetWidth, offsetHeight } = this.sessionsContainerElement.nativeElement;
+      return { width: offsetWidth, height: offsetHeight };
+    }
+    return this.webSessionService.getWebSessionScreenSizeSnapshot();
   }
 
   protected exitFullScreen(): void {
@@ -448,6 +458,7 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
       detail: error,
       severity: 'error',
     };
+    this.endFullScreen();
 
     this.disableComponentStatus();
   }
@@ -464,11 +475,18 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
 
   protected handleSessionTerminated(): void {
     this.loading = false;
-    if (document.fullscreenElement) {
-      this.exitFullScreen();
-    }
+    this.endFullScreen();
 
     this.disableComponentStatus();
     super.webClientConnectionClosed();
+  }
+
+  private endFullScreen(): void {
+    if (this.isFullScreenMode) {
+      this.exitFullScreen();
+    } else if (document.fullscreenElement && this.sessionTerminationMessage.severity === 'error') {
+      const name = this.formData?.hostname ?? 'Another session';
+      this.webClientError(`${name}: ${this.sessionTerminationMessage.summary}`);
+    }
   }
 }
