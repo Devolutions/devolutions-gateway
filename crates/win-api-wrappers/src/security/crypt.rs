@@ -16,9 +16,10 @@ use windows::Win32::Security::Cryptography::Catalog::{
     CryptCATAdminReleaseCatalogContext, CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
 };
 use windows::Win32::Security::Cryptography::{
-    BCRYPT_SHA256_ALGORITHM, CERT_CONTEXT, CERT_EXTENSION, CERT_INFO, CERT_QUERY_ENCODING_TYPE, CERT_SIMPLE_NAME_STR,
-    CERT_STRING_TYPE, CERT_V1, CERT_V2, CERT_V3, CMSG_SIGNER_INFO, CRYPT_ATTRIBUTE, CRYPT_INTEGER_BLOB, CTL_USAGE,
-    CertGetEnhancedKeyUsage, CertNameToStrW, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    BCRYPT_SHA256_ALGORITHM, CERT_CONTEXT, CERT_EXTENSION, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG, CERT_INFO,
+    CERT_QUERY_ENCODING_TYPE, CERT_SIMPLE_NAME_STR, CERT_STRING_TYPE, CERT_V1, CERT_V2, CERT_V3, CMSG_SIGNER_INFO,
+    CRYPT_ATTRIBUTE, CRYPT_INTEGER_BLOB, CTL_USAGE, CertGetEnhancedKeyUsage, CertNameToStrW, PKCS_7_ASN_ENCODING,
+    X509_ASN_ENCODING,
 };
 use windows::Win32::Security::WinTrust::{
     CRYPT_PROVIDER_CERT, CRYPT_PROVIDER_DATA, CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2,
@@ -546,6 +547,8 @@ pub struct CertificateContext {
     pub encoded: Vec<u8>,
     pub info: CertificateInfo,
     pub eku: Vec<String>,
+    /// EKUs from the signed extension only, excluding mutable certificate properties.
+    pub extension_eku: Vec<String>,
 }
 
 /// https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-crypt_provider_cert
@@ -563,6 +566,8 @@ pub struct CryptProviderCertificate {
 pub struct CryptProviderSigner {
     pub signer: SignerInfo,
     pub cert_chain: Vec<CryptProviderCertificate>,
+    pub error: u32,
+    pub counter_signers: Vec<CryptProviderSigner>,
 }
 
 /// https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-crypt_provider_data
@@ -654,6 +659,15 @@ impl TryFrom<&CERT_CONTEXT> for CertificateContext {
     type Error = anyhow::Error;
 
     fn try_from(value: &CERT_CONTEXT) -> Result<Self, Self::Error> {
+        // SAFETY: We assume that if `value.pCertInfo` is non NULL, it points to a valid `CERT_INFO`.
+        let info = unsafe { value.pCertInfo.as_ref() }
+            .map_or_else(|| bail!(Error::NullPointer("pCertInfo")), CertificateInfo::try_from)?;
+        let extension_eku = if info.extensions.iter().any(|extension| extension.oid == "2.5.29.37") {
+            cert_ctx_eku_with_flags(value, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG.0)?
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             encoding_type: match value.dwCertEncodingType {
                 X509_ASN_ENCODING => Ok(CertificateEncodingType::X509Asn),
@@ -662,10 +676,9 @@ impl TryFrom<&CERT_CONTEXT> for CertificateContext {
             }?,
             // SAFETY: We assume `value` is truthful.
             encoded: unsafe { slice_from_ptr(value.pbCertEncoded, value.cbCertEncoded as usize) }.to_vec(),
-            // SAFETY: We assume that if `value.pCertInfo` is non NULL, it points to a valid `CERT_INFO`.
-            info: unsafe { value.pCertInfo.as_ref() }
-                .map_or_else(|| bail!(Error::NullPointer("pCertInfo")), CertificateInfo::try_from)?,
+            info,
             eku: cert_ctx_eku(value)?,
+            extension_eku,
         })
     }
 }
@@ -699,6 +712,12 @@ impl TryFrom<&CRYPT_PROVIDER_SGNR> for CryptProviderSigner {
             cert_chain: unsafe { slice_from_ptr(value.pasCertChain, value.csCertChain as usize) }
                 .iter()
                 .map(CryptProviderCertificate::try_from)
+                .collect::<Result<_>>()?,
+            error: value.dwError,
+            // SAFETY: We assume `value` is truthful and counter-signers remain valid during conversion.
+            counter_signers: unsafe { slice_from_ptr(value.pasCounterSigners, value.csCounterSigners as usize) }
+                .iter()
+                .map(CryptProviderSigner::try_from)
                 .collect::<Result<_>>()?,
         })
     }
@@ -739,31 +758,33 @@ pub fn cert_name_blob_to_str(
 }
 
 pub fn cert_ctx_eku(ctx: &CERT_CONTEXT) -> Result<Vec<String>> {
+    cert_ctx_eku_with_flags(ctx, 0)
+}
+
+fn cert_ctx_eku_with_flags(ctx: &CERT_CONTEXT, flags: u32) -> Result<Vec<String>> {
     let mut required_size = 0;
 
     // SAFETY: `ctx` is valid. No preconditions.
-    unsafe { CertGetEnhancedKeyUsage(ctx, 0, None, &mut required_size) }?;
+    unsafe { CertGetEnhancedKeyUsage(ctx, flags, None, &mut required_size) }?;
 
-    let mut raw_buf = vec![0u8; required_size as usize];
+    let expected_size = required_size;
+    let mut raw_buf = vec![0usize; (required_size as usize).div_ceil(size_of::<usize>())];
 
     // SAFETY: `ctx` is valid. No preconditions.
-    unsafe { CertGetEnhancedKeyUsage(ctx, 0, Some(raw_buf.as_mut_ptr().cast()), &mut required_size) }?;
+    unsafe { CertGetEnhancedKeyUsage(ctx, flags, Some(raw_buf.as_mut_ptr().cast()), &mut required_size) }?;
 
-    if required_size as usize != raw_buf.len() {
+    if required_size != expected_size {
         bail!(Error::from_win32(ERROR_INCORRECT_SIZE));
     }
 
-    #[allow(clippy::cast_ptr_alignment)] // FIXME(DGW-221): Raw* hack is flawed.
     let ctl_usage_ptr = raw_buf.as_ptr().cast::<CTL_USAGE>();
 
     // SAFETY: We assume `CertGetEnhancedKeyUsage` actually wrote a valid `CTL_USAGE`.
     let ctl_usage = unsafe { ctl_usage_ptr.read() };
 
-    Ok(
-        // SAFETY: We assume `ctl_usage` is truthful. We assume `ctl_usage` is big enough to fit the VLA.
-        unsafe { slice_from_ptr(ctl_usage.rgpszUsageIdentifier, ctl_usage.cUsageIdentifier as usize) }
-            .iter()
-            .filter_map(|id| id.to_string_safe().ok())
-            .collect(),
-    )
+    // SAFETY: We assume `CertGetEnhancedKeyUsage` returned valid usage identifiers within `raw_buf`.
+    unsafe { slice_from_ptr(ctl_usage.rgpszUsageIdentifier, ctl_usage.cUsageIdentifier as usize) }
+        .iter()
+        .map(|id| id.to_string_safe())
+        .collect()
 }

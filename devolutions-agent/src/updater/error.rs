@@ -18,12 +18,12 @@ pub(crate) enum UpdaterError {
     },
     #[error("failed to validate `{product}` MSI signature. MSI path: `{msi_path}`")]
     MsiSignature { product: Product, msi_path: Utf8PathBuf },
-    #[error("failed to calculate MSI certificate hash for `{product}`. MSI path: `{msi_path}`")]
-    MsiCertHash { product: Product, msi_path: Utf8PathBuf },
-    #[error(
-        "MSI for `{product}` is signed with invalid non-Devolutions certificate. Certificate thumbprint: `{thumbprint}`"
-    )]
-    MsiCertificateThumbprint { product: Product, thumbprint: String },
+    #[error("failed to validate `{product}` MSI signing publisher at `{msi_path}`")]
+    MsiPublisher {
+        product: Product,
+        msi_path: Utf8PathBuf,
+        source: anyhow::Error,
+    },
     #[error("failed to install `{product}` MSI. Path: `{msi_path}`")]
     MsiInstall { product: Product, msi_path: Utf8PathBuf },
     #[error("failed to uninstall `{product}` MSI. Produc code: `{product_code}`")]

@@ -3,9 +3,7 @@
 use std::ops::DerefMut;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use devolutions_agent_shared::windows::code_signing::{
-    certificate_sha1_thumbprint, is_devolutions_certificate_thumbprint,
-};
+use devolutions_agent_shared::windows::code_signing::validate_devolutions_authenticode_signature;
 use uuid::Uuid;
 use win_api_wrappers::utils::WideString;
 
@@ -460,30 +458,11 @@ fn validate_msi(ctx: &UpdaterCtx, path: &Utf8Path) -> Result<(), UpdaterError> {
         });
     }
 
-    // SAFETY: `cert_context.0` validity is checked above.
-    let cert_data = unsafe { (*cert_context.0).pbCertEncoded };
-    // SAFETY: `cert_context.0` validity is checked above.
-    let cert_len = unsafe { (*cert_context.0).cbCertEncoded };
-    // SAFETY: `cert_context` valid throughout the function, (ensured by the `OwnedCertContext`).
-    // therefore is is safe to construct a slice from it.
-    let encoded_slice = unsafe {
-        core::slice::from_raw_parts(
-            cert_data,
-            usize::try_from(cert_len).expect("BUG: Invalid certificate length"),
-        )
-    };
-
-    let calculated_cert_sha1 = certificate_sha1_thumbprint(encoded_slice).map_err(|_| UpdaterError::MsiCertHash {
+    validate_devolutions_authenticode_signature(path.as_std_path()).map_err(|source| UpdaterError::MsiPublisher {
         product: ctx.product,
         msi_path: path.to_owned(),
+        source,
     })?;
-
-    if !is_devolutions_certificate_thumbprint(&calculated_cert_sha1) {
-        return Err(UpdaterError::MsiCertificateThumbprint {
-            product: ctx.product,
-            thumbprint: hex::encode(calculated_cert_sha1),
-        });
-    }
 
     Ok(())
 }
