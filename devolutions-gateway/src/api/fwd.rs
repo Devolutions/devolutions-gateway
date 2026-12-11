@@ -22,7 +22,7 @@ use crate::http::HttpError;
 use crate::proxy::Proxy;
 use crate::session::{ConnectionModeDetails, DisconnectInterest, SessionInfo, SessionMessageSender};
 use crate::subscriber::SubscriberSender;
-use crate::token::{ApplicationProtocol, AssociationTokenClaims, ConnectionMode, Protocol, RecordingPolicy};
+use crate::token::{AssociationTokenClaims, ConnectionMode, RecordingPolicy};
 use crate::upstream::{self, PreparedUpstream, UpstreamMode};
 
 pub fn make_router<S>(state: DgwState) -> Router<S> {
@@ -228,13 +228,6 @@ where
             _ => unreachable!("validated connection mode"),
         };
 
-        // ARD uses MVS codec which doesn't like buffering.
-        let buffer_size = if claims.jet_ap == ApplicationProtocol::Known(Protocol::Ard) {
-            Some(1024)
-        } else {
-            None
-        };
-
         let connected = upstream::connect_upstream(
             targets,
             claims.jet_agent_id,
@@ -283,7 +276,6 @@ where
             .transport_b(session)
             .sessions(sessions)
             .subscriber_tx(subscriber_tx)
-            .buffer_size(buffer_size)
             .disconnect_interest(DisconnectInterest::from_reconnection_policy(claims.jet_reuse))
             .build()
             .select_dissector_and_forward()
