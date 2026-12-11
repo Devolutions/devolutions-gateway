@@ -446,27 +446,21 @@ fn validate_msi(ctx: &UpdaterCtx, path: &Utf8Path) -> Result<(), UpdaterError> {
         )
     };
 
-    let mut validation_failed = result.is_err() || cert_context.0.is_null();
+    let msi_signature_error = || UpdaterError::MsiSignature {
+        product: ctx.product,
+        msi_path: path.to_owned(),
+    };
+    result.map_err(|_| msi_signature_error())?;
 
-    if !validation_failed {
-        // SAFETY: `cert_context.0` is not null if this block is reached.
-        validation_failed |=
-            unsafe { (*cert_context.0).pbCertEncoded.is_null() || (*cert_context.0).cbCertEncoded == 0 };
-    }
-
-    if validation_failed {
-        return Err(UpdaterError::MsiSignature {
-            product: ctx.product,
-            msi_path: path.to_owned(),
-        });
-    }
+    // SAFETY: On success, any non-null context returned by Windows is valid until `cert_context` is dropped.
+    let cert = unsafe { cert_context.0.as_ref() }
+        .filter(|cert| !cert.pbCertEncoded.is_null() && cert.cbCertEncoded != 0)
+        .ok_or_else(msi_signature_error)?;
 
     // Windows Installer checks the MSI's embedded signature before WinTrust applies the publisher policy.
     // Bind both checks to the same signer so a matching catalog cannot authorize a different publisher.
-    let cert_data = unsafe { (*cert_context.0).pbCertEncoded };
-    let cert_len = unsafe { (*cert_context.0).cbCertEncoded };
-    // SAFETY: The certificate context is live, and its encoded data was checked above.
-    let encoded_cert = unsafe { core::slice::from_raw_parts(cert_data, cert_len as usize) };
+    // SAFETY: The live Windows context owns the checked buffer of `cbCertEncoded` bytes.
+    let encoded_cert = unsafe { core::slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize) };
     let msi_signer_thumbprint =
         certificate_sha1_thumbprint(encoded_cert).map_err(|source| UpdaterError::MsiPublisher {
             product: ctx.product,
