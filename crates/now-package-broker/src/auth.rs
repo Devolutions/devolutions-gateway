@@ -1325,8 +1325,8 @@ mod tests {
 
     #[test]
     fn validate_connection_rejects_unsigned_client_by_default() {
-        // Retain the executable handle and a security guard so validation reaches the Authenticode
-        // check, which must reject the test binary because it is not Devolutions-signed.
+        // oracle: mutant rejecting the unsigned client before checking its signature.
+        // Retain the executable handle and a security guard so validation reaches Authenticode.
         let executable_path = std::env::current_exe().expect("current test executable path");
         let executable_file = File::open(&executable_path).expect("open current test executable");
         let client = PipeClient {
@@ -1347,7 +1347,7 @@ mod tests {
             .validate_connection(false)
             .expect_err("an unsigned client must be rejected when the bypass is not requested");
         assert!(
-            format!("{error:#}").contains("executable signature is not valid"),
+            error.root_cause().to_string().ends_with(": NotSigned"),
             "unexpected validation error: {error:#}"
         );
     }
