@@ -28,9 +28,9 @@ use windows::Win32::Security::Authorization::SET_ACCESS;
 use windows::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA};
 
 use crate::auth::{PipeClient, connected_pipe_client_user_sid};
-use crate::remote_grant::PendingGrant;
+use crate::bypass_token::PendingBypassToken;
 use crate::server::{
-    BrokerState, PipeIdentity, build_router_for_pipe, busy_response, presented_grant, serve_connection,
+    BrokerState, PipeIdentity, build_router_for_pipe, busy_response, presented_bypass_token, serve_connection,
     unauthenticated_client_response,
 };
 
@@ -50,18 +50,18 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 /// Keeps a single user from holding every connection slot.
 const MAX_CONCURRENT_CONNECTIONS_PER_USER: usize = 8;
 
-/// Maximum number of connections served over the connection limits because their request presents a pending grant.
+/// Maximum number of connections served over the connection limits because their request presents a pending bypass token.
 ///
-/// Only the Agent issues grants, and it never runs more concurrent package operations than this.
-/// Connections presenting none of its pending grants therefore never get the Agent's grants refused as busy.
-pub const MAX_CONCURRENT_GRANT_CONNECTIONS: usize = 8;
+/// Only the Agent issues bypass tokens, and it never runs more concurrent package operations than this.
+/// Connections presenting none of its pending bypass tokens therefore never get the Agent's bypass tokens refused as busy.
+pub const MAX_CONCURRENT_BYPASS_CONNECTIONS: usize = 8;
 
 /// Maximum number of clients over the connection limits whose request is being read or answered busy.
 ///
 /// Beyond this, further clients are disconnected without a reply.
 const MAX_CONCURRENT_BUSY_REPLIES: usize = 16;
 
-/// Deadline for sending a busy reply, from accept to response completion, unless the request presents a pending grant.
+/// Deadline for sending a busy reply, from accept to response completion, unless the request presents a pending bypass token.
 const BUSY_REPLY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Consecutive connect failures tolerated before the accept loop backs off.
@@ -125,14 +125,14 @@ async fn accept_connections(
     info!(%pipe_name, "Starting named pipe server");
 
     let busy_replies = Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES));
-    let grants = Arc::new(GrantAdmission::for_broker(
+    let bypass_admission = Arc::new(BypassAdmission::for_broker(
         Arc::clone(state),
         PipeClient::from_connected_pipe,
     ));
     let admission = Arc::new(UserAdmission::new(
         MAX_CONCURRENT_CONNECTIONS_PER_USER,
         Arc::clone(&busy_replies),
-        Arc::clone(&grants),
+        Arc::clone(&bypass_admission),
     ));
 
     accept_loop(
@@ -152,7 +152,7 @@ async fn accept_connections(
             let permit = match accepted {
                 Admission::Serve(permit) => permit,
                 Admission::Busy(permit) => {
-                    connections.spawn(reply_over_limit(server, permit, Arc::clone(&grants)));
+                    connections.spawn(reply_over_limit(server, permit, Arc::clone(&bypass_admission)));
                     return;
                 }
             };
@@ -206,22 +206,33 @@ struct AcceptLimits {
 /// Answer a client over a connection limit, holding a busy reply slot.
 ///
 /// The client's request is classified before routing.
-/// A request presenting a pending grant is served in a grant slot, which replaces the busy reply slot, until the connection deadline.
-/// That slot stops counting when its grant expires; see [`GrantAdmission`].
-/// It gets a busy reply instead when every grant slot is taken or another connection holds one for the same grant.
-/// Any other request gets a busy reply, which never consumes a grant, since the grant route is never reached.
-async fn reply_over_limit(server: NamedPipeServer, busy_permit: OwnedSemaphorePermit, grants: Arc<GrantAdmission>) {
-    reply_over_limit_within(server, busy_permit, grants, BUSY_REPLY_DEADLINE, CONNECTION_DEADLINE).await;
+/// A request presenting a pending bypass token is served in a bypass slot, which replaces the busy reply slot, until the connection deadline.
+/// That slot stops counting when its bypass token expires; see [`BypassAdmission`].
+/// It gets a busy reply instead when every bypass slot is taken or another connection holds one for the same bypass token.
+/// Any other request gets a busy reply, which never consumes a bypass token, since the bypass route is never reached.
+async fn reply_over_limit(
+    server: NamedPipeServer,
+    busy_permit: OwnedSemaphorePermit,
+    bypass_admission: Arc<BypassAdmission>,
+) {
+    reply_over_limit_within(
+        server,
+        busy_permit,
+        bypass_admission,
+        BUSY_REPLY_DEADLINE,
+        CONNECTION_DEADLINE,
+    )
+    .await;
 }
 
 /// Answer a client over a connection limit as [`reply_over_limit`] does, with the given deadlines.
 ///
-/// The connection closes `busy_deadline` after accept unless it holds a grant slot, and `connection_deadline` after accept otherwise.
+/// The connection closes `busy_deadline` after accept unless it holds a bypass slot, and `connection_deadline` after accept otherwise.
 /// A connection cut short is disconnected, so its client sees it end even while the capture of its identity still holds the pipe.
 async fn reply_over_limit_within(
     server: NamedPipeServer,
     busy_permit: OwnedSemaphorePermit,
-    grants: Arc<GrantAdmission>,
+    bypass_admission: Arc<BypassAdmission>,
     busy_deadline: std::time::Duration,
     connection_deadline: std::time::Duration,
 ) {
@@ -232,7 +243,14 @@ async fn reply_over_limit_within(
     let router = axum::Router::new().fallback({
         let pipe = Arc::clone(&pipe);
         let slot = Arc::clone(&slot);
-        move |request: Request| serve_over_limit(request, Arc::clone(&grants), Arc::clone(&pipe), Arc::clone(&slot))
+        move |request: Request| {
+            serve_over_limit(
+                request,
+                Arc::clone(&bypass_admission),
+                Arc::clone(&pipe),
+                Arc::clone(&slot),
+            )
+        }
     });
 
     let serve = serve_connection(SharedPipe(pipe), router);
@@ -282,37 +300,37 @@ impl Drop for DisconnectOnDrop {
 /// Serve the request of a client over a connection limit, or answer it busy; see [`reply_over_limit`].
 async fn serve_over_limit(
     request: Request,
-    grants: Arc<GrantAdmission>,
+    bypass_admission: Arc<BypassAdmission>,
     pipe: Arc<NamedPipeServer>,
     slot: Arc<parking_lot::Mutex<OverLimitSlot>>,
 ) -> Response {
-    let Some(grant_slot) = grants.try_claim(&request) else {
+    let Some(bypass_slot) = bypass_admission.try_claim(&request) else {
         return busy_response();
     };
-    let capture_deadline = grant_slot.grant.expires_at();
-    *slot.lock() = OverLimitSlot::Grant {
-        _slot: grant_slot,
-        // Serving the grant route can record policy audit events, as any served connection can.
+    let capture_deadline = bypass_slot.bypass_token.expires_at();
+    *slot.lock() = OverLimitSlot::Bypass {
+        _slot: bypass_slot,
+        // Serving the bypass route can record policy audit events, as any served connection can.
         _audit_lease: crate::audit::AuditLease::acquire(),
     };
-    debug!("Client presenting a pending grant connected to named pipe over the connection limit");
+    debug!("Client presenting a pending bypass token connected to named pipe over the connection limit");
 
     // The blocking capture holds the pipe, so that its handle stays valid even when the connection is dropped first.
-    // It also holds the grant slot, so that the slot stays taken until the capture ends or the grant expires.
+    // It also holds the bypass slot, so that the slot stays taken until the capture ends or the bypass token expires.
     let capture = {
-        let grants = Arc::clone(&grants);
-        spawn_interruptible_capture(capture_deadline, grants.now, move || {
+        let bypass_admission = Arc::clone(&bypass_admission);
+        spawn_interruptible_capture(capture_deadline, bypass_admission.now, move || {
             let _slot = slot;
-            (grants.router)(&pipe)
+            (bypass_admission.router)(&pipe)
         })
     };
     let mut router = match capture.await {
         Ok(Ok(router)) => router,
         Ok(Err(error)) => {
-            if let Some(suppressed) = grants.rejections.lock().record(std::time::Instant::now()) {
+            if let Some(suppressed) = bypass_admission.rejections.lock().record(std::time::Instant::now()) {
                 warn!(
                     error = format!("{error:#}"),
-                    suppressed, "Rejected named pipe client presenting a pending grant"
+                    suppressed, "Rejected named pipe client presenting a pending bypass token"
                 );
             }
             return unauthenticated_client_response();
@@ -411,45 +429,45 @@ where
 
 /// What a client over a connection limit holds while it is answered.
 enum OverLimitSlot {
-    /// A busy reply slot, until the client's request presents a pending grant.
+    /// A busy reply slot, until the client's request presents a pending bypass token.
     Busy { _permit: OwnedSemaphorePermit },
-    /// A grant slot, for the rest of the connection.
-    Grant {
-        _slot: GrantSlot,
+    /// A bypass slot, for the rest of the connection.
+    Bypass {
+        _slot: BypassSlot,
         _audit_lease: crate::audit::AuditLease,
     },
 }
 
-/// Looks up a pending grant from the value a request presents.
-type PendingGrantLookup = Box<dyn Fn(&str) -> Option<PendingGrant> + Send + Sync>;
+/// Looks up a pending bypass token from the value a request presents.
+type PendingBypassTokenLookup = Box<dyn Fn(&str) -> Option<PendingBypassToken> + Send + Sync>;
 
 /// Captures the connected client and builds the router that serves its request; blocking.
-type GrantRouterBuilder = Box<dyn Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync>;
+type BypassRouterBuilder = Box<dyn Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync>;
 
-/// Serves the clients over a connection limit whose request presents a pending grant.
+/// Serves the clients over a connection limit whose request presents a pending bypass token.
 ///
-/// Only the Agent issues grants, so connections presenting none of them cannot take these slots.
-/// Each grant holds at most one of them at a time.
+/// Only the Agent issues bypass tokens, so connections presenting none of them cannot take these slots.
+/// Each bypass token holds at most one of them at a time.
 ///
-/// A slot is free from its grant's expiry on, even while its connection is still being served, because the grant can no longer be consumed.
-/// The Agent issues a grant before it dispatches the operation and gives up waiting for its start 60 seconds after dispatch, which is no earlier than the grant's expiry.
+/// A slot is free from its bypass token's expiry on, even while its connection is still being served, because the bypass token can no longer be consumed.
+/// The Agent issues a bypass token before it dispatches the operation and gives up waiting for its start 60 seconds after dispatch, which is no earlier than the bypass token's expiry.
 /// Work that cannot be interrupted, such as the account lookup that authenticating the client may wait on, therefore never leaves the slot taken after the Agent gives up on the operation.
-struct GrantAdmission {
+struct BypassAdmission {
     max_connections: usize,
-    claimed: parking_lot::Mutex<HashSet<PendingGrant>>,
-    pending: PendingGrantLookup,
-    router: GrantRouterBuilder,
-    /// Clients presenting a pending grant whose identity could not be captured.
+    claimed: parking_lot::Mutex<HashSet<PendingBypassToken>>,
+    pending: PendingBypassTokenLookup,
+    router: BypassRouterBuilder,
+    /// Clients presenting a pending bypass token whose identity could not be captured.
     rejections: parking_lot::Mutex<LogRateLimit>,
     /// Reads the time that other claims' expiries are compared against when a slot is claimed, and that the capture start check compares its deadline against.
-    /// The pending lookup compares the presented grant's expiry on the store's own clock, and the cancellation of a capture follows the runtime clock.
+    /// The pending lookup compares the presented bypass token's expiry on the store's own clock, and the cancellation of a capture follows the runtime clock.
     now: fn() -> std::time::Instant,
 }
 
-impl GrantAdmission {
+impl BypassAdmission {
     fn new(
         max_connections: usize,
-        pending: impl Fn(&str) -> Option<PendingGrant> + Send + Sync + 'static,
+        pending: impl Fn(&str) -> Option<PendingBypassToken> + Send + Sync + 'static,
         router: impl Fn(&NamedPipeServer) -> anyhow::Result<axum::Router> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -463,11 +481,11 @@ impl GrantAdmission {
     }
 
     fn for_broker(state: Arc<BrokerState>, capture: fn(&NamedPipeServer) -> anyhow::Result<PipeClient>) -> Self {
-        let grants = state.remote_grants.clone();
+        let bypass_tokens = state.bypass_tokens.clone();
 
         Self::new(
-            MAX_CONCURRENT_GRANT_CONNECTIONS,
-            move |grant| grants.pending(grant),
+            MAX_CONCURRENT_BYPASS_CONNECTIONS,
+            move |bypass_token| bypass_tokens.pending(bypass_token),
             move |server| {
                 let client = capture(server)?;
                 Ok(build_router_for_pipe(
@@ -479,34 +497,34 @@ impl GrantAdmission {
         )
     }
 
-    /// Take a grant slot for the pending grant that `request` presents.
+    /// Take a bypass slot for the pending bypass token that `request` presents.
     ///
-    /// Returns `None` when that grant already holds a slot or none is left.
-    fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<GrantSlot> {
-        let grant = (self.pending)(presented_grant(request)?)?;
+    /// Returns `None` when that bypass token already holds a slot or none is left.
+    fn try_claim<B>(self: &Arc<Self>, request: &axum::http::Request<B>) -> Option<BypassSlot> {
+        let bypass_token = (self.pending)(presented_bypass_token(request)?)?;
         let mut claimed = self.claimed.lock();
         let now = (self.now)();
         claimed.retain(|claim| now < claim.expires_at());
-        if self.max_connections <= claimed.len() || !claimed.insert(grant) {
+        if self.max_connections <= claimed.len() || !claimed.insert(bypass_token) {
             return None;
         }
 
-        Some(GrantSlot {
+        Some(BypassSlot {
             admission: Arc::clone(self),
-            grant,
+            bypass_token,
         })
     }
 }
 
-/// A grant slot, released on drop.
-struct GrantSlot {
-    admission: Arc<GrantAdmission>,
-    grant: PendingGrant,
+/// A bypass slot, released on drop.
+struct BypassSlot {
+    admission: Arc<BypassAdmission>,
+    bypass_token: PendingBypassToken,
 }
 
-impl Drop for GrantSlot {
+impl Drop for BypassSlot {
     fn drop(&mut self) {
-        self.admission.claimed.lock().remove(&self.grant);
+        self.admission.claimed.lock().remove(&self.bypass_token);
     }
 }
 
@@ -680,7 +698,7 @@ async fn accept_loop(
                     if let Some(suppressed) = busy_log.record(std::time::Instant::now()) {
                         warn!(
                             suppressed,
-                            "Named pipe client over the connection limit: replying busy unless it presents a pending grant"
+                            "Named pipe client over the connection limit: replying busy unless it presents a pending bypass token"
                         );
                     }
                     Admission::Busy(permit)
@@ -902,18 +920,18 @@ struct UserAdmission {
     user_slots: Arc<UserConnectionSlots>,
     /// Slots for clients over a connection limit, shared with the connection limit of the accept loop.
     busy_replies: Arc<Semaphore>,
-    grants: Arc<GrantAdmission>,
+    bypass_admission: Arc<BypassAdmission>,
     rejections: parking_lot::Mutex<LogRateLimit>,
     /// Clients whose user or identity could not be established, which any local process can cause.
     unauthenticated_rejections: parking_lot::Mutex<LogRateLimit>,
 }
 
 impl UserAdmission {
-    fn new(max_per_user: usize, busy_replies: Arc<Semaphore>, grants: Arc<GrantAdmission>) -> Self {
+    fn new(max_per_user: usize, busy_replies: Arc<Semaphore>, bypass_admission: Arc<BypassAdmission>) -> Self {
         Self {
             user_slots: Arc::new(UserConnectionSlots::new(max_per_user)),
             busy_replies,
-            grants,
+            bypass_admission,
             rejections: parking_lot::Mutex::new(LogRateLimit::default()),
             unauthenticated_rejections: parking_lot::Mutex::new(LogRateLimit::default()),
         }
@@ -973,7 +991,7 @@ impl UserAdmission {
                     warn!(
                         %user_sid,
                         suppressed,
-                        "Named pipe client over the per-user connection limit: replying busy unless it presents a pending grant"
+                        "Named pipe client over the per-user connection limit: replying busy unless it presents a pending bypass token"
                     );
                 } else {
                     warn!(
@@ -984,7 +1002,7 @@ impl UserAdmission {
                 }
             }
             if let Some(busy_permit) = busy_permit {
-                reply_over_limit(server, busy_permit, Arc::clone(&self.grants)).await;
+                reply_over_limit(server, busy_permit, Arc::clone(&self.bypass_admission)).await;
             }
             return;
         };
@@ -1781,7 +1799,7 @@ mod tests {
 
         let pipe_name = unique_pipe_name("user-change");
         let connection_permits = Arc::new(Semaphore::new(1));
-        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_bypass_admission());
         let server = create_owned_test_instance(&pipe_name, true).expect("create pipe instance");
         let mut client = open_client(&pipe_name).expect("open client");
         server.connect().await.expect("accept client");
@@ -1878,7 +1896,7 @@ mod tests {
         let admission = Arc::new(UserAdmission::new(
             MAX_PER_USER,
             Arc::new(Semaphore::new(1)),
-            no_grants(),
+            no_bypass_admission(),
         ));
         let (served_tx, mut served_rx) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
@@ -1968,7 +1986,7 @@ mod tests {
         let permit = Arc::new(Semaphore::new(1))
             .try_acquire_owned()
             .expect("busy reply slot");
-        let serving = tokio::spawn(reply_over_limit(server, permit, no_grants()));
+        let serving = tokio::spawn(reply_over_limit(server, permit, no_bypass_admission()));
 
         let response = exchange(&mut client, HEALTH_REQUEST).await;
 
@@ -1986,9 +2004,9 @@ mod tests {
 
     const HEALTH_REQUEST: &str = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
-    fn grant_request(grant: &str) -> String {
+    fn bypass_request(bypass_token: &str) -> String {
         format!(
-            "POST /v1/package-operations/execute-grant HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {grant}\r\nContent-Length: 0\r\n\r\n",
+            "POST /v1/package-operations/execute-grant HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: {bypass_token}\r\nContent-Length: 0\r\n\r\n",
             now_policy_api::PACKAGE_GRANT_HEADER
         )
     }
@@ -2007,17 +2025,17 @@ mod tests {
         String::from_utf8(response).expect("UTF-8 response")
     }
 
-    fn no_grants() -> Arc<GrantAdmission> {
-        Arc::new(GrantAdmission::new(
-            MAX_CONCURRENT_GRANT_CONNECTIONS,
+    fn no_bypass_admission() -> Arc<BypassAdmission> {
+        Arc::new(BypassAdmission::new(
+            MAX_CONCURRENT_BYPASS_CONNECTIONS,
             |_| None,
-            |_| anyhow::bail!("no grant is pending"),
+            |_| anyhow::bail!("no bypass token is pending"),
         ))
     }
 
-    fn issue_grant(store: &crate::remote_grant::RemoteGrantStore) -> String {
-        let spec = crate::remote_grant::GrantSpec {
-            request: crate::remote_grant::GrantRequest {
+    fn issue_bypass_token(store: &crate::bypass_token::BypassTokenStore) -> String {
+        let spec = crate::bypass_token::BypassTokenSpec {
+            request: crate::bypass_token::BypassRequest {
                 operation: now_policy_api::Operation::Uninstall,
                 manager: now_policy_api::ManagerName::Winget,
                 source_name: String::new(),
@@ -2031,7 +2049,12 @@ mod tests {
             target_sid: current_user_sid(),
         };
 
-        store.issue(spec).expect("issue grant").grant.expose_secret().to_owned()
+        store
+            .issue(spec)
+            .expect("issue bypass token")
+            .bypass_token
+            .expose_secret()
+            .to_owned()
     }
 
     async fn recv_within<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>, what: &str) -> T {
@@ -2041,21 +2064,21 @@ mod tests {
             .expect("the sender is alive")
     }
 
-    /// A grant admission over `store` whose router reports each grant request it serves on the returned receiver,
+    /// A bypass admission over `store` whose router reports each bypass request it serves on the returned receiver,
     /// then holds it until the returned semaphore grants a permit.
-    fn held_grant_admission(
+    fn held_bypass_admission(
         max_connections: usize,
-        store: crate::remote_grant::RemoteGrantStore,
+        store: crate::bypass_token::BypassTokenStore,
     ) -> (
-        Arc<GrantAdmission>,
+        Arc<BypassAdmission>,
         tokio::sync::mpsc::UnboundedReceiver<()>,
         Arc<Semaphore>,
     ) {
         let (served_tx, served) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
-        let admission = Arc::new(GrantAdmission::new(
+        let admission = Arc::new(BypassAdmission::new(
             max_connections,
-            move |grant| store.pending(grant),
+            move |bypass_token| store.pending(bypass_token),
             {
                 let release = Arc::clone(&release);
                 move |_server| {
@@ -2082,10 +2105,10 @@ mod tests {
         client.write_all(request.as_bytes()).await.expect("write request");
     }
 
-    /// A WinGet install for `user_sid` that the grant route accepts.
-    fn install_spec(user_sid: &Sid) -> crate::remote_grant::GrantSpec {
-        crate::remote_grant::GrantSpec {
-            request: crate::remote_grant::GrantRequest {
+    /// A WinGet install for `user_sid` that the bypass route accepts.
+    fn install_spec(user_sid: &Sid) -> crate::bypass_token::BypassTokenSpec {
+        crate::bypass_token::BypassTokenSpec {
+            request: crate::bypass_token::BypassRequest {
                 operation: now_policy_api::Operation::Install,
                 manager: now_policy_api::ManagerName::Winget,
                 source_name: "winget".to_owned(),
@@ -2100,9 +2123,9 @@ mod tests {
         }
     }
 
-    /// The request that `client` sends for the grant issued for `spec` with `request_id`.
-    fn granted_request(
-        spec: &crate::remote_grant::GrantSpec,
+    /// The request that `client` sends for the bypass token issued for `spec` with `request_id`.
+    fn bypass_package_request(
+        spec: &crate::bypass_token::BypassTokenSpec,
         request_id: &uuid::Uuid,
         client: &PipeClient,
     ) -> now_policy_api::PackageRequest {
@@ -2151,7 +2174,7 @@ mod tests {
     /// Connect a client to a new instance of `pipe_name` and answer it as over the connection limit.
     async fn connect_over_limit(
         pipe_name: &str,
-        grants: &Arc<GrantAdmission>,
+        bypass_admission: &Arc<BypassAdmission>,
     ) -> (tokio::net::windows::named_pipe::NamedPipeClient, JoinHandle<()>) {
         let server = create_owned_test_instance(pipe_name, false).expect("create pipe instance");
         let client = open_client(pipe_name).expect("open client");
@@ -2162,25 +2185,25 @@ mod tests {
 
         (
             client,
-            tokio::spawn(reply_over_limit(server, permit, Arc::clone(grants))),
+            tokio::spawn(reply_over_limit(server, permit, Arc::clone(bypass_admission))),
         )
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn every_grant_the_agent_can_run_at_once_is_served_while_one_user_holds_all_of_its_connections() {
-        let pipe_name = unique_pipe_name("grant-per-user");
-        let store = crate::remote_grant::RemoteGrantStore::new();
-        let grants: Vec<_> = (0..MAX_CONCURRENT_GRANT_CONNECTIONS)
-            .map(|_| issue_grant(&store))
+    async fn every_bypass_token_the_agent_can_run_at_once_is_served_while_one_user_holds_all_of_its_connections() {
+        let pipe_name = unique_pipe_name("bypass-token-per-user");
+        let store = crate::bypass_token::BypassTokenStore::new();
+        let bypass_tokens: Vec<_> = (0..MAX_CONCURRENT_BYPASS_CONNECTIONS)
+            .map(|_| issue_bypass_token(&store))
             .collect();
-        let (grant_admission, mut grant_served, release_grants) =
-            held_grant_admission(MAX_CONCURRENT_GRANT_CONNECTIONS, store);
+        let (bypass_admission, mut bypass_served, release_bypass_tokens) =
+            held_bypass_admission(MAX_CONCURRENT_BYPASS_CONNECTIONS, store);
         let connection_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         let admission = Arc::new(UserAdmission::new(
             MAX_CONCURRENT_CONNECTIONS_PER_USER,
             Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_REPLIES)),
-            grant_admission,
+            bypass_admission,
         ));
         let (served_tx, mut served) = tokio::sync::mpsc::unbounded_channel();
         let release_local = Arc::new(Semaphore::new(0));
@@ -2200,7 +2223,7 @@ mod tests {
             recv_within(&mut served, "a local client is served").await;
         }
 
-        for grant in &grants {
+        for bypass_token in &bypass_tokens {
             let (mut client, task) = connect_admitted(
                 &pipe_name,
                 &admission,
@@ -2209,13 +2232,17 @@ mod tests {
                 Arc::clone(&release_local),
             )
             .await;
-            write_request(&mut client, &grant_request(grant)).await;
-            recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
+            write_request(&mut client, &bypass_request(bypass_token)).await;
+            recv_within(
+                &mut bypass_served,
+                "a client presenting a pending bypass token is served",
+            )
+            .await;
             held.push((client, task));
         }
 
-        assert!(served.try_recv().is_err(), "no grant client is served as a local one");
-        release_grants.add_permits(MAX_CONCURRENT_GRANT_CONNECTIONS);
+        assert!(served.try_recv().is_err(), "no bypass client is served as a local one");
+        release_bypass_tokens.add_permits(MAX_CONCURRENT_BYPASS_CONNECTIONS);
         release_local.add_permits(MAX_CONCURRENT_CONNECTIONS_PER_USER);
         for (_client, task) in held {
             tokio::time::timeout(Duration::from_secs(10), task)
@@ -2227,14 +2254,14 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn every_grant_the_agent_can_run_at_once_is_served_while_local_connections_hold_every_slot() {
-        let pipe_name = unique_pipe_name("grant-overall");
-        let store = crate::remote_grant::RemoteGrantStore::new();
-        let grants: Vec<_> = (0..MAX_CONCURRENT_GRANT_CONNECTIONS)
-            .map(|_| issue_grant(&store))
+    async fn every_bypass_token_the_agent_can_run_at_once_is_served_while_local_connections_hold_every_slot() {
+        let pipe_name = unique_pipe_name("bypass-token-overall");
+        let store = crate::bypass_token::BypassTokenStore::new();
+        let bypass_tokens: Vec<_> = (0..MAX_CONCURRENT_BYPASS_CONNECTIONS)
+            .map(|_| issue_bypass_token(&store))
             .collect();
-        let (grant_admission, mut grant_served, release_grants) =
-            held_grant_admission(MAX_CONCURRENT_GRANT_CONNECTIONS, store);
+        let (bypass_admission, mut bypass_served, release_bypass_tokens) =
+            held_bypass_admission(MAX_CONCURRENT_BYPASS_CONNECTIONS, store);
         let (shutdown, mut dispatched, task) = spawn_accept_loop(
             &pipe_name,
             limits(MAX_CONCURRENT_CONNECTIONS, MAX_CONCURRENT_BUSY_REPLIES),
@@ -2248,25 +2275,29 @@ mod tests {
             held.push((client, server, admission));
         }
 
-        let mut grant_clients = Vec::new();
-        for grant in &grants {
+        let mut bypass_clients = Vec::new();
+        for bypass_token in &bypass_tokens {
             let mut client = open_client_when_listening(&pipe_name).await;
             let (server, admission) = next_dispatched(&mut dispatched).await;
             let Admission::Busy(permit) = admission else {
                 panic!("a client over the connection limit is handed off as over the limit");
             };
-            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&grant_admission)));
-            write_request(&mut client, &grant_request(grant)).await;
-            recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
-            grant_clients.push((client, serving));
+            let serving = tokio::spawn(reply_over_limit(server, permit, Arc::clone(&bypass_admission)));
+            write_request(&mut client, &bypass_request(bypass_token)).await;
+            recv_within(
+                &mut bypass_served,
+                "a client presenting a pending bypass token is served",
+            )
+            .await;
+            bypass_clients.push((client, serving));
         }
 
-        release_grants.add_permits(MAX_CONCURRENT_GRANT_CONNECTIONS);
-        for (mut client, serving) in grant_clients {
+        release_bypass_tokens.add_permits(MAX_CONCURRENT_BYPASS_CONNECTIONS);
+        for (mut client, serving) in bypass_clients {
             let mut response = Vec::new();
             {
                 use tokio::io::AsyncReadExt as _;
-                client.read_to_end(&mut response).await.expect("read grant response");
+                client.read_to_end(&mut response).await.expect("read bypass response");
             }
             assert!(
                 response.starts_with(b"HTTP/1.1 200"),
@@ -2282,15 +2313,19 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_client_over_the_per_user_limit_presenting_a_pending_grant_is_served() {
+    async fn a_client_over_the_per_user_limit_presenting_a_pending_bypass_token_is_served() {
         use tokio::io::AsyncReadExt as _;
 
-        const MAX_GRANT_CONNECTIONS: usize = 2;
+        const MAX_BYPASS_CONNECTIONS: usize = 2;
 
-        let pipe_name = unique_pipe_name("grant");
-        let store = crate::remote_grant::RemoteGrantStore::new();
-        let grants = [issue_grant(&store), issue_grant(&store), issue_grant(&store)];
-        let (admission, mut grant_served, release_grant) = held_grant_admission(MAX_GRANT_CONNECTIONS, store);
+        let pipe_name = unique_pipe_name("bypass");
+        let store = crate::bypass_token::BypassTokenStore::new();
+        let bypass_tokens = [
+            issue_bypass_token(&store),
+            issue_bypass_token(&store),
+            issue_bypass_token(&store),
+        ];
+        let (admission, mut bypass_served, release_bypass_token) = held_bypass_admission(MAX_BYPASS_CONNECTIONS, store);
         let busy_replies = Arc::new(Semaphore::new(1));
         let connection_permits = Arc::new(Semaphore::new(8));
         let admission = Arc::new(UserAdmission::new(1, Arc::clone(&busy_replies), admission));
@@ -2311,12 +2346,12 @@ mod tests {
         let _local = connect().await;
         recv_within(&mut served, "the local client is served").await;
 
-        let start_grant = async |grant: &str| {
+        let start_bypass = async |bypass_token: &str| {
             use tokio::io::AsyncWriteExt as _;
 
             let (mut client, task) = connect().await;
             client
-                .write_all(grant_request(grant).as_bytes())
+                .write_all(bypass_request(bypass_token).as_bytes())
                 .await
                 .expect("write request");
             (client, task)
@@ -2329,40 +2364,44 @@ mod tests {
             task.await.expect("the connection task does not panic");
         };
 
-        let first = start_grant(&grants[0]).await;
-        recv_within(&mut grant_served, "a client presenting a pending grant is served").await;
+        let first = start_bypass(&bypass_tokens[0]).await;
+        recv_within(
+            &mut bypass_served,
+            "a client presenting a pending bypass token is served",
+        )
+        .await;
         assert_eq!(
             busy_replies.available_permits(),
             1,
-            "a served grant releases its busy reply slot"
+            "a served bypass token releases its busy reply slot"
         );
 
-        // A grant holds one slot at a time, and only pending grants open one.
-        busy(&grant_request(&grants[0])).await;
-        busy(&grant_request(&"00".repeat(32))).await;
+        // A bypass token holds one slot at a time, and only pending bypass tokens open one.
+        busy(&bypass_request(&bypass_tokens[0])).await;
+        busy(&bypass_request(&"00".repeat(32))).await;
         busy(HEALTH_REQUEST).await;
 
-        let second = start_grant(&grants[1]).await;
-        recv_within(&mut grant_served, "another pending grant takes the other slot").await;
-        busy(&grant_request(&grants[2])).await;
+        let second = start_bypass(&bypass_tokens[1]).await;
+        recv_within(&mut bypass_served, "another pending bypass token takes the other slot").await;
+        busy(&bypass_request(&bypass_tokens[2])).await;
 
-        release_grant.add_permits(2);
+        release_bypass_token.add_permits(2);
         for (mut client, task) in [first, second] {
             let mut response = Vec::new();
             tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
                 .await
-                .expect("the grant response completes")
-                .expect("read grant response");
+                .expect("the bypass response completes")
+                .expect("read bypass response");
             let response = String::from_utf8(response).expect("UTF-8 response");
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
             assert!(response.ends_with("served"), "{response}");
             task.await.expect("the connection task does not panic");
         }
 
-        // The finished connections released their grant slots.
+        // The finished connections released their bypass slots.
         let (mut client, _task) = connect().await;
-        release_grant.add_permits(1);
-        let response = exchange(&mut client, &grant_request(&grants[2])).await;
+        release_bypass_token.add_permits(1);
+        let response = exchange(&mut client, &bypass_request(&bypass_tokens[2])).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(
             served.try_recv().is_err(),
@@ -2373,7 +2412,7 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_broker_executes_a_pending_grant_over_the_limit_on_its_grant_route() {
+    async fn the_broker_executes_a_pending_bypass_token_over_the_limit_on_its_bypass_route() {
         let state = Arc::new(BrokerState {
             policy_store: crate::policy_store::PolicyStore::for_tests(None),
             executor: Arc::new(crate::executor::DryRunExecutor),
@@ -2381,76 +2420,79 @@ mod tests {
             tracker: crate::operation_tracker::OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
-            remote_grants: crate::remote_grant::RemoteGrantStore::new(),
+            bypass_tokens: crate::bypass_token::BypassTokenStore::new(),
             agent_product_code: || Ok(None),
         });
         // The test process is the client, and its executable is not signed.
         let client = PipeClient::from_current_process().expect("capture the test process");
         let spec = install_spec(client.user_sid());
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue grant");
-        let grant = issued.grant.expose_secret().to_owned();
-        let body =
-            serde_json::to_string(&granted_request(&spec, &issued.request_id, &client)).expect("serialize request");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue bypass token");
+        let bypass_token = issued.bypass_token.expose_secret().to_owned();
+        let body = serde_json::to_string(&bypass_package_request(&spec, &issued.request_id, &client))
+            .expect("serialize request");
         let valid_request = format!(
-            "POST /v1/package-operations/execute-grant HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\n{}: {grant}\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/package-operations/execute-grant HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\n{}: {bypass_token}\r\nContent-Length: {}\r\n\r\n{body}",
             now_policy_api::PACKAGE_GRANT_HEADER,
             body.len()
         );
-        let grants = Arc::new(GrantAdmission::for_broker(Arc::clone(&state), |_server| {
+        let bypass_admission = Arc::new(BypassAdmission::for_broker(Arc::clone(&state), |_server| {
             PipeClient::from_current_process()
         }));
-        let pipe_name = unique_pipe_name("broker-grant");
+        let pipe_name = unique_pipe_name("broker-bypass-token");
 
         let mut responses = Vec::new();
-        for request in [valid_request, grant_request(&"00".repeat(32))] {
-            let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
+        for request in [valid_request, bypass_request(&"00".repeat(32))] {
+            let (mut client, serving) = connect_over_limit(&pipe_name, &bypass_admission).await;
             responses.push(exchange(&mut client, &request).await);
             serving.await.expect("serving task");
         }
 
         assert!(responses[0].starts_with("HTTP/1.1 200"), "{}", responses[0]);
-        assert!(state.remote_grants.pending(&grant).is_none(), "the grant is consumed");
+        assert!(
+            state.bypass_tokens.pending(&bypass_token).is_none(),
+            "the bypass token is consumed"
+        );
         assert_ne!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
-            crate::remote_grant::OutcomeSummary::Unknown,
-            "the grant's operation is recorded"
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
+            crate::bypass_token::OutcomeSummary::Unknown,
+            "the bypass token's operation is recorded"
         );
         assert!(responses[1].starts_with("HTTP/1.1 503"), "{}", responses[1]);
     }
 
-    // oracle: mutant releasing the grant slot when the connection is dropped while its identity is still captured
+    // oracle: mutant releasing the bypass slot when the connection is dropped while its identity is still captured
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_grant_slot_stays_taken_until_a_cancelled_capture_finishes() {
-        let store = crate::remote_grant::RemoteGrantStore::new();
-        let grant = issue_grant(&store);
+    async fn a_bypass_slot_stays_taken_until_a_cancelled_capture_finishes() {
+        let store = crate::bypass_token::BypassTokenStore::new();
+        let bypass_token = issue_bypass_token(&store);
         let (capturing_tx, mut capturing) = tokio::sync::mpsc::unbounded_channel();
         let (finish_tx, finish) = mpsc::channel::<()>();
         let finish = parking_lot::Mutex::new(finish);
-        let grants = Arc::new(GrantAdmission::new(
+        let bypass_admission = Arc::new(BypassAdmission::new(
             1,
-            move |grant| store.pending(grant),
+            move |bypass_token| store.pending(bypass_token),
             move |_server| {
                 capturing_tx.send(()).expect("the test holds the receiver");
                 finish.lock().recv().expect("the test finishes the capture");
                 Ok(axum::Router::new())
             },
         ));
-        let pipe_name = unique_pipe_name("grant-cancel");
+        let pipe_name = unique_pipe_name("bypass-token-cancel");
 
-        let (mut cancelled_client, cancelled) = connect_over_limit(&pipe_name, &grants).await;
-        write_request(&mut cancelled_client, &grant_request(&grant)).await;
+        let (mut cancelled_client, cancelled) = connect_over_limit(&pipe_name, &bypass_admission).await;
+        write_request(&mut cancelled_client, &bypass_request(&bypass_token)).await;
         recv_within(&mut capturing, "the client's identity is being captured").await;
         cancelled.abort();
         assert!(cancelled.await.expect_err("the connection is cancelled").is_cancelled());
 
-        let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
-        let response = exchange(&mut client, &grant_request(&grant)).await;
+        let (mut client, serving) = connect_over_limit(&pipe_name, &bypass_admission).await;
+        let response = exchange(&mut client, &bypass_request(&bypass_token)).await;
         assert!(response.starts_with("HTTP/1.1 503"), "{response}");
         serving.await.expect("serving task");
 
         finish_tx.send(()).expect("the capture is waiting");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !grants.claimed.lock().is_empty() {
+        while !bypass_admission.claimed.lock().is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "the slot is released once the capture finishes"
@@ -2461,47 +2503,50 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_grant_slot_held_by_blocked_authentication_is_free_once_its_grant_expires() {
-        let store = crate::remote_grant::RemoteGrantStore::new();
+    async fn a_bypass_slot_held_by_blocked_authentication_is_free_once_its_bypass_token_expires() {
+        let store = crate::bypass_token::BypassTokenStore::new();
         let pipe_client = PipeClient::from_current_process().expect("capture the test process");
         let spec = install_spec(pipe_client.user_sid());
-        // The account name is resolved before the expiring grant's clock starts.
-        let mut expiring_request = granted_request(&spec, &uuid::Uuid::nil(), &pipe_client);
+        // The account name is resolved before the expiring bypass token's clock starts.
+        let mut expiring_request = bypass_package_request(&spec, &uuid::Uuid::nil(), &pipe_client);
         let expiring = store
             .issue_expiring_in(Duration::from_secs(2), spec.clone())
-            .expect("issue the expiring grant");
+            .expect("issue the expiring bypass token");
         expiring_request.request_id = now_policy_api::ResourceId::from(expiring.request_id.to_string().as_str());
-        let expiring_grant = expiring.grant.expose_secret().to_owned();
-        let expires_at = store.pending(&expiring_grant).expect("pending grant").expires_at();
-        let other = store.issue(spec.clone()).expect("issue another grant");
+        let expiring_bypass_token = expiring.bypass_token.expose_secret().to_owned();
+        let expires_at = store
+            .pending(&expiring_bypass_token)
+            .expect("pending bypass token")
+            .expires_at();
+        let other = store.issue(spec.clone()).expect("issue another bypass token");
         let (authenticating_tx, mut authenticating) = tokio::sync::mpsc::unbounded_channel();
         let (finish_tx, finish) = mpsc::channel::<()>();
         let finish = Arc::new(parking_lot::Mutex::new(finish));
         let (consumed_tx, mut consumed) = tokio::sync::mpsc::unbounded_channel();
-        let grants = Arc::new(GrantAdmission::new(
+        let bypass_admission = Arc::new(BypassAdmission::new(
             1,
             {
                 let store = store.clone();
-                move |grant| store.pending(grant)
+                move |bypass_token| store.pending(bypass_token)
             },
             {
                 let store = store.clone();
-                let caller = crate::remote_grant::VerifiedCaller::new(pipe_client.user_sid().clone());
-                let expiring_grant = expiring_grant.clone();
+                let caller = crate::bypass_token::VerifiedCaller::new(pipe_client.user_sid().clone());
+                let expiring_bypass_token = expiring_bypass_token.clone();
                 move |_server| {
                     let (store, caller, request) = (store.clone(), caller.clone(), expiring_request.clone());
-                    let (expiring_grant, finish) = (expiring_grant.clone(), Arc::clone(&finish));
+                    let (expiring_bypass_token, finish) = (expiring_bypass_token.clone(), Arc::clone(&finish));
                     let (authenticating_tx, consumed_tx) = (authenticating_tx.clone(), consumed_tx.clone());
                     Ok(axum::Router::new().route(
                         "/v1/package-operations/execute-grant",
                         axum::routing::post(move |headers: axum::http::HeaderMap| async move {
-                            if headers[now_policy_api::PACKAGE_GRANT_HEADER] != expiring_grant.as_str() {
+                            if headers[now_policy_api::PACKAGE_GRANT_HEADER] != expiring_bypass_token.as_str() {
                                 return "served";
                             }
                             // Authentication blocks the connection's thread, as an account lookup can.
                             authenticating_tx.send(()).expect("the test holds the receiver");
                             finish.lock().recv().expect("the test finishes the authentication");
-                            let result = store.consume(&expiring_grant, &caller, &request);
+                            let result = store.consume(&expiring_bypass_token, &caller, &request);
                             consumed_tx.send(result.is_ok()).expect("the test holds the receiver");
                             "blocked"
                         }),
@@ -2509,58 +2554,60 @@ mod tests {
                 }
             },
         ));
-        let pipe_name = unique_pipe_name("grant-expiry");
+        let pipe_name = unique_pipe_name("bypass-token-expiry");
 
-        let (mut blocked_client, blocked) = connect_over_limit(&pipe_name, &grants).await;
-        write_request(&mut blocked_client, &grant_request(&expiring_grant)).await;
+        let (mut blocked_client, blocked) = connect_over_limit(&pipe_name, &bypass_admission).await;
+        write_request(&mut blocked_client, &bypass_request(&expiring_bypass_token)).await;
         recv_within(
             &mut authenticating,
-            "the client presenting the expiring grant is authenticated",
+            "the client presenting the expiring bypass token is authenticated",
         )
         .await;
         tokio::time::sleep_until(expires_at.into()).await;
 
-        let (mut client, serving) = connect_over_limit(&pipe_name, &grants).await;
-        let response = exchange(&mut client, &grant_request(other.grant.expose_secret())).await;
+        let (mut client, serving) = connect_over_limit(&pipe_name, &bypass_admission).await;
+        let response = exchange(&mut client, &bypass_request(other.bypass_token.expose_secret())).await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         serving.await.expect("serving task");
 
         finish_tx.send(()).expect("the authentication is waiting");
         assert!(
             !recv_within(&mut consumed, "the blocked authentication ends").await,
-            "the grant cannot be consumed once it expired"
+            "the bypass token cannot be consumed once it expired"
         );
         blocked.await.expect("blocked connection task");
-        // The request built for the expired grant would have consumed a pending one.
+        // The request built for the expired bypass token would have consumed a pending one.
         store
             .consume(
-                other.grant.expose_secret(),
-                &crate::remote_grant::VerifiedCaller::new(pipe_client.user_sid().clone()),
-                &granted_request(&spec, &other.request_id, &pipe_client),
+                other.bypass_token.expose_secret(),
+                &crate::bypass_token::VerifiedCaller::new(pipe_client.user_sid().clone()),
+                &bypass_package_request(&spec, &other.request_id, &pipe_client),
             )
-            .expect("a pending grant is consumed");
+            .expect("a pending bypass token is consumed");
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_grant_presented_shortly_before_it_expires_is_served() {
+    async fn a_bypass_token_presented_shortly_before_it_expires_is_served() {
         static PRESENTED_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-        let store = crate::remote_grant::RemoteGrantStore::new();
-        let issued = store.issue(install_spec(&current_user_sid())).expect("issue grant");
+        let store = crate::bypass_token::BypassTokenStore::new();
+        let issued = store
+            .issue(install_spec(&current_user_sid()))
+            .expect("issue bypass token");
         let expires_at = store
-            .pending(issued.grant.expose_secret())
-            .expect("pending grant")
+            .pending(issued.bypass_token.expose_secret())
+            .expect("pending bypass token")
             .expires_at();
-        // The store reads the real clock (`Instant::now`), on which the grant has its whole 60-second lifetime left, so only a delay longer than that expires it in the store's lookup.
-        // The admission reads the time as 1 millisecond before the grant expires, so no delay before the claim or the capture start can expire the grant in the admission's own checks.
+        // The store reads the real clock (`Instant::now`), on which the bypass token has its whole 60-second lifetime left, so only a delay longer than that expires it in the store's lookup.
+        // The admission reads the time as 1 millisecond before the bypass token expires, so no delay before the claim or the capture start can expire the bypass token in the admission's own checks.
         // Only the claim step, which drops other expired claims, and the capture start check see that time, so a capture deadline earlier than the expiry by 1 millisecond or more fails the test.
         PRESENTED_AT.get_or_init(|| expires_at - Duration::from_millis(1));
-        let grants = Arc::new(GrantAdmission {
+        let bypass_admission = Arc::new(BypassAdmission {
             now: || *PRESENTED_AT.get().expect("the clock is set"),
-            ..GrantAdmission::new(
+            ..BypassAdmission::new(
                 1,
-                move |grant| store.pending(grant),
+                move |bypass_token| store.pending(bypass_token),
                 |_server| {
                     Ok(axum::Router::new().route(
                         "/v1/package-operations/execute-grant",
@@ -2569,9 +2616,10 @@ mod tests {
                 },
             )
         });
-        let (mut client, serving) = connect_over_limit(&unique_pipe_name("grant-last-second"), &grants).await;
+        let (mut client, serving) =
+            connect_over_limit(&unique_pipe_name("bypass-token-last-second"), &bypass_admission).await;
 
-        let response = exchange(&mut client, &grant_request(issued.grant.expose_secret())).await;
+        let response = exchange(&mut client, &bypass_request(issued.bypass_token.expose_secret())).await;
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.ends_with("served"), "{response}");
@@ -2596,7 +2644,7 @@ mod tests {
         }
     }
 
-    // oracle: mutant starting a capture whose thread begins at its deadline, which runs identity work after the grant expired
+    // oracle: mutant starting a capture whose thread begins at its deadline, which runs identity work after the bypass token expired
     #[test]
     fn a_capture_starting_at_its_deadline_is_refused_without_running() {
         run_capture_test(async {
@@ -2624,7 +2672,7 @@ mod tests {
         });
     }
 
-    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps a blocking thread after its grant expired
+    // oracle: mutant leaving a capture blocked in synchronous I/O past its deadline, which keeps a blocking thread after its bypass token expired
     #[test]
     fn a_capture_blocked_in_synchronous_io_ends_at_its_deadline() {
         run_capture_test(async {
@@ -2684,21 +2732,21 @@ mod tests {
     // oracle: mutant leaving the client of a connection cut short connected until the capture of its identity ends
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_connection_cut_short_during_capture_is_disconnected_before_the_capture_ends() {
-        let store = crate::remote_grant::RemoteGrantStore::new();
-        let grant = issue_grant(&store);
+        let store = crate::bypass_token::BypassTokenStore::new();
+        let bypass_token = issue_bypass_token(&store);
         let (capturing_tx, mut capturing) = tokio::sync::mpsc::unbounded_channel();
         let (finish_tx, finish) = mpsc::channel::<()>();
         let finish = parking_lot::Mutex::new(finish);
-        let grants = Arc::new(GrantAdmission::new(
+        let bypass_admission = Arc::new(BypassAdmission::new(
             1,
-            move |grant| store.pending(grant),
+            move |bypass_token| store.pending(bypass_token),
             move |_server| {
                 capturing_tx.send(()).expect("the test holds the receiver");
                 finish.lock().recv().expect("the test finishes the capture");
                 Ok(axum::Router::new())
             },
         ));
-        let pipe_name = unique_pipe_name("grant-cut-short");
+        let pipe_name = unique_pipe_name("bypass-token-cut-short");
         let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
         let mut client = open_client(&pipe_name).expect("open client");
         server.connect().await.expect("accept client");
@@ -2708,12 +2756,12 @@ mod tests {
         let serving = tokio::spawn(reply_over_limit_within(
             server,
             permit,
-            Arc::clone(&grants),
+            Arc::clone(&bypass_admission),
             Duration::from_millis(100),
             Duration::from_millis(300),
         ));
 
-        write_request(&mut client, &grant_request(&grant)).await;
+        write_request(&mut client, &bypass_request(&bypass_token)).await;
         recv_within(&mut capturing, "the client's identity is being captured").await;
         let mut response = Vec::new();
         let read = {
@@ -2732,15 +2780,15 @@ mod tests {
         finish_tx.send(()).expect("the capture is waiting");
     }
 
-    // oracle: mutant closing an admitted grant connection at the busy deadline, or keeping a busy one past it
+    // oracle: mutant closing an admitted bypass connection at the busy deadline, or keeping a busy one past it
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_a_connection_without_a_grant_slot_closes_at_the_busy_deadline() {
+    async fn only_a_connection_without_a_bypass_slot_closes_at_the_busy_deadline() {
         const BUSY_DEADLINE: Duration = Duration::from_millis(200);
 
-        let store = crate::remote_grant::RemoteGrantStore::new();
-        let grant = issue_grant(&store);
-        let (grants, mut grant_served, release_grant) = held_grant_admission(1, store);
-        let pipe_name = unique_pipe_name("grant-deadline");
+        let store = crate::bypass_token::BypassTokenStore::new();
+        let bypass_token = issue_bypass_token(&store);
+        let (bypass_admission, mut bypass_served, release_bypass_token) = held_bypass_admission(1, store);
+        let pipe_name = unique_pipe_name("bypass-token-deadline");
         let over_limit = async || {
             let server = create_owned_test_instance(&pipe_name, false).expect("create pipe instance");
             let client = open_client(&pipe_name).expect("open client");
@@ -2751,16 +2799,20 @@ mod tests {
             let serving = tokio::spawn(reply_over_limit_within(
                 server,
                 permit,
-                Arc::clone(&grants),
+                Arc::clone(&bypass_admission),
                 BUSY_DEADLINE,
                 Duration::from_secs(10),
             ));
             (client, serving)
         };
 
-        let (mut granted, granted_serving) = over_limit().await;
-        write_request(&mut granted, &grant_request(&grant)).await;
-        recv_within(&mut grant_served, "the client presenting a pending grant is served").await;
+        let (mut bypass_client, bypass_serving) = over_limit().await;
+        write_request(&mut bypass_client, &bypass_request(&bypass_token)).await;
+        recv_within(
+            &mut bypass_served,
+            "the client presenting a pending bypass token is served",
+        )
+        .await;
 
         // A client that sends nothing is closed at the busy deadline, well before the request header timeout.
         let started = Instant::now();
@@ -2771,18 +2823,21 @@ mod tests {
             .expect("serving task");
         assert!(BUSY_DEADLINE <= started.elapsed());
 
-        release_grant.add_permits(1);
+        release_bypass_token.add_permits(1);
         let mut response = Vec::new();
         {
             use tokio::io::AsyncReadExt as _;
-            granted.read_to_end(&mut response).await.expect("read grant response");
+            bypass_client
+                .read_to_end(&mut response)
+                .await
+                .expect("read bypass response");
         }
         assert!(
             response.starts_with(b"HTTP/1.1 200"),
             "{}",
             String::from_utf8_lossy(&response)
         );
-        granted_serving.await.expect("serving task");
+        bypass_serving.await.expect("serving task");
     }
 
     fn lookup_fails(_server: &NamedPipeServer) -> anyhow::Result<Sid> {
@@ -2827,7 +2882,7 @@ mod tests {
         let _subscriber = tracing::subscriber::set_default(WarningCounter(Arc::clone(&warnings)));
         let pipe_name = unique_pipe_name("unauthenticated");
         let connection_permits = Arc::new(Semaphore::new(1));
-        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_grants());
+        let admission = UserAdmission::new(1, Arc::new(Semaphore::new(1)), no_bypass_admission());
         let was_served = AtomicBool::new(false);
 
         type Lookup = fn(&NamedPipeServer) -> anyhow::Result<Sid>;

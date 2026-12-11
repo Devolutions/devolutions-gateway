@@ -1,8 +1,8 @@
-//! The remote-grant execution route.
+//! The bypass execution route.
 //!
-//! The grant authorizes one exact request for one pipe caller; local policy is deliberately not consulted.
-//! The grant does not lift the protection of the Devolutions Agent, which hosts the Broker, from uninstallation.
-//! Every rejection happens before the grant is consumed, so a rejected request spends nothing.
+//! The bypass token authorizes one exact request for one pipe caller; local policy is deliberately not consulted.
+//! The bypass token does not lift the protection of the Devolutions Agent, which hosts the Broker, from uninstallation.
+//! Every rejection happens before the bypass token is consumed, so a rejected request spends nothing.
 
 use std::sync::Arc;
 
@@ -25,18 +25,18 @@ use super::{
     BrokerState, ClientOwnerKey as _, PipeIdentity, execution, is_json_content_type, reject_duplicate_json_members,
 };
 use crate::auth::PipeClient;
-use crate::command_builder::build_remote_grant_command;
+use crate::bypass_token::VerifiedCaller;
+use crate::command_builder::build_bypass_command;
 use crate::evaluator;
 use crate::executor::{ElevatedAccount, ExecutionContext, TokenElevationCheck};
-use crate::remote_grant::VerifiedCaller;
 
-pub(super) const GRANT_ROUTE: &str = "/v1/package-operations/execute-grant";
+pub(super) const BYPASS_ROUTE: &str = "/v1/package-operations/execute-grant";
 
-/// The grant a request presents to the grant route: exactly one grant header on `POST` to that route.
+/// The bypass token a request presents to the bypass route: exactly one bypass token header on `POST` to that route.
 ///
-/// This only classifies the request; the route validates the grant and everything else before consuming it.
-pub(crate) fn presented_grant<B>(request: &axum::http::Request<B>) -> Option<&str> {
-    if request.method() != Method::POST || request.uri().path() != GRANT_ROUTE {
+/// This only classifies the request; the route validates the bypass token and everything else before consuming it.
+pub(crate) fn presented_bypass_token<B>(request: &axum::http::Request<B>) -> Option<&str> {
+    if request.method() != Method::POST || request.uri().path() != BYPASS_ROUTE {
         return None;
     }
     let mut values = request.headers().get_all(api::PACKAGE_GRANT_HEADER).iter();
@@ -60,9 +60,9 @@ const WINDOWS_MANAGERS: [ManagerName; 11] = [
 ];
 
 /// Rejects duplicate JSON members and normalizes Broker manager names before the shared facade parses the request.
-pub(super) async fn normalize_grant_request(request: Request, next: Next) -> Response {
+pub(super) async fn normalize_bypass_request(request: Request, next: Next) -> Response {
     if request.method() != Method::POST
-        || request.uri().path() != GRANT_ROUTE
+        || request.uri().path() != BYPASS_ROUTE
         || !is_json_content_type(request.headers())
     {
         return next.run(request).await;
@@ -101,19 +101,19 @@ pub(super) async fn normalize_grant_request(request: Request, next: Next) -> Res
     next.run(Request::from_parts(parts, Body::from(bytes))).await
 }
 
-/// Authenticates and consumes one grant after the shared facade validates its request envelope.
-pub(super) async fn execute_grant(
+/// Authenticates and consumes one bypass token after the shared facade validates its request envelope.
+pub(super) async fn execute_bypass(
     state: &BrokerState,
     client: &PipeClient,
     identity: Option<&PipeIdentity>,
     request: PackageRequest,
-    grant: PackageGrant,
+    bypass_token: PackageGrant,
 ) -> Result<GrantExecutionResponse, Box<ErrorResponse>> {
     let received_at = Utc::now();
 
     // Resolving the request's account name may wait on a domain controller that nothing can interrupt.
-    // On a blocking thread, a stalled lookup holds neither a runtime worker nor, past the grant's expiry, a grant slot.
-    // A lookup still running when its connection ends is abandoned, and a lookup that returns after the grant expired finds it unconsumable.
+    // On a blocking thread, a stalled lookup holds neither a runtime worker nor, past the bypass token's expiry, a bypass slot.
+    // A lookup still running when its connection ends is abandoned, and a lookup that returns after the bypass token expired finds it unconsumable.
     // UNTESTED: authentication stays off the runtime's workers; no test can make the account lookup stall.
     // Keep every call that may resolve an account name inside this blocking task when changing the checks before consumption.
     let authentication = tokio::task::spawn_blocking({
@@ -125,7 +125,7 @@ pub(super) async fn execute_grant(
     .await
     .unwrap_or_else(|error| Err(anyhow::Error::new(error).context("the authentication task failed")));
     authentication.map_err(|error| {
-        warn!(error = format!("{error:#}"), "Rejected package broker grant request");
+        warn!(error = format!("{error:#}"), "Rejected package broker bypass request");
         error_response(ErrorCode::Unauthorized, "pipe client authentication failed")
     })?;
 
@@ -138,11 +138,11 @@ pub(super) async fn execute_grant(
     if let Err((code, message)) = check_request(&request) {
         return Err(Box::new(error_response(code, message)));
     }
-    // A grant bypasses local policy, not the protection of the Agent that hosts the Broker.
+    // A bypass token bypasses local policy, not the protection of the Agent that hosts the Broker.
     state.reject_agent_uninstall(&request)?;
 
-    // Built before the grant is consumed, so a request the builder rejects spends nothing.
-    let command = build_remote_grant_command(&request)
+    // Built before the bypass token is consumed, so a request the builder rejects spends nothing.
+    let command = build_bypass_command(&request)
         .map_err(|error| error_response(ErrorCode::ValidationFailed, format!("{error:#}")))?;
     let generated_operation_id = new_operation_id()?;
 
@@ -157,7 +157,7 @@ pub(super) async fn execute_grant(
         elevation: request.client.requested_elevation,
         scope: request.options.scope,
         token_elevation_check: TokenElevationCheck::Exact,
-        // A grant binds the requester's elevation, and grants elevate only WinGet operations.
+        // A bypass token binds the requester's elevation, and bypass tokens elevate only WinGet operations.
         elevated_account: ElevatedAccount::RequesterLinkedToken,
         custom_install_location: None,
         machine_installation: None,
@@ -167,16 +167,18 @@ pub(super) async fn execute_grant(
     };
 
     let owner_key = request.client.owner_key();
-    // The tracker reserves the identity and consumes the grant together, after checking for conflicts.
+    // The tracker reserves the identity and consumes the bypass token together, after checking for conflicts.
     let outcome = state
         .tracker
         .register_authorized(&owner_key, &request, &generated_operation_id, || {
-            state
-                .remote_grants
-                .consume(grant.expose(), &VerifiedCaller::new(context.user_sid.clone()), &request)
+            state.bypass_tokens.consume(
+                bypass_token.expose(),
+                &VerifiedCaller::new(context.user_sid.clone()),
+                &request,
+            )
         })
         .map_err(|_| error_response(ErrorCode::Conflict, "conflicting request or operation identity"))?
-        .map_err(|_| error_response(ErrorCode::Forbidden, "the grant does not authorize this request"))?;
+        .map_err(|_| error_response(ErrorCode::Forbidden, "the bypass token does not authorize this request"))?;
     let operation_id = generated_operation_id;
     if let Some(tracked) = state.tracker.get(&operation_id) {
         context.cancel_token = tracked.cancel_token;
@@ -223,7 +225,7 @@ pub(super) async fn execute_grant(
     })
 }
 
-/// Checks everything a grant does not already bind, before the grant is consumed.
+/// Checks everything a bypass token does not already bind, before the bypass token is consumed.
 pub(crate) fn check_request(request: &PackageRequest) -> Result<(), (ErrorCode, &'static str)> {
     if !request.capture_output || request.include_command_preview {
         return Err((
@@ -244,7 +246,7 @@ pub(crate) fn check_request(request: &PackageRequest) -> Result<(), (ErrorCode, 
     if elevated && !machine_scope {
         return Err((ErrorCode::Forbidden, "a user-scope operation cannot be elevated"));
     }
-    // The grant may use a machine selector under a standard token; only WinGet may run elevated.
+    // The bypass token may use a machine selector under a standard token; only WinGet may run elevated.
     if elevated && request.manager != ManagerName::Winget {
         return Err((ErrorCode::Forbidden, "elevated execution is supported only for WinGet"));
     }
@@ -276,16 +278,17 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use now_policy_api::{
-        self as api, Operation, OperationStatus, PACKAGE_GRANT_HEADER as GRANT_HEADER, PackageIdentifier, Transport,
+        self as api, Operation, OperationStatus, PACKAGE_GRANT_HEADER as BYPASS_TOKEN_HEADER, PackageIdentifier,
+        Transport,
     };
     use tower_service::Service as _;
     use win_api_wrappers::identity::sid::Sid;
 
     use super::*;
+    use crate::bypass_token::{BypassRequest, BypassTokenSpec, BypassTokenStore, IssuedBypassToken, OutcomeSummary};
     use crate::executor::{CommandExecutor, ExecutionOutput, OperationCanceled, ProcessStartedCallback};
     use crate::operation_tracker::OperationTracker;
     use crate::policy_store::PolicyStore;
-    use crate::remote_grant::{GrantRequest, GrantSpec, IssuedGrant, OutcomeSummary, RemoteGrantStore};
     use crate::server::{PipeIdentity, build_router_for_client, build_router_for_pipe};
 
     /// Reports a start only when told to, then exits with a fixed code.
@@ -340,7 +343,7 @@ mod tests {
         }
     }
 
-    // No policy is loaded: a grant must authorize without consulting local policy.
+    // No policy is loaded: a bypass token must authorize without consulting local policy.
     fn state(reports_start: bool, exit_code: i32) -> Arc<BrokerState> {
         Arc::new(BrokerState {
             policy_store: PolicyStore::for_tests(None),
@@ -352,7 +355,7 @@ mod tests {
             tracker: OperationTracker::new(),
             skip_signature_validation: true,
             manager_probe_cache: Default::default(),
-            remote_grants: RemoteGrantStore::new(),
+            bypass_tokens: BypassTokenStore::new(),
             agent_product_code: || Ok(None),
         })
     }
@@ -361,9 +364,9 @@ mod tests {
         PipeClient::from_current_process().expect("capture current test process")
     }
 
-    fn spec(client: &PipeClient) -> GrantSpec {
-        GrantSpec {
-            request: GrantRequest {
+    fn spec(client: &PipeClient) -> BypassTokenSpec {
+        BypassTokenSpec {
+            request: BypassRequest {
                 operation: Operation::Install,
                 manager: ManagerName::Winget,
                 source_name: "winget".to_owned(),
@@ -378,7 +381,7 @@ mod tests {
         }
     }
 
-    fn body_for(spec: &GrantSpec, issued: &IssuedGrant, client: &PipeClient) -> Vec<u8> {
+    fn body_for(spec: &BypassTokenSpec, issued: &IssuedBypassToken, client: &PipeClient) -> Vec<u8> {
         let request = PackageRequest {
             request_kind: api::PackageRequestKind,
             request_version: api::API_VERSION_STR.into(),
@@ -470,68 +473,71 @@ mod tests {
         )
     }
 
-    fn grant_headers(grant: &str) -> [(&str, &str); 3] {
+    fn bypass_token_headers(bypass_token: &str) -> [(&str, &str); 3] {
         [
             ("content-type", "application/json; charset=utf-8"),
             ("accept", "application/json"),
-            (GRANT_HEADER, grant),
+            (BYPASS_TOKEN_HEADER, bypass_token),
         ]
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[test]
-    fn only_a_post_to_the_grant_route_with_one_grant_header_presents_a_grant() {
-        let request = |method: &str, path: &str, grants: &[&[u8]]| {
+    fn only_a_post_to_the_bypass_route_with_one_bypass_token_header_presents_a_bypass_token() {
+        let request = |method: &str, path: &str, bypass_tokens: &[&[u8]]| {
             let mut builder = Request::builder().method(method).uri(path);
-            for grant in grants {
+            for bypass_token in bypass_tokens {
                 builder = builder.header(
-                    GRANT_HEADER,
-                    axum::http::HeaderValue::from_bytes(grant).expect("valid header value"),
+                    BYPASS_TOKEN_HEADER,
+                    axum::http::HeaderValue::from_bytes(bypass_token).expect("valid header value"),
                 );
             }
             builder.body(()).expect("valid test request")
         };
 
-        assert_eq!(presented_grant(&request("POST", GRANT_ROUTE, &[b"abc"])), Some("abc"));
         assert_eq!(
-            presented_grant(&request("GET", GRANT_ROUTE, &[b"abc"])),
+            presented_bypass_token(&request("POST", BYPASS_ROUTE, &[b"abc"])),
+            Some("abc")
+        );
+        assert_eq!(
+            presented_bypass_token(&request("GET", BYPASS_ROUTE, &[b"abc"])),
             None,
             "another method"
         );
         assert_eq!(
-            presented_grant(&request("POST", "/v1/package-operations/execute", &[b"abc"])),
+            presented_bypass_token(&request("POST", "/v1/package-operations/execute", &[b"abc"])),
             None,
             "another route"
         );
         assert_eq!(
-            presented_grant(&request("POST", GRANT_ROUTE, &[])),
+            presented_bypass_token(&request("POST", BYPASS_ROUTE, &[])),
             None,
-            "no grant header"
+            "no bypass token header"
         );
         assert_eq!(
-            presented_grant(&request("POST", GRANT_ROUTE, &[b"abc", b"abc"])),
+            presented_bypass_token(&request("POST", BYPASS_ROUTE, &[b"abc", b"abc"])),
             None,
-            "two grant headers"
+            "two bypass token headers"
         );
         assert_eq!(
-            presented_grant(&request("POST", GRANT_ROUTE, &[b"caf\xe9"])),
+            presented_bypass_token(&request("POST", BYPASS_ROUTE, &[b"caf\xe9"])),
             None,
-            "a grant header that is not visible ASCII"
+            "a bypass token header that is not visible ASCII"
         );
     }
 
     async fn execute(
         state: &Arc<BrokerState>,
         client: &PipeClient,
-        spec: &GrantSpec,
-        issued: &IssuedGrant,
+        spec: &BypassTokenSpec,
+        issued: &IssuedBypassToken,
     ) -> (StatusCode, serde_json::Value) {
         let body = body_for(spec, issued, client);
         send(
             state,
             client,
-            GRANT_ROUTE,
-            &grant_headers(issued.grant.expose_secret()),
+            BYPASS_ROUTE,
+            &bypass_token_headers(issued.bypass_token.expose_secret()),
             body,
         )
         .await
@@ -552,11 +558,11 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn a_grant_runs_its_request_once_without_local_policy() {
+    async fn a_bypass_token_runs_its_request_once_without_local_policy() {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, first) = execute(&state, &client, &spec, &issued).await;
         let (replay_status, _) = execute(&state, &client, &spec, &issued).await;
@@ -568,7 +574,7 @@ mod tests {
         for forbidden in ["Policy", "Decision", "RuleId", "Diagnostics"] {
             assert!(first.get(forbidden).is_none(), "{forbidden} must be absent");
         }
-        assert!(!first.to_string().contains(issued.grant.expose_secret()));
+        assert!(!first.to_string().contains(issued.bypass_token.expose_secret()));
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -577,7 +583,7 @@ mod tests {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let mut body: serde_json::Value =
             serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("decode request body");
         body["Manager"] = serde_json::json!("wInGeT");
@@ -585,8 +591,8 @@ mod tests {
         let (status, _) = send(
             &state,
             &client,
-            GRANT_ROUTE,
-            &grant_headers(issued.grant.expose_secret()),
+            BYPASS_ROUTE,
+            &bypass_token_headers(issued.bypass_token.expose_secret()),
             serde_json::to_vec(&body).expect("encode request body"),
         )
         .await;
@@ -596,7 +602,7 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn default_feed_powershell7_update_uses_the_grant_route() {
+    async fn default_feed_powershell7_update_uses_the_bypass_route() {
         let state = state(true, 0);
         let client = client();
         let mut spec = spec(&client);
@@ -604,7 +610,7 @@ mod tests {
         spec.request.manager = ManagerName::PowerShell7;
         spec.request.source_name = String::new();
         spec.request.no_upgrade = false;
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
 
@@ -619,20 +625,20 @@ mod tests {
 
         let proving = state(true, 7);
         let spec = spec(&client);
-        let issued = proving.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = proving.bypass_tokens.issue(spec.clone()).expect("issue");
         let (_, response) = execute(&proving, &client, &spec, &issued).await;
         wait_until_finished(&proving, &response).await;
         assert_eq!(
-            proving.remote_grants.outcome(&issued.grant, &issued.request_id),
+            proving.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Exited { exit_code: 7 }
         );
 
         let silent = state(false, 0);
-        let issued = silent.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = silent.bypass_tokens.issue(spec.clone()).expect("issue");
         let (_, response) = execute(&silent, &client, &spec, &issued).await;
         wait_until_finished(&silent, &response).await;
         assert_eq!(
-            silent.remote_grants.outcome(&issued.grant, &issued.request_id),
+            silent.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Consumed
         );
     }
@@ -647,12 +653,12 @@ mod tests {
         });
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let (_, response) = execute(&state, &client, &spec, &issued).await;
         wait_until_finished(&state, &response).await;
 
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unobservable { started: true }
         );
     }
@@ -667,12 +673,12 @@ mod tests {
         });
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let (_, response) = execute(&state, &client, &spec, &issued).await;
         wait_until_finished(&state, &response).await;
 
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unobservable { started: true }
         );
     }
@@ -687,30 +693,30 @@ mod tests {
         });
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let (_, response) = execute(&state, &client, &spec, &issued).await;
         wait_until_finished(&state, &response).await;
 
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unobservable { started: false }
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test]
-    async fn header_defects_are_rejected_without_spending_the_grant() {
+    async fn header_defects_are_rejected_without_spending_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let body = body_for(&spec, &issued, &client);
-        let grant = issued.grant.expose_secret();
+        let bypass_token = issued.bypass_token.expose_secret();
 
         let missing = send(
             &state,
             &client,
-            GRANT_ROUTE,
+            BYPASS_ROUTE,
             &[("content-type", "application/json"), ("accept", "application/json")],
             body.clone(),
         )
@@ -718,12 +724,12 @@ mod tests {
         let duplicate = send(
             &state,
             &client,
-            GRANT_ROUTE,
+            BYPASS_ROUTE,
             &[
                 ("content-type", "application/json"),
                 ("accept", "application/json"),
-                (GRANT_HEADER, grant),
-                (GRANT_HEADER, grant),
+                (BYPASS_TOKEN_HEADER, bypass_token),
+                (BYPASS_TOKEN_HEADER, bypass_token),
             ],
             body.clone(),
         )
@@ -731,19 +737,19 @@ mod tests {
         let malformed = send(
             &state,
             &client,
-            GRANT_ROUTE,
-            &grant_headers("not a grant"),
+            BYPASS_ROUTE,
+            &bypass_token_headers("not a bypass token"),
             body.clone(),
         )
         .await;
         let wrong_accept = send(
             &state,
             &client,
-            GRANT_ROUTE,
+            BYPASS_ROUTE,
             &[
                 ("content-type", "application/json"),
                 ("accept", "text/plain"),
-                (GRANT_HEADER, grant),
+                (BYPASS_TOKEN_HEADER, bypass_token),
             ],
             body.clone(),
         )
@@ -751,11 +757,11 @@ mod tests {
         let wrong_type = send(
             &state,
             &client,
-            GRANT_ROUTE,
+            BYPASS_ROUTE,
             &[
                 ("content-type", "text/plain"),
                 ("accept", "application/json"),
-                (GRANT_HEADER, grant),
+                (BYPASS_TOKEN_HEADER, bypass_token),
             ],
             body.clone(),
         )
@@ -768,7 +774,7 @@ mod tests {
         assert_eq!(wrong_accept.0, StatusCode::BAD_REQUEST);
         assert_eq!(wrong_type.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
         assert_eq!(execute(&state, &client, &spec, &issued).await.0, StatusCode::OK);
@@ -776,18 +782,18 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test]
-    async fn legacy_route_rejects_any_grant_header() {
+    async fn legacy_route_rejects_any_bypass_token_header() {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let body = body_for(&spec, &issued, &client);
 
         let (status, response) = send(
             &state,
             &client,
             "/v1/package-operations/execute",
-            &grant_headers(issued.grant.expose_secret()),
+            &bypass_token_headers(issued.bypass_token.expose_secret()),
             body,
         )
         .await;
@@ -795,18 +801,18 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(response["Code"], "BadRequest");
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn mismatched_request_is_forbidden_and_leaves_the_grant_usable() {
+    async fn mismatched_request_is_forbidden_and_leaves_the_bypass_token_usable() {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let mut other = spec.clone();
         other.request.package_id = PackageIdentifier("Contoso.Other".to_owned());
 
@@ -814,8 +820,8 @@ mod tests {
         let (status, _) = send(
             &state,
             &client,
-            GRANT_ROUTE,
-            &grant_headers(issued.grant.expose_secret()),
+            BYPASS_ROUTE,
+            &bypass_token_headers(issued.bypass_token.expose_secret()),
             body,
         )
         .await;
@@ -826,11 +832,11 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[tokio::test]
-    async fn tracker_conflict_does_not_consume_the_grant() {
+    async fn tracker_conflict_does_not_consume_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let request: PackageRequest =
             serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("package request");
         state
@@ -844,17 +850,17 @@ mod tests {
 
         assert_eq!(execute(&state, &client, &spec, &issued).await.0, StatusCode::CONFLICT);
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
         state
-            .remote_grants
+            .bypass_tokens
             .consume(
-                issued.grant.expose_secret(),
+                issued.bypass_token.expose_secret(),
                 &VerifiedCaller::new(client.user_sid().clone()),
                 &request,
             )
-            .expect("the rejected request left the grant usable");
+            .expect("the rejected request left the bypass token usable");
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -874,21 +880,21 @@ mod tests {
         other_manager.request.no_upgrade = false;
 
         for rejected in [user_elevated, other_manager] {
-            let issued = state.remote_grants.issue(rejected.clone()).expect("issue");
+            let issued = state.bypass_tokens.issue(rejected.clone()).expect("issue");
             let (status, _) = execute(&state, &client, &rejected, &issued).await;
 
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert_eq!(
-                state.remote_grants.outcome(&issued.grant, &issued.request_id),
+                state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
                 OutcomeSummary::Unknown,
-                "a rejected request must not spend the grant"
+                "a rejected request must not spend the bypass token"
             );
         }
 
         let mut machine_install = base;
         machine_install.request.scope = Some(Scope::Machine);
         machine_install.request.requested_elevation = Elevation::Elevated;
-        let issued = state.remote_grants.issue(machine_install.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(machine_install.clone()).expect("issue");
 
         assert_eq!(
             execute(&state, &client, &machine_install, &issued).await.0,
@@ -907,7 +913,7 @@ mod tests {
         spec.request.scope = Some(Scope::Machine);
         spec.request.requested_elevation = Elevation::Standard;
         spec.request.no_upgrade = false;
-        let issued = RemoteGrantStore::new().issue(spec.clone()).expect("issue");
+        let issued = BypassTokenStore::new().issue(spec.clone()).expect("issue");
         let request: PackageRequest = serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("request");
 
         assert_eq!(check_request(&request), Ok(()));
@@ -923,7 +929,7 @@ mod tests {
         spec.request.requested_elevation = Elevation::Elevated;
         spec.request.source_name = String::new();
         spec.request.no_upgrade = false;
-        let issued = RemoteGrantStore::new().issue(spec.clone()).expect("issue");
+        let issued = BypassTokenStore::new().issue(spec.clone()).expect("issue");
         let request: PackageRequest = serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("request");
 
         assert_eq!(check_request(&request), Ok(()));
@@ -931,11 +937,11 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn unknown_fields_at_any_level_are_rejected_without_spending_the_grant() {
+    async fn unknown_fields_at_any_level_are_rejected_without_spending_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let valid: serde_json::Value = serde_json::from_slice(&body_for(&spec, &issued, &client)).expect("json");
 
         for level in ["", "/Source", "/Package", "/Options", "/Client"] {
@@ -948,8 +954,8 @@ mod tests {
             let (status, _) = send(
                 &state,
                 &client,
-                GRANT_ROUTE,
-                &grant_headers(issued.grant.expose_secret()),
+                BYPASS_ROUTE,
+                &bypass_token_headers(issued.bypass_token.expose_secret()),
                 serde_json::to_vec(&body).expect("serialize"),
             )
             .await;
@@ -957,7 +963,7 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "unknown field at '{level}'");
         }
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
         assert_eq!(execute(&state, &client, &spec, &issued).await.0, StatusCode::OK);
@@ -965,11 +971,11 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn a_pipe_context_with_a_different_sid_cannot_redeem_the_grant() {
+    async fn a_pipe_context_with_a_different_sid_cannot_redeem_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
         let spec = spec(&client);
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
         let other = Sid::from_well_known(windows::Win32::Security::WinBuiltinUsersSid, None).expect("sid");
         let body = body_for(&spec, &issued, &client);
 
@@ -977,8 +983,8 @@ mod tests {
             &state,
             &client,
             Some(PipeIdentity::fixed(other)),
-            GRANT_ROUTE,
-            &grant_headers(issued.grant.expose_secret()),
+            BYPASS_ROUTE,
+            &bypass_token_headers(issued.bypass_token.expose_secret()),
             body.clone(),
         )
         .await;
@@ -986,8 +992,8 @@ mod tests {
             &state,
             &client,
             None,
-            GRANT_ROUTE,
-            &grant_headers(issued.grant.expose_secret()),
+            BYPASS_ROUTE,
+            &bypass_token_headers(issued.bypass_token.expose_secret()),
             body,
         )
         .await;
@@ -999,31 +1005,31 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn ambiguous_source_name_is_rejected_without_spending_the_grant() {
+    async fn ambiguous_source_name_is_rejected_without_spending_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
         let mut spec = spec(&client);
         spec.request.source_name = " winget".to_owned();
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(response["Code"], "ValidationFailed");
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn chocolatey_source_type_name_is_rejected_without_spending_the_grant() {
+    async fn chocolatey_source_type_name_is_rejected_without_spending_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
         let base = spec(&client);
-        let spec = GrantSpec {
-            request: GrantRequest {
+        let spec = BypassTokenSpec {
+            request: BypassRequest {
                 manager: ManagerName::Chocolatey,
                 source_name: "Python".to_owned(),
                 scope: Some(Scope::Machine),
@@ -1032,7 +1038,7 @@ mod tests {
             },
             ..base
         };
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
 
@@ -1045,10 +1051,10 @@ mod tests {
         assert_unspent(&state, &client, &spec, &issued);
     }
 
-    fn uninstall_spec(client: &PipeClient, package_id: &str) -> GrantSpec {
+    fn uninstall_spec(client: &PipeClient, package_id: &str) -> BypassTokenSpec {
         let base = spec(client);
-        GrantSpec {
-            request: GrantRequest {
+        BypassTokenSpec {
+            request: BypassRequest {
                 operation: Operation::Uninstall,
                 source_name: String::new(),
                 package_id: PackageIdentifier(package_id.to_owned()),
@@ -1059,32 +1065,32 @@ mod tests {
         }
     }
 
-    /// Consumes the grant for its own request, which only a grant the route left unspent allows.
-    fn assert_unspent(state: &BrokerState, client: &PipeClient, spec: &GrantSpec, issued: &IssuedGrant) {
+    /// Consumes the bypass token for its own request, which only a bypass token the route left unspent allows.
+    fn assert_unspent(state: &BrokerState, client: &PipeClient, spec: &BypassTokenSpec, issued: &IssuedBypassToken) {
         assert_eq!(
-            state.remote_grants.outcome(&issued.grant, &issued.request_id),
+            state.bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
         let request: PackageRequest = serde_json::from_slice(&body_for(spec, issued, client)).expect("package request");
         state
-            .remote_grants
+            .bypass_tokens
             .consume(
-                issued.grant.expose_secret(),
+                issued.bypass_token.expose_secret(),
                 &VerifiedCaller::new(client.user_sid().clone()),
                 &request,
             )
-            .expect("the rejected request left the grant usable");
+            .expect("the rejected request left the bypass token usable");
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[tokio::test]
-    async fn agent_uninstall_is_rejected_without_spending_the_grant() {
+    async fn agent_uninstall_is_rejected_without_spending_the_bypass_token() {
         let state = state(true, 0);
         let client = client();
         let user = uninstall_spec(&client, "Devolutions.Agent");
-        let machine = GrantSpec {
-            request: GrantRequest {
+        let machine = BypassTokenSpec {
+            request: BypassRequest {
                 scope: Some(Scope::Machine),
                 requested_elevation: Elevation::Elevated,
                 ..user.request.clone()
@@ -1093,7 +1099,7 @@ mod tests {
         };
 
         for spec in [user, machine] {
-            let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+            let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
             let (status, response) = execute(&state, &client, &spec, &issued).await;
 
@@ -1110,7 +1116,7 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     // oracle: intent devolutions-agent/src/device_management/INTENT.md §device-management-remote-operations
     #[tokio::test]
-    async fn agent_uninstall_by_installed_product_code_is_rejected_without_spending_the_grant() {
+    async fn agent_uninstall_by_installed_product_code_is_rejected_without_spending_the_bypass_token() {
         let mut state = state(true, 0);
         Arc::get_mut(&mut state)
             .expect("state is not shared")
@@ -1119,15 +1125,15 @@ mod tests {
         // A request cannot carry the `ARP\...` spelling, whose backslashes its package identifier rejects, so the
         // product code alone stands for an identifier that contains it.
         let base = uninstall_spec(&client, "{0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D}");
-        let spec = GrantSpec {
-            request: GrantRequest {
+        let spec = BypassTokenSpec {
+            request: BypassRequest {
                 scope: Some(Scope::Machine),
                 requested_elevation: Elevation::Elevated,
                 ..base.request
             },
             ..base
         };
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
 
@@ -1142,14 +1148,14 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn uninstall_is_rejected_without_spending_the_grant_when_the_agent_product_code_is_unreadable() {
+    async fn uninstall_is_rejected_without_spending_the_bypass_token_when_the_agent_product_code_is_unreadable() {
         let mut state = state(true, 0);
         Arc::get_mut(&mut state)
             .expect("state is not shared")
             .agent_product_code = || anyhow::bail!("injected registry failure");
         let client = client();
         let spec = uninstall_spec(&client, "Contoso.Tools");
-        let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+        let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
         let (status, response) = execute(&state, &client, &spec, &issued).await;
 
@@ -1171,15 +1177,15 @@ mod tests {
             .agent_product_code = || Ok(Some(uuid::uuid!("0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")));
         let client = client();
         let base = spec(&client);
-        let agent_install = GrantSpec {
-            request: GrantRequest {
+        let agent_install = BypassTokenSpec {
+            request: BypassRequest {
                 package_id: PackageIdentifier("Devolutions.Agent".to_owned()),
                 ..base.request
             },
             ..base
         };
-        let agent_update = GrantSpec {
-            request: GrantRequest {
+        let agent_update = BypassTokenSpec {
+            request: BypassRequest {
                 operation: Operation::Update,
                 no_upgrade: false,
                 ..agent_install.request.clone()
@@ -1192,7 +1198,7 @@ mod tests {
             ("update of the Agent", agent_update),
             ("install of the Agent", agent_install),
         ] {
-            let issued = state.remote_grants.issue(spec.clone()).expect("issue");
+            let issued = state.bypass_tokens.issue(spec.clone()).expect("issue");
 
             let (status, _) = execute(&state, &client, &spec, &issued).await;
 
