@@ -422,8 +422,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn extension_eku_ignores_certificate_context_properties() {
-        // oracle: spec Microsoft Learn, "CertGetEnhancedKeyUsage function".
+        // oracle: spec Microsoft Learn, CertGetEnhancedKeyUsage function §Parameters
         let der = decode_hex(include_str!(
             "../../../../crates/devolutions-agent-shared/src/windows/microsoft-identity-verification-root-ca-2020.hex"
         )
@@ -456,6 +457,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn extension_eku_reads_artifact_signing_publisher_identity() {
         // oracle: reference Devolutions/psign@b8ec64a6c88f:docs/artifact-signing-validation.md §Validation algorithm.
         let der = decode_hex(
