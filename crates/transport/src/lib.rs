@@ -2,15 +2,12 @@
 #[cfg(test)]
 use anyhow as _;
 
-mod copy_bidirectional;
 mod pinnable;
 mod shared;
 mod ws;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-#[rustfmt::skip]
-pub use self::copy_bidirectional::*;
 #[rustfmt::skip]
 pub use self::pinnable::*;
 #[rustfmt::skip]
