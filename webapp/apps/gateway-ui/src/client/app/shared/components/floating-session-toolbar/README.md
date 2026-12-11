@@ -131,7 +131,7 @@ If you later want persistence, a host-owned service or `localStorage` keyed by p
 | Output | Payload | When emitted |
 |---|---|---|
 | `sessionClose` | `void` | User clicks the close button. |
-| `screenModeChange` | `ScreenMode` | User clicks Minimize / Fullscreen / Fit. |
+| `screenModeChange` | `ScreenMode` | User clicks Minimize / Fullscreen / Fit, or leaves fullscreen (`fit`). |
 | `toolbarPositionChange` | `ToolbarPosition` | Toolbar is docked to a new edge. |
 | `windowsKeyPress` | `void` | User clicks the Windows-key button. |
 | `sessionInfoPress` | `void` | User clicks the Session info button. |

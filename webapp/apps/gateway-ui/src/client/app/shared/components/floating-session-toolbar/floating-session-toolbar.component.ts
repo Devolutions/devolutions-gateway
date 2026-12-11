@@ -174,7 +174,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   @Output() readonly wheelSpeedChange = new EventEmitter<number>();
 
   // Window controls three-way toggle
-  screenMode: ScreenMode = 'minimize';
+  screenMode: ScreenMode = 'fit';
 
   // More-options dropdown
   protected showMenu = false;
@@ -270,6 +270,14 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   setScreenMode(mode: ScreenMode): void {
     this.screenMode = mode;
     this.screenModeChange.emit(mode);
+  }
+
+  // Leaving full screen, with Esc too, fits the session to the window.
+  @HostListener('document:fullscreenchange')
+  onFullscreenChange(): void {
+    if (!document.fullscreenElement) {
+      this.setScreenMode('fit');
+    }
   }
 
   onCloseSession(): void {
