@@ -9,7 +9,7 @@ use prost::bytes::{Buf as _, BufMut as _};
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::body::BoxBody;
+use tonic::body::Body;
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
@@ -295,7 +295,7 @@ async fn open_at_url(
     endpoint = endpoint.tls_config(tls)?;
     let transport = endpoint.connect().await.context("connect channel transport")?;
     let prefix = url.path().trim_end_matches('/').to_owned();
-    let service = service_fn(move |mut request: HttpRequest<BoxBody>| {
+    let service = service_fn(move |mut request: HttpRequest<Body>| {
         let mut transport = transport.clone();
         let path = format!(
             "{prefix}{}",

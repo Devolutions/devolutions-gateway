@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tonic::body::BoxBody;
+use tonic::body::Body;
 use tower::Service;
 use url::{Host, Url};
 
@@ -294,9 +294,9 @@ pub(crate) fn endpoint(url: &Url) -> anyhow::Result<(ServerName<'static>, Uri)> 
 }
 
 /// Sends requests on one HTTP/2 connection, and fails each response that is not gRPC with [`NotGrpc`].
-pub(crate) struct Http2Service(http2::SendRequest<BoxBody>);
+pub(crate) struct Http2Service(http2::SendRequest<Body>);
 
-impl Service<Request<BoxBody>> for Http2Service {
+impl Service<Request<Body>> for Http2Service {
     type Response = Response<Incoming>;
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Response<Incoming>, BoxError>> + Send>>;
@@ -305,7 +305,7 @@ impl Service<Request<BoxBody>> for Http2Service {
         self.0.poll_ready(cx).map_err(Into::into)
     }
 
-    fn call(&mut self, request: Request<BoxBody>) -> Self::Future {
+    fn call(&mut self, request: Request<Body>) -> Self::Future {
         let response = self.0.send_request(request);
         Box::pin(async move {
             let response = response.await?;

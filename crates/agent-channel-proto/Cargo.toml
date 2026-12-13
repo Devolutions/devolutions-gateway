@@ -10,11 +10,12 @@ publish = false
 workspace = true
 
 [dependencies]
-prost = "0.13"
-prost-types = "0.13"
-tonic = { version = "0.12", default-features = false, features = ["codegen", "prost"] }
+prost = "0.14"
+prost-types = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = "0.14"
 protoc-bin-vendored = "3"
-tonic-build = "0.12"
+tonic-prost-build = "0.14"

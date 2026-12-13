@@ -13,7 +13,7 @@ fn generate_psu_agent_proto() {
     // SAFETY: Build scripts run single-threaded for this crate before prost-build reads PROTOC.
     unsafe { std::env::set_var("PROTOC", protoc) };
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_transport(false)
         .compile_protos(&["proto/psu_agent.proto"], &["proto"])
         .expect("failed to compile PSU agent proto");

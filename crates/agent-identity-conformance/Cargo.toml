@@ -17,7 +17,7 @@ der = "0.8"
 futures = "0.3"
 http = "1"
 p384 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
-prost = "0.13"
+prost = "0.14"
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs"] }
@@ -28,7 +28,8 @@ tempfile = "3"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "time", "process", "fs", "sync", "io-util", "net"] }
 tokio-stream = "0.1"
-tonic = { version = "0.12", features = ["transport", "tls", "tls-webpki-roots"] }
+tonic = { version = "0.14", features = ["transport", "tls-aws-lc", "tls-webpki-roots"] }
+tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 x509-cert = { version = "0.3", features = ["builder"] }
