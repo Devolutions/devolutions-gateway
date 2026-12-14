@@ -363,7 +363,7 @@ async fn setup_webm_streaming(
         }
         notify.notify_one();
     });
-    // UNTESTED: a WebM viewer is counted from its Start request until it leaves or its stream ends.
+    // UNTESTED: an announced WebM viewer is counted from its Start request until it leaves or its stream ends.
     // Producers show who watches from this count, and no test opens a WebM `/shadow`, which needs the XMF library.
     // When changing this, keep the `ShadowViewer` alive for as long as the session runs, and no longer.
     let mut viewer = None;
