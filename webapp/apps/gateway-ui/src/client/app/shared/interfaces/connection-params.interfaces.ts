@@ -50,7 +50,6 @@ export interface IronARDConnectionParameters {
   port?: number;
   gatewayAddress?: string;
   token?: string;
-  resolutionQuality?: string;
   ardQualityMode?: string;
   ardStartMode: ArdControlMode;
   wheelSpeedFactor: number;

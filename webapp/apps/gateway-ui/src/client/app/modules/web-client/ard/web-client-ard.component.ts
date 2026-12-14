@@ -4,12 +4,13 @@ import { GatewayAlertMessageService } from '@shared/components/gateway-alert-mes
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
 import { IronARDConnectionParameters } from '@shared/interfaces/connection-params.interfaces';
 import { ArdFormDataInput } from '@shared/interfaces/forms.interfaces';
+import { DesktopSize } from '@shared/models/desktop-size';
 import { UtilsService } from '@shared/services/utils.service';
 import { DefaultArdPort, WebClientService } from '@shared/services/web-client.service';
 import { WebSessionService } from '@shared/services/web-session.service';
 import { MessageService } from 'primeng/api';
-import { EMPTY, from, Observable, of } from 'rxjs';
-import { catchError, map, switchMap, takeUntil, tap } from 'rxjs/operators';
+import { EMPTY, from, Observable, of, Subject } from 'rxjs';
+import { catchError, debounceTime, map, switchMap, takeUntil, tap } from 'rxjs/operators';
 import '@devolutions/iron-remote-desktop/iron-remote-desktop.js';
 import {
   ardControlMode,
@@ -21,7 +22,9 @@ import {
   ardShowCurtain,
   Backend,
   credentialsCallback,
+  dynamicResizingSupportedCallback,
   resolutionQuality,
+  setDevicePixelRatio,
   wheelSpeedFactor,
 } from '@devolutions/iron-remote-desktop-vnc';
 import { DVL_ARD_ICON, JET_ARD_URL } from '@gateway/app.constants';
@@ -37,6 +40,7 @@ import {
   ToolbarAction,
 } from '@shared/components/floating-session-toolbar/models/floating-session-toolbar-action.model';
 import {
+  ScreenMode,
   ToolbarModeToggle,
   ToolbarStatusBadge,
   WheelSpeedControl,
@@ -52,11 +56,17 @@ const ControlRevokedMessage = 'The remote user no longer allows control';
 const ControlGrantedMessage = 'Control is available again';
 const ArdControlRequestFailedMessage = 'The control request failed';
 const ArdControlTimedOutMessage = "The Mac didn't respond";
+type ArdResolutionQuality = Parameters<typeof resolutionQuality>[0];
+
+const ResolutionQualityFailedMessage = "Couldn't switch the screen scaling";
 
 // Re-enables the controls if the session never settles a mode or hide-curtain request.
 // Showing the curtain has no timeout: a mode request would cancel it, and the session settles every curtain request
 // it sends on the Mac's next screen report.
 const ArdPendingTimeoutMs = 10_000;
+
+// Each resize under scale to fit renegotiates the server scale factor, so a window drag sends only its final size.
+const ViewportResizeDebounceMs = 100;
 
 const Utf8Encoder = new TextEncoder();
 
@@ -116,6 +126,12 @@ export class WebClientArdComponent
   readonly maxCurtainMessageBytes = 512;
   // ──
 
+  // UNTESTED: must start at the package's default resolution quality, because setResolutionQuality() skips a switch to the current value.
+  // A mismatch ignores the first Fit to screen or Full screen press; check the package default when updating it.
+  private resolutionQuality: ArdResolutionQuality = 'scale-to-fit';
+  private viewportResizeObserver: ResizeObserver | undefined;
+  private readonly viewportWatch = new AbortController();
+
   constructor(
     protected renderer: Renderer2,
     protected utils: UtilsService,
@@ -136,6 +152,8 @@ export class WebClientArdComponent
 
   ngOnDestroy(): void {
     clearTimeout(this.ardPendingTimeout);
+    this.viewportResizeObserver?.disconnect();
+    this.viewportWatch.abort();
     super.ngOnDestroy();
   }
 
@@ -180,6 +198,25 @@ export class WebClientArdComponent
     this.isFullScreenMode = false;
 
     this.scaleTo(ScreenScale.Fit);
+  }
+
+  handleScreenModeChange(mode: ScreenMode): void {
+    super.handleScreenModeChange(mode);
+    // Actual size shows the Mac's screen at full size; fit and full screen fit it to the window.
+    this.setResolutionQuality(mode === 'minimize' ? 'full-size' : 'scale-to-fit');
+  }
+
+  private setResolutionQuality(quality: ArdResolutionQuality): void {
+    if (quality === this.resolutionQuality) {
+      return;
+    }
+    try {
+      this.remoteClient.invokeExtension(resolutionQuality(quality));
+      this.resolutionQuality = quality;
+    } catch (err) {
+      this.webClientError(ResolutionQualityFailedMessage);
+      console.error(err);
+    }
   }
   // ──
 
@@ -373,14 +410,7 @@ export class WebClientArdComponent
   }
 
   private fetchParameters(formData: ArdFormDataInput): Observable<IronARDConnectionParameters> {
-    const {
-      hostname,
-      resolutionQuality,
-      ardQualityMode,
-      wheelSpeedFactor = 1,
-      ardOnlyInputEncryption,
-      ardStartMode,
-    } = formData;
+    const { hostname, ardQualityMode, wheelSpeedFactor = 1, ardOnlyInputEncryption, ardStartMode } = formData;
     const extractedData: ExtractedHostnamePort = this.utils.string.extractHostnameAndPort(hostname, DefaultArdPort);
 
     const sessionId: string = uuidv4();
@@ -392,7 +422,6 @@ export class WebClientArdComponent
       host: extractedData.hostname,
       port: extractedData.port,
       gatewayAddress,
-      resolutionQuality,
       ardQualityMode,
       ardStartMode,
       wheelSpeedFactor,
@@ -416,9 +445,10 @@ export class WebClientArdComponent
         credentialsCallback((requirement) => this.promptCredentials(requirement, connectionParameters.host)),
       );
 
-    if (connectionParameters.resolutionQuality != null) {
-      configBuilder.withExtension(resolutionQuality(connectionParameters.resolutionQuality));
-    }
+    // The session fits the first frame to the desktop size, then refits it on every resize.
+    configBuilder.withDesktopSize(this.viewportSize());
+    configBuilder.withExtension(setDevicePixelRatio(window.devicePixelRatio));
+    configBuilder.withExtension(dynamicResizingSupportedCallback(() => this.followViewportResizes()));
 
     if (connectionParameters.ardQualityMode != null) {
       configBuilder.withExtension(ardQualityMode(connectionParameters.ardQualityMode));
@@ -448,6 +478,47 @@ export class WebClientArdComponent
         next: (sessionTerminationInfo) => this.handleSessionTerminatedGracefully(sessionTerminationInfo),
         error: (err) => this.handleSessionTerminatedWithError(err),
       });
+  }
+
+  // UNTESTED: must stay in CSS pixels: the session converts the desktop size and each resize to device pixels, and the remote desktop element sizes its viewer from each resize.
+  // In device pixels, the session would convert twice and fit the wrong area; check both uses when changing the units.
+  private viewportSize(): DesktopSize {
+    const element: HTMLElement = this.sessionsContainerElement.nativeElement;
+    return { width: element.offsetWidth, height: element.offsetHeight };
+  }
+
+  private followViewportResizes(): void {
+    // UNTESTED: the session can report resizing as supported after the component is destroyed, and this guard stops it from starting a watcher nothing stops.
+    // Keep it when changing the teardown in ngOnDestroy().
+    if (this.viewportResizeObserver || this.viewportWatch.signal.aborted) {
+      return;
+    }
+
+    const resizes = new Subject<void>();
+    resizes.pipe(debounceTime(ViewportResizeDebounceMs), takeUntil(this.destroyed$)).subscribe(() => {
+      const { width, height } = this.viewportSize();
+      this.remoteClient.resize(width, height);
+    });
+
+    this.viewportResizeObserver = new ResizeObserver(() => resizes.next());
+    this.viewportResizeObserver.observe(this.sessionsContainerElement.nativeElement);
+
+    // Moving the window to a screen with another pixel density keeps its CSS size but changes its device size.
+    this.watchDevicePixelRatio(() => {
+      this.remoteClient.invokeExtension(setDevicePixelRatio(window.devicePixelRatio));
+      resizes.next();
+    });
+  }
+
+  private watchDevicePixelRatio(onChange: () => void): void {
+    window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener(
+      'change',
+      () => {
+        onChange();
+        this.watchDevicePixelRatio(onChange);
+      },
+      { once: true, signal: this.viewportWatch.signal },
+    );
   }
 
   protected getProtocol(): ProtocolString {
