@@ -201,21 +201,26 @@ export class WebClientArdComponent
   }
 
   handleScreenModeChange(mode: ScreenMode): void {
-    super.handleScreenModeChange(mode);
     // Actual size shows the Mac's screen at full size; fit and full screen fit it to the window.
-    this.setResolutionQuality(mode === 'minimize' ? 'full-size' : 'scale-to-fit');
+    // The client scale changes only once the Mac's does, so the two stay in step.
+    if (this.setResolutionQuality(mode === 'minimize' ? 'full-size' : 'scale-to-fit')) {
+      super.handleScreenModeChange(mode);
+    }
   }
 
-  private setResolutionQuality(quality: ArdResolutionQuality): void {
+  /** Returns false when the switch to `quality` could not be requested. */
+  private setResolutionQuality(quality: ArdResolutionQuality): boolean {
     if (quality === this.resolutionQuality) {
-      return;
+      return true;
     }
     try {
       this.remoteClient.invokeExtension(resolutionQuality(quality));
       this.resolutionQuality = quality;
+      return true;
     } catch (err) {
       this.webClientError(ResolutionQualityFailedMessage);
       console.error(err);
+      return false;
     }
   }
   // ──
