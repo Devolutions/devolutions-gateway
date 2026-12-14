@@ -9,7 +9,6 @@ import { SelectItem } from 'primeng/api';
 import { Observable, of } from 'rxjs';
 import { ArdQualityMode } from '../enums/ard-quality-mode.enum';
 import { Encoding } from '../enums/encoding.enum';
-import { ResolutionQuality } from '../enums/resolution-quality.enum';
 import { ExtraSessionParameter } from './web-session.service';
 
 @Injectable({ providedIn: 'root' })
@@ -34,10 +33,6 @@ export class WebFormService extends BaseComponent {
   // getSharingApprovalModeOptions(): SelectItem[] {
   //   return SharingApprovalMode.getSelectItems();
   // }
-
-  getResolutionQualityOptions(): SelectItem[] {
-    return ResolutionQuality.getSelectItems();
-  }
 
   getArdQualityModeOptions(): SelectItem[] {
     return ArdQualityMode.getSelectItems();
