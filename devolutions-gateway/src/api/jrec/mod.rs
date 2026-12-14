@@ -1074,7 +1074,7 @@ mod tests {
         assert_eq!(query.presence(), expected);
     }
 
-    // oracle: the doc comment of `ShadowQueryParam::announce`
+    // oracle: mutant an announce value other than `true` or `false`, or a repeated one, is accepted
     #[rstest::rstest]
     #[case::a_number("/jet/jrec/shadow/id?announce=1")]
     #[case::another_casing("/jet/jrec/shadow/id?announce=TRUE")]
