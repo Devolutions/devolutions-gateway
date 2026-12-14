@@ -22,8 +22,10 @@ import {
   ardShowCurtain,
   Backend,
   credentialsCallback,
+  displaysCallback,
   dynamicResizingSupportedCallback,
   resolutionQuality,
+  selectDisplay,
   setDevicePixelRatio,
   wheelSpeedFactor,
 } from '@devolutions/iron-remote-desktop-vnc';
@@ -34,6 +36,7 @@ import {
   ArdCurtainFailure,
 } from '@gateway/modules/web-client/ard/ard-control.model';
 import { buildArdModeToggle, buildArdStatusBadges } from '@gateway/modules/web-client/ard/ard-control-toolbar';
+import { ArdDisplays, buildArdDisplaySelect } from '@gateway/modules/web-client/ard/ard-display';
 import { AnalyticService, ProtocolString } from '@gateway/shared/services/analytic.service';
 import {
   ClipboardActionButton,
@@ -42,6 +45,7 @@ import {
 import {
   ScreenMode,
   ToolbarModeToggle,
+  ToolbarSelect,
   ToolbarStatusBadge,
   WheelSpeedControl,
 } from '@shared/components/floating-session-toolbar/models/floating-session-toolbar-config.model';
@@ -59,8 +63,10 @@ const ArdControlTimedOutMessage = "The Mac didn't respond";
 type ArdResolutionQuality = Parameters<typeof resolutionQuality>[0];
 
 const ResolutionQualityFailedMessage = "Couldn't switch the screen scaling";
+const DisplaySwitchFailedMessage = "Couldn't switch the display";
+const DisplaySwitchTimedOutMessage = "The Mac didn't switch the display";
 
-// Re-enables the controls if the session never settles a mode or hide-curtain request.
+// Re-enables the controls if the session never settles a mode, hide-curtain or display request.
 // Showing the curtain has no timeout: a mode request would cancel it, and the session settles every curtain request
 // it sends on the Mac's next screen report.
 const ArdPendingTimeoutMs = 10_000;
@@ -118,6 +124,17 @@ export class WebClientArdComponent
   ardStatusBadges: ToolbarStatusBadge[] = [];
   ardSessionActions: ToolbarAction[] = [];
 
+  // ── ARD displays ──────────────────────────────────────────────────────────
+  // UNTESTED: only onArdDisplays() assigns ardDisplays, so the toolbar shows a display active only once the Mac has
+  // switched to it. Only a report that shows the requested display as current or no longer lists it, a rejected
+  // invokeExtension, or the timeout clears ardDisplayPending; clearing it earlier lets a second request race the first.
+  private ardDisplays: ArdDisplays | undefined;
+  // The display requested and not yet reported as shown.
+  private ardDisplayPending: number | undefined;
+  private ardDisplayPendingTimeout: ReturnType<typeof setTimeout> | undefined;
+  ardDisplaySelect: ToolbarSelect | null = null;
+  // ──
+
   curtainDialogVisible = false;
   curtainMessage = '';
   // Set only by onCurtainMessageChange().
@@ -152,6 +169,7 @@ export class WebClientArdComponent
 
   ngOnDestroy(): void {
     clearTimeout(this.ardPendingTimeout);
+    clearTimeout(this.ardDisplayPendingTimeout);
     this.viewportResizeObserver?.disconnect();
     this.viewportWatch.abort();
     super.ngOnDestroy();
@@ -222,6 +240,56 @@ export class WebClientArdComponent
       console.error(err);
       return false;
     }
+  }
+  // ──
+
+  // ── ARD display handlers ──────────────────────────────────────────────────
+  onArdDisplayChange(id: string): void {
+    const requested = this.ardDisplays?.displays.find((display) => String(display.id) === id);
+    if (!requested || this.ardDisplayPending !== undefined) {
+      return;
+    }
+    this.setArdDisplayPending(requested.id);
+    try {
+      this.remoteClient.invokeExtension(selectDisplay(requested.id));
+    } catch (err) {
+      this.setArdDisplayPending(undefined);
+      this.webClientError(DisplaySwitchFailedMessage);
+      console.error(err);
+    }
+  }
+
+  private onArdDisplays(displays: ArdDisplays): void {
+    this.ardDisplays = displays;
+    const pending = this.ardDisplayPending;
+    // The session ignores a request for a display it no longer lists, so the display's removal settles the request.
+    if (
+      pending !== undefined &&
+      (displays.currentId === pending || !displays.displays.some((display) => display.id === pending))
+    ) {
+      this.setArdDisplayPending(undefined);
+      return;
+    }
+    this.refreshArdDisplaySelect();
+  }
+
+  private setArdDisplayPending(pending: number | undefined): void {
+    clearTimeout(this.ardDisplayPendingTimeout);
+    this.ardDisplayPending = pending;
+    this.ardDisplayPendingTimeout =
+      pending === undefined
+        ? undefined
+        : setTimeout(() => {
+            this.setArdDisplayPending(undefined);
+            this.webClientWarning(DisplaySwitchTimedOutMessage);
+          }, ArdPendingTimeoutMs);
+    this.refreshArdDisplaySelect();
+  }
+
+  private refreshArdDisplaySelect(): void {
+    this.ardDisplaySelect = this.ardDisplays
+      ? buildArdDisplaySelect(this.ardDisplays, this.ardDisplayPending !== undefined)
+      : null;
   }
   // ──
 
@@ -466,6 +534,7 @@ export class WebClientArdComponent
     configBuilder.withExtension(ardControlMode(connectionParameters.ardStartMode));
     configBuilder.withExtension(ardControlStateCallback((state) => this.onArdControlState(state)));
     configBuilder.withExtension(ardCurtainFailedCallback((failure) => this.onArdCurtainFailed(failure)));
+    configBuilder.withExtension(displaysCallback((displays) => this.onArdDisplays(displays)));
 
     const config = configBuilder.build();
 

@@ -106,6 +106,57 @@
     </div>
   }
 
+  @if (select) {
+    <div class="toolbar-divider" aria-hidden="true"></div>
+    <div class="toolbar-select">
+      <button
+        #selectButton
+        type="button"
+        class="toolbar-button toolbar-select-button"
+        [class.toolbar-button-active]="showSelectList"
+        aria-haspopup="menu"
+        [attr.aria-expanded]="showSelectList"
+        [attr.aria-label]="select.ariaLabel + ': ' + (activeSelectOption?.label ?? '')"
+        [title]="selectButtonTitle"
+        [disabled]="!select.enabled"
+        (click)="toggleSelectList()">
+        @if (select.icon) {
+          <i [class]="select.icon" aria-hidden="true"></i>
+        }
+        @if (!isVertical) {
+          <span class="toolbar-select-label">{{ activeSelectOption?.label }}</span>
+        }
+        <!-- Without an icon, a vertical toolbar shows the caret alone. -->
+        @if (!isVertical || !select.icon) {
+          <i class="dvl-icon dvl-icon-arrow-down toolbar-select-caret" aria-hidden="true"></i>
+        }
+      </button>
+
+      @if (showSelectList) {
+        <div class="toolbar-dropdown toolbar-select-list" role="menu" [attr.aria-label]="select.ariaLabel"
+          [style.left.px]="selectListOffset.left" [style.top.px]="selectListOffset.top">
+          <div class="dropdown-border-overlay" aria-hidden="true"></div>
+          <div class="dropdown-content">
+            @for (option of select.options; track option.id) {
+              <button
+                type="button"
+                class="dropdown-action-btn"
+                role="menuitemradio"
+                [attr.aria-checked]="option.active"
+                (click)="chooseSelectOption(option)">
+                <i [class]="option.active ? 'dvl-icon dvl-icon-check' : ''" aria-hidden="true"></i>
+                <span>{{ option.label }}</span>
+                @if (option.detail) {
+                  <span class="dropdown-action-detail">{{ option.detail }}</span>
+                }
+              </button>
+            }
+          </div>
+        </div>
+      }
+    </div>
+  }
+
   @for (badge of statusBadges; track badge.id) {
     <span class="toolbar-status-badge"
       [class.toolbar-status-badge-danger]="badge.tone === 'danger'"

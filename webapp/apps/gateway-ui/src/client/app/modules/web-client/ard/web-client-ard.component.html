@@ -17,6 +17,7 @@
         [actions]="clipboardActionButtons"
         [sessionActions]="ardSessionActions"
         [modeToggle]="ardModeToggle"
+        [displaySelect]="ardDisplaySelect"
         [statusBadges]="ardStatusBadges"
         [sessionInfo]="sessionInfo"
         [initialState]="{ cursorCrosshair: cursorOverrideActive, wheelSpeed: wheelSpeed }"
@@ -25,7 +26,8 @@
         (screenModeChange)="handleScreenModeChange($event)"
         (cursorCrosshairChange)="onCursorCrosshairChange($event)"
         (wheelSpeedChange)="onWheelSpeedChange($event)"
-        (controlModeChange)="onArdModeChange($event)">
+        (controlModeChange)="onArdModeChange($event)"
+        (displayChange)="onArdDisplayChange($event)">
       </ard-toolbar-wrapper>
     </div>
   }

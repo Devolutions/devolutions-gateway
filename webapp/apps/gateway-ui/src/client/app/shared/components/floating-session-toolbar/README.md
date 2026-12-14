@@ -101,7 +101,8 @@ container without consuming layout space.
 | `clipboardActionButtons` | `ClipboardActionButton[]` | `[]` | Action buttons rendered in the dropdown Clipboard section. |
 | `sessionActions` | `ToolbarAction[]` | `[]` | Action buttons rendered in the dropdown above Clipboard, grouped by `section` (heading defaults to **Session**). |
 | `modeToggle` | `ToolbarModeToggle \| null` | `null` | Icon toggle rendered after the screen-mode group. |
-| `statusBadges` | `ToolbarStatusBadge[]` | `[]` | Read-only icon indicators rendered after the mode toggle. |
+| `select` | `ToolbarSelect \| null` | `null` | Dropdown list rendered after the mode toggle; its button shows the active option, e.g. the shown display. |
+| `statusBadges` | `ToolbarStatusBadge[]` | `[]` | Read-only icon indicators rendered after the mode toggle and the select. |
 | `sessionInfo` | `ToolbarSessionInfo \| null` | `null` | Data source for the Session info popover default renderer. |
 | `sessionInfoTemplate` | `TemplateRef<ToolbarSessionInfoTemplateContext> \| null` | `null` | Optional custom popover template. When omitted, the default key/value renderer is used. |
 | `iconColorActive` | `string` | `'#0068C3'` | Active fill color for the dropdown dock-position SVG buttons. |
@@ -141,6 +142,7 @@ If you later want persistence, a host-owned service or `localStorage` keyed by p
 | `cursorCrosshairChange` | `boolean` | User toggles cursor crosshair. |
 | `wheelSpeedChange` | `number` | User changes the wheel-speed slider. |
 | `modeToggleChange` | `string` | User picks an enabled, inactive `modeToggle` option; the payload is its `id`. |
+| `selectChange` | `string` | User picks an inactive `select` option; the payload is its `id`. |
 
 `sessionInfoPress` is optional and can be used for host-side telemetry; the popover UI is owned by the toolbar itself.
 

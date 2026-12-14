@@ -6,6 +6,7 @@ import {
   ToolbarFeatures,
   ToolbarInitialState,
   ToolbarModeToggle,
+  ToolbarSelect,
   ToolbarStatusBadge,
   WheelSpeedControl,
 } from '@shared/components/floating-session-toolbar/models/floating-session-toolbar-config.model';
@@ -28,6 +29,7 @@ import {
       [clipboardActionButtons]="actions"
       [sessionActions]="sessionActions"
       [modeToggle]="modeToggle"
+      [select]="displaySelect"
       [statusBadges]="statusBadges"
       [sessionInfo]="sessionInfo"
       [sessionInfoTemplate]="sessionInfoTemplate"
@@ -35,7 +37,8 @@ import {
       (screenModeChange)="screenModeChange.emit($event)"
       (cursorCrosshairChange)="cursorCrosshairChange.emit($event)"
       (wheelSpeedChange)="wheelSpeedChange.emit($event)"
-      (modeToggleChange)="controlModeChange.emit($event)">
+      (modeToggleChange)="controlModeChange.emit($event)"
+      (selectChange)="displayChange.emit($event)">
     </floating-session-toolbar>
   `,
 })
@@ -43,6 +46,7 @@ export class ArdToolbarWrapperComponent {
   @Input() actions: ToolbarAction[] = [];
   @Input() sessionActions: ToolbarAction[] = [];
   @Input() modeToggle: ToolbarModeToggle | null = null;
+  @Input() displaySelect: ToolbarSelect | null = null;
   @Input() statusBadges: ToolbarStatusBadge[] = [];
   @Input() sessionInfo: ToolbarSessionInfo | null = null;
   @Input() sessionInfoTemplate: TemplateRef<ToolbarSessionInfoTemplateContext> | null = null;
@@ -54,6 +58,7 @@ export class ArdToolbarWrapperComponent {
   @Output() readonly cursorCrosshairChange = new EventEmitter<boolean>();
   @Output() readonly wheelSpeedChange = new EventEmitter<number>();
   @Output() readonly controlModeChange = new EventEmitter<string>();
+  @Output() readonly displayChange = new EventEmitter<string>();
 
   protected readonly features: ToolbarFeatures = {
     sessionInfo: true,
