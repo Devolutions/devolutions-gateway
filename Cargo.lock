@@ -195,7 +195,6 @@ dependencies = [
  "tokio 1.52.3",
  "tokio-stream",
  "tonic 0.14.9",
- "tonic-prost",
  "tower 0.5.3",
  "uuid",
  "windows 0.61.3",

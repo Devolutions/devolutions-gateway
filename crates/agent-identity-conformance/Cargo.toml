@@ -29,7 +29,6 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "time", "process", "fs", "sync", "io-util", "net"] }
 tokio-stream = "0.1"
 tonic = { version = "0.14", features = ["transport", "tls-aws-lc", "tls-webpki-roots"] }
-tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 x509-cert = { version = "0.3", features = ["builder"] }
