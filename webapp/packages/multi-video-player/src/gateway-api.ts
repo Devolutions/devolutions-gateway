@@ -41,7 +41,8 @@ export class GatewayRecordingApi {
     const wsUrl = this.gatewayUrl
       .replace('http://', 'ws://')
       .replace('https://', 'wss://');
-    const url = `${wsUrl}/jet/jrec/shadow/${this.sessionId}?token=${this.token}`;
+    // A token that carries `&` would otherwise add query parameters of its own, such as a second `announce`.
+    const url = `${wsUrl}/jet/jrec/shadow/${this.sessionId}?token=${encodeURIComponent(this.token)}`;
     if (options.announce === true) {
       return `${url}&announce=true`;
     }

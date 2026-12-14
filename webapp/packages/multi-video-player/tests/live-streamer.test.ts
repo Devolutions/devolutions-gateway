@@ -99,9 +99,22 @@ describe('public live recording stream', () => {
     expect(streamer.isConnected()).toBe(true);
   });
 
-  it('stays silent on the shadow request unless the host asks to announce the viewer', async () => {
-    await streamer.stream(container);
-    expect(mockPlayers[0].srcChange).toHaveBeenCalledWith('wss://gateway.test/jet/jrec/shadow/session?token=token');
+  it.each([undefined, {}, { announce: false }])(
+    'stays silent on the shadow request unless the host asks to announce the viewer: %j',
+    async (options) => {
+      await streamer.stream(container, options);
+      expect(mockPlayers[0].srcChange).toHaveBeenCalledWith('wss://gateway.test/jet/jrec/shadow/session?token=token');
+    },
+  );
+
+  it('asks to announce the viewer once, whatever the token carries', async () => {
+    const pulled = GatewayRecordingApi.fromPullUrl(
+      'https://gateway.test/jet/jrec/pull/session/recording.json?token=abc%26announce%3Dfalse',
+    );
+    await new LiveRecordingStreamer(pulled).stream(container, { announce: true });
+    expect(mockPlayers[0].srcChange).toHaveBeenCalledWith(
+      'wss://gateway.test/jet/jrec/shadow/session?token=abc%26announce%3Dfalse&announce=true',
+    );
   });
 
   it('asks Gateway to announce the viewer when the host says so', async () => {
