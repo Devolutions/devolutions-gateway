@@ -315,7 +315,7 @@ struct EncodedMessages(mpsc::UnboundedSender<Bytes>);
 
 /// A response body that sends the messages a test encoded itself between the messages of the gRPC service.
 struct WithEncodedMessages {
-    body: tonic::body::BoxBody,
+    body: tonic::body::Body,
     encoded: mpsc::UnboundedReceiver<Bytes>,
 }
 
@@ -413,7 +413,7 @@ where
         let response = http::Response::builder()
             .status(status)
             .header(http::header::CONTENT_TYPE, content_type)
-            .body(tonic::body::empty_body())
+            .body(tonic::body::Body::empty())
             .expect("valid response");
         Ok::<_, Infallible>(response)
     });

@@ -483,7 +483,7 @@ jobs:
       # and compiles much of the dependency graph a second time.
       # UNTESTED: behaviour that depends on the dependency features a product ships with.
       # The binaries the testsuite drives get the features of the whole workspace, which add to those of the per-package builds
-      # that ship; Gateway, for example, gains the `ring` provider of rustls next to aws-lc-rs, and its own `openapi` feature.
+      # that ship; Gateway, for example, gains its own `openapi` feature.
       # Only jetsocat on Windows is built here as it ships.
       # Other jobs build the shipped feature sets, but the testsuite does not run against them.
       # When a change depends on which features are enabled, such as the choice of TLS crypto provider, check it against a
@@ -679,7 +679,7 @@ jobs:
       matrix:
         banned: [ring]
         target: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc]
-        package: [devolutions-gateway, jetsocat]
+        package: [devolutions-gateway, devolutions-agent, jetsocat]
 
     steps:
       - name: Checkout ${{ github.repository }}

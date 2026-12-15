@@ -4,8 +4,8 @@ fn main() {
     let mut config = prost_build::Config::new();
     config.protoc_executable(protoc);
 
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_transport(false)
-        .compile_protos_with_config(config, &["proto/channel.proto"], &["proto"])
+        .compile_with_config(config, &["proto/channel.proto"], &["proto"])
         .expect("failed to compile agent channel proto");
 }
