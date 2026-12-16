@@ -1,6 +1,6 @@
 {
   "name": "@devolutions/multi-video-player",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Multi-segment video player with live streaming support",
   "type": "module",
   "main": "./index.js",
