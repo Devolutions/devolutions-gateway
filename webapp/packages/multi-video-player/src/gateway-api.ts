@@ -37,11 +37,16 @@ export class GatewayRecordingApi {
     return `${this.gatewayUrl}/jet/jrec/pull/${this.sessionId}/${fileName}?token=${this.token}`;
   }
 
-  getShadowUrl(): string {
+  getShadowUrl(options: { announce?: boolean } = {}): string {
     const wsUrl = this.gatewayUrl
       .replace('http://', 'ws://')
       .replace('https://', 'wss://');
-    return `${wsUrl}/jet/jrec/shadow/${this.sessionId}?token=${this.token}`;
+    // A token that carries `&` would otherwise add query parameters of its own, such as a second `announce`.
+    const url = `${wsUrl}/jet/jrec/shadow/${this.sessionId}?token=${encodeURIComponent(this.token)}`;
+    if (options.announce === true) {
+      return `${url}&announce=true`;
+    }
+    return url;
   }
 
   async isSessionActive(): Promise<boolean> {
