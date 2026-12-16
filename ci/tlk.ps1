@@ -207,6 +207,19 @@ class TlkTarget
 
         return $DebianArchitecture
     }
+
+    [string] RpmArchitecture() {
+        # Value written to the RPM header's ARCH tag; rpm and dnf compare it with `uname -m`.
+
+        $RpmArchitecture = `
+        switch ($this.Architecture) {
+            "x64" { "x86_64" }
+            "arm64" { "aarch64" }
+            default { throw "unsupported RPM architecture: $($this.Architecture)" }
+        }
+
+        return $RpmArchitecture
+    }
 }
 
 class TlkPackage
@@ -657,7 +670,7 @@ class TlkRecipe
 
     [void] Package_Linux() {
         $DebianArchitecture = $this.Target.DebianArchitecture()
-        $RpmArchitecture = $this.Target.Architecture
+        $RpmArchitecture = $this.Target.RpmArchitecture()
 
         $Packager = "Benoît Cortier"
         $Email = "bcortier@devolutions.net"
@@ -738,7 +751,7 @@ class TlkRecipe
         $PkgVersion = "$($this.Version)-1"
         $PkgNameVersion = "${PkgName}_${PkgVersion}"
         $DebPkgNameTarget = "${PkgNameVersion}_${DebianArchitecture}"
-        $RpmPkgNameTarget = "${PkgNameVersion}_${RpmArchitecture}"
+        $RpmPkgNameTarget = "${PkgNameVersion}_$($this.Target.Architecture)"
         $CopyrightFile = Join-Path $InputPackagePath "$($this.Product)/copyright"
 
         # dh_make
@@ -873,6 +886,8 @@ class TlkRecipe
             '-p', "$OutputPath/${RpmPkgNameTarget}.rpm"
             '-n', $PkgName
             '-v', $PackageVersion
+            # Without this, fpm stamps the build host's architecture (x86_64) on cross-built arm64 packages.
+            '-a', $RpmArchitecture
             '-d', 'glibc'
             '--maintainer', "$Packager <$Email>"
             '--description', $Description
@@ -907,6 +922,14 @@ class TlkRecipe
         }
 
         & 'fpm' @FpmOptions '--' @FpmFiles | Out-Host
+
+        $RpmHeaderArchitecture = & 'rpm' '-qp' '--qf' '%{ARCH}' "$OutputPath/${RpmPkgNameTarget}.rpm"
+        if ($LASTEXITCODE -ne 0) {
+            throw "rpm failed to read the architecture of ${RpmPkgNameTarget}.rpm"
+        }
+        if ($RpmHeaderArchitecture -ne $RpmArchitecture) {
+            throw "${RpmPkgNameTarget}.rpm declares architecture '$RpmHeaderArchitecture', expected '$RpmArchitecture'"
+        }
 
         if (Test-Path Env:TARGET_OUTPUT_PATH) {
             $TargetOutputPath = $Env:TARGET_OUTPUT_PATH
