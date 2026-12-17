@@ -24,7 +24,7 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_CONFIDENTIALITY, ISC_REQ_FLAGS, ISC_REQ_INTEGRITY,
     ISC_REQ_MUTUAL_AUTH, ISC_RET_CONFIDENTIALITY, ISC_RET_MUTUAL_AUTH, InitializeSecurityContextW,
     QueryContextAttributesW, SEC_WINNT_AUTH_IDENTITY_EXW, SEC_WINNT_AUTH_IDENTITY_VERSION, SECBUFFER_DATA,
-    SECBUFFER_STREAM, SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_SIZES, SECPKG_CRED_OUTBOUND,
+    SECBUFFER_PADDING, SECBUFFER_STREAM, SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_SIZES, SECPKG_CRED_OUTBOUND,
     SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc, SecPkgContext_Sizes,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
@@ -310,7 +310,14 @@ struct SecurityContext {
     /// Nul-terminated service principal name.
     target_name: Vec<u16>,
     /// INVARIANT: `Some` once the context is complete.
-    security_trailer_size: Option<usize>,
+    message_sizes: Option<MessageSizes>,
+}
+
+/// Buffer sizes `EncryptMessage` needs, from `SECPKG_ATTR_SIZES`.
+#[derive(Clone, Copy)]
+struct MessageSizes {
+    security_trailer: usize,
+    block: usize,
 }
 
 impl SecurityContext {
@@ -367,7 +374,7 @@ impl SecurityContext {
             credentials,
             context: None,
             target_name: wide_nul(target_name),
-            security_trailer_size: None,
+            message_sizes: None,
         })
     }
 
@@ -444,26 +451,31 @@ impl SecurityContext {
                     "Kerberos security context did not authenticate the server"
                 );
             }
-            self.security_trailer_size = Some(self.query_security_trailer_size()?);
+            self.message_sizes = Some(self.query_message_sizes()?);
         }
 
         Ok(Step { token, complete })
     }
 
-    fn query_security_trailer_size(&self) -> anyhow::Result<usize> {
+    fn query_message_sizes(&self) -> anyhow::Result<MessageSizes> {
         let context = self.context.as_ref().context("security context is not initialized")?;
         let mut sizes = SecPkgContext_Sizes::default();
         // SAFETY: the context is live and `sizes` is the structure SECPKG_ATTR_SIZES writes.
         let status = unsafe { QueryContextAttributesW(context, SECPKG_ATTR_SIZES, ptr::from_mut(&mut sizes).cast()) };
         check_status(status).context("QueryContextAttributesW")?;
-        usize::try_from(sizes.cbSecurityTrailer).context("security trailer size")
+        Ok(MessageSizes {
+            security_trailer: usize::try_from(sizes.cbSecurityTrailer).context("security trailer size")?,
+            block: usize::try_from(sizes.cbBlockSize).context("block size")?,
+        })
     }
 
-    /// Encrypt `data` into the CredSSP layout: the security token followed by the ciphertext.
+    /// Encrypt `data` into the CredSSP layout: the security token, the ciphertext, then any padding.
     fn encrypt(&mut self, data: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let (context, trailer_size) = self.complete_context()?;
-        let mut token = vec![0u8; trailer_size];
-        let mut data = data.to_vec();
+        let (context, sizes) = self.complete_context()?;
+        let mut token = vec![0u8; sizes.security_trailer];
+        // The data is encrypted in place, and may hold delegated credentials until then.
+        let mut data = Zeroizing::new(data.to_vec());
+        let mut padding = vec![0u8; sizes.block];
         let mut buffers = [
             SecBuffer {
                 cbBuffer: u32::try_from(token.len()).context("security trailer too large")?,
@@ -475,10 +487,15 @@ impl SecurityContext {
                 BufferType: SECBUFFER_DATA,
                 pvBuffer: data.as_mut_ptr().cast(),
             },
+            SecBuffer {
+                cbBuffer: u32::try_from(padding.len()).context("block size too large")?,
+                BufferType: SECBUFFER_PADDING,
+                pvBuffer: padding.as_mut_ptr().cast(),
+            },
         ];
         let desc = SecBufferDesc {
             ulVersion: SECBUFFER_VERSION,
-            cBuffers: 2,
+            cBuffers: 3,
             pBuffers: buffers.as_mut_ptr(),
         };
         // SAFETY: the context is complete and the descriptor points to buffers that outlive the call.
@@ -487,12 +504,14 @@ impl SecurityContext {
 
         let token_len = usize::try_from(buffers[0].cbBuffer).context("security token length")?;
         let data_len = usize::try_from(buffers[1].cbBuffer).context("ciphertext length")?;
+        let padding_len = usize::try_from(buffers[2].cbBuffer).context("padding length")?;
         anyhow::ensure!(
-            token_len <= token.len() && data_len <= data.len(),
+            token_len <= token.len() && data_len <= data.len() && padding_len <= padding.len(),
             "EncryptMessage grew its buffers"
         );
         token.truncate(token_len);
         token.extend_from_slice(&data[..data_len]);
+        token.extend_from_slice(&padding[..padding_len]);
         Ok(token)
     }
 
@@ -536,9 +555,9 @@ impl SecurityContext {
         Ok(plaintext.to_vec())
     }
 
-    fn complete_context(&self) -> anyhow::Result<(SecHandle, usize)> {
-        match (self.context, self.security_trailer_size) {
-            (Some(context), Some(trailer_size)) => Ok((context, trailer_size)),
+    fn complete_context(&self) -> anyhow::Result<(SecHandle, MessageSizes)> {
+        match (self.context, self.message_sizes) {
+            (Some(context), Some(sizes)) => Ok((context, sizes)),
             _ => anyhow::bail!("security context is not complete"),
         }
     }
