@@ -7,6 +7,8 @@ $TcpPort = 8181
 $TcpEnabled = $true
 $WebAppEnabled = $false
 $WebAppAuthentication = 'None'
+$AgentTunnelEnabled = $false
+$AgentTunnelPort = 4433
 
 if ($Env:WEB_SCHEME) {
     $WebScheme = $Env:WEB_SCHEME
@@ -80,6 +82,18 @@ if (Test-Path Env:TCP_HOSTNAME) {
     $TcpHostname = $Env:TCP_HOSTNAME
 }
 
+if ($Env:AGENT_TUNNEL_ENABLED) {
+    try {
+        $AgentTunnelEnabled = [bool]::Parse($Env:AGENT_TUNNEL_ENABLED)
+    } catch {
+        $AgentTunnelEnabled = $false
+    }
+}
+
+if (Test-Path Env:AGENT_TUNNEL_PORT) {
+    $AgentTunnelPort = $Env:AGENT_TUNNEL_PORT
+}
+
 if ($Env:WEB_APP_USERNAME -and $Env:WEB_APP_PASSWORD) {
     $WebAppAuthentication = 'Custom'
 }
@@ -98,11 +112,13 @@ if ($TcpEnabled) {
 }
 
 $WebApp = New-DGatewayWebAppConfig -Enabled $WebAppEnabled -Authentication $WebAppAuthentication
+$AgentTunnel = New-DGatewayAgentTunnelConfig -Enabled:$AgentTunnelEnabled -ListenPort $AgentTunnelPort
 
 $ConfigParams = @{
-    Hostname  = $Hostname
-    Listeners = $Listeners
-    WebApp    = $WebApp
+    Hostname    = $Hostname
+    Listeners   = $Listeners
+    WebApp      = $WebApp
+    AgentTunnel = $AgentTunnel
 }
 Set-DGatewayConfig @ConfigParams
 
@@ -146,9 +162,11 @@ if ($ProvisionerPublicKeyFile -or $ProvisionerPrivateKeyFile) {
     Write-Host "Importing provisioner keys..."
     Import-DGatewayProvisionerKey -PublicKeyFile $ProvisionerPublicKeyFile -PrivateKeyFile $ProvisionerPrivateKeyFile
     Remove-Item @($ProvisionerPublicKeyFile, $ProvisionerPrivateKeyFile) -ErrorAction SilentlyContinue | Out-Null
-} else {
+} elseif ([string]::IsNullOrEmpty((Get-DGatewayConfig -NullProperties).ProvisionerPublicKeyFile)) {
     Write-Host "Generating provisioner keys..."
     New-DGatewayProvisionerKeyPair -Force
+} else {
+    Write-Host "Using existing provisioner keys"
 }
 
 $TlsCertificateFile = $null
@@ -183,6 +201,18 @@ if ($TlsCertificateFile -or $TlsPrivateKeyFile) {
         -PrivateKeyFile $TlsPrivateKeyFile `
         -Password $TlsCertificatePassword
     Remove-Item @($TlsCertificateFile, $TlsPrivateKeyFile) -ErrorAction SilentlyContinue | Out-Null
+}
+
+if ($Env:TLS_CERTIFICATE_FILE -or $Env:TLS_PRIVATE_KEY_FILE) {
+    if ($TlsCertificateFile -or $TlsPrivateKeyFile) {
+        throw "Set either TLS_CERTIFICATE_B64/TLS_PRIVATE_KEY_B64 or TLS_CERTIFICATE_FILE/TLS_PRIVATE_KEY_FILE, not both"
+    }
+
+    Write-Host "Importing TLS certificate from files..."
+    Import-DGatewayCertificate `
+        -CertificateFile $Env:TLS_CERTIFICATE_FILE `
+        -PrivateKeyFile $Env:TLS_PRIVATE_KEY_FILE `
+        -Password $TlsCertificatePassword
 }
 
 $Config = Get-DGatewayConfig -NullProperties
