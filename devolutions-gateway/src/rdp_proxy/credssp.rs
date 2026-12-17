@@ -110,7 +110,7 @@ impl CredsspSession {
             server_public_key,
             server_security_protocol,
             &credential_injection,
-            conf.credssp_kerberos_use_windows_sspi,
+            conf.credssp_use_windows_sspi,
             &kdc_connector,
         );
 

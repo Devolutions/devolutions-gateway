@@ -145,7 +145,7 @@ Stable options are:
 
 - **CredSspPrivateKeyPassword** (_String_): Password to use for decrypting the CredSSP private key or PFX/PKCS12 file.
 
-- **CredsspKerberosUseWindowsSspi** (_Boolean_): Uses Windows SSPI instead of the built-in implementation for outbound
+- **CredSspUseWindowsSspi** (_Boolean_): Uses Windows SSPI instead of the built-in implementation for outbound
     Kerberos in CredSSP credential injection (default is `false`). Windows only.
 
     The host's Kerberos policy then applies to the connection to the target, such as FAST (Kerberos armoring), which

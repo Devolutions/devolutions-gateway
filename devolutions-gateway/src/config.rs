@@ -165,8 +165,10 @@ pub struct Conf {
     pub traffic_audit_database: Utf8PathBuf,
     pub tls: Option<Tls>,
     pub credssp_tls: CredsspTls,
+    /// Use Windows SSPI for outbound Kerberos in CredSSP credential injection.
+    ///
     /// INVARIANT: `true` only on Windows.
-    pub credssp_kerberos_use_windows_sspi: bool,
+    pub credssp_use_windows_sspi: bool,
     pub provisioner_public_key: PublicKey,
     pub provisioner_private_key: Option<PrivateKey>,
     pub sub_provisioner_public_key: Option<Subkey>,
@@ -355,10 +357,10 @@ impl Conf {
                 None => CredsspTls::lazy(hostname.clone()),
             },
         };
-        let credssp_kerberos_use_windows_sspi = conf_file.credssp_kerberos_use_windows_sspi.unwrap_or(false);
+        let credssp_use_windows_sspi = conf_file.credssp_use_windows_sspi.unwrap_or(false);
         anyhow::ensure!(
-            !credssp_kerberos_use_windows_sspi || cfg!(windows),
-            "CredsspKerberosUseWindowsSspi requires Devolutions Gateway to run on Windows"
+            !credssp_use_windows_sspi || cfg!(windows),
+            "CredSspUseWindowsSspi requires Devolutions Gateway to run on Windows"
         );
 
         let data_dir = get_data_dir();
@@ -441,7 +443,7 @@ impl Conf {
             traffic_audit_database,
             tls,
             credssp_tls,
-            credssp_kerberos_use_windows_sspi,
+            credssp_use_windows_sspi,
             provisioner_public_key,
             provisioner_private_key,
             sub_provisioner_public_key,
@@ -1210,16 +1212,28 @@ pub mod dto {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub tls_verify_strict: Option<bool>,
 
+        // The CredSSP keys are documented as `CredSsp…`, which `rename_all` cannot derive.
+        // The `Credssp…` aliases keep configuration files written with the derived names working.
         /// Certificate to use for CredSSP credential injection (overrides TLS certificate)
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "CredSspCertificateFile",
+            alias = "CredsspCertificateFile",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub credssp_certificate_file: Option<Utf8PathBuf>,
 
         /// Private key to use for CredSSP credential injection (overrides TLS private key)
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "CredSspPrivateKeyFile",
+            alias = "CredsspPrivateKeyFile",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub credssp_private_key_file: Option<Utf8PathBuf>,
 
         /// Password to use for decrypting the CredSSP private key
         #[serde(
+            rename = "CredSspPrivateKeyPassword",
+            alias = "CredsspPrivateKeyPassword",
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_opt_secret_string"
         )]
@@ -1229,8 +1243,12 @@ pub mod dto {
         /// The host's Kerberos policy then applies, such as FAST armoring.
         ///
         /// Windows only. If unset, the default is `false`.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub credssp_kerberos_use_windows_sspi: Option<bool>,
+        #[serde(
+            rename = "CredSspUseWindowsSspi",
+            alias = "CredsspUseWindowsSspi",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub credssp_use_windows_sspi: Option<bool>,
 
         /// Listeners to launch at startup
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1325,7 +1343,7 @@ pub mod dto {
                 credssp_certificate_file: None,
                 credssp_private_key_file: None,
                 credssp_private_key_password: None,
-                credssp_kerberos_use_windows_sspi: None,
+                credssp_use_windows_sspi: None,
                 listeners: vec![
                     ListenerConf {
                         internal_url: "tcp://*:8181".to_owned(),
@@ -1762,6 +1780,42 @@ pub mod dto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: spec docs/COOKBOOK.md §Proxy-based credentials injection for RDP
+    #[rstest::rstest]
+    #[case::documented_casing("CredSspCertificateFile", "CredSspPrivateKeyFile", "CredSspPrivateKeyPassword")]
+    #[case::derived_casing("CredsspCertificateFile", "CredsspPrivateKeyFile", "CredsspPrivateKeyPassword")]
+    fn credssp_certificate_options_are_read(
+        #[case] certificate_key: &str,
+        #[case] private_key_key: &str,
+        #[case] password_key: &str,
+    ) {
+        let conf: dto::ConfFile = serde_json::from_value(serde_json::json!({
+            certificate_key: "credssp.pem",
+            private_key_key: "credssp.key",
+            password_key: "secret",
+        }))
+        .expect("configuration parses");
+
+        assert_eq!(
+            conf.credssp_certificate_file.as_deref(),
+            Some(Utf8Path::new("credssp.pem"))
+        );
+        assert_eq!(
+            conf.credssp_private_key_file.as_deref(),
+            Some(Utf8Path::new("credssp.key"))
+        );
+        assert_eq!(
+            conf.credssp_private_key_password
+                .as_ref()
+                .map(|password| password.expose_secret()),
+            Some("secret")
+        );
+        assert!(
+            conf.rest.is_empty(),
+            "no CredSSP key may fall through to unknown options"
+        );
+    }
 
     // oracle: spec RFC 5958 §2
     #[test]

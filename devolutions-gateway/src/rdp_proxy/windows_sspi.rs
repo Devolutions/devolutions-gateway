@@ -1,6 +1,6 @@
 //! CredSSP client for the target-side leg, backed by Windows SSPI.
 //!
-//! Outbound Kerberos uses it when the `CredsspKerberosUseWindowsSspi` setting is enabled.
+//! Outbound Kerberos uses it when the `CredSspUseWindowsSspi` setting is enabled.
 //! The operating system runs the security package, so the host's Kerberos policy applies.
 //! This includes FAST armoring, which needs a domain-joined host with armoring enabled by policy.
 //! The KDC is located by Windows, so a provisioned `krb_kdc` does not apply on this path.
