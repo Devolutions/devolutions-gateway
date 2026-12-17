@@ -1,0 +1,14 @@
+<!doctype html>
+<html>
+<body style="margin:0;background:#222">
+  <shadow-player id="p" autoplay muted style="width:1024px;height:768px;display:block"></shadow-player>
+  <script type="module">
+    import './src/streamer.ts';
+    const params = new URLSearchParams(location.search);
+    const player = document.getElementById('p');
+    window.__errors = [];
+    player.onError?.((error) => window.__errors.push(String(error?.type ?? error)));
+    player.setAttribute('src', params.get('src'));
+  </script>
+</body>
+</html>
