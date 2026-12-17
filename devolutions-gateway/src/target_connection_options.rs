@@ -4,13 +4,10 @@ use url::Url;
 ///
 /// `krb_kdc` is validated as a URL at construction — supported scheme, host, explicit port, and no
 /// userinfo/path/query/fragment — so CredSSP can use it directly without re-checking or failing late.
-/// `windows_sspi` is accepted only when Gateway runs on Windows, so a session never reaches CredSSP
-/// with a provider the platform lacks.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawTargetConnectionOptions")]
 pub(crate) struct TargetConnectionOptions {
     krb_kdc: Option<Url>,
-    windows_sspi: bool,
 }
 
 impl TargetConnectionOptions {
@@ -19,30 +16,11 @@ impl TargetConnectionOptions {
             Some(raw) => Some(parse_krb_kdc(raw)?),
             None => None,
         };
-        Ok(Self {
-            krb_kdc,
-            windows_sspi: false,
-        })
-    }
-
-    /// Authenticate the target-side CredSSP leg with Windows SSPI instead of the built-in provider.
-    pub(crate) fn with_windows_sspi(self) -> Result<Self, WindowsSspiUnsupported> {
-        if cfg!(windows) {
-            Ok(Self {
-                windows_sspi: true,
-                ..self
-            })
-        } else {
-            Err(WindowsSspiUnsupported)
-        }
+        Ok(Self { krb_kdc })
     }
 
     pub(crate) fn krb_kdc(&self) -> Option<&Url> {
         self.krb_kdc.as_ref()
-    }
-
-    pub(crate) fn windows_sspi(&self) -> bool {
-        self.windows_sspi
     }
 }
 
@@ -100,36 +78,17 @@ pub(crate) enum InvalidKdcAddr {
     UnexpectedComponents(String),
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("windows_sspi requires Gateway to run on Windows")]
-pub(crate) struct WindowsSspiUnsupported;
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum InvalidConnectionOptions {
-    #[error(transparent)]
-    KdcAddr(#[from] InvalidKdcAddr),
-    #[error(transparent)]
-    WindowsSspi(#[from] WindowsSspiUnsupported),
-}
-
 #[derive(Deserialize)]
 struct RawTargetConnectionOptions {
     #[serde(default)]
     krb_kdc: Option<String>,
-    #[serde(default)]
-    windows_sspi: bool,
 }
 
 impl TryFrom<RawTargetConnectionOptions> for TargetConnectionOptions {
-    type Error = InvalidConnectionOptions;
+    type Error = InvalidKdcAddr;
 
     fn try_from(raw: RawTargetConnectionOptions) -> Result<Self, Self::Error> {
-        let options = Self::new(raw.krb_kdc.as_deref())?;
-        if raw.windows_sspi {
-            Ok(options.with_windows_sspi()?)
-        } else {
-            Ok(options)
-        }
+        Self::new(raw.krb_kdc.as_deref())
     }
 }
 
@@ -204,29 +163,6 @@ mod tests {
                 "unexpected error for {krb_kdc}: {error}"
             );
         }
-    }
-
-    #[test]
-    fn windows_sspi_defaults_to_off() {
-        let options = parse_options("tcp://dc.example.com:88").expect("options");
-        assert!(!options.windows_sspi());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn accepts_windows_sspi_without_a_kdc_on_windows() {
-        let options: TargetConnectionOptions =
-            serde_json::from_value(serde_json::json!({ "windows_sspi": true })).expect("options");
-        assert!(options.windows_sspi());
-        assert!(options.krb_kdc().is_none());
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn rejects_windows_sspi_off_windows() {
-        let error = serde_json::from_value::<TargetConnectionOptions>(serde_json::json!({ "windows_sspi": true }))
-            .expect_err("Windows SSPI is unavailable off Windows");
-        assert!(error.to_string().contains("requires Gateway to run on Windows"));
     }
 
     #[test]

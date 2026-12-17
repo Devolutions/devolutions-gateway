@@ -145,6 +145,13 @@ Stable options are:
 
 - **CredSspPrivateKeyPassword** (_String_): Password to use for decrypting the CredSSP private key or PFX/PKCS12 file.
 
+- **CredsspKerberosUseWindowsSspi** (_Boolean_): Uses Windows SSPI instead of the built-in implementation for outbound
+    Kerberos in CredSSP credential injection (default is `false`). Windows only.
+
+    The host's Kerberos policy then applies to the connection to the target, such as FAST (Kerberos armoring), which
+    requires a domain-joined Gateway host with the armoring policy enabled. Windows locates the KDC itself, so the
+    provisioned `krb_kdc` connection option is not used for this connection. NTLM connections are unaffected.
+
 - **Listeners** (_Array_): Array of listener URLs.
 
     Each element has the following schema: 

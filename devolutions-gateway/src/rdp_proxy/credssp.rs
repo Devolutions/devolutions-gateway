@@ -20,9 +20,7 @@ use typed_builder::TypedBuilder;
 use super::send_pdu;
 use crate::config::Conf;
 use crate::credential::AppCredential;
-use crate::credential_injection::{
-    CredentialInjection, CredentialInjectionKdc, CredentialInjectionKdcInterception, TargetSsp,
-};
+use crate::credential_injection::{CredentialInjection, CredentialInjectionKdc, CredentialInjectionKdcInterception};
 use crate::kdc_connector::KdcConnector;
 use crate::proxy::Proxy;
 use crate::session::{DisconnectInterest, SessionInfo, SessionMessageSender};
@@ -112,6 +110,7 @@ impl CredsspSession {
             server_public_key,
             server_security_protocol,
             &credential_injection,
+            conf.credssp_kerberos_use_windows_sspi,
             &kdc_connector,
         );
 
@@ -210,11 +209,8 @@ fn client_kerberos_config(
     };
     // Target-leg Kerberos uses the same session destination as the synthetic KDC (association
     // `dst_hst`). conf.hostname is Gateway identity only and is not the RDP destination.
-    let target_kdc = kerberos
-        .target_kdc()
-        .context("built-in Kerberos target leg has no provisioned KDC")?;
     Ok(Some(ironrdp_connector::credssp::KerberosConfig {
-        kdc_proxy_url: Some(target_kdc.clone()),
+        kdc_proxy_url: Some(kerberos.target_kdc().clone()),
         hostname: kerberos.synthetic_kdc().target_hostname().to_owned(),
     }))
 }
@@ -226,6 +222,7 @@ async fn perform_credssp_as_client<S>(
     server_public_key: Vec<u8>,
     security_protocol: nego::SecurityProtocol,
     injection: &CredentialInjection,
+    use_windows_sspi: bool,
     kdc_connector: &KdcConnector,
 ) -> anyhow::Result<()>
 where
@@ -233,25 +230,19 @@ where
 {
     use ironrdp_tokio::FramedWrite as _;
 
-    if injection.target_ssp() == TargetSsp::WindowsSspi {
+    if use_windows_sspi && injection.uses_kerberos() {
+        // Windows locates the KDC itself, so the provisioned krb_kdc does not apply on this path.
         #[cfg(windows)]
-        {
-            let package = if injection.uses_kerberos() {
-                super::windows_sspi::Package::Kerberos
-            } else {
-                super::windows_sspi::Package::Ntlm
-            };
-            return super::windows_sspi::perform_credssp_as_client(
-                framed,
-                server_name,
-                server_public_key,
-                security_protocol,
-                injection.target_credential(),
-                package,
-            )
-            .await;
-        }
-        // Provisioning rejects windows_sspi off Windows, so this is a defensive guard.
+        return super::windows_sspi::perform_credssp_as_client(
+            framed,
+            server_name,
+            server_public_key,
+            security_protocol,
+            injection.target_credential(),
+            super::windows_sspi::Package::Kerberos,
+        )
+        .await;
+        // Configuration loading rejects the setting off Windows, so this is a defensive guard.
         #[cfg(not(windows))]
         anyhow::bail!("Windows SSPI is not available on this platform");
     }
@@ -574,8 +565,9 @@ mod tests {
         );
     }
 
-    /// Runs the Windows SSPI client against the sspi-rs CredSSP server, an independent
-    /// [MS-CSSP] implementation, so a framing, binding-hash, or delegation mistake fails the handshake.
+    // oracle: reference sspi-rs CredSSP server (ironrdp-acceptor), an independent MS-CSSP implementation
+    /// Runs the Windows SSPI client against the sspi-rs CredSSP server over NTLM, which needs no domain,
+    /// so a framing, binding-hash, or credential-delegation mistake fails the handshake.
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_sspi_client_completes_credssp_with_sspi_rs_server() {
@@ -596,11 +588,6 @@ mod tests {
                 time::Duration::minutes(5),
             )
             .expect("credentials");
-        let options = TargetConnectionOptions::new(None)
-            .expect("options")
-            .with_windows_sspi()
-            .expect("Windows SSPI");
-        store.insert_connection_options(jti, options, time::Duration::minutes(5));
         let entry = store.take(jti).expect("entry");
         let injection = CredentialInjection::from_provisioned(jti, entry, false)
             .expect("ntlm prepared")
@@ -614,13 +601,13 @@ mod tests {
         let mut server_framed = ironrdp_tokio::TokioFramed::new(server_stream);
 
         let (client_result, server_result) = tokio::join!(
-            perform_credssp_as_client(
+            super::super::windows_sspi::perform_credssp_as_client(
                 &mut client_framed,
                 "target.example".to_owned(),
                 public_key.clone(),
                 security_protocol,
-                &injection,
-                &kdc_connector,
+                injection.target_credential(),
+                super::super::windows_sspi::Package::Ntlm,
             ),
             perform_credssp_as_server(
                 &mut server_framed,

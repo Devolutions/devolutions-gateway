@@ -165,6 +165,8 @@ pub struct Conf {
     pub traffic_audit_database: Utf8PathBuf,
     pub tls: Option<Tls>,
     pub credssp_tls: CredsspTls,
+    /// INVARIANT: `true` only on Windows.
+    pub credssp_kerberos_use_windows_sspi: bool,
     pub provisioner_public_key: PublicKey,
     pub provisioner_private_key: Option<PrivateKey>,
     pub sub_provisioner_public_key: Option<Subkey>,
@@ -353,6 +355,12 @@ impl Conf {
                 None => CredsspTls::lazy(hostname.clone()),
             },
         };
+        let credssp_kerberos_use_windows_sspi = conf_file.credssp_kerberos_use_windows_sspi.unwrap_or(false);
+        anyhow::ensure!(
+            !credssp_kerberos_use_windows_sspi || cfg!(windows),
+            "CredsspKerberosUseWindowsSspi requires Devolutions Gateway to run on Windows"
+        );
+
         let data_dir = get_data_dir();
 
         let log_file = conf_file
@@ -433,6 +441,7 @@ impl Conf {
             traffic_audit_database,
             tls,
             credssp_tls,
+            credssp_kerberos_use_windows_sspi,
             provisioner_public_key,
             provisioner_private_key,
             sub_provisioner_public_key,
@@ -1216,6 +1225,13 @@ pub mod dto {
         )]
         pub credssp_private_key_password: Option<SecretString>,
 
+        /// Use Windows SSPI instead of the built-in implementation for outbound Kerberos in CredSSP credential injection.
+        /// The host's Kerberos policy then applies, such as FAST armoring.
+        ///
+        /// Windows only. If unset, the default is `false`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub credssp_kerberos_use_windows_sspi: Option<bool>,
+
         /// Listeners to launch at startup
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub listeners: Vec<ListenerConf>,
@@ -1309,6 +1325,7 @@ pub mod dto {
                 credssp_certificate_file: None,
                 credssp_private_key_file: None,
                 credssp_private_key_password: None,
+                credssp_kerberos_use_windows_sspi: None,
                 listeners: vec![
                     ListenerConf {
                         internal_url: "tcp://*:8181".to_owned(),

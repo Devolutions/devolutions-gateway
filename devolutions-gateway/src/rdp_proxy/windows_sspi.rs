@@ -1,5 +1,6 @@
 //! CredSSP client for the target-side leg, backed by Windows SSPI.
 //!
+//! Outbound Kerberos uses it when the `CredsspKerberosUseWindowsSspi` setting is enabled.
 //! The operating system runs the security package, so the host's Kerberos policy applies.
 //! This includes FAST armoring, which needs a domain-joined host with armoring enabled by policy.
 //! The KDC is located by Windows, so a provisioned `krb_kdc` does not apply on this path.
@@ -53,7 +54,8 @@ pub(super) enum Package {
     /// Excluding NTLM makes a Kerberos failure, such as a FAST policy violation, fail the
     /// connection instead of silently downgrading it.
     Kerberos,
-    /// Raw NTLM messages, as on the built-in NTLM leg.
+    /// Raw NTLM messages, which exercise the CredSSP exchange without a domain controller.
+    #[cfg(test)]
     Ntlm,
 }
 
@@ -311,6 +313,7 @@ impl SecurityContext {
         let mut password = Zeroizing::new(identity.password.as_ref().0.as_slice().to_vec());
         let (package_name, mut package_list) = match package {
             Package::Kerberos => ("Negotiate", wide("Kerberos")),
+            #[cfg(test)]
             Package::Ntlm => ("NTLM", Vec::new()),
         };
         let package_name = wide_nul(package_name);

@@ -81,6 +81,10 @@
       "type": "string",
       "description": "Password to use for decrypting the CredSSP private key or PFX/PKCS12 file."
     },
+    "CredsspKerberosUseWindowsSspi": {
+      "type": "boolean",
+      "description": "Use Windows SSPI instead of the built-in implementation for outbound Kerberos in CredSSP credential injection, so the host's Kerberos policy applies, such as FAST armoring. Windows only. Default is false."
+    },
     "Listeners": {
       "type": "array",
       "items": {
