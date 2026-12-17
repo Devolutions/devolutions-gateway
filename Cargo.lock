@@ -1502,7 +1502,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "ironrdp-connector",
- "ironrdp-core 0.2.1",
+ "ironrdp-core",
  "ironrdp-pdu",
  "ironrdp-tokio",
  "kdc",
