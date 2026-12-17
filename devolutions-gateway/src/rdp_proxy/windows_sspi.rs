@@ -24,8 +24,8 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_CONFIDENTIALITY, ISC_REQ_FLAGS, ISC_REQ_INTEGRITY,
     ISC_REQ_MUTUAL_AUTH, ISC_RET_CONFIDENTIALITY, ISC_RET_MUTUAL_AUTH, InitializeSecurityContextW,
     QueryContextAttributesW, SEC_WINNT_AUTH_IDENTITY_EXW, SEC_WINNT_AUTH_IDENTITY_VERSION, SECBUFFER_DATA,
-    SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_SIZES, SECPKG_CRED_OUTBOUND, SECURITY_NATIVE_DREP, SecBuffer,
-    SecBufferDesc, SecPkgContext_Sizes,
+    SECBUFFER_STREAM, SECBUFFER_TOKEN, SECBUFFER_VERSION, SECPKG_ATTR_SIZES, SECPKG_CRED_OUTBOUND,
+    SECURITY_NATIVE_DREP, SecBuffer, SecBufferDesc, SecPkgContext_Sizes,
 };
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::System::Rpc::SEC_WINNT_AUTH_IDENTITY_UNICODE;
@@ -74,11 +74,18 @@ where
 {
     let (username, password) = credential.decrypt_password().context("failed to decrypt credentials")?;
     let username = sspi::Username::parse(&username).context("invalid username")?;
+    let upn = (username.format() == sspi::UserNameFormat::UserPrincipalName).then(|| username.inner().to_owned());
     // A plaintext copy of the password remains in `identity` until it drops (downstream API limitation).
-    let identity = sspi::AuthIdentityBuffers::from(sspi::AuthIdentity {
+    let mut identity = sspi::AuthIdentityBuffers::from(sspi::AuthIdentity {
         username,
         password: password.expose_secret().to_owned().into(),
     });
+    // The conversion splits a UPN into account and suffix, but an alternate UPN suffix is not the
+    // account's domain, so a UPN stays whole with an empty domain, as mstsc sends it.
+    if let Some(upn) = upn {
+        identity.user = upn.as_str().into();
+        identity.domain = sspi::Utf16String::new();
+    }
 
     let target_name = format!(
         "TERMSRV/{}",
@@ -490,26 +497,22 @@ impl SecurityContext {
     }
 
     /// Decrypt a message in the CredSSP layout: the security token followed by the ciphertext.
+    ///
+    /// The token length depends on the package and the encryption type, and may differ from the
+    /// queried trailer size, so SSPI splits the message itself from a stream buffer.
     fn decrypt(&mut self, message: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let (context, trailer_size) = self.complete_context()?;
-        anyhow::ensure!(
-            trailer_size <= message.len(),
-            "encrypted message is shorter than the security trailer"
-        );
+        let (context, _) = self.complete_context()?;
         let mut message = message.to_vec();
-        let (token, data) = message.split_at_mut(trailer_size);
-        let data_ptr = data.as_mut_ptr();
-        let data_capacity = data.len();
         let mut buffers = [
             SecBuffer {
-                cbBuffer: u32::try_from(token.len()).context("security trailer too large")?,
-                BufferType: SECBUFFER_TOKEN,
-                pvBuffer: token.as_mut_ptr().cast(),
+                cbBuffer: u32::try_from(message.len()).context("message too large")?,
+                BufferType: SECBUFFER_STREAM,
+                pvBuffer: message.as_mut_ptr().cast(),
             },
             SecBuffer {
-                cbBuffer: u32::try_from(data_capacity).context("message too large")?,
+                cbBuffer: 0,
                 BufferType: SECBUFFER_DATA,
-                pvBuffer: data_ptr.cast(),
+                pvBuffer: ptr::null_mut(),
             },
         ];
         let desc = SecBufferDesc {
@@ -522,13 +525,15 @@ impl SecurityContext {
         let status = unsafe { DecryptMessage(&context, &desc, 0, &mut quality_of_protection) };
         check_status(status).context("DecryptMessage")?;
 
-        // The packages used here decrypt in place, leaving the data buffer where it was.
+        // SSPI decrypts in place and points the data buffer at the plaintext within `message`.
         let plaintext_len = usize::try_from(buffers[1].cbBuffer).context("plaintext length")?;
-        anyhow::ensure!(
-            buffers[1].pvBuffer == data_ptr.cast() && plaintext_len <= data_capacity,
-            "DecryptMessage moved the data buffer"
-        );
-        Ok(message[trailer_size..trailer_size + plaintext_len].to_vec())
+        let plaintext = buffers[1]
+            .pvBuffer
+            .addr()
+            .checked_sub(message.as_ptr().addr())
+            .and_then(|offset| message.get(offset..offset.checked_add(plaintext_len)?))
+            .context("DecryptMessage returned plaintext outside the message")?;
+        Ok(plaintext.to_vec())
     }
 
     fn complete_context(&self) -> anyhow::Result<(SecHandle, usize)> {

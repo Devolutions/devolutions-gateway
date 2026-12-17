@@ -600,7 +600,9 @@ mod tests {
         let mut client_framed = ironrdp_tokio::TokioFramed::new(client_stream);
         let mut server_framed = ironrdp_tokio::TokioFramed::new(server_stream);
 
-        let (client_result, server_result) = tokio::join!(
+        // `try_join!` drops the peer when one side fails, so a failure ends the test instead of
+        // leaving the other side waiting for a message that never comes.
+        tokio::try_join!(
             super::super::windows_sspi::perform_credssp_as_client(
                 &mut client_framed,
                 "target.example".to_owned(),
@@ -617,10 +619,8 @@ mod tests {
                 &injection,
                 &kdc_connector,
             ),
-        );
-
-        server_result.expect("sspi-rs server accepts the Windows SSPI client");
-        client_result.expect("Windows SSPI client completes CredSSP");
+        )
+        .expect("Windows SSPI client completes CredSSP with the sspi-rs server");
     }
 
     #[test]
