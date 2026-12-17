@@ -30,6 +30,7 @@ use zeroize::Zeroize as _;
 
 use crate::credential::{AppCredential, AppCredentialMapping};
 use crate::provisioning::{ProvisioningEntry, ProvisioningStore};
+use crate::target_connection_options::TargetConnectionOptions;
 
 // The reserved `.invalid` TLD (RFC 6761) lets sspi-rs CredSSP server emit "KDC requests" that
 // never leave the process: `intercept_network_request` recognises this hostname and dispatches
@@ -81,7 +82,26 @@ pub(crate) enum CredentialInjection {
     Ntlm(NtlmCredentialInjection),
 }
 
-/// Kerberos injection: credentials, target KDC URL, and the session synthetic KDC.
+/// Security support provider for the Gateway's CredSSP client leg to the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetSsp {
+    /// sspi-rs, which sends target-leg Kerberos traffic to the provisioned `krb_kdc`.
+    Builtin,
+    /// Windows SSPI, which locates the KDC and applies the host's Kerberos policy, such as FAST armoring.
+    WindowsSspi,
+}
+
+impl TargetSsp {
+    fn from_options(options: Option<&TargetConnectionOptions>) -> Self {
+        if options.is_some_and(TargetConnectionOptions::windows_sspi) {
+            Self::WindowsSspi
+        } else {
+            Self::Builtin
+        }
+    }
+}
+
+/// Kerberos injection: credentials, target-leg provider, and the session synthetic KDC.
 pub(crate) struct KerberosCredentialInjection {
     credential_mapping: AppCredentialMapping,
     session: KerberosSessionMaterial,
@@ -89,8 +109,17 @@ pub(crate) struct KerberosCredentialInjection {
 
 #[derive(Debug, Clone)]
 struct KerberosSessionMaterial {
-    target_kdc: Url,
+    target: KerberosTarget,
     synthetic: Arc<CredentialInjectionKdc>,
+}
+
+/// How the Gateway reaches a KDC on the target-side CredSSP leg.
+#[derive(Debug, Clone)]
+enum KerberosTarget {
+    /// sspi-rs sends Kerberos traffic to this KDC.
+    Builtin { kdc: Url },
+    /// Windows SSPI locates the KDC itself, so no address is provisioned.
+    WindowsSspi,
 }
 
 /// Protocol chosen; synthetic KDC built when Kerberos, not yet published to the registry.
@@ -126,25 +155,37 @@ impl KerberosCredentialInjection {
         &self.session.synthetic
     }
 
-    pub(crate) fn target_kdc(&self) -> &Url {
-        &self.session.target_kdc
+    /// KDC for the target leg, or `None` when Windows SSPI locates it.
+    pub(crate) fn target_kdc(&self) -> Option<&Url> {
+        match &self.session.target {
+            KerberosTarget::Builtin { kdc } => Some(kdc),
+            KerberosTarget::WindowsSspi => None,
+        }
+    }
+
+    fn target_ssp(&self) -> TargetSsp {
+        match self.session.target {
+            KerberosTarget::Builtin { .. } => TargetSsp::Builtin,
+            KerberosTarget::WindowsSspi => TargetSsp::WindowsSspi,
+        }
     }
 }
 
 impl fmt::Debug for KerberosCredentialInjection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KerberosCredentialInjection")
-            .field("target_kdc", &self.session.target_kdc)
+            .field("target", &self.session.target)
             .field("synthetic", &self.session.synthetic)
             .finish_non_exhaustive()
     }
 }
 
-/// NTLM injection carries credentials only — no synthetic KDC is published.
+/// NTLM injection carries credentials and the target-leg provider — no synthetic KDC is published.
 #[derive(Debug)]
 pub(crate) struct NtlmCredentialInjection {
     jti: Uuid,
     credential_mapping: AppCredentialMapping,
+    target_ssp: TargetSsp,
 }
 
 impl NtlmCredentialInjection {
@@ -209,6 +250,13 @@ impl CredentialInjection {
         }
     }
 
+    pub(crate) fn target_ssp(&self) -> TargetSsp {
+        match self {
+            Self::Kerberos(k, _) => k.target_ssp(),
+            Self::Ntlm(ntlm) => ntlm.target_ssp,
+        }
+    }
+
     pub(crate) fn as_kerberos(&self) -> Option<&KerberosCredentialInjection> {
         match self {
             Self::Kerberos(k, _) => Some(k),
@@ -252,11 +300,14 @@ impl CredentialInjection {
         let target_hostname = crate::token::extract_credential_injection_target_hostname(&token)
             .with_context(|| format!("association token for {jti} is not valid for credential injection"))?;
 
+        let target_ssp = TargetSsp::from_options(connection_options.as_ref());
+
         let target_username = app_credential_username(&mapping.target);
         if !select_kerberos_for_target(kerberos_enabled, target_username) {
             return Ok(PreparedCredentialInjection::Ntlm(NtlmCredentialInjection {
                 jti,
                 credential_mapping: mapping,
+                target_ssp,
             }));
         }
 
@@ -271,13 +322,20 @@ impl CredentialInjection {
         sspi::Username::parse(target_username)
             .with_context(|| format!("invalid target credential username for credential-injection session {jti}"))?;
 
-        let target_kdc = connection_options
-            .as_ref()
-            .and_then(|o| o.krb_kdc())
-            .cloned()
-            .with_context(|| {
-                format!("Kerberos credential injection requires target connection option krb_kdc for {jti}")
-            })?;
+        let target = match target_ssp {
+            // Windows has no per-call KDC override, so a provisioned krb_kdc does not apply.
+            TargetSsp::WindowsSspi => KerberosTarget::WindowsSspi,
+            TargetSsp::Builtin => {
+                let kdc = connection_options
+                    .as_ref()
+                    .and_then(|o| o.krb_kdc())
+                    .cloned()
+                    .with_context(|| {
+                        format!("Kerberos credential injection requires target connection option krb_kdc for {jti}")
+                    })?;
+                KerberosTarget::Builtin { kdc }
+            }
+        };
 
         let proxy_username = app_credential_username(&mapping.proxy).to_owned();
         let synthetic = CredentialInjectionKdc::new(jti, target_hostname, &proxy_username, &mapping.proxy)
@@ -286,7 +344,7 @@ impl CredentialInjection {
         Ok(PreparedCredentialInjection::Kerberos(KerberosCredentialInjection {
             credential_mapping: mapping,
             session: KerberosSessionMaterial {
-                target_kdc,
+                target,
                 synthetic: Arc::new(synthetic),
             },
         }))
@@ -843,7 +901,6 @@ mod tests {
 
     use super::*;
     use crate::credential::{CleartextAppCredential, CleartextAppCredentialMapping};
-    use crate::target_connection_options::TargetConnectionOptions;
 
     fn cleartext_mapping_with_target_username(target_username: &str) -> CleartextAppCredentialMapping {
         CleartextAppCredentialMapping {
@@ -908,7 +965,9 @@ mod tests {
 
     fn kerberos_material(kdc: Arc<CredentialInjectionKdc>) -> KerberosSessionMaterial {
         KerberosSessionMaterial {
-            target_kdc: Url::parse("tcp://dc.example:88").expect("url"),
+            target: KerberosTarget::Builtin {
+                kdc: Url::parse("tcp://dc.example:88").expect("url"),
+            },
             synthetic: kdc,
         }
     }
@@ -1048,7 +1107,7 @@ mod tests {
         let first_injection = CredentialInjection::checkout(&store, &registry, jti, &token, true).expect("first");
         let first = first_injection.as_kerberos().expect("kerberos");
         let first_kdc = std::ptr::from_ref(first.synthetic_kdc());
-        let first_target_kdc = first.target_kdc().clone();
+        let first_target_kdc = first.target_kdc().expect("built-in target leg").clone();
         drop(first_injection);
 
         store.insert_connection_options(
@@ -1060,7 +1119,7 @@ mod tests {
         let second = CredentialInjection::checkout(&store, &registry, jti, &token, true).expect("reconnect");
         let second = second.as_kerberos().expect("kerberos");
         assert_eq!(std::ptr::from_ref(second.synthetic_kdc()), first_kdc);
-        assert_eq!(second.target_kdc(), &first_target_kdc);
+        assert_eq!(second.target_kdc(), Some(&first_target_kdc));
     }
 
     #[test]
@@ -1150,6 +1209,47 @@ mod tests {
         assert!(!registry.session_kdc_live(jti));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_sspi_kerberos_injection_needs_no_krb_kdc() {
+        // Windows locates the KDC itself, so requiring krb_kdc would reject valid sessions.
+        let jti = Uuid::new_v4();
+        let store = stock_with_mapping(jti, "administrator@example.invalid");
+        let options = TargetConnectionOptions::new(None)
+            .expect("options")
+            .with_windows_sspi()
+            .expect("Windows SSPI");
+        store.insert_connection_options(jti, options, time::Duration::minutes(5));
+        let entry = store.take(jti).expect("entry");
+
+        let injection = CredentialInjection::from_provisioned(jti, entry, true)
+            .expect("prepared")
+            .register_if_kerberos(&SyntheticKdcRegistry::new(), 1);
+
+        assert_eq!(injection.target_ssp(), TargetSsp::WindowsSspi);
+        assert!(injection.uses_kerberos(), "the client leg still uses the synthetic KDC");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sspi_applies_to_ntlm_injection() {
+        let jti = Uuid::new_v4();
+        let store = stock_with_mapping(jti, "Administrator");
+        let options = TargetConnectionOptions::new(None)
+            .expect("options")
+            .with_windows_sspi()
+            .expect("Windows SSPI");
+        store.insert_connection_options(jti, options, time::Duration::minutes(5));
+        let entry = store.take(jti).expect("entry");
+
+        let injection = CredentialInjection::from_provisioned(jti, entry, true)
+            .expect("prepared")
+            .register_if_kerberos(&SyntheticKdcRegistry::new(), 1);
+
+        assert_eq!(injection.target_ssp(), TargetSsp::WindowsSspi);
+        assert!(!injection.uses_kerberos());
+    }
+
     #[test]
     fn provisioned_krb_kdc_is_carried_on_kerberos_injection() {
         // Pins provision → from_provisioned → target_kdc for the CredSSP client leg.
@@ -1162,8 +1262,8 @@ mod tests {
             .register_if_kerberos(&SyntheticKdcRegistry::new(), 1);
 
         assert_eq!(
-            injection.as_kerberos().expect("kerberos").target_kdc().as_str(),
-            "tcp://dc.example:88",
+            injection.as_kerberos().expect("kerberos").target_kdc().map(Url::as_str),
+            Some("tcp://dc.example:88"),
             "provisioned krb_kdc must be the URL CredSSP will use as kdc_proxy_url",
         );
     }

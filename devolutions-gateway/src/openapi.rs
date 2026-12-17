@@ -492,7 +492,15 @@ struct TargetConnectionOptions {
     /// Kerberos KDC address for the target-side CredSSP connection.
     ///
     /// Format: `<scheme>://<host>:<port>` (port is required). Supported schemes are `tcp` and `udp`.
+    ///
+    /// Required for Kerberos credential injection unless `windows_sspi` is set, in which case it is ignored.
     krb_kdc: Option<String>,
+    /// Authenticate the target-side CredSSP connection with Windows SSPI instead of the built-in provider.
+    ///
+    /// Windows locates the KDC and applies the host's Kerberos policy, such as FAST armoring, which
+    /// requires a domain-joined Gateway host. Rejected when Gateway does not run on Windows.
+    /// Defaults to `false`.
+    windows_sspi: Option<bool>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

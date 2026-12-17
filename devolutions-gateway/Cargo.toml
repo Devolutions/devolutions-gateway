@@ -145,7 +145,13 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 rustls-cng = { version = "0.5", default-features = false, features = ["logging", "tls12", "aws-lc-rs"] }
 sysevent-winevent.path = "../crates/sysevent-winevent"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security_Authentication_Identity",
+  "Win32_Security_Credentials",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Rpc",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0"
