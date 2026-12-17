@@ -1,10 +1,11 @@
-import { Directive } from '@angular/core';
+import { Directive, inject } from '@angular/core';
 import { ToolbarSessionInfo } from '@shared/components/floating-session-toolbar/models/session-info.model';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ComponentStatus } from '@shared/models/component-status.model';
 import { ToastMessageOptions } from 'primeng/api';
 import { BaseSessionComponent } from '../models/web-session.model';
 import { AnalyticService, ConnectionIdentifier, ProtocolString } from '../services/analytic.service';
+import { HostnameHistoryService } from '../services/hostname-history.service';
 
 export interface WebComponentReady {
   webComponentReady(event: Event, webSessionId: string): void;
@@ -18,6 +19,8 @@ export abstract class WebClientBaseComponent extends BaseSessionComponent {
   sessionTerminationMessage: ToastMessageOptions;
 
   analyticHandle: ConnectionIdentifier;
+
+  private hostnameHistoryService = inject(HostnameHistoryService);
 
   currentStatus: ComponentStatus = {
     id: undefined,
@@ -49,6 +52,13 @@ export abstract class WebClientBaseComponent extends BaseSessionComponent {
     this.hideSpinnerOnly = true;
     this.gatewayAlertMessageService.addSuccess(message);
     this.analyticHandle = this.analyticService.sendOpenEvent(this.getProtocol());
+  }
+
+  /** Adds the hostname to the connection form's suggestions. Call only once the connection succeeded. */
+  protected rememberHostname(hostname: string | undefined): void {
+    if (hostname) {
+      this.hostnameHistoryService.add(hostname);
+    }
   }
 
   protected webClientSuccess(message: string): void {

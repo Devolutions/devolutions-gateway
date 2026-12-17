@@ -401,6 +401,10 @@ export abstract class DesktopWebClientBaseComponent<TFormData extends DesktopFor
     this.remoteClient.setVisibility(true);
     void this.webSessionService.updateWebSessionIcon(this.webSessionId, this.webSessionIcon);
     this.webClientConnectionSuccess();
+    // UNTESTED: the hostname is saved only once the session has started, so hosts that failed to connect are not suggested.
+    // Keep this call out of any code that runs before connect() resolves.
+    // There is no form data when the session was opened from an `.rdp` config.
+    this.rememberHostname(this.formData?.hostname);
     this.initializeStatus();
   }
 

@@ -288,6 +288,9 @@ export class WebClientActiveDirectoryComponent extends WebClientBaseComponent im
     void this.webSessionService.updateWebSessionIcon(this.webSessionId, DVL_ACTIVE_DIRECTORY_ICON);
     this.initializeStatus();
     this.handleConnectionSuccess();
+    // UNTESTED: the hostname is saved only on the `Connected` event, so hosts that failed to connect are not suggested.
+    // Keep this call out of any code that runs before that event.
+    this.rememberHostname(this.formData.hostname);
   }
 
   private handleSessionTerminated(message: string): void {

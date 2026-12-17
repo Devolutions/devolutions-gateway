@@ -15,18 +15,18 @@ import { NetScanEntry, NetScanService } from '@gateway/shared/services/net-scan.
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { Protocol, WebClientProtocol } from '@shared/enums/web-client-protocol.enum';
-import { AutoCompleteInput, HostnameObject } from '@shared/interfaces/forms.interfaces';
+import { HostnameObject } from '@shared/interfaces/forms.interfaces';
 import { SelectItemWithTooltip } from '@shared/interfaces/select-item-tooltip.interface';
 import { ComponentStatus } from '@shared/models/component-status.model';
 import { BaseSessionComponent, SessionType, WebSession } from '@shared/models/web-session.model';
-import { StorageService } from '@shared/services/utils/storage.service';
+import { HostnameHistoryService } from '@shared/services/hostname-history.service';
 import { UtilsService } from '@shared/services/utils.service';
 import { DefaultLdapPort, DefaultLdapsPort } from '@shared/services/web-client.service';
 import { WebFormService } from '@shared/services/web-form.service';
 import { WebSessionService } from '@shared/services/web-session.service';
 import type { ToastMessageOptions } from 'primeng/api';
 import { AutoComplete } from 'primeng/autocomplete';
-import { EMPTY, forkJoin, from, Observable, of } from 'rxjs';
+import { EMPTY, from, Observable, of } from 'rxjs';
 import { catchError, startWith, switchMap, takeUntil } from 'rxjs/operators';
 
 const FullScreenRefusedMessage =
@@ -57,7 +57,6 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
 
   messages: ToastMessageOptions[] = [];
 
-  hostnames: HostnameObject[] = [];
   filteredHostnames: HostnameObject[] = [];
 
   formData: unknown;
@@ -72,7 +71,7 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
     private fb: FormBuilder,
     private formService: WebFormService,
     protected webSessionService: WebSessionService,
-    private storageService: StorageService,
+    private hostnameHistoryService: HostnameHistoryService,
     private netscanService: NetScanService,
     protected utils: UtilsService,
     private gatewayAlertMessageService: GatewayAlertMessageService,
@@ -122,9 +121,7 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
           return EMPTY;
         }),
       )
-      .subscribe((webSession) => {
-        this.addHostnameToStorage(webSession?.data?.hostname);
-      });
+      .subscribe();
   }
 
   private async enterFullScreen(): Promise<void> {
@@ -140,7 +137,7 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
   }
 
   isHostnamesExists(): boolean {
-    return this.hostnames?.length > 0;
+    return this.hostnameHistoryService.hostnames.length > 0;
   }
 
   /**
@@ -167,8 +164,9 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
     const query = event.query.toLowerCase();
 
     Promise.resolve().then(() => {
-      this.filteredHostnames =
-        this.hostnames?.filter((hostnameObj) => hostnameObj.hostname.toLowerCase().startsWith(query)) || [];
+      this.filteredHostnames = this.hostnameHistoryService.hostnames.filter((hostnameObj) =>
+        hostnameObj.hostname.toLowerCase().startsWith(query),
+      );
     });
   }
 
@@ -203,20 +201,16 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
         switchMap((formGroup: FormGroup<unknown>) => {
           this.connectSessionForm = formGroup;
 
-          return forkJoin({
-            protocolOptions: this.formService.getProtocolOptions(),
-            hostnames: this.getHostnames(),
-          });
+          return this.formService.getProtocolOptions();
         }),
         catchError((error) => {
           console.error('Initialization failed', error);
-          return of({ protocolOptions: [], hostnames: [] });
+          return of([]);
         }),
       )
       .subscribe({
-        next: ({ protocolOptions, hostnames }) => {
+        next: (protocolOptions) => {
           this.protocolOptions = protocolOptions;
-          this.hostnames = hostnames ?? [];
 
           this.subscribeToProtocolChanges();
           this.updateProtocolTooltip();
@@ -234,42 +228,6 @@ export class WebClientFormComponent extends BaseSessionComponent implements OnIn
 
     const formGroup = this.fb.group(formControls);
     return of(formGroup);
-  }
-
-  private getHostnames(): Observable<HostnameObject[]> {
-    return of(this.storageService.getItem<AutoCompleteInput[]>('hostnames'));
-  }
-
-  private isHostnameInArray(hostname: string, array: AutoCompleteInput[] = []): boolean {
-    return array.some((obj) => obj.hostname === hostname);
-  }
-
-  private processHostnameInput(input: string | AutoCompleteInput): AutoCompleteInput {
-    return typeof input === 'string' ? { hostname: input } : input;
-  }
-
-  private addHostnameToStorage(hostname: string): void {
-    try {
-      if (!hostname) {
-        return;
-      }
-
-      const hostnameObj: AutoCompleteInput = this.processHostnameInput(hostname);
-      const hostnames: AutoCompleteInput[] = this.storageService.getItem<AutoCompleteInput[]>('hostnames') ?? [];
-
-      if (!this.isHostnameInArray(hostnameObj.hostname, hostnames)) {
-        hostnames.push(hostnameObj);
-        this.storageService.setItem('hostnames', hostnames);
-        this.populateHostnameList();
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  }
-
-  private populateHostnameList(): Observable<void> {
-    this.hostnames = this.storageService.getItem<AutoCompleteInput[]>('hostnames') ?? [];
-    return of(undefined);
   }
 
   private updateProtocolTooltip(value?): void {

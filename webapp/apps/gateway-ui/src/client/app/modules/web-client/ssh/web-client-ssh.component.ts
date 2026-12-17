@@ -121,7 +121,9 @@ export class WebClientSshComponent
           return EMPTY;
         }),
       )
-      .subscribe();
+      // UNTESTED: the hostname is saved only once connect() resolves, meaning the login succeeded and the terminal opened.
+      // Do not move this to the `connected` status, which does not guarantee that.
+      .subscribe(() => this.rememberHostname(this.formData.hostname));
   }
 
   private callConnect(connectionParameters: SshConnectionParameters) {
