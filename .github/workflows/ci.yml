@@ -521,6 +521,7 @@ jobs:
             TESTSUITE_AGENT_BIN = Select-Executable $Artifacts 'devolutions-agent' $false
             TESTSUITE_AGENT_IDENTITY_MOCK_BIN = Select-Executable $Artifacts 'agent-identity-mock' $false
             TESTSUITE_AGENT_IDENTITY_CONFORMANCE_BIN = Select-Executable $Artifacts 'agent-identity-conformance' $false
+            TESTSUITE_CREDENTIAL_INJECTION_MOCK_BIN = Select-Executable $Artifacts 'credential-injection-mock' $false
             TESTSUITE_JETSOCAT_BIN = Select-Executable $Artifacts 'jetsocat' $false
             INTEGRATION_TESTS_BIN = Select-Executable $Artifacts 'integration_tests' $true
             DEVICE_KEY_LIB_TESTS_BIN = Select-Executable $Artifacts 'device_key' $true
@@ -539,6 +540,22 @@ jobs:
             Write-Host "$($_.Key)=$($_.Value)"
             "$($_.Key)=$($_.Value)" | Out-File -FilePath $Env:GITHUB_ENV -Append -Encoding utf8
           }
+
+      ## Required by the RDCleanPath credential-injection tests in the testsuite.
+      ## Keep the version in sync with IRONRDP_AGENT_VERSION in testsuite/src/ironrdp_agent.rs.
+      - name: Cache ironrdp-agent
+        id: cache-ironrdp-agent
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/ironrdp-agent
+            ~/.cargo/bin/ironrdp-agent.exe
+          key: ironrdp-agent-0.1.0-${{ runner.os }}
+
+      - name: Install ironrdp-agent
+        if: ${{ steps.cache-ironrdp-agent.outputs.cache-hit != 'true' }}
+        shell: pwsh
+        run: cargo install ironrdp-agent --version 0.1.0 --locked
 
       - name: Tests
         run: ./ci/tlk.ps1 test -Platform ${{ matrix.os }} -Architecture ${{ matrix.arch }} -CargoProfile 'dev'
