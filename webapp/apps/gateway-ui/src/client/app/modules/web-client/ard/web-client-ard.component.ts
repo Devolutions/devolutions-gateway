@@ -246,7 +246,7 @@ export class WebClientArdComponent
   // ── ARD display handlers ──────────────────────────────────────────────────
   onArdDisplayChange(id: string): void {
     const requested = this.ardDisplays?.displays.find((display) => String(display.id) === id);
-    if (!requested || this.ardDisplayPending !== undefined) {
+    if (!requested || requested.id === this.ardDisplays?.currentId || this.ardDisplayPending !== undefined) {
       return;
     }
     this.setArdDisplayPending(requested.id);
