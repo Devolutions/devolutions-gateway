@@ -8,15 +8,17 @@ It is also the only artifact the mock authority shares with the agent.
 
 ## Payloads
 
-| Payload          | Direction                        | Purpose                                                                           |
-| ---------------- | -------------------------------- | --------------------------------------------------------------------------------- |
-| `Challenge`      | Authority → agent, first message | Fresh random bytes, so captured opening headers can't authenticate another stream |
-| `Hello`          | Agent → authority                | Metadata, capabilities, applied-state versions, proof of key possession           |
-| `Welcome`        | Authority → agent                | The stream is authenticated; carries the server time                              |
-| `Ack`            | Both                             | Acknowledgement                                                                   |
-| `RenewRequested` | Authority → agent                | Renew now                                                                         |
-| `Reconnect`      | Authority → agent                | Reopen the stream                                                                 |
-| `ConfigUpdate`   | Authority → agent                | A newer config revision                                                           |
+| Payload                   | Direction                        | Purpose                                                                                  |
+| ------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------- |
+| `Challenge`               | Authority → agent, first message | Fresh random bytes, so captured opening headers can't authenticate another stream        |
+| `Hello`                   | Agent → authority                | Metadata, capabilities, applied-state versions, proof of key possession                  |
+| `Welcome`                 | Authority → agent                | The stream is authenticated; carries the server time                                     |
+| `Ack`                     | Both                             | Acknowledgement                                                                          |
+| `RenewRequested`          | Authority → agent                | Renew now                                                                                |
+| `Reconnect`               | Authority → agent                | Reopen the stream                                                                        |
+| `ConfigUpdate`            | Authority → agent                | A newer config revision                                                                  |
+| `DeviceManagementRequest` | Authority → agent                | A device management request: inventory, package operation, catalog or UniGetUI discovery |
+| `DeviceManagementReport`  | Agent → authority                | The answer to a device management request, correlated to it                              |
 
 ## Design decisions
 
