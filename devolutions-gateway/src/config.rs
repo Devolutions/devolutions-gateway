@@ -1202,15 +1202,25 @@ pub mod dto {
         pub tls_verify_strict: Option<bool>,
 
         /// Certificate to use for CredSSP credential injection (overrides TLS certificate)
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "CredSspCertificateFile",
+            alias = "CredsspCertificateFile",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub credssp_certificate_file: Option<Utf8PathBuf>,
 
         /// Private key to use for CredSSP credential injection (overrides TLS private key)
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "CredSspPrivateKeyFile",
+            alias = "CredsspPrivateKeyFile",
+            skip_serializing_if = "Option::is_none"
+        )]
         pub credssp_private_key_file: Option<Utf8PathBuf>,
 
         /// Password to use for decrypting the CredSSP private key
         #[serde(
+            rename = "CredSspPrivateKeyPassword",
+            alias = "CredsspPrivateKeyPassword",
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_opt_secret_string"
         )]
@@ -1785,6 +1795,70 @@ mod tests {
             },
             false,
         )?;
+        Ok(())
+    }
+
+    // oracle: regression DGW-564
+    // The key spellings come from README.md and config_schema.json, not from the model.
+    #[rstest::rstest]
+    #[case::documented("CredSspCertificateFile", "CredSspPrivateKeyFile", "CredSspPrivateKeyPassword")]
+    #[case::legacy("CredsspCertificateFile", "CredsspPrivateKeyFile", "CredsspPrivateKeyPassword")]
+    fn credssp_keys_are_read_under_both_spellings(
+        #[case] certificate_key: &str,
+        #[case] private_key_key: &str,
+        #[case] password_key: &str,
+    ) -> anyhow::Result<()> {
+        let json = serde_json::json!({
+            certificate_key: "credssp.pem",
+            private_key_key: "credssp.key",
+            password_key: "hunter2",
+        });
+
+        let conf_file: dto::ConfFile = serde_json::from_value(json)?;
+
+        assert_eq!(
+            conf_file.credssp_certificate_file.as_deref(),
+            Some("credssp.pem".as_ref())
+        );
+        assert_eq!(
+            conf_file.credssp_private_key_file.as_deref(),
+            Some("credssp.key".as_ref())
+        );
+        assert_eq!(
+            conf_file
+                .credssp_private_key_password
+                .as_ref()
+                .map(|password| password.expose_secret()),
+            Some("hunter2")
+        );
+        assert!(
+            conf_file.rest.is_empty(),
+            "unexpected unknown keys: {:?}",
+            conf_file.rest
+        );
+        Ok(())
+    }
+
+    // oracle: regression DGW-564
+    // The key spellings come from README.md and config_schema.json, not from the model.
+    #[test]
+    fn credssp_keys_are_written_under_the_documented_spelling() -> anyhow::Result<()> {
+        let conf_file: dto::ConfFile = serde_json::from_value(serde_json::json!({
+            "CredSspCertificateFile": "credssp.pem",
+            "CredSspPrivateKeyFile": "credssp.key",
+            "CredSspPrivateKeyPassword": "hunter2",
+        }))?;
+
+        let written = serde_json::to_value(&conf_file)?;
+
+        assert_eq!(written["CredSspCertificateFile"], "credssp.pem");
+        assert_eq!(written["CredSspPrivateKeyFile"], "credssp.key");
+        assert_eq!(written["CredSspPrivateKeyPassword"], "hunter2");
+        let object = written.as_object().context("ConfFile serializes to an object")?;
+        assert!(
+            !object.keys().any(|key| key.starts_with("Credssp")),
+            "legacy spelling written: {object:?}"
+        );
         Ok(())
     }
 }
