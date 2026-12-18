@@ -39,7 +39,7 @@ depending on your platform:
 | -------------- | --------------------------------------------------- |
 | Windows        | `%ProgramData%\Devolutions\Gateway\`                |
 | Linux          | `/etc/devolutions-gateway/`                         |
-| macOS (Darwin) | `/Library/Application Support/devolutions-gateway/` |
+| macOS (Darwin) | `/Library/Application Support/Devolutions Gateway/` |
 
 This path may be overridden using the `DGATEWAY_CONFIG_PATH` environment variable.
 
