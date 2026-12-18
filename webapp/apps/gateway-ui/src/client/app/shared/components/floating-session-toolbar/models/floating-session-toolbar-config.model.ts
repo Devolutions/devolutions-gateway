@@ -58,7 +58,25 @@ export interface ToolbarModeToggle {
   options: ToolbarModeOption[];
 }
 
-/** Read-only icon indicator rendered after the mode toggle. */
+/** One option of the toolbar select. */
+export interface ToolbarSelectOption {
+  id: string;
+  label: string;
+  /** Secondary text shown after the label, e.g. a resolution. */
+  detail?: string;
+  active: boolean;
+}
+
+/** Optional dropdown rendered after the mode toggle, e.g. a protocol's displays; its button shows the active option. */
+export interface ToolbarSelect {
+  ariaLabel: string;
+  /** Icon classes shown before the active option, e.g. 'dvl-icon dvl-icon-monitor-session'. */
+  icon?: string;
+  options: ToolbarSelectOption[];
+  enabled: boolean;
+}
+
+/** Read-only icon indicator rendered after the mode toggle and the select. */
 export interface ToolbarStatusBadge {
   id: string;
   /** Accessible name; the indicator shows only the icon. */

@@ -148,3 +148,25 @@
 .toolbar-button-close:hover { background: var(--toolbar-close-hover-bg); }
 
 
+// ── Select ───────────────────────────────────────────────────────────────────
+// Natural width: icon, active option label and caret
+.toolbar-select-button {
+  width: auto;
+  min-width: 36px;
+  gap: 6px;
+  padding: 0 8px;
+
+  // Outranks the 18px icon size of `.toolbar-button i`.
+  .toolbar-select-caret {
+    font-size: 10px;
+  }
+}
+
+.toolbar-select-label {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--toolbar-font-family);
+  font-size: 12px;
+}

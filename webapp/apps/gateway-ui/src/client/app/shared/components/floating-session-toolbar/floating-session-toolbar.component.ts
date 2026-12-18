@@ -20,6 +20,8 @@ import {
   ToolbarModeOption,
   ToolbarModeToggle,
   ToolbarPosition,
+  ToolbarSelect,
+  ToolbarSelectOption,
   ToolbarStatusBadge,
   WheelSpeedControl,
 } from './models/floating-session-toolbar-config.model';
@@ -119,6 +121,23 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   @Input() modeToggle: ToolbarModeToggle | null = null;
   @Input() statusBadges: ToolbarStatusBadge[] = [];
 
+  // ── Select ────────────────────────────────────────────────────────────────
+  // Removing or disabling the select closes its list, so a list the user can't see never holds the toolbar visible.
+  @Input() set select(value: ToolbarSelect | null) {
+    this.selectInput = value;
+    if (!value?.enabled) {
+      this.showSelectList = false;
+    }
+  }
+  get select(): ToolbarSelect | null {
+    return this.selectInput;
+  }
+  private selectInput: ToolbarSelect | null = null;
+
+  @ViewChild('selectButton') private selectButton?: ElementRef<HTMLButtonElement>;
+  // Aligns the list with its button: `left` on a horizontal toolbar, `top` on a vertical one.
+  protected selectListOffset: { left: number | null; top: number | null } = { left: null, top: null };
+
   // ── Session actions ───────────────────────────────────────────────────────
   @Input() sessionActions: ToolbarAction[] = [];
 
@@ -165,6 +184,8 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   @Output() readonly ctrlAltDelPress = new EventEmitter<void>();
   /** Emits the id of the mode-toggle option the user picked; the host decides whether it becomes active. */
   @Output() readonly modeToggleChange = new EventEmitter<string>();
+  /** Emits the id of the select option the user picked; the host decides whether it becomes active. */
+  @Output() readonly selectChange = new EventEmitter<string>();
 
   // Settings-change events — emitted whenever the user toggles a setting so
   // the host component can react (e.g. call setKeyboardUnicodeMode).
@@ -179,6 +200,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   // More-options dropdown
   protected showMenu = false;
   protected showSessionInfoPopover = false;
+  protected showSelectList = false;
 
   // Dropdown settings state (mirrors demo)
   autoHide = false;
@@ -290,8 +312,67 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
     }
   }
 
+  protected get activeSelectOption(): ToolbarSelectOption | undefined {
+    return this.select?.options.find((option) => option.active);
+  }
+
+  protected get selectButtonTitle(): string {
+    const select = this.select;
+    const active = this.activeSelectOption;
+    if (!select || !active) {
+      return select?.ariaLabel ?? '';
+    }
+    const title = `${select.ariaLabel}: ${active.label}`;
+    return active.detail ? `${title} (${active.detail})` : title;
+  }
+
+  toggleSelectList(): void {
+    this.showMenu = false;
+    this.showSessionInfoPopover = false;
+    this.showSelectList = !this.showSelectList;
+    if (this.showSelectList) {
+      const button = this.selectButton?.nativeElement;
+      this.selectListOffset = {
+        left: button && !this.isVertical ? button.offsetLeft : null,
+        top: button && this.isVertical ? button.offsetTop : null,
+      };
+      // Opening the list: keep toolbar visible, cancel any pending hide
+      this.autoHideTriggered = false;
+      this.clearHideTimeout();
+    }
+  }
+
+  chooseSelectOption(option: ToolbarSelectOption): void {
+    this.showSelectList = false;
+    // The picked option leaves the page with the list, so focus returns to the button.
+    this.selectButton?.nativeElement.focus();
+    if (!option.active) {
+      this.selectChange.emit(option.id);
+    }
+  }
+
+  @HostListener('document:keydown.escape')
+  onEscape(): void {
+    if (this.showSelectList) {
+      this.showSelectList = false;
+      this.selectButton?.nativeElement.focus();
+    }
+  }
+
+  // An open menu or select list keeps the toolbar visible under auto-hide.
+  private get isPopupOpen(): boolean {
+    return this.showMenu || this.showSelectList;
+  }
+
+  private closePopups(): void {
+    this.showMenu = false;
+    this.showSelectList = false;
+    this.showSessionInfoPopover = false;
+  }
+
   toggleMenu(): void {
     this.showSessionInfoPopover = false;
+    this.showSelectList = false;
     this.showMenu = !this.showMenu;
     if (this.showMenu) {
       // Opening menu: keep toolbar visible, cancel any pending hide
@@ -306,6 +387,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
     }
 
     this.showMenu = false;
+    this.showSelectList = false;
     this.showSessionInfoPopover = !this.showSessionInfoPopover;
     this.sessionInfoPress.emit();
   }
@@ -474,7 +556,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
   }
 
   onToolbarMouseLeave(): void {
-    if (!this.autoHide || this.showMenu) return;
+    if (!this.autoHide || this.isPopupOpen) return;
     this.scheduleHide();
   }
 
@@ -495,18 +577,14 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
     if (shouldShow) {
       this.autoHideTriggered = false;
       this.clearHideTimeout();
-    } else if (this.hideTimeout === null && !this.showMenu) {
+    } else if (this.hideTimeout === null && !this.isPopupOpen) {
       this.scheduleHide();
     }
   }
   @HostListener('document:mousedown', ['$event'])
   onDocumentMousedown(event: MouseEvent): void {
-    if (this.showMenu && !this.elementRef.nativeElement.contains(event.target)) {
-      this.showMenu = false;
-    }
-
-    if (this.showSessionInfoPopover && !this.elementRef.nativeElement.contains(event.target)) {
-      this.showSessionInfoPopover = false;
+    if (!this.elementRef.nativeElement.contains(event.target)) {
+      this.closePopups();
     }
   }
 
@@ -526,8 +604,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
     event.preventDefault();
     event.stopPropagation();
     (event.currentTarget as HTMLElement | null)?.setPointerCapture(event.pointerId);
-    this.showMenu = false; // close menu if open before drag captures all input
-    this.showSessionInfoPopover = false;
+    this.closePopups(); // close popups before drag captures all input
 
     const toolbarEl = this.toolbarEl?.nativeElement;
     if (!toolbarEl) return;
