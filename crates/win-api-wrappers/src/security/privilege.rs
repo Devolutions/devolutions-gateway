@@ -178,9 +178,18 @@ pub fn find_token_with_privilege(privilege: LUID) -> anyhow::Result<Option<Token
 }
 
 /// Privileges that live [`SharedPrivileges`] guards keep enabled on the process token.
-///
-/// INVARIANT: one entry per privilege that at least one live guard holds, so `guards` is never 0.
-static HELD_PRIVILEGES: Mutex<Vec<HeldPrivilege>> = Mutex::new(Vec::new());
+static HELD_PRIVILEGES: Mutex<HeldPrivileges> = Mutex::new(HeldPrivileges {
+    entries: Vec::new(),
+    token: None,
+});
+
+struct HeldPrivileges {
+    /// INVARIANT: one entry per privilege that at least one live guard holds, so `guards` is never 0.
+    entries: Vec<HeldPrivilege>,
+    /// The process token, open while `entries` is not empty.
+    /// The last guard restores the privileges with it, because a thread that impersonates a user may not be allowed to open the process token again.
+    token: Option<Token>,
+}
 
 struct HeldPrivilege {
     luid: LUID,
@@ -221,40 +230,25 @@ impl SharedPrivileges {
         let first_held: Vec<LUID> = luids
             .iter()
             .copied()
-            .filter(|luid| !held.iter().any(|entry| entry.luid == *luid))
+            .filter(|luid| !held.entries.iter().any(|entry| entry.luid == *luid))
             .collect();
 
         if !first_held.is_empty() {
-            let mut token = process_token()?;
-            let current = token.privileges().context("query process token privileges")?;
+            let mut token = match held.token.take() {
+                Some(token) => token,
+                None => process_token()?,
+            };
 
-            let mut to_enable = Vec::new();
-            let mut entries = Vec::with_capacity(first_held.len());
+            let result = enable_first_held(&mut token, first_held);
 
-            for luid in first_held {
-                let enabled = current.as_slice().iter().any(|privilege| {
-                    privilege.Luid == luid && privilege.Attributes.0 & Security::SE_PRIVILEGE_ENABLED.0 != 0
-                });
-
-                if !enabled {
-                    to_enable.push(luid);
-                }
-
-                entries.push(HeldPrivilege {
-                    luid,
-                    guards: 0,
-                    was_disabled: !enabled,
-                });
+            if result.is_ok() || !held.entries.is_empty() {
+                held.token = Some(token);
             }
 
-            token
-                .adjust_privileges(&TokenPrivilegesAdjustment::Enable(to_enable))
-                .context("enable privileges on the process token")?;
-
-            held.extend(entries);
+            held.entries.extend(result?);
         }
 
-        for entry in held.iter_mut().filter(|entry| luids.contains(&entry.luid)) {
+        for entry in held.entries.iter_mut().filter(|entry| luids.contains(&entry.luid)) {
             entry.guards += 1;
         }
 
@@ -267,7 +261,7 @@ impl Drop for SharedPrivileges {
         let mut held = lock_held_privileges();
         let mut to_disable = Vec::new();
 
-        held.retain_mut(|entry| {
+        held.entries.retain_mut(|entry| {
             if !self.luids.contains(&entry.luid) {
                 return true;
             }
@@ -286,27 +280,61 @@ impl Drop for SharedPrivileges {
             }
         });
 
-        if to_disable.is_empty() {
-            return;
+        if !to_disable.is_empty() {
+            // The lock is still held, so no other guard can observe or change the privileges in between.
+            let result = match held.token.as_mut() {
+                Some(token) => token
+                    .adjust_privileges(&TokenPrivilegesAdjustment::Disable(to_disable))
+                    .context("disable privileges on the process token"),
+                None => Err(anyhow::anyhow!("the process token is not open")),
+            };
+
+            if let Err(error) = result {
+                error!(
+                    error = format!("{error:#}"),
+                    "Failed to restore process token privileges"
+                );
+            }
         }
 
-        // The lock is still held, so no other guard can observe or change the privileges in between.
-        let result = process_token().and_then(|mut token| {
-            token
-                .adjust_privileges(&TokenPrivilegesAdjustment::Disable(to_disable))
-                .context("disable privileges on the process token")
-        });
-
-        if let Err(error) = result {
-            error!(
-                error = format!("{error:#}"),
-                "Failed to restore process token privileges"
-            );
+        if held.entries.is_empty() {
+            held.token = None;
         }
     }
 }
 
-fn lock_held_privileges() -> MutexGuard<'static, Vec<HeldPrivilege>> {
+/// Enables the privileges in `first_held` that are disabled on `token`, and returns their entries, with no guard counted yet.
+fn enable_first_held(token: &mut Token, first_held: Vec<LUID>) -> anyhow::Result<Vec<HeldPrivilege>> {
+    let current = token.privileges().context("query process token privileges")?;
+
+    let mut to_enable = Vec::new();
+    let mut entries = Vec::with_capacity(first_held.len());
+
+    for luid in first_held {
+        let enabled = current
+            .as_slice()
+            .iter()
+            .any(|privilege| privilege.Luid == luid && privilege.Attributes.0 & Security::SE_PRIVILEGE_ENABLED.0 != 0);
+
+        if !enabled {
+            to_enable.push(luid);
+        }
+
+        entries.push(HeldPrivilege {
+            luid,
+            guards: 0,
+            was_disabled: !enabled,
+        });
+    }
+
+    token
+        .adjust_privileges(&TokenPrivilegesAdjustment::Enable(to_enable))
+        .context("enable privileges on the process token")?;
+
+    Ok(entries)
+}
+
+fn lock_held_privileges() -> MutexGuard<'static, HeldPrivileges> {
     // Each critical section leaves the list consistent before anything in it can panic.
     HELD_PRIVILEGES.lock().unwrap_or_else(PoisonError::into_inner)
 }

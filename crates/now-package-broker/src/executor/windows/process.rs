@@ -1549,12 +1549,11 @@ pub(in crate::executor::windows) mod tests {
     #[test]
     #[ignore = "requires LocalSystem in session 0 and a user logged on to an active session"]
     fn local_system_captures_a_child_spawned_into_a_user_session() {
-        use win_api_wrappers::security::privilege;
+        use win_api_wrappers::security::privilege::{self, SharedPrivileges};
         use win_api_wrappers::wts;
         use windows::Win32::Security::TOKEN_QUERY;
 
         use super::super::token::{detect_running_as_system, duplicate_as_primary, user_session_token};
-        use win_api_wrappers::security::privilege::SharedPrivileges;
 
         assert!(detect_running_as_system(), "this test must run as LocalSystem");
         let own_session = Process::current_process()

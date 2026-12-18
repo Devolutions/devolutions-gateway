@@ -99,9 +99,24 @@ impl Elevator for LocalAdminElevator {
 
 #[cfg(test)]
 mod tests {
+    use win_api_wrappers::process::Process;
+    use win_api_wrappers::token::TokenPrivilegesAdjustment;
     use win_api_wrappers::wts;
 
     use super::*;
+
+    fn process_tcb_enabled() -> bool {
+        let tcb = privilege::lookup_privilege_value(None, privilege::SE_TCB_NAME).expect("look up SeTcbPrivilege");
+
+        Process::current_process()
+            .token(Security::TOKEN_QUERY)
+            .expect("open the process token")
+            .privileges()
+            .expect("query the process token privileges")
+            .as_slice()
+            .iter()
+            .any(|held| held.Luid == tcb && held.Attributes.0 & Security::SE_PRIVILEGE_ENABLED.0 != 0)
+    }
 
     /// Requires LocalSystem and a user logged on to an active session.
     /// The CI step `Run PEDM elevation test as LocalSystem` in `.github/workflows/ci.yml` runs it with PsExec.
@@ -120,6 +135,20 @@ mod tests {
                 .expect("no active user session");
             Token::for_session(session_id).expect("query the session user token")
         };
+
+        assert!(
+            process_tcb_enabled(),
+            "the guard must leave SeTcbPrivilege enabled, as LocalSystem has it"
+        );
+
+        // Code outside the guard may still turn the privilege off: the elevator must enable it itself.
+        let tcb = privilege::lookup_privilege_value(None, privilege::SE_TCB_NAME).expect("look up SeTcbPrivilege");
+        Process::current_process()
+            .token(Security::TOKEN_ADJUST_PRIVILEGES | Security::TOKEN_QUERY)
+            .expect("open the process token")
+            .adjust_privileges(&TokenPrivilegesAdjustment::Disable(vec![tcb]))
+            .expect("disable SeTcbPrivilege");
+        assert!(!process_tcb_enabled());
 
         let elevator = LocalAdminElevator::new(b"DevoPEDM", LUID::default());
         let admin_token = elevator
