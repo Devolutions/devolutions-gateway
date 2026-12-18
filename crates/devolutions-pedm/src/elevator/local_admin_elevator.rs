@@ -10,7 +10,7 @@ use win_api_wrappers::identity::sid::{Sid, SidAndAttributes};
 use win_api_wrappers::raw::Win32::Foundation::LUID;
 use win_api_wrappers::raw::Win32::Security;
 use win_api_wrappers::raw::Win32::System::SystemServices;
-use win_api_wrappers::security::privilege::DEFAULT_ADMIN_PRIVILEGES;
+use win_api_wrappers::security::privilege::{self, DEFAULT_ADMIN_PRIVILEGES, SharedPrivileges};
 use win_api_wrappers::token::Token;
 
 use crate::elevator::Elevator;
@@ -81,6 +81,10 @@ impl Elevator for LocalAdminElevator {
         )
         .context("create token")?;
 
+        // Setting a token's session ID requires SeTcbPrivilege enabled on the process token.
+        // Take it explicitly rather than rely on the service account enabling it by default.
+        let _tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("enable SeTcbPrivilege")?;
+
         admin_token
             .set_session_id(token.session_id()?)
             .context("set session ID on admin token")?;
@@ -90,5 +94,41 @@ impl Elevator for LocalAdminElevator {
             .context("set mandatory policy on admin token")?;
 
         Ok(admin_token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use win_api_wrappers::wts;
+
+    use super::*;
+
+    /// Requires LocalSystem and a user logged on to an active session.
+    /// The CI step `Run PEDM elevation test as LocalSystem` in `.github/workflows/ci.yml` runs it with PsExec.
+    // oracle: regression DGW-582
+    #[test]
+    #[ignore = "requires LocalSystem and a user logged on to an active session"]
+    fn local_system_elevates_a_session_user_after_a_tcb_guard_drops() {
+        // As the session manager does before PEDM gets a request, take the session user's token under a guard, then drop the guard.
+        let user_token = {
+            let _tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).expect("enable SeTcbPrivilege");
+            let session_id = wts::get_sessions()
+                .expect("enumerate WTS sessions")
+                .iter()
+                .find(|session| session.session_id != 0 && session.state == wts::WTSConnectState::Active)
+                .map(|session| session.session_id)
+                .expect("no active user session");
+            Token::for_session(session_id).expect("query the session user token")
+        };
+
+        let elevator = LocalAdminElevator::new(b"DevoPEDM", LUID::default());
+        let admin_token = elevator
+            .elevate_token(&user_token)
+            .expect("elevate the session user token");
+
+        assert_eq!(
+            admin_token.session_id().expect("query the admin token session"),
+            user_token.session_id().expect("query the user token session")
+        );
     }
 }

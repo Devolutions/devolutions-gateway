@@ -20,6 +20,7 @@ use win_api_wrappers::raw::Win32::Security::{LOGON32_LOGON_INTERACTIVE, WinBuilt
 use win_api_wrappers::raw::Win32::System::SystemServices::{
     SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_LOGON_ID, SE_GROUP_MANDATORY, SE_GROUP_OWNER,
 };
+use win_api_wrappers::security::privilege::{self, SharedPrivileges};
 use win_api_wrappers::str::U16CString;
 use win_api_wrappers::token::Token;
 use win_api_wrappers::token_groups::TokenGroups;
@@ -118,6 +119,11 @@ impl Elevator for VirtualAccountElevator {
     /// https://posts.specterops.io/getting-intune-with-bugs-and-tokens-a-journey-through-epm-013b431e7f49
     /// consent.exe!CuipCreateAutomaticAdminAccount
     fn elevate_token(&self, token: &Token) -> anyhow::Result<Token> {
+        // Creating the virtual account and setting a token's session ID need SeTcbPrivilege enabled on the process token.
+        // UNTESTED: the guard must cover both steps, or they fail once another component has turned the privilege off.
+        // No test runs virtual account elevation; when changing this, elevate with the VirtualAccount method as LocalSystem after a session process has started.
+        let _tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("enable SeTcbPrivilege")?;
+
         let sid = token.sid_and_attributes()?.sid;
 
         if !self.tokens.read().contains_key(&sid) {

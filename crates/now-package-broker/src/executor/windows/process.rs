@@ -1553,8 +1553,8 @@ pub(in crate::executor::windows) mod tests {
         use win_api_wrappers::wts;
         use windows::Win32::Security::TOKEN_QUERY;
 
-        use super::super::privileges::SharedPrivileges;
         use super::super::token::{detect_running_as_system, duplicate_as_primary, user_session_token};
+        use win_api_wrappers::security::privilege::SharedPrivileges;
 
         assert!(detect_running_as_system(), "this test must run as LocalSystem");
         let own_session = Process::current_process()
