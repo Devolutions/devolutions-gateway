@@ -76,6 +76,7 @@ fn hub_sample() -> Sample {
             credssp_certificate_file: None,
             credssp_private_key_file: None,
             credssp_private_key_password: None,
+            credssp_use_windows_sspi: None,
             listeners: vec![
                 ListenerConf {
                     internal_url: "tcp://*:8080".to_owned(),
@@ -135,6 +136,7 @@ fn legacy_sample() -> Sample {
             credssp_certificate_file: None,
             credssp_private_key_file: None,
             credssp_private_key_password: None,
+            credssp_use_windows_sspi: None,
             listeners: vec![],
             subscriber: None,
             log_file: Some("/path/to/log/file.log".into()),
@@ -184,6 +186,7 @@ fn system_store_sample() -> Sample {
             credssp_certificate_file: None,
             credssp_private_key_file: None,
             credssp_private_key_password: None,
+            credssp_use_windows_sspi: None,
             listeners: vec![],
             subscriber: None,
             log_file: None,
@@ -249,6 +252,7 @@ fn standalone_custom_auth_sample() -> Sample {
             credssp_certificate_file: None,
             credssp_private_key_file: None,
             credssp_private_key_password: None,
+            credssp_use_windows_sspi: None,
             listeners: vec![
                 ListenerConf {
                     internal_url: "tcp://*:8080".to_owned(),
@@ -330,6 +334,7 @@ fn standalone_no_auth_sample() -> Sample {
             credssp_certificate_file: None,
             credssp_private_key_file: None,
             credssp_private_key_password: None,
+            credssp_use_windows_sspi: None,
             listeners: vec![
                 ListenerConf {
                     internal_url: "tcp://*:8080".to_owned(),
@@ -411,6 +416,7 @@ fn proxy_sample() -> Sample {
             credssp_certificate_file: None,
             credssp_private_key_file: None,
             credssp_private_key_password: None,
+            credssp_use_windows_sspi: None,
             listeners: vec![
                 ListenerConf {
                     internal_url: "tcp://*:8080".to_owned(),

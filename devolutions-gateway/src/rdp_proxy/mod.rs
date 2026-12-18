@@ -7,6 +7,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use typed_builder::TypedBuilder;
 
 mod credssp;
+#[cfg(windows)]
+mod windows_sspi;
 
 pub(crate) use credssp::{CredsspSession, PreparedCredssp};
 

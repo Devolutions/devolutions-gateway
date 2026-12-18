@@ -110,6 +110,7 @@ impl CredsspSession {
             server_public_key,
             server_security_protocol,
             &credential_injection,
+            conf.credssp_use_windows_sspi,
             &kdc_connector,
         );
 
@@ -221,12 +222,30 @@ async fn perform_credssp_as_client<S>(
     server_public_key: Vec<u8>,
     security_protocol: nego::SecurityProtocol,
     injection: &CredentialInjection,
+    use_windows_sspi: bool,
     kdc_connector: &KdcConnector,
 ) -> anyhow::Result<()>
 where
     S: ironrdp_tokio::FramedRead + ironrdp_tokio::FramedWrite,
 {
     use ironrdp_tokio::FramedWrite as _;
+
+    if use_windows_sspi && injection.uses_kerberos() {
+        // Windows locates the KDC itself, so the provisioned krb_kdc does not apply on this path.
+        #[cfg(windows)]
+        return super::windows_sspi::perform_credssp_as_client(
+            framed,
+            server_name,
+            server_public_key,
+            security_protocol,
+            injection.target_credential(),
+            super::windows_sspi::Package::Kerberos,
+        )
+        .await;
+        // Configuration loading rejects the setting off Windows, so this is a defensive guard.
+        #[cfg(not(windows))]
+        anyhow::bail!("Windows SSPI is not available on this platform");
+    }
 
     let credentials = injection.target_credential();
     let kerberos_config = client_kerberos_config(injection)?;
@@ -544,6 +563,64 @@ mod tests {
             config.hostname, "target.example",
             "target-leg Kerberos hostname is association dst_hst, not conf.hostname",
         );
+    }
+
+    // oracle: reference sspi-rs CredSSP server (ironrdp-acceptor), an independent MS-CSSP implementation
+    /// Runs the Windows SSPI client against the sspi-rs CredSSP server over NTLM, which needs no domain,
+    /// so a framing, binding-hash, or credential-delegation mistake fails the handshake.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_sspi_client_completes_credssp_with_sspi_rs_server() {
+        let jti = Uuid::new_v4();
+        // The client presents the target credential and the server expects the proxy credential.
+        let credential = || CleartextAppCredential::UsernamePassword {
+            username: "EXAMPLE\\alice".to_owned(),
+            password: SecretString::from("correct horse battery staple"),
+        };
+        let store = ProvisioningStore::new();
+        store
+            .insert_credentials(
+                association_token(jti),
+                Some(CleartextAppCredentialMapping {
+                    proxy: credential(),
+                    target: credential(),
+                }),
+                time::Duration::minutes(5),
+            )
+            .expect("credentials");
+        let entry = store.take(jti).expect("entry");
+        let injection = CredentialInjection::from_provisioned(jti, entry, false)
+            .expect("ntlm prepared")
+            .register_if_kerberos(&SyntheticKdcRegistry::new(), 1);
+        let kdc_connector = KdcConnector::new(jti, None, None);
+
+        let public_key: Vec<u8> = (0..=255).collect();
+        let security_protocol = nego::SecurityProtocol::HYBRID_EX;
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let mut client_framed = ironrdp_tokio::TokioFramed::new(client_stream);
+        let mut server_framed = ironrdp_tokio::TokioFramed::new(server_stream);
+
+        // `try_join!` drops the peer when one side fails, so a failure ends the test instead of
+        // leaving the other side waiting for a message that never comes.
+        tokio::try_join!(
+            super::super::windows_sspi::perform_credssp_as_client(
+                &mut client_framed,
+                "target.example".to_owned(),
+                public_key.clone(),
+                security_protocol,
+                injection.target_credential(),
+                super::super::windows_sspi::Package::Ntlm,
+            ),
+            perform_credssp_as_server(
+                &mut server_framed,
+                "127.0.0.1:50000".parse().expect("address"),
+                public_key,
+                security_protocol,
+                &injection,
+                &kdc_connector,
+            ),
+        )
+        .expect("Windows SSPI client completes CredSSP with the sspi-rs server");
     }
 
     #[test]
