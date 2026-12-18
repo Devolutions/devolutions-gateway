@@ -195,6 +195,8 @@ export class WebClientXyzComponent extends WebClientBaseComponent implements OnI
   @Input() webSessionId: string;
   @Output() componentStatus: EventEmitter<ComponentStatus> = new EventEmitter<ComponentStatus>();
 
+  formData: XyzFormDataInput;
+
   // Define additional properties and methods as required for the XYZ protocol
 
   ngOnInit(): void {
@@ -206,8 +208,16 @@ export class WebClientXyzComponent extends WebClientBaseComponent implements OnI
   }
 
   // Implement protocol-specific connection logic
+
+  private handleSessionStarted(): void {
+    // Adds the host to the connection form's suggestions
+    this.rememberHostname(this.formData.hostname);
+  }
 }
 ````
+
+Call `rememberHostname()` only once the connection has succeeded. The form does not save hostnames itself, so without this call 
+the hosts of the new protocol are never suggested.
 
 ##### Step 2: Update WebSessionService
 ###### 2.1 Register the New Component

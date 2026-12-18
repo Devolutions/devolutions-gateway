@@ -7,7 +7,7 @@ import { UtilsService } from '@shared/services/utils.service';
 import { DefaultTelnetPort, WebClientService } from '@shared/services/web-client.service';
 import { WebSessionService } from '@shared/services/web-session.service';
 import { MessageService } from 'primeng/api';
-import { EMPTY, from, Observable, of, throwError } from 'rxjs';
+import { EMPTY, from, noop, Observable, of, throwError } from 'rxjs';
 import { catchError, map, switchMap, takeUntil } from 'rxjs/operators';
 import { v4 as uuidv4 } from 'uuid';
 import '@devolutions/web-telnet-gui/dist/web-telnet-gui.js';
@@ -60,6 +60,8 @@ export class WebClientTelnetComponent
   }
 
   protected teardownTerminalClient(): void {
+    // onServerOutput() has no unsubscribe, so replace the callback that references this component.
+    this.remoteTerminal?.onServerOutput(noop);
     this.remoteTerminal = null;
   }
 
@@ -180,6 +182,16 @@ export class WebClientTelnetComponent
       console.error('Remote terminal is not initialized.');
       return;
     }
+
+    // UNTESTED: the hostname is saved only on the first output from the server, which proves the host answered.
+    // Do not move this to the `connected` status: the gateway accepts the WebSocket before it reaches the host.
+    let hostnameRemembered = false;
+    this.remoteTerminal.onServerOutput(() => {
+      if (!hostnameRemembered) {
+        hostnameRemembered = true;
+        this.rememberHostname(this.formData.hostname);
+      }
+    });
 
     this.unsubscribeTerminalEvent = this.remoteTerminal.onStatusChange((status) => {
       switch (status) {
