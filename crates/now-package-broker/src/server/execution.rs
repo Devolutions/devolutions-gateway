@@ -5,9 +5,9 @@ use std::sync::Arc;
 use now_policy_api::ResourceId;
 use tracing::{error, info};
 
+use crate::bypass_token::ExecutionRecord;
 use crate::executor::{CommandExecutor, ExecutionContext, ProcessStartedCallback, is_canceled_error};
 use crate::operation_tracker::OperationTracker;
-use crate::remote_grant::ExecutionRecord;
 
 pub(super) fn spawn_execution(
     executor: Arc<dyn CommandExecutor>,

@@ -289,7 +289,7 @@ mod tests {
 
         for command in [
             crate::command_builder::build_command(&request).expect("local policy command"),
-            crate::command_builder::build_remote_grant_command(&request).expect("remote grant command"),
+            crate::command_builder::build_bypass_command(&request).expect("bypass command"),
         ] {
             assert_eq!(command[1], "upgrade");
             assert!(command.contains(&"--fail-on-not-installed".to_owned()), "{command:?}");
@@ -317,7 +317,7 @@ mod tests {
                 request.source.name = source.to_owned();
 
                 crate::command_builder::build_command(&request).expect_err(source);
-                crate::command_builder::build_remote_grant_command(&request).expect_err(source);
+                crate::command_builder::build_bypass_command(&request).expect_err(source);
             }
         }
     }

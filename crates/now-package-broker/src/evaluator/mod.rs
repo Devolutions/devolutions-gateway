@@ -65,7 +65,7 @@
 //!   `--custom`), but a location selected only inside those arguments is not.
 //! - The broker never uninstalls the Devolutions Agent, which hosts it, whether it is selected by its
 //!   package identifier or, for WinGet, by the `ARP\...` identifier of its installed MSI product.
-//!   A remote grant, which bypasses the policy, does not lift this either.
+//!   A bypass token, which bypasses the policy, does not lift this either.
 //!   Add Deny rules to protect other critical software, including its `ARP\...` identifiers.
 //! - None of these restrictions depend on the policy, so audit mode cannot override them.
 //!   Audit mode allows every other request, including elevated ones the rules deny, and the policy

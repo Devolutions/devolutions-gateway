@@ -1,10 +1,10 @@
-//! Single-use authorization grants for remote package operations.
+//! Single-use bypass tokens that authorize remote package operations.
 //!
-//! The Agent issues a grant from the authority's operation fields and a target Windows SID.
+//! The Agent issues a bypass token from the authority's operation fields and a target Windows SID.
 //! The broker consumes it against the pipe caller and the decoded request.
-//! The grant binds the authority operation fields, generated request ID and safe values for other effectful fields.
+//! The bypass token binds the authority operation fields, generated request ID and safe values for other effectful fields.
 //! Caller identity is verified separately, and non-effectful metadata is excluded.
-//! The store is in-memory only: grants do not survive a restart.
+//! The store is in-memory only: bypass tokens do not survive a restart.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,32 +22,32 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 use win_api_wrappers::identity::sid::Sid;
 
-/// How long a grant stays pending after it is issued.
-pub const GRANT_LIFETIME: Duration = Duration::from_secs(60);
-const MAX_PENDING_GRANTS: usize = 256;
+/// How long a bypass token stays pending after it is issued.
+pub const BYPASS_TOKEN_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_PENDING_BYPASS_TOKENS: usize = 256;
 const MAX_RECORDS: usize = 1024;
 
 /// Opaque bearer secret authorizing one request; never logged or included in errors.
 ///
 /// It is 64 lowercase hexadecimal characters, so it is safe to send in an HTTP header.
-pub struct RemoteGrant(String);
+pub struct BypassToken(String);
 
-impl RemoteGrant {
+impl BypassToken {
     /// Returns the secret to hand to the authorized client.
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
 }
 
-impl fmt::Debug for RemoteGrant {
+impl fmt::Debug for BypassToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RemoteGrant(<redacted>)")
+        f.write_str("BypassToken(<redacted>)")
     }
 }
 
-/// The Broker request fields a grant binds, before a target SID or request ID is attached.
+/// The Broker request fields a bypass token binds, before a target SID or request ID is attached.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantRequest {
+pub struct BypassRequest {
     pub operation: Operation,
     pub manager: ManagerName,
     /// Broker `Source.Name`, compared exactly without Unicode normalization; empty selects the default or no feed.
@@ -66,9 +66,9 @@ pub struct GrantRequest {
     pub no_upgrade: bool,
 }
 
-impl GrantRequest {
-    /// Validates the exact [`PackageRequest`] a grant for these fields authorizes against the Broker's source-name,
-    /// elevation and remote-grant command rules; see the "Package operations" section of
+impl BypassRequest {
+    /// Validates the exact [`PackageRequest`] a bypass token for these fields authorizes against the Broker's
+    /// source-name, elevation and bypass command rules; see the "Package operations" section of
     /// [`CONTRACT.package-management.md`][contract].
     ///
     /// [contract]: ../../../agent-channel-proto/CONTRACT.package-management.md#operations
@@ -77,15 +77,15 @@ impl GrantRequest {
             anyhow::bail!("{}", IssueError::InvalidSource);
         }
         let request = canonical_request(self, &Uuid::nil());
-        if let Err((_, message)) = crate::server::check_grant_request(&request) {
+        if let Err((_, message)) = crate::server::check_bypass_request(&request) {
             anyhow::bail!(message);
         }
-        crate::command_builder::build_remote_grant_command(&request).map(|_| ())
+        crate::command_builder::build_bypass_command(&request).map(|_| ())
     }
 
-    /// Attaches `target_sid` so [`RemoteGrantStore::issue`] can mint a grant for these fields.
-    pub fn into_spec(self, target_sid: Sid) -> GrantSpec {
-        GrantSpec {
+    /// Attaches `target_sid` so [`BypassTokenStore::issue`] can mint a bypass token for these fields.
+    pub fn into_spec(self, target_sid: Sid) -> BypassTokenSpec {
+        BypassTokenSpec {
             request: self,
             target_sid,
         }
@@ -94,7 +94,7 @@ impl GrantRequest {
 
 /// Whether `spec`'s source name and URL fit its operation: an install needs a source name, an uninstall has no
 /// source, and an update with an empty name has no URL.
-fn source_fits(spec: &GrantRequest) -> bool {
+fn source_fits(spec: &BypassRequest) -> bool {
     match spec.operation {
         Operation::Install => !spec.source_name.is_empty(),
         Operation::Update => !spec.source_name.is_empty() || spec.source_url.is_none(),
@@ -102,31 +102,31 @@ fn source_fits(spec: &GrantRequest) -> bool {
     }
 }
 
-/// The authority fields a grant is bound to.
+/// The authority fields a bypass token is bound to.
 #[derive(Debug, Clone)]
-pub struct GrantSpec {
-    pub request: GrantRequest,
+pub struct BypassTokenSpec {
+    pub request: BypassRequest,
     /// SID of the user the operation runs as, taken from the authority's selection.
     pub target_sid: Sid,
 }
 
-/// A newly issued grant and the broker request ID it is bound to.
+/// A newly issued bypass token and the broker request ID it is bound to.
 #[derive(Debug)]
-pub struct IssuedGrant {
-    pub grant: RemoteGrant,
+pub struct IssuedBypassToken {
+    pub bypass_token: BypassToken,
     /// Lowercase hyphenated UUID the broker request must carry as `RequestId`.
     pub request_id: Uuid,
 }
 
-/// A grant that was pending when it was looked up, identified without its secret.
+/// A bypass token that was pending when it was looked up, identified without its secret.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PendingGrant {
+pub(crate) struct PendingBypassToken {
     key: [u8; 32],
     expires_at: Instant,
 }
 
-impl PendingGrant {
-    /// When the grant expires; it cannot be consumed from then on.
+impl PendingBypassToken {
+    /// When the bypass token expires; it cannot be consumed from then on.
     pub(crate) fn expires_at(&self) -> Instant {
         self.expires_at
     }
@@ -136,7 +136,7 @@ impl PendingGrant {
 ///
 /// Constructing one asserts that the pipe handler resolved the request's `Client.EffectiveUser` to `sid`
 /// and verified `Client.ClientExecutablePath` against the retained image of the connected process.
-/// Those two strings are excluded from the grant comparison, so only this assertion covers them.
+/// Those two strings are excluded from the bypass token comparison, so only this assertion covers them.
 #[derive(Debug, Clone)]
 pub struct VerifiedCaller {
     sid: Sid,
@@ -150,7 +150,7 @@ impl VerifiedCaller {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueError {
-    /// Too many unexpired grants are pending.
+    /// Too many unexpired bypass tokens are pending.
     Full,
     /// The request has no canonical representation.
     Unserializable,
@@ -162,7 +162,7 @@ pub enum IssueError {
 impl fmt::Display for IssueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Full => f.write_str("too many pending grants"),
+            Self::Full => f.write_str("too many pending bypass tokens"),
             Self::Unserializable => f.write_str("request cannot be serialized"),
             Self::InvalidSource => f.write_str("source does not fit the operation"),
         }
@@ -171,19 +171,19 @@ impl fmt::Display for IssueError {
 
 impl std::error::Error for IssueError {}
 
-/// The grant is unknown, expired, already consumed, or bound to another caller or request.
+/// The bypass token is unknown, expired, already consumed, or bound to another caller or request.
 ///
 /// The causes are deliberately indistinguishable to callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GrantDenied;
+pub struct BypassTokenDenied;
 
-impl fmt::Display for GrantDenied {
+impl fmt::Display for BypassTokenDenied {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("grant denied")
+        f.write_str("bypass token denied")
     }
 }
 
-impl std::error::Error for GrantDenied {}
+impl std::error::Error for BypassTokenDenied {}
 
 struct Entry {
     sid: Sid,
@@ -192,7 +192,7 @@ struct Entry {
     expires_at: Instant,
 }
 
-/// What the Broker has positively observed about the one operation a grant authorized.
+/// What the Broker has positively observed about the one operation a bypass token authorized.
 ///
 /// The states are ordered: a record only moves forward.
 /// There is deliberately no "not started" or "failed" state, because the Broker cannot prove either.
@@ -201,7 +201,7 @@ struct Entry {
 pub enum OutcomeSummary {
     /// No matching record exists: never consumed, evicted, lost in a restart or bound to another request.
     Unknown,
-    /// The grant was consumed; work may or may not have started.
+    /// The bypass token was consumed; work may or may not have started.
     Consumed,
     /// The Broker started the operation's process.
     Started,
@@ -222,7 +222,7 @@ struct Record {
 
 #[derive(Default)]
 struct State {
-    grants: HashMap<[u8; 32], Entry>,
+    bypass_tokens: HashMap<[u8; 32], Entry>,
     records: HashMap<[u8; 32], Record>,
     next_sequence: u64,
 }
@@ -231,7 +231,7 @@ impl State {
     /// Inserts a record, evicting one when the table is full.
     ///
     /// Eviction prefers finished records, then the oldest.
-    /// Evicting a record never restores its grant, which was removed when the record was created.
+    /// Evicting a record never restores its bypass token, which was removed when the record was created.
     fn insert_record(&mut self, key: [u8; 32], request_id: Uuid) {
         if MAX_RECORDS <= self.records.len() {
             let victim = self
@@ -267,12 +267,12 @@ impl State {
     }
 }
 
-/// The Broker execution path's handle for recording what it observes for one consumed grant.
+/// The Broker execution path's handle for recording what it observes for one consumed bypass token.
 ///
-/// Only [`RemoteGrantStore::consume`] creates one, and it is not `Clone`.
+/// Only [`BypassTokenStore::consume`] creates one, and it is not `Clone`.
 /// Updates are monotonic and are dropped silently when the record was evicted.
 pub struct ExecutionRecord {
-    store: RemoteGrantStore,
+    store: BypassTokenStore,
     key: [u8; 32],
 }
 
@@ -323,61 +323,61 @@ impl fmt::Debug for ExecutionRecord {
     }
 }
 
-/// Shared handle to the in-memory grant store; clones refer to the same store.
+/// Shared handle to the in-memory bypass token store; clones refer to the same store.
 #[derive(Clone, Default)]
-pub struct RemoteGrantStore {
+pub struct BypassTokenStore {
     state: Arc<Mutex<State>>,
 }
 
-impl fmt::Debug for RemoteGrantStore {
+impl fmt::Debug for BypassTokenStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RemoteGrantStore").finish_non_exhaustive()
+        f.debug_struct("BypassTokenStore").finish_non_exhaustive()
     }
 }
 
-impl RemoteGrantStore {
+impl BypassTokenStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Issues a 60-second single-use grant for the canonical request described by `spec`.
-    pub fn issue(&self, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
+    /// Issues a 60-second single-use bypass token for the canonical request described by `spec`.
+    pub fn issue(&self, spec: BypassTokenSpec) -> Result<IssuedBypassToken, IssueError> {
         self.issue_at(Instant::now(), spec)
     }
 
-    /// Atomically verifies and consumes the grant for `caller` and `request`, creating its outcome record.
+    /// Atomically verifies and consumes the bypass token for `caller` and `request`, creating its outcome record.
     ///
     /// Call this before starting any process; the returned handle is the only way to update the record.
-    /// A grant presented with a different caller or request stays valid for its rightful holder.
+    /// A bypass token presented with a different caller or request stays valid for its rightful holder.
     pub fn consume(
         &self,
-        grant: &str,
+        bypass_token: &str,
         caller: &VerifiedCaller,
         request: &PackageRequest,
-    ) -> Result<ExecutionRecord, GrantDenied> {
-        // The clock is read under the store lock, so a call delayed across the grant's expiry cannot consume it.
-        self.consume_at(Instant::now, grant, caller, request)
+    ) -> Result<ExecutionRecord, BypassTokenDenied> {
+        // The clock is read under the store lock, so a call delayed across the bypass token's expiry cannot consume it.
+        self.consume_at(Instant::now, bypass_token, caller, request)
     }
 
-    /// Withdraws `grant` if it is still unconsumed, so it can no longer be used and no longer counts against the pending limit.
+    /// Withdraws `bypass_token` if it is still unconsumed, so it can no longer be used and no longer counts against the pending limit.
     ///
     /// A record created by an earlier consumption is unaffected.
-    pub fn revoke(&self, grant: &RemoteGrant) {
-        if let Ok(secret) = hex::decode(grant.expose_secret()) {
-            self.state.lock().grants.remove(&digest(&secret));
+    pub fn revoke(&self, bypass_token: &BypassToken) {
+        if let Ok(secret) = hex::decode(bypass_token.expose_secret()) {
+            self.state.lock().bypass_tokens.remove(&digest(&secret));
         }
     }
 
-    /// Identifies `grant` while it is issued, unexpired, unconsumed and not revoked, without consuming it.
-    pub(crate) fn pending(&self, grant: &str) -> Option<PendingGrant> {
-        self.pending_at(Instant::now(), grant)
+    /// Identifies `bypass_token` while it is issued, unexpired, unconsumed and not revoked, without consuming it.
+    pub(crate) fn pending(&self, bypass_token: &str) -> Option<PendingBypassToken> {
+        self.pending_at(Instant::now(), bypass_token)
     }
 
-    /// Reads the non-secret outcome summary for an issued grant without changing it.
+    /// Reads the non-secret outcome summary for an issued bypass token without changing it.
     ///
-    /// Anything other than a record for this exact grant and Broker request ID is [`OutcomeSummary::Unknown`].
-    pub fn outcome(&self, grant: &RemoteGrant, request_id: &Uuid) -> OutcomeSummary {
-        let Ok(secret) = hex::decode(grant.expose_secret()) else {
+    /// Anything other than a record for this exact bypass token and Broker request ID is [`OutcomeSummary::Unknown`].
+    pub fn outcome(&self, bypass_token: &BypassToken, request_id: &Uuid) -> OutcomeSummary {
+        let Ok(secret) = hex::decode(bypass_token.expose_secret()) else {
             return OutcomeSummary::Unknown;
         };
 
@@ -387,7 +387,7 @@ impl RemoteGrantStore {
         }
     }
 
-    fn issue_at(&self, now: Instant, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
+    fn issue_at(&self, now: Instant, spec: BypassTokenSpec) -> Result<IssuedBypassToken, IssueError> {
         if !source_fits(&spec.request) {
             return Err(IssueError::InvalidSource);
         }
@@ -400,37 +400,37 @@ impl RemoteGrantStore {
         secret[16..].copy_from_slice(Uuid::new_v4().as_bytes());
 
         let mut state = self.state.lock();
-        state.grants.retain(|_, entry| entry.expires_at > now);
+        state.bypass_tokens.retain(|_, entry| now < entry.expires_at);
 
-        if state.grants.len() >= MAX_PENDING_GRANTS {
+        if MAX_PENDING_BYPASS_TOKENS <= state.bypass_tokens.len() {
             return Err(IssueError::Full);
         }
 
-        state.grants.insert(
+        state.bypass_tokens.insert(
             digest(&secret),
             Entry {
                 sid: spec.target_sid,
                 request,
                 request_id,
-                expires_at: now + GRANT_LIFETIME,
+                expires_at: now + BYPASS_TOKEN_LIFETIME,
             },
         );
 
-        Ok(IssuedGrant {
-            grant: RemoteGrant(hex::encode(secret)),
+        Ok(IssuedBypassToken {
+            bypass_token: BypassToken(hex::encode(secret)),
             request_id,
         })
     }
 
-    fn pending_at(&self, now: Instant, grant: &str) -> Option<PendingGrant> {
-        let key = digest(&hex::decode(grant).ok()?);
+    fn pending_at(&self, now: Instant, bypass_token: &str) -> Option<PendingBypassToken> {
+        let key = digest(&hex::decode(bypass_token).ok()?);
 
         self.state
             .lock()
-            .grants
+            .bypass_tokens
             .get(&key)
             .filter(|entry| now < entry.expires_at)
-            .map(|entry| PendingGrant {
+            .map(|entry| PendingBypassToken {
                 key,
                 expires_at: entry.expires_at,
             })
@@ -439,23 +439,23 @@ impl RemoteGrantStore {
     fn consume_at(
         &self,
         now: impl FnOnce() -> Instant,
-        grant: &str,
+        bypass_token: &str,
         caller: &VerifiedCaller,
         request: &PackageRequest,
-    ) -> Result<ExecutionRecord, GrantDenied> {
-        let secret = hex::decode(grant).map_err(|_| GrantDenied)?;
-        let request = comparable(request).ok_or(GrantDenied)?;
+    ) -> Result<ExecutionRecord, BypassTokenDenied> {
+        let secret = hex::decode(bypass_token).map_err(|_| BypassTokenDenied)?;
+        let request = comparable(request).ok_or(BypassTokenDenied)?;
         let key = digest(&secret);
 
-        // The grant is removed and its record created under one lock, so concurrent duplicates cannot both win.
+        // The bypass token is removed and its record created under one lock, so concurrent duplicates cannot both win.
         let mut state = self.state.lock();
         let now = now();
-        state.grants.retain(|_, entry| entry.expires_at > now);
+        state.bypass_tokens.retain(|_, entry| now < entry.expires_at);
 
-        match state.grants.get(&key) {
+        match state.bypass_tokens.get(&key) {
             Some(entry) if entry.sid == caller.sid && entry.request == request => {
                 let request_id = entry.request_id;
-                state.grants.remove(&key);
+                state.bypass_tokens.remove(&key);
                 state.insert_record(key, request_id);
 
                 Ok(ExecutionRecord {
@@ -463,18 +463,18 @@ impl RemoteGrantStore {
                     key,
                 })
             }
-            _ => Err(GrantDenied),
+            _ => Err(BypassTokenDenied),
         }
     }
 }
 
-/// Builds the one request the grant authorizes.
+/// Builds the one request the bypass token authorizes.
 ///
 /// The struct literals are exhaustive on purpose: a field added to the request type stops this from compiling,
 /// so a new field gets an explicit decision rather than silently authorizing any value.
 /// UNTESTED: this exhaustiveness is checked only by the compiler, so on a `now-policy-api` upgrade
-/// give each new field a fixed safe value here or bind it in the grant.
-fn canonical_request(spec: &GrantRequest, request_id: &Uuid) -> PackageRequest {
+/// give each new field a fixed safe value here or bind it in the bypass token.
+fn canonical_request(spec: &BypassRequest, request_id: &Uuid) -> PackageRequest {
     PackageRequest {
         request_kind: api::PackageRequestKind,
         request_version: api::API_VERSION_STR.into(),
@@ -517,7 +517,7 @@ fn canonical_request(spec: &GrantRequest, request_id: &Uuid) -> PackageRequest {
     }
 }
 
-/// Serializes `request` without the fields the grant does not bind.
+/// Serializes `request` without the fields the bypass token does not bind.
 ///
 /// Comparing the whole remaining value, rather than selected fields, means any serialized field
 /// that is not part of the canonical request denies authorization.
@@ -539,12 +539,16 @@ fn digest(secret: &[u8]) -> [u8; 32] {
 }
 
 #[cfg(test)]
-impl RemoteGrantStore {
-    /// Issues a grant that expires `remaining` from now.
-    pub(crate) fn issue_expiring_in(&self, remaining: Duration, spec: GrantSpec) -> Result<IssuedGrant, IssueError> {
+impl BypassTokenStore {
+    /// Issues a bypass token that expires `remaining` from now.
+    pub(crate) fn issue_expiring_in(
+        &self,
+        remaining: Duration,
+        spec: BypassTokenSpec,
+    ) -> Result<IssuedBypassToken, IssueError> {
         let issued_at = Instant::now()
-            .checked_sub(GRANT_LIFETIME - remaining)
-            .expect("the clock reaches back a grant lifetime");
+            .checked_sub(BYPASS_TOKEN_LIFETIME - remaining)
+            .expect("the clock reaches back a bypass token lifetime");
 
         self.issue_at(issued_at, spec)
     }
@@ -562,21 +566,21 @@ mod tests {
     }
 
     fn try_consume(
-        store: &RemoteGrantStore,
-        grant: &str,
+        store: &BypassTokenStore,
+        bypass_token: &str,
         caller: &VerifiedCaller,
         request: &PackageRequest,
-    ) -> Result<(), GrantDenied> {
-        store.consume(grant, caller, request).map(drop)
+    ) -> Result<(), BypassTokenDenied> {
+        store.consume(bypass_token, caller, request).map(drop)
     }
 
     fn caller() -> VerifiedCaller {
         VerifiedCaller::new(sid(WinWorldSid))
     }
 
-    fn spec() -> GrantSpec {
-        GrantSpec {
-            request: GrantRequest {
+    fn spec() -> BypassTokenSpec {
+        BypassTokenSpec {
+            request: BypassRequest {
                 operation: Operation::Install,
                 manager: ManagerName::Winget,
                 source_name: "winget".to_owned(),
@@ -592,7 +596,7 @@ mod tests {
     }
 
     // Written independently of `canonical_request` so that a shared mistake is not hidden.
-    fn matching_request(spec: &GrantSpec, request_id: &Uuid) -> PackageRequest {
+    fn matching_request(spec: &BypassTokenSpec, request_id: &Uuid) -> PackageRequest {
         PackageRequest {
             request_kind: api::PackageRequestKind,
             request_version: "1.0".into(),
@@ -635,8 +639,8 @@ mod tests {
         }
     }
 
-    fn issued() -> (RemoteGrantStore, IssuedGrant, PackageRequest) {
-        let store = RemoteGrantStore::new();
+    fn issued() -> (BypassTokenStore, IssuedBypassToken, PackageRequest) {
+        let store = BypassTokenStore::new();
         let spec = spec();
         let issued = store.issue(spec.clone()).expect("issue");
         let request = matching_request(&spec, &issued.request_id);
@@ -648,21 +652,21 @@ mod tests {
         mutate(&mut request);
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
     }
 
-    fn assert_changed_spec_is_denied(mutate: impl FnOnce(&mut GrantRequest)) {
-        let store = RemoteGrantStore::new();
+    fn assert_changed_spec_is_denied(mutate: impl FnOnce(&mut BypassRequest)) {
+        let store = BypassTokenStore::new();
         let mut spec = spec();
         let issued = store.issue(spec.clone()).expect("issue");
         mutate(&mut spec.request);
         let request = matching_request(&spec, &issued.request_id);
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
     }
 
@@ -696,12 +700,12 @@ mod tests {
         let (store, issued, request) = issued();
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
             Ok(())
         );
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
     }
 
@@ -715,7 +719,7 @@ mod tests {
         request.client.client_executable_path = "D:\\elsewhere.exe".to_owned();
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
             Ok(())
         );
     }
@@ -723,7 +727,7 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn request_without_optional_authority_fields_is_consumed() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
         let mut spec = spec();
         spec.request.version = None;
         spec.request.scope = None;
@@ -732,7 +736,7 @@ mod tests {
         let request = matching_request(&spec, &issued.request_id);
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
             Ok(())
         );
     }
@@ -740,7 +744,7 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn unauthorized_source_url_is_denied() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
         let mut spec = spec();
         spec.request.source_url = None;
         let issued = store.issue(spec.clone()).expect("issue");
@@ -748,15 +752,15 @@ mod tests {
         request.source.url = Some("https://example.test/feed".to_owned());
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn empty_source_url_does_not_match_absent_url() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
         let mut spec = spec();
         spec.request.source_url = None;
         let issued = store.issue(spec.clone()).expect("issue");
@@ -764,15 +768,15 @@ mod tests {
         request.source.url = Some(String::new());
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn canonically_equivalent_source_name_is_denied() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
         let mut spec = spec();
         spec.request.source_name = "caf\u{e9}".to_owned();
         let issued = store.issue(spec.clone()).expect("issue");
@@ -780,15 +784,15 @@ mod tests {
         let request = matching_request(&spec, &issued.request_id);
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn install_needs_a_source_and_uninstall_has_none() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
 
         let mut install = spec();
         install.request.source_name = String::new();
@@ -813,7 +817,7 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn update_may_choose_the_default_feed_but_not_a_url_without_a_name() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
 
         let mut update = spec();
         update.request.operation = Operation::Update;
@@ -838,10 +842,16 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn grant_is_visible_ascii_without_header_separators() {
+    fn bypass_token_is_visible_ascii_without_header_separators() {
         let (_, issued, _) = issued();
 
-        assert!(issued.grant.expose_secret().bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert!(
+            issued
+                .bypass_token
+                .expose_secret()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric())
+        );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -852,30 +862,33 @@ mod tests {
         assert_eq!(
             try_consume(
                 &store,
-                issued.grant.expose_secret(),
+                issued.bypass_token.expose_secret(),
                 &VerifiedCaller::new(sid(WinLocalSystemSid)),
                 &request
             ),
-            Err(GrantDenied)
+            Err(BypassTokenDenied)
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn unknown_and_malformed_grants_are_denied() {
+    fn unknown_and_malformed_bypass_tokens_are_denied() {
         let (store, _, request) = issued();
 
         assert_eq!(
             try_consume(&store, &"00".repeat(32), &caller(), &request),
-            Err(GrantDenied)
+            Err(BypassTokenDenied)
         );
-        assert_eq!(try_consume(&store, "not hex", &caller(), &request), Err(GrantDenied));
+        assert_eq!(
+            try_consume(&store, "not hex", &caller(), &request),
+            Err(BypassTokenDenied)
+        );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn expired_grant_is_denied_and_removed() {
-        let store = RemoteGrantStore::new();
+    fn expired_bypass_token_is_denied_and_removed() {
+        let store = BypassTokenStore::new();
         let spec = spec();
         let start = Instant::now();
         let issued = store.issue_at(start, spec.clone()).expect("issue");
@@ -884,60 +897,60 @@ mod tests {
         assert_eq!(
             store
                 .consume_at(
-                    || start + GRANT_LIFETIME,
-                    issued.grant.expose_secret(),
+                    || start + BYPASS_TOKEN_LIFETIME,
+                    issued.bypass_token.expose_secret(),
                     &caller(),
                     &request
                 )
                 .map(drop),
-            Err(GrantDenied)
+            Err(BypassTokenDenied)
         );
-        assert!(store.state.lock().grants.is_empty());
+        assert!(store.state.lock().bypass_tokens.is_empty());
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[test]
     fn a_consumption_delayed_across_expiry_is_denied() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
         let spec = spec();
         let issued = store
             .issue_expiring_in(Duration::from_millis(300), spec.clone())
             .expect("issue");
         let request = matching_request(&spec, &issued.request_id);
         let expires_at = store
-            .pending(issued.grant.expose_secret())
-            .expect("pending grant")
+            .pending(issued.bypass_token.expose_secret())
+            .expect("pending bypass token")
             .expires_at();
 
-        // Holding the store lock delays the consumption past the grant's expiry.
+        // Holding the store lock delays the consumption past the bypass token's expiry.
         let state = store.state.lock();
         let (consuming_tx, consuming) = std::sync::mpsc::channel();
         let consumption = std::thread::spawn({
             let store = store.clone();
-            let grant = issued.grant.expose_secret().to_owned();
+            let bypass_token = issued.bypass_token.expose_secret().to_owned();
             move || {
                 consuming_tx.send(()).expect("the test is waiting");
-                try_consume(&store, &grant, &caller(), &request)
+                try_consume(&store, &bypass_token, &caller(), &request)
             }
         });
-        // The consumption starts before the grant expires, so a clock read before the lock would see it pending.
+        // The consumption starts before the bypass token expires, so a clock read before the lock would see it pending.
         consuming.recv().expect("the consumption starts");
         std::thread::sleep(expires_at.saturating_duration_since(Instant::now()));
         drop(state);
 
         assert_eq!(
             consumption.join().expect("the consumption does not panic"),
-            Err(GrantDenied)
+            Err(BypassTokenDenied)
         );
     }
 
     // oracle: mutant removing the pending cap or expiry purge lets the store grow without bound
     #[test]
-    fn issuing_purges_expired_and_bounds_pending_grants() {
-        let store = RemoteGrantStore::new();
+    fn issuing_purges_expired_and_bounds_pending_bypass_tokens() {
+        let store = BypassTokenStore::new();
         let start = Instant::now();
 
-        for _ in 0..MAX_PENDING_GRANTS {
+        for _ in 0..MAX_PENDING_BYPASS_TOKENS {
             store.issue_at(start, spec()).expect("issue");
         }
         assert_eq!(
@@ -946,72 +959,78 @@ mod tests {
         );
 
         store
-            .issue_at(start + GRANT_LIFETIME, spec())
-            .expect("expired grants make room");
-        assert_eq!(store.state.lock().grants.len(), 1);
+            .issue_at(start + BYPASS_TOKEN_LIFETIME, spec())
+            .expect("expired bypass tokens make room");
+        assert_eq!(store.state.lock().bypass_tokens.len(), 1);
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §broker-grant-errors
     #[test]
-    fn only_an_issued_unexpired_unconsumed_grant_is_pending() {
+    fn only_an_issued_unexpired_unconsumed_bypass_token_is_pending() {
         let (store, issued, request) = issued();
-        let grant = issued.grant.expose_secret();
-        assert!(store.pending(grant).is_some(), "an issued grant is pending");
-        assert!(store.pending(grant).is_some(), "looking a grant up does not consume it");
-        assert!(store.pending(&"00".repeat(32)).is_none(), "an unknown grant");
-        assert!(store.pending("not hex").is_none(), "a malformed grant");
+        let bypass_token = issued.bypass_token.expose_secret();
+        assert!(
+            store.pending(bypass_token).is_some(),
+            "an issued bypass token is pending"
+        );
+        assert!(
+            store.pending(bypass_token).is_some(),
+            "looking a bypass token up does not consume it"
+        );
+        assert!(store.pending(&"00".repeat(32)).is_none(), "an unknown bypass token");
+        assert!(store.pending("not hex").is_none(), "a malformed bypass token");
 
         let start = Instant::now();
         let expiring = store.issue_at(start, spec()).expect("issue");
         assert!(
             store
-                .pending_at(start + GRANT_LIFETIME, expiring.grant.expose_secret())
+                .pending_at(start + BYPASS_TOKEN_LIFETIME, expiring.bypass_token.expose_secret())
                 .is_none(),
-            "an expired grant"
+            "an expired bypass token"
         );
         let last_moment = store.issue_at(start, spec()).expect("issue");
         assert!(
             store
                 .pending_at(
-                    start + GRANT_LIFETIME - Duration::from_millis(1),
-                    last_moment.grant.expose_secret()
+                    start + BYPASS_TOKEN_LIFETIME - Duration::from_millis(1),
+                    last_moment.bypass_token.expose_secret()
                 )
                 .is_some(),
-            "a grant in its last moment"
+            "a bypass token in its last moment"
         );
 
         let revoked = store.issue(spec()).expect("issue");
-        store.revoke(&revoked.grant);
+        store.revoke(&revoked.bypass_token);
         assert!(
-            store.pending(revoked.grant.expose_secret()).is_none(),
-            "a revoked grant"
+            store.pending(revoked.bypass_token.expose_secret()).is_none(),
+            "a revoked bypass token"
         );
 
-        try_consume(&store, grant, &caller(), &request).expect("consume");
-        assert!(store.pending(grant).is_none(), "a consumed grant");
+        try_consume(&store, bypass_token, &caller(), &request).expect("consume");
+        assert!(store.pending(bypass_token).is_none(), "a consumed bypass token");
     }
 
-    // oracle: mutant revocation that leaves the grant usable, counted, or erases a consumed record
+    // oracle: mutant revocation that leaves the bypass token usable, counted, or erases a consumed record
     #[test]
-    fn revoking_withdraws_only_an_unconsumed_grant() {
+    fn revoking_withdraws_only_an_unconsumed_bypass_token() {
         let (store, unsent, request) = issued();
-        store.revoke(&unsent.grant);
-        assert!(store.state.lock().grants.is_empty());
+        store.revoke(&unsent.bypass_token);
+        assert!(store.state.lock().bypass_tokens.is_empty());
         assert_eq!(
             store
-                .consume(unsent.grant.expose_secret(), &caller(), &request)
+                .consume(unsent.bypass_token.expose_secret(), &caller(), &request)
                 .map(drop),
-            Err(GrantDenied)
+            Err(BypassTokenDenied)
         );
 
         let (store, consumed, request) = issued();
         let record = store
-            .consume(consumed.grant.expose_secret(), &caller(), &request)
+            .consume(consumed.bypass_token.expose_secret(), &caller(), &request)
             .expect("consume");
         assert!(record.mark_started());
-        store.revoke(&consumed.grant);
+        store.revoke(&consumed.bypass_token);
         assert_eq!(
-            store.outcome(&consumed.grant, &consumed.request_id),
+            store.outcome(&consumed.bypass_token, &consumed.request_id),
             OutcomeSummary::Started
         );
     }
@@ -1020,7 +1039,7 @@ mod tests {
     #[test]
     fn concurrent_consumption_succeeds_exactly_once() {
         let (store, issued, request) = issued();
-        let secret = issued.grant.expose_secret().to_owned();
+        let secret = issued.bypass_token.expose_secret().to_owned();
         let caller = caller();
 
         let successes = std::thread::scope(|scope| {
@@ -1039,27 +1058,27 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn mismatched_attempt_does_not_consume_grant() {
+    fn mismatched_attempt_does_not_consume_bypass_token() {
         let (store, issued, mut request) = issued();
         let genuine = request.clone();
         request.capture_output = false;
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &genuine),
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &genuine),
             Ok(())
         );
     }
 
-    // oracle: mutant Debug reveals the grant secret
+    // oracle: mutant Debug reveals the bypass token secret
     #[test]
     fn debug_does_not_reveal_secret() {
         let (_, issued, _) = issued();
 
-        assert!(!format!("{issued:?}").contains(issued.grant.expose_secret()));
+        assert!(!format!("{issued:?}").contains(issued.bypass_token.expose_secret()));
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -1136,7 +1155,7 @@ mod tests {
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
     fn install_bound_to_no_upgrade_requires_it() {
-        let store = RemoteGrantStore::new();
+        let store = BypassTokenStore::new();
         let mut spec = spec();
         spec.request.no_upgrade = true;
         let issued = store.issue(spec.clone()).expect("issue");
@@ -1144,14 +1163,14 @@ mod tests {
         request.options.no_upgrade = false;
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
 
         request.options.no_upgrade = true;
 
         assert_eq!(
-            try_consume(&store, issued.grant.expose_secret(), &caller(), &request),
+            try_consume(&store, issued.bypass_token.expose_secret(), &caller(), &request),
             Ok(())
         );
     }
@@ -1160,7 +1179,7 @@ mod tests {
     #[test]
     fn concurrent_duplicates_create_one_record() {
         let (store, issued, request) = issued();
-        let secret = issued.grant.expose_secret().to_owned();
+        let secret = issued.bypass_token.expose_secret().to_owned();
         let caller = caller();
 
         let winners: Vec<ExecutionRecord> = std::thread::scope(|scope| {
@@ -1175,7 +1194,7 @@ mod tests {
 
         assert_eq!(winners.len(), 1);
         assert_eq!(
-            store.outcome(&issued.grant, &issued.request_id),
+            store.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Consumed
         );
     }
@@ -1186,39 +1205,48 @@ mod tests {
         let (store, issued, mut request) = issued();
 
         assert_eq!(
-            store.outcome(&issued.grant, &issued.request_id),
+            store.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
 
         request.capture_output = false;
         assert!(
             store
-                .consume(issued.grant.expose_secret(), &caller(), &request)
+                .consume(issued.bypass_token.expose_secret(), &caller(), &request)
                 .is_err()
         );
 
         assert_eq!(
-            store.outcome(&issued.grant, &issued.request_id),
+            store.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn outcome_lookup_requires_the_issued_grant_and_request_id() {
+    fn outcome_lookup_requires_the_issued_bypass_token_and_request_id() {
         let (store, issued, request) = issued();
         let other = store.issue(spec()).expect("issue");
         let _record = store
-            .consume(issued.grant.expose_secret(), &caller(), &request)
+            .consume(issued.bypass_token.expose_secret(), &caller(), &request)
             .expect("consume");
 
         assert_eq!(
-            store.outcome(&issued.grant, &issued.request_id),
+            store.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Consumed
         );
-        assert_eq!(store.outcome(&issued.grant, &Uuid::new_v4()), OutcomeSummary::Unknown);
-        assert_eq!(store.outcome(&other.grant, &issued.request_id), OutcomeSummary::Unknown);
-        assert_eq!(store.outcome(&other.grant, &other.request_id), OutcomeSummary::Unknown);
+        assert_eq!(
+            store.outcome(&issued.bypass_token, &Uuid::new_v4()),
+            OutcomeSummary::Unknown
+        );
+        assert_eq!(
+            store.outcome(&other.bypass_token, &issued.request_id),
+            OutcomeSummary::Unknown
+        );
+        assert_eq!(
+            store.outcome(&other.bypass_token, &other.request_id),
+            OutcomeSummary::Unknown
+        );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -1226,9 +1254,9 @@ mod tests {
     fn outcome_only_moves_forward_with_positive_evidence() {
         let (store, issued, request) = issued();
         let record = store
-            .consume(issued.grant.expose_secret(), &caller(), &request)
+            .consume(issued.bypass_token.expose_secret(), &caller(), &request)
             .expect("consume");
-        let read = || store.outcome(&issued.grant, &issued.request_id);
+        let read = || store.outcome(&issued.bypass_token, &issued.request_id);
 
         assert!(!record.mark_exited(0), "exit without a started process is not evidence");
         assert_eq!(read(), OutcomeSummary::Consumed);
@@ -1251,7 +1279,7 @@ mod tests {
     fn unobservable_outcome_keeps_start_evidence_and_is_terminal() {
         let (store, issued, request) = issued();
         let record = store
-            .consume(issued.grant.expose_secret(), &caller(), &request)
+            .consume(issued.bypass_token.expose_secret(), &caller(), &request)
             .expect("consume");
         assert!(record.mark_started());
         assert!(record.mark_unobservable());
@@ -1259,7 +1287,7 @@ mod tests {
         assert!(!record.mark_exited(0));
         assert!(!record.mark_unobservable());
         assert_eq!(
-            store.outcome(&issued.grant, &issued.request_id),
+            store.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unobservable { started: true }
         );
     }
@@ -1269,28 +1297,28 @@ mod tests {
     fn outcome_is_unknown_after_restart() {
         let (store, issued, request) = issued();
         let record = store
-            .consume(issued.grant.expose_secret(), &caller(), &request)
+            .consume(issued.bypass_token.expose_secret(), &caller(), &request)
             .expect("consume");
         record.mark_started();
 
-        let restarted = RemoteGrantStore::new();
+        let restarted = BypassTokenStore::new();
 
         assert_eq!(
-            restarted.outcome(&issued.grant, &issued.request_id),
+            restarted.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
         assert_eq!(
-            try_consume(&restarted, issued.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&restarted, issued.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn evicted_active_record_is_unknown_and_its_grant_stays_spent() {
+    fn evicted_active_record_is_unknown_and_its_bypass_token_stays_spent() {
         let (store, first, request) = issued();
         let first_record = store
-            .consume(first.grant.expose_secret(), &caller(), &request)
+            .consume(first.bypass_token.expose_secret(), &caller(), &request)
             .expect("consume");
         first_record.mark_started();
 
@@ -1300,32 +1328,38 @@ mod tests {
             let issued = store.issue(spec.clone()).expect("issue");
             let request = matching_request(&spec, &issued.request_id);
             let record = store
-                .consume(issued.grant.expose_secret(), &caller(), &request)
+                .consume(issued.bypass_token.expose_secret(), &caller(), &request)
                 .expect("consume");
             newest = Some((issued, record));
         }
-        let (newest, _newest_record) = newest.expect("at least one grant");
+        let (newest, _newest_record) = newest.expect("at least one bypass token");
 
-        assert_eq!(store.outcome(&first.grant, &first.request_id), OutcomeSummary::Unknown);
         assert_eq!(
-            store.outcome(&newest.grant, &newest.request_id),
+            store.outcome(&first.bypass_token, &first.request_id),
+            OutcomeSummary::Unknown
+        );
+        assert_eq!(
+            store.outcome(&newest.bypass_token, &newest.request_id),
             OutcomeSummary::Consumed
         );
         assert_eq!(
-            try_consume(&store, first.grant.expose_secret(), &caller(), &request),
-            Err(GrantDenied)
+            try_consume(&store, first.bypass_token.expose_secret(), &caller(), &request),
+            Err(BypassTokenDenied)
         );
         assert!(
             !first_record.mark_exited(0),
             "a late update must not resurrect an evicted record"
         );
-        assert_eq!(store.outcome(&first.grant, &first.request_id), OutcomeSummary::Unknown);
+        assert_eq!(
+            store.outcome(&first.bypass_token, &first.request_id),
+            OutcomeSummary::Unknown
+        );
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn grant_request_validation_rejects_chocolatey_source_types() {
-        let mut request = GrantRequest {
+    fn bypass_request_validation_rejects_chocolatey_source_types() {
+        let mut request = BypassRequest {
             operation: Operation::Install,
             manager: ManagerName::Chocolatey,
             source_name: "community".to_owned(),
@@ -1352,8 +1386,8 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn grant_request_validation_rejects_ambiguous_sources_and_unsupported_versions() {
-        let powershell = GrantRequest {
+    fn bypass_request_validation_rejects_ambiguous_sources_and_unsupported_versions() {
+        let powershell = BypassRequest {
             operation: Operation::Install,
             manager: ManagerName::PowerShell,
             source_name: "PSGallery".to_owned(),
@@ -1366,7 +1400,7 @@ mod tests {
         };
         powershell.validate().expect("exact PowerShell repository is valid");
         for source_name in [" PSGallery ", "PS*", "PS\u{00AD}Gallery"] {
-            GrantRequest {
+            BypassRequest {
                 source_name: source_name.to_owned(),
                 ..powershell.clone()
             }
@@ -1374,7 +1408,7 @@ mod tests {
             .expect_err("ambiguous source name must be rejected");
         }
 
-        let scoop_update = GrantRequest {
+        let scoop_update = BypassRequest {
             operation: Operation::Update,
             manager: ManagerName::Scoop,
             source_name: String::new(),
@@ -1386,14 +1420,14 @@ mod tests {
             no_upgrade: false,
         };
         scoop_update.validate().expect("unversioned Scoop update is valid");
-        GrantRequest {
+        BypassRequest {
             version: Some(VersionString("26.05".to_owned())),
             ..scoop_update
         }
         .validate()
         .expect_err("versioned Scoop update must be rejected");
 
-        let vcpkg_install = GrantRequest {
+        let vcpkg_install = BypassRequest {
             operation: Operation::Install,
             manager: ManagerName::Vcpkg,
             source_name: "x64-windows".to_owned(),
@@ -1405,7 +1439,7 @@ mod tests {
             no_upgrade: false,
         };
         vcpkg_install.validate().expect("unversioned vcpkg install is valid");
-        GrantRequest {
+        BypassRequest {
             version: Some(VersionString("1.3.1".to_owned())),
             ..vcpkg_install
         }

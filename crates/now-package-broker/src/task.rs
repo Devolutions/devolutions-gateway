@@ -8,12 +8,12 @@ use devolutions_gateway_task::{ShutdownSignal, Task};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
+use crate::bypass_token::BypassTokenStore;
 use crate::executor::{self, CommandExecutor};
 use crate::pipe::DEFAULT_PIPE_NAME;
 use crate::policy_store::PolicyStore;
 use crate::policy_watcher::{PolicyWatcher, WatcherFailure, fail_closed, monitor_watcher_task};
 use crate::registration::{DEFAULT_REGISTRATION_PIPE_NAME, RegistrationHandle, run_registration_server};
-use crate::remote_grant::RemoteGrantStore;
 use crate::server::BrokerState;
 
 /// Configuration for the broker task.
@@ -54,7 +54,7 @@ impl BrokerTask {
             tracker: crate::operation_tracker::OperationTracker::new(),
             skip_signature_validation: config.skip_signature_validation,
             manager_probe_cache: Default::default(),
-            remote_grants: RemoteGrantStore::new(),
+            bypass_tokens: BypassTokenStore::new(),
             // UNTESTED: The broker runs with the registry lookup; see `read_agent_product_code`.
             agent_product_code: crate::server::read_agent_product_code,
         });

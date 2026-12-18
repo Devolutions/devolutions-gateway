@@ -1,7 +1,7 @@
-//! Remote package operations: journaling, grant issuing and delivery to one UniGetUI instance.
+//! Remote package operations: journaling, bypass token issuing and delivery to one UniGetUI instance.
 //!
-//! The Broker's in-process record of the issued grant is the only source of start evidence.
-//! Once the grant may have reached UniGetUI, its response alone cannot establish the outcome.
+//! The Broker's in-process record of the issued bypass token is the only source of start evidence.
+//! Once the bypass token may have reached UniGetUI, its response alone cannot establish the outcome.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -14,8 +14,10 @@ use agent_channel_proto::{
 };
 use devolutions_gateway_task::ShutdownSignal;
 use futures::FutureExt as _;
+use now_package_broker::bypass_token::{
+    BypassRequest, BypassTokenSpec, BypassTokenStore, IssuedBypassToken, OutcomeSummary,
+};
 use now_package_broker::registration::RequestError;
-use now_package_broker::remote_grant::{GrantRequest, GrantSpec, IssuedGrant, OutcomeSummary, RemoteGrantStore};
 use now_policy_api::{Elevation, ManagerName, Operation, PackageIdentifier, Scope, VersionString};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -42,23 +44,23 @@ const SUPPORTED_MANAGERS: [ManagerName; 10] = [
 
 const OUTCOME_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const START_WAIT: Duration = Duration::from_secs(60);
-// A grant is issued before its dispatch, so it expires before the start wait ends and the Broker has released its grant slot.
+// A bypass token is issued before its dispatch, so it expires before the start wait ends and the Broker has released its bypass slot.
 const _: () = assert!(
-    now_package_broker::remote_grant::GRANT_LIFETIME.as_nanos() <= START_WAIT.as_nanos(),
-    "the Broker could still hold the grant slot of an operation the Agent gave up on"
+    now_package_broker::bypass_token::BYPASS_TOKEN_LIFETIME.as_nanos() <= START_WAIT.as_nanos(),
+    "the Broker could still hold the bypass slot of an operation the Agent gave up on"
 );
 const OPERATION_WAIT: Duration = Duration::from_secs(30 * 60);
 const JOURNAL_WARNING_DELAY: Duration = Duration::from_secs(5);
 /// A validated request, in the Broker's vocabulary.
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
-    grant: GrantRequest,
+    bypass_request: BypassRequest,
     scope: Scope,
     reported_scope: Option<String>,
 }
 
 impl Plan {
-    /// Rejects requests that the Agent does not allow or that the Broker's remote-grant validation rejects.
+    /// Rejects requests that the Agent does not allow or that the Broker's bypass validation rejects.
     fn parse(request: &PackageOperationRequest) -> Result<Self, Cow<'static, str>> {
         let operation = match PackageOperationType::try_from(request.r#type) {
             Ok(PackageOperationType::Install) => Operation::Install,
@@ -121,7 +123,7 @@ impl Plan {
             Some(VersionString::parse(&request.version).map_err(|_| Cow::Borrowed("invalid package version"))?)
         };
 
-        let grant = GrantRequest {
+        let bypass_request = BypassRequest {
             operation,
             manager,
             source_name: request.source.clone(),
@@ -132,10 +134,12 @@ impl Plan {
             requested_elevation,
             no_upgrade: manager == ManagerName::Winget && operation == Operation::Install,
         };
-        grant.validate().map_err(|error| Cow::Owned(format!("{error:#}")))?;
+        bypass_request
+            .validate()
+            .map_err(|error| Cow::Owned(format!("{error:#}")))?;
 
         Ok(Self {
-            grant,
+            bypass_request,
             scope,
             reported_scope,
         })
@@ -152,7 +156,7 @@ impl Plan {
     ///
     /// [intent]: INTENT.md#device-management-remote-operations
     fn refuse_agent_uninstall(&self, agent_product_code: AgentProductCodeLookup) -> Result<(), &'static str> {
-        if self.grant.operation != Operation::Uninstall {
+        if self.bypass_request.operation != Operation::Uninstall {
             return Ok(());
         }
 
@@ -164,8 +168,8 @@ impl Plan {
             UNVERIFIED_UNINSTALL_ERROR
         })?;
         if now_package_broker::evaluator::uninstall_selects_protected_package(
-            self.grant.manager,
-            &self.grant.package_id.0,
+            self.bypass_request.manager,
+            &self.bypass_request.package_id.0,
             agent_product_code,
         ) {
             warn!("Refused a remote uninstall of the Devolutions Agent");
@@ -175,22 +179,22 @@ impl Plan {
         Ok(())
     }
 
-    fn grant_spec(&self, target_sid: Sid) -> GrantSpec {
-        self.grant.clone().into_spec(target_sid)
+    fn bypass_token_spec(&self, target_sid: Sid) -> BypassTokenSpec {
+        self.bypass_request.clone().into_spec(target_sid)
     }
 
-    /// The `ExecutePackageOperation` arguments; the grant is the only secret in them.
-    fn arguments(&self, operation_id: &str, broker_request_id: &Uuid, grant: &str) -> serde_json::Value {
+    /// The `ExecutePackageOperation` arguments; the bypass token is the only secret in them.
+    fn arguments(&self, operation_id: &str, broker_request_id: &Uuid, bypass_token: &str) -> serde_json::Value {
         let mut arguments = serde_json::json!({
             "operationId": operation_id,
             "brokerRequestId": broker_request_id.to_string(),
-            "operation": self.grant.operation.to_string(),
-            "manager": self.grant.manager.to_string(),
-            "sourceName": self.grant.source_name,
-            "packageId": self.grant.package_id.0,
-            "version": self.grant.version.as_ref().map(|version| version.0.as_str()).unwrap_or_default(),
+            "operation": self.bypass_request.operation.to_string(),
+            "manager": self.bypass_request.manager.to_string(),
+            "sourceName": self.bypass_request.source_name,
+            "packageId": self.bypass_request.package_id.0,
+            "version": self.bypass_request.version.as_ref().map(|version| version.0.as_str()).unwrap_or_default(),
             "scope": self.scope.to_string(),
-            "grant": grant,
+            "grant": bypass_token,
         });
         if let Some(reported_scope) = &self.reported_scope {
             arguments["reportedScope"] = serde_json::Value::String(reported_scope.clone());
@@ -792,7 +796,7 @@ async fn execute_with(
     pending: Pending,
     agent_product_code: AgentProductCodeLookup,
 ) -> Settled {
-    // Nothing is delivered before the grant request below, so earlier failures are definite.
+    // Nothing reaches UniGetUI before the `ExecutePackageOperation` request below, so earlier failures are definite.
     if !context.remote_writes_enabled() {
         return pending
             .finish(failure("remote package writes are disabled"), false)
@@ -802,7 +806,7 @@ async fn execute_with(
         Ok(plan) => plan,
         Err(reason) => return pending.finish(bounded_failure(reason), false).await,
     };
-    // Decided before the Broker, the target and the grant, so that none of them can let the uninstall through.
+    // Decided before the Broker, the target and the bypass token, so that none of them can let the uninstall through.
     if let Err(reason) = plan.refuse_agent_uninstall(agent_product_code) {
         return pending.finish(failure(reason), false).await;
     }
@@ -822,19 +826,22 @@ async fn execute_with(
             return pending.finish(failure("target user is unavailable"), false).await;
         }
     };
-    let issued = match broker.remote_grants.issue(plan.grant_spec(endpoint.user_sid().clone())) {
+    let issued = match broker
+        .bypass_tokens
+        .issue(plan.bypass_token_spec(endpoint.user_sid().clone()))
+    {
         Ok(issued) => issued,
         Err(error) => {
-            debug!(%error, "Cannot issue a package operation grant");
+            debug!(%error, "Cannot issue a package operation bypass token");
             return pending.finish(failure("cannot authorize the operation"), false).await;
         }
     };
 
-    // From here the grant may reach UniGetUI, so only the Broker's record can say more than unknown.
+    // From here the bypass token may reach UniGetUI, so only the Broker's record can say more than unknown.
     let arguments = plan.arguments(
         &pending.request.operation_id,
         &issued.request_id,
-        issued.grant.expose_secret(),
+        issued.bypass_token.expose_secret(),
     );
     // UNTESTED: Each operation ID reaches at most one endpoint, even on duplicate requests or delivery errors.
     // This prevents duplicate side effects; count dispatches for duplicates and failed delivery when changing this path.
@@ -847,7 +854,7 @@ async fn execute_with(
     // remote-inventory setting, and that the instant is taken once, right before the request.
     finish_dispatched(
         pending,
-        &broker.remote_grants,
+        &broker.bypass_tokens,
         &issued,
         context.shutdown(),
         endpoint.request("ExecutePackageOperation", arguments),
@@ -879,8 +886,8 @@ struct RescanAfter<'a, E> {
 /// The wait holds no operation worker, because `pending` gives its permit back once the result is recorded.
 async fn finish_dispatched<E: super::rescan::RescanEndpoint>(
     pending: Pending,
-    grants: &RemoteGrantStore,
-    issued: &IssuedGrant,
+    bypass_tokens: &BypassTokenStore,
+    issued: &IssuedBypassToken,
     shutdown: Option<ShutdownSignal>,
     delivery: impl Future<Output = anyhow::Result<serde_json::Value>>,
     limits: WaitLimits,
@@ -892,7 +899,7 @@ async fn finish_dispatched<E: super::rescan::RescanEndpoint>(
     // The outcome wait consumes its own signal, so a shutdown that ended it is still seen below.
     let completion = finish_sent_until(
         pending,
-        grants,
+        bypass_tokens,
         issued,
         shutdown.clone(),
         track_delivery(&mut may_have_been_sent, delivery),
@@ -950,8 +957,8 @@ impl WaitLimits {
 
 async fn finish_sent_until(
     pending: Pending,
-    grants: &RemoteGrantStore,
-    issued: &IssuedGrant,
+    bypass_tokens: &BypassTokenStore,
+    issued: &IssuedBypassToken,
     mut shutdown: Option<ShutdownSignal>,
     delivery: impl Future<Output = anyhow::Result<serde_json::Value>>,
     limits: WaitLimits,
@@ -969,7 +976,7 @@ async fn finish_sent_until(
     let mut outcome = Outcome::Unknown;
 
     loop {
-        match grants.outcome(&issued.grant, &issued.request_id) {
+        match bypass_tokens.outcome(&issued.bypass_token, &issued.request_id) {
             OutcomeSummary::Unknown if saw_record => break,
             OutcomeSummary::Unknown => {}
             OutcomeSummary::Consumed if !saw_record => {
@@ -1020,8 +1027,8 @@ async fn finish_sent_until(
                         .downcast_ref::<RequestError>()
                         .is_some_and(|error| !error.may_have_been_sent())
                     {
-                        // Nobody received the grant, so withdrawing it frees its slot without affecting any execution.
-                        grants.revoke(&issued.grant);
+                        // Nobody received the bypass token, so withdrawing it frees its slot without affecting any execution.
+                        bypass_tokens.revoke(&issued.bypass_token);
                         stopping = true;
                     }
                 }
@@ -1120,7 +1127,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use now_package_broker::remote_grant::{ExecutionRecord, VerifiedCaller};
+    use now_package_broker::bypass_token::{ExecutionRecord, VerifiedCaller};
     use now_policy_api as api;
 
     use super::super::rescan::RescanEndpoint;
@@ -1145,8 +1152,8 @@ mod tests {
     struct SentOperation {
         journal: Arc<OperationJournal>,
         pending: Pending,
-        grants: RemoteGrantStore,
-        issued: IssuedGrant,
+        bypass_tokens: BypassTokenStore,
+        issued: IssuedBypassToken,
         record: ExecutionRecord,
         _root: tempfile::TempDir,
     }
@@ -1154,8 +1161,8 @@ mod tests {
     struct IssuedOperation {
         journal: Arc<OperationJournal>,
         pending: Pending,
-        grants: RemoteGrantStore,
-        issued: IssuedGrant,
+        bypass_tokens: BypassTokenStore,
+        issued: IssuedBypassToken,
         caller: VerifiedCaller,
         broker_request: api::PackageRequest,
         _root: tempfile::TempDir,
@@ -1180,9 +1187,9 @@ mod tests {
         };
         let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
         let plan = Plan::parse(&request).expect("request is valid");
-        let spec = plan.grant_spec(sid.clone());
-        let grants = RemoteGrantStore::new();
-        let issued = grants.issue(spec.clone())?;
+        let spec = plan.bypass_token_spec(sid.clone());
+        let bypass_tokens = BypassTokenStore::new();
+        let issued = bypass_tokens.issue(spec.clone())?;
         let broker_request = api::PackageRequest {
             request_kind: api::PackageRequestKind,
             request_version: api::API_VERSION_STR.into(),
@@ -1226,7 +1233,7 @@ mod tests {
         Ok(IssuedOperation {
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller: VerifiedCaller::new(sid),
             broker_request,
@@ -1243,16 +1250,16 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller,
             broker_request,
         } = issued_operation_for(manager, source)?;
-        let record = grants.consume(issued.grant.expose_secret(), &caller, &broker_request)?;
+        let record = bypass_tokens.consume(issued.bypass_token.expose_secret(), &caller, &broker_request)?;
         Ok(SentOperation {
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
             _root,
@@ -1313,14 +1320,14 @@ mod tests {
     /// Settles a sent operation with the limits of a request dispatched now.
     async fn finish_sent(
         pending: Pending,
-        grants: &RemoteGrantStore,
-        issued: &IssuedGrant,
+        bypass_tokens: &BypassTokenStore,
+        issued: &IssuedBypassToken,
         shutdown: Option<ShutdownSignal>,
         delivery: impl Future<Output = anyhow::Result<serde_json::Value>>,
     ) -> Completion {
         finish_sent_until(
             pending,
-            grants,
+            bypass_tokens,
             issued,
             shutdown,
             delivery,
@@ -1335,7 +1342,7 @@ mod tests {
         let SentOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             ..
         } = sent_operation()?;
@@ -1343,7 +1350,7 @@ mod tests {
         let now = Instant::now();
         let settled = finish_sent_until(
             pending,
-            &grants,
+            &bypass_tokens,
             &issued,
             None,
             track_delivery(&mut may_have_been_sent, delivery),
@@ -1364,7 +1371,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1372,7 +1379,7 @@ mod tests {
         assert!(record.mark_started());
         let (delivered, response) = tokio::sync::oneshot::channel();
         let mut operation = tokio::spawn(async move {
-            finish_sent(pending, &grants, &issued, None, async {
+            finish_sent(pending, &bypass_tokens, &issued, None, async {
                 delivered.send(()).expect("delivery observer is alive");
                 std::future::pending().await
             })
@@ -1404,7 +1411,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1412,7 +1419,7 @@ mod tests {
         assert!(record.mark_started());
         assert!(record.mark_exited(9009));
 
-        let settled = finish_sent(pending, &grants, &issued, None, std::future::pending())
+        let settled = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending())
             .await
             .settled;
         let expected = Settled {
@@ -1439,7 +1446,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1450,7 +1457,7 @@ mod tests {
         assert!(record.mark_unobservable());
         let completion = tokio::time::timeout(
             SETTLE_GUARD,
-            finish_sent(pending, &grants, &issued, None, std::future::pending()),
+            finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending()),
         )
         .await?;
 
@@ -1470,14 +1477,14 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
         let request = pending.request.clone();
         assert!(record.mark_started());
         assert!(record.mark_exited(0x8A15_0010u32.cast_signed()));
-        let settled = finish_sent(pending, &grants, &issued, None, std::future::pending())
+        let settled = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending())
             .await
             .settled;
 
@@ -1506,7 +1513,7 @@ mod tests {
             _root: root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1515,7 +1522,7 @@ mod tests {
         assert!(record.mark_exited(0));
         journal.fail_start_writes(1);
 
-        let completion = finish_sent(pending, &grants, &issued, None, std::future::pending()).await;
+        let completion = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending()).await;
         assert!(completion.durably_recorded);
         let expected = Settled {
             outcome: Outcome::Succeeded,
@@ -1537,7 +1544,7 @@ mod tests {
             _root: root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1547,7 +1554,7 @@ mod tests {
         journal.fail_start_writes(1);
         journal.fail_completion_writes(1);
 
-        let completion = finish_sent(pending, &grants, &issued, None, std::future::pending()).await;
+        let completion = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending()).await;
         assert!(!completion.durably_recorded);
         assert_eq!(
             completion.settled,
@@ -1574,7 +1581,7 @@ mod tests {
             _root: root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1583,7 +1590,7 @@ mod tests {
         assert!(record.mark_exited(0));
         journal.fail_completion_writes(1);
 
-        let completion = finish_sent(pending, &grants, &issued, None, std::future::pending()).await;
+        let completion = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending()).await;
         assert_eq!(
             completion.settled,
             Settled {
@@ -1612,7 +1619,7 @@ mod tests {
             _root: root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1622,7 +1629,7 @@ mod tests {
         journal.fail_start_writes(1);
         journal.fail_completion_writes_after_install(1);
 
-        let completion = finish_sent(pending, &grants, &issued, None, std::future::pending()).await;
+        let completion = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending()).await;
         assert!(!completion.durably_recorded);
         assert_eq!(
             completion.settled,
@@ -1652,17 +1659,17 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller,
             mut broker_request,
         } = issued_operation()?;
         let request = pending.request.clone();
-        let record = grants.consume(issued.grant.expose_secret(), &caller, &broker_request)?;
+        let record = bypass_tokens.consume(issued.bypass_token.expose_secret(), &caller, &broker_request)?;
         assert!(record.mark_started());
         assert!(record.mark_exited(0x8A15_0010u32.cast_signed()));
         let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
-        let spec = Plan::parse(&request).expect("request is valid").grant_spec(sid);
+        let spec = Plan::parse(&request).expect("request is valid").bypass_token_spec(sid);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -1677,21 +1684,21 @@ mod tests {
             });
             waiting.await?;
 
-            let completion = finish_sent(pending, &grants, &issued, None, std::future::pending());
+            let completion = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending());
             tokio::pin!(completion);
             assert!(futures::poll!(completion.as_mut()).is_pending());
 
             // Hold the first journal write until the observed Broker record has been evicted.
             for _ in 0..10_000 {
-                let replacement = grants.issue(spec.clone())?;
+                let replacement = bypass_tokens.issue(spec.clone())?;
                 broker_request.request_id = api::ResourceId::from(replacement.request_id.to_string().as_str());
-                grants.consume(replacement.grant.expose_secret(), &caller, &broker_request)?;
-                if grants.outcome(&issued.grant, &issued.request_id) == OutcomeSummary::Unknown {
+                bypass_tokens.consume(replacement.bypass_token.expose_secret(), &caller, &broker_request)?;
+                if bypass_tokens.outcome(&issued.bypass_token, &issued.request_id) == OutcomeSummary::Unknown {
                     break;
                 }
             }
             assert_eq!(
-                grants.outcome(&issued.grant, &issued.request_id),
+                bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
                 OutcomeSummary::Unknown
             );
             release.send(())?;
@@ -1755,7 +1762,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -1767,7 +1774,7 @@ mod tests {
             operation_deadline + SETTLE_GUARD,
             finish_sent_until(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 None,
                 std::future::pending(),
@@ -1797,14 +1804,14 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
         let request = pending.request.clone();
         let (delivered, response) = tokio::sync::oneshot::channel();
         let mut operation = tokio::spawn(async move {
-            finish_sent(pending, &grants, &issued, None, async {
+            finish_sent(pending, &bypass_tokens, &issued, None, async {
                 delivered.send(()).expect("delivery observer is alive");
                 Ok(serde_json::json!({"status": "Unknown"}))
             })
@@ -1837,25 +1844,25 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller,
             broker_request,
         } = issued_operation()?;
         let request = pending.request.clone();
-        let grant = issued.grant.expose_secret().to_owned();
+        let bypass_token = issued.bypass_token.expose_secret().to_owned();
         assert_eq!(
-            grants.outcome(&issued.grant, &issued.request_id),
+            bypass_tokens.outcome(&issued.bypass_token, &issued.request_id),
             OutcomeSummary::Unknown
         );
-        let operation_grants = grants.clone();
+        let operation_bypass_tokens = bypass_tokens.clone();
         let dispatched_at = Instant::now();
         let start_deadline = dispatched_at + Duration::from_secs(2);
         let (sampled, response) = tokio::sync::oneshot::channel();
         let mut operation = tokio::spawn(async move {
             finish_sent_until(
                 pending,
-                &operation_grants,
+                &operation_bypass_tokens,
                 &issued,
                 None,
                 async {
@@ -1872,7 +1879,7 @@ mod tests {
         });
         response.await.expect("the initial record was sampled");
         tokio::time::sleep_until(dispatched_at + Duration::from_millis(1200)).await;
-        let record = grants.consume(&grant, &caller, &broker_request)?;
+        let record = bypass_tokens.consume(&bypass_token, &caller, &broker_request)?;
         tokio::time::sleep_until(start_deadline + Duration::from_millis(300)).await;
         assert!(
             !operation.is_finished(),
@@ -1903,21 +1910,21 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller,
             broker_request,
         } = issued_operation()?;
         let request = pending.request.clone();
-        let grant = issued.grant.expose_secret().to_owned();
-        let operation_grants = grants.clone();
+        let bypass_token = issued.bypass_token.expose_secret().to_owned();
+        let operation_bypass_tokens = bypass_tokens.clone();
         let dispatched_at = Instant::now();
         let operation_deadline = dispatched_at + Duration::from_secs(3);
         let (sampled, response) = tokio::sync::oneshot::channel();
         let operation = tokio::spawn(async move {
             let completion = finish_sent_until(
                 pending,
-                &operation_grants,
+                &operation_bypass_tokens,
                 &issued,
                 None,
                 async {
@@ -1935,7 +1942,7 @@ mod tests {
         });
         response.await.expect("the initial record was sampled");
         tokio::time::sleep_until(dispatched_at + Duration::from_millis(1200)).await;
-        let _record = grants.consume(&grant, &caller, &broker_request)?;
+        let _record = bypass_tokens.consume(&bypass_token, &caller, &broker_request)?;
         // An unclipped grace would run past this timeout.
         let (completed_at, completion) =
             tokio::time::timeout_at(operation_deadline + SETTLE_GUARD, operation).await??;
@@ -1957,7 +1964,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record: _record,
         } = sent_operation()?;
@@ -1967,7 +1974,7 @@ mod tests {
             SETTLE_GUARD,
             finish_sent_until(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 None,
                 std::future::pending(),
@@ -1997,19 +2004,19 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued: _issued,
             record: _record,
         } = sent_operation()?;
         let request = pending.request.clone();
         let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
-        let issued = grants.issue(Plan::parse(&request).expect("request is valid").grant_spec(sid))?;
+        let issued = bypass_tokens.issue(Plan::parse(&request).expect("request is valid").bypass_token_spec(sid))?;
         let now = Instant::now();
         let settled = tokio::time::timeout(
             SETTLE_GUARD,
             finish_sent_until(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 None,
                 std::future::pending(),
@@ -2055,7 +2062,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller,
             broker_request,
@@ -2066,7 +2073,7 @@ mod tests {
             SETTLE_GUARD,
             finish_sent_until(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 None,
                 async { Err(RequestError::NotSent("connection closed").into()) },
@@ -2086,10 +2093,10 @@ mod tests {
         assert_eq!(completion.settled, expected);
         assert_eq!(journal.admit("authority", &request)?, Admission::Recorded(expected));
         assert!(
-            grants
-                .consume(issued.grant.expose_secret(), &caller, &broker_request)
+            bypass_tokens
+                .consume(issued.bypass_token.expose_secret(), &caller, &broker_request)
                 .is_err(),
-            "an unsent grant is revoked"
+            "an unsent bypass token is revoked"
         );
         Ok(())
     }
@@ -2101,23 +2108,26 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller,
             broker_request,
         } = issued_operation()?;
         let request = pending.request.clone();
-        let grant = issued.grant.expose_secret().to_owned();
-        let delivery_grants = grants.clone();
+        let bypass_token = issued.bypass_token.expose_secret().to_owned();
+        let delivery_bypass_tokens = bypass_tokens.clone();
         let delivery = async move {
-            let record = delivery_grants
-                .consume(&grant, &caller, &broker_request)
-                .expect("consume grant");
+            let record = delivery_bypass_tokens
+                .consume(&bypass_token, &caller, &broker_request)
+                .expect("consume bypass token");
             assert!(record.mark_started());
             Err(RequestError::NotSent("connection closed").into())
         };
-        let completion =
-            tokio::time::timeout(SETTLE_GUARD, finish_sent(pending, &grants, &issued, None, delivery)).await?;
+        let completion = tokio::time::timeout(
+            SETTLE_GUARD,
+            finish_sent(pending, &bypass_tokens, &issued, None, delivery),
+        )
+        .await?;
 
         let expected = Settled {
             outcome: Outcome::Unknown,
@@ -2162,7 +2172,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             ..
         } = sent_operation()?;
@@ -2174,7 +2184,7 @@ mod tests {
             SETTLE_GUARD,
             finish_sent(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 Some(signal),
                 track_delivery(&mut may_have_been_sent, async move {
@@ -2204,7 +2214,7 @@ mod tests {
         let SentOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             ..
         } = sent_operation()?;
@@ -2219,7 +2229,7 @@ mod tests {
         let now = Instant::now();
         let settled = finish_sent_until(
             pending,
-            &grants,
+            &bypass_tokens,
             &issued,
             Some(signal),
             track_delivery(&mut may_have_been_sent, delivery),
@@ -2250,18 +2260,22 @@ mod tests {
         let SentOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued: _issued,
             record: _record,
             ..
         } = sent_operation()?;
         let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
-        let issued = grants.issue(Plan::parse(&pending.request).expect("request is valid").grant_spec(sid))?;
+        let issued = bypass_tokens.issue(
+            Plan::parse(&pending.request)
+                .expect("request is valid")
+                .bypass_token_spec(sid),
+        )?;
         let mut may_have_been_sent = false;
         let now = Instant::now();
         let settled = finish_sent_until(
             pending,
-            &grants,
+            &bypass_tokens,
             &issued,
             None,
             track_delivery(&mut may_have_been_sent, async {
@@ -2294,7 +2308,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -2303,7 +2317,7 @@ mod tests {
         let (delivered, response) = tokio::sync::oneshot::channel();
         assert!(record.mark_started());
         let operation = tokio::spawn(async move {
-            finish_sent(pending, &grants, &issued, Some(signal), async {
+            finish_sent(pending, &bypass_tokens, &issued, Some(signal), async {
                 delivered.send(()).expect("delivery observer is alive");
                 Ok(serde_json::json!({"status": "Unknown"}))
             })
@@ -2330,7 +2344,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -2338,7 +2352,7 @@ mod tests {
         let (shutdown, signal) = devolutions_gateway_task::ShutdownHandle::new();
         let completion = tokio::time::timeout(
             SETTLE_GUARD,
-            finish_sent(pending, &grants, &issued, Some(signal), async {
+            finish_sent(pending, &bypass_tokens, &issued, Some(signal), async {
                 shutdown.signal();
                 assert!(record.mark_started());
                 std::future::pending().await
@@ -2363,23 +2377,23 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             caller,
             mut broker_request,
         } = issued_operation()?;
         let request = pending.request.clone();
-        let record = grants.consume(issued.grant.expose_secret(), &caller, &broker_request)?;
+        let record = bypass_tokens.consume(issued.bypass_token.expose_secret(), &caller, &broker_request)?;
         assert!(record.mark_started());
         let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
-        let spec = Plan::parse(&request).expect("request is valid").grant_spec(sid);
+        let spec = Plan::parse(&request).expect("request is valid").bypass_token_spec(sid);
         let (sampled, response) = tokio::sync::oneshot::channel();
         let now = Instant::now();
         let wait = async {
             Ok::<_, anyhow::Error>(
                 finish_sent_until(
                     pending,
-                    &grants,
+                    &bypass_tokens,
                     &issued,
                     None,
                     async {
@@ -2398,10 +2412,10 @@ mod tests {
         let evict = async {
             response.await.expect("start evidence was sampled");
             for _ in 0..10_000 {
-                let replacement = grants.issue(spec.clone())?;
+                let replacement = bypass_tokens.issue(spec.clone())?;
                 broker_request.request_id = api::ResourceId::from(replacement.request_id.to_string().as_str());
-                grants.consume(replacement.grant.expose_secret(), &caller, &broker_request)?;
-                if grants.outcome(&issued.grant, &issued.request_id) == OutcomeSummary::Unknown {
+                bypass_tokens.consume(replacement.bypass_token.expose_secret(), &caller, &broker_request)?;
+                if bypass_tokens.outcome(&issued.bypass_token, &issued.request_id) == OutcomeSummary::Unknown {
                     return Ok::<_, anyhow::Error>(());
                 }
             }
@@ -2425,7 +2439,7 @@ mod tests {
             _root: root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -2433,7 +2447,7 @@ mod tests {
         let (delivered, response) = tokio::sync::oneshot::channel();
         assert!(record.mark_started());
         let operation = tokio::spawn(async move {
-            finish_sent(pending, &grants, &issued, None, async {
+            finish_sent(pending, &bypass_tokens, &issued, None, async {
                 delivered.send(()).expect("delivery observer is alive");
                 Ok(serde_json::json!({"status": "Unknown"}))
             })
@@ -2463,7 +2477,7 @@ mod tests {
             _root: root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -2471,7 +2485,7 @@ mod tests {
         assert!(record.mark_started());
         journal.fail_start_writes(2);
 
-        let completion = finish_sent(pending, &grants, &issued, None, std::future::pending()).await;
+        let completion = finish_sent(pending, &bypass_tokens, &issued, None, std::future::pending()).await;
 
         // oracle: mutant a completed journal write is mistaken for failure after a start-write error
         assert!(completion.durably_recorded);
@@ -2494,7 +2508,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record: _record,
         } = sent_operation()?;
@@ -2504,7 +2518,7 @@ mod tests {
         let mut operation = tokio::spawn(async move {
             finish_sent_until(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 None,
                 async {
@@ -2562,8 +2576,8 @@ mod tests {
         let coordinator = Arc::new(Coordinator::default());
         let request = request(PackageOperationType::Install, "Winget", "winget", "user");
         let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
-        let grants = RemoteGrantStore::new();
-        let issued = grants.issue(Plan::parse(&request).expect("request is valid").grant_spec(sid))?;
+        let bypass_tokens = BypassTokenStore::new();
+        let issued = bypass_tokens.issue(Plan::parse(&request).expect("request is valid").bypass_token_spec(sid))?;
         let (shutdown, signal) = devolutions_gateway_task::ShutdownHandle::new();
         let (delivered, waiting) = tokio::sync::oneshot::channel();
         let (reply, result) = response();
@@ -2573,7 +2587,7 @@ mod tests {
             request.clone(),
             reply,
             move |pending| async move {
-                finish_sent(pending, &grants, &issued, Some(signal), async move {
+                finish_sent(pending, &bypass_tokens, &issued, Some(signal), async move {
                     delivered.send(()).expect("delivery observer is alive");
                     std::future::pending().await
                 })
@@ -3674,7 +3688,7 @@ mod tests {
             "user",
         ))
         .expect("inventory manager id is accepted");
-        assert_eq!(plan.grant.manager, manager);
+        assert_eq!(plan.bypass_request.manager, manager);
         assert_eq!(
             plan.arguments("operation", &Uuid::nil(), "grant")["manager"],
             canonical_name
@@ -3687,15 +3701,19 @@ mod tests {
         let user = Plan::parse(&request(PackageOperationType::Install, "winget", "winget", "USER"))
             .expect("user-scope winget install is accepted");
         assert_eq!(
-            (user.grant.manager, user.scope, user.grant.requested_elevation),
+            (
+                user.bypass_request.manager,
+                user.scope,
+                user.bypass_request.requested_elevation
+            ),
             (ManagerName::Winget, Scope::User, Elevation::Standard)
         );
-        assert!(user.grant.no_upgrade);
+        assert!(user.bypass_request.no_upgrade);
 
         let machine = Plan::parse(&request(PackageOperationType::Install, "Winget", "winget", "machine"))
             .expect("machine-scope winget install is accepted");
         assert_eq!(
-            (machine.scope, machine.grant.requested_elevation),
+            (machine.scope, machine.bypass_request.requested_elevation),
             (Scope::Machine, Elevation::Elevated)
         );
     }
@@ -3707,7 +3725,7 @@ mod tests {
             .expect("winget update is accepted");
         let other = Plan::parse(&request(PackageOperationType::Install, "Scoop", "main", "user"))
             .expect("scoop install is accepted");
-        assert!(!update.grant.no_upgrade && !other.grant.no_upgrade);
+        assert!(!update.bypass_request.no_upgrade && !other.bypass_request.no_upgrade);
     }
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
@@ -3750,9 +3768,9 @@ mod tests {
             request.reported_scope = Some(String::new());
             let plan = Plan::parse(&request).expect("winget machine operation is accepted");
             assert_eq!(plan.scope, Scope::Machine);
-            assert_eq!(plan.grant.requested_elevation, Elevation::Elevated);
+            assert_eq!(plan.bypass_request.requested_elevation, Elevation::Elevated);
             let sid = Sid::from_well_known(windows::Win32::Security::WinWorldSid, None).expect("well-known SID exists");
-            assert_eq!(plan.grant_spec(sid).request.scope, Some(Scope::Machine));
+            assert_eq!(plan.bypass_token_spec(sid).request.scope, Some(Scope::Machine));
         }
     }
 
@@ -3768,7 +3786,7 @@ mod tests {
             let mut request = request(operation, manager, "", "user");
             request.reported_scope = Some("mAcHiNe".to_owned());
             let plan = Plan::parse(&request).expect("powershell machine row is accepted");
-            let spec = plan.grant_spec(sid.clone());
+            let spec = plan.bypass_token_spec(sid.clone());
             assert_eq!(spec.request.scope, Some(Scope::Machine));
             assert_eq!(spec.request.requested_elevation, Elevation::Standard);
 
@@ -3776,7 +3794,7 @@ mod tests {
             assert_eq!(
                 Plan::parse(&request)
                     .expect("powershell user row is accepted")
-                    .grant_spec(sid.clone())
+                    .bypass_token_spec(sid.clone())
                     .request
                     .scope,
                 Some(Scope::User)
@@ -3786,7 +3804,7 @@ mod tests {
             assert_eq!(
                 Plan::parse(&request)
                     .expect("powershell empty row scope is accepted")
-                    .grant_spec(sid.clone())
+                    .bypass_token_spec(sid.clone())
                     .request
                     .scope,
                 None
@@ -3806,7 +3824,7 @@ mod tests {
             request.reported_scope = Some("machine".to_owned());
             let plan = Plan::parse(&request).expect("uninstall without selector is accepted");
 
-            assert_eq!(plan.grant_spec(sid.clone()).request.scope, Some(Scope::User));
+            assert_eq!(plan.bypass_token_spec(sid.clone()).request.scope, Some(Scope::User));
             assert_eq!(
                 plan.arguments("op-1", &Uuid::nil(), "secret")["reportedScope"],
                 "machine"
@@ -3816,7 +3834,7 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn rejects_requests_the_grant_cannot_bind() {
+    fn rejects_requests_the_bypass_token_cannot_bind() {
         let cases = [
             request(PackageOperationType::Install, "winget", "winget", ""),
             request(PackageOperationType::Install, "winget", "winget", "global"),
@@ -3894,13 +3912,15 @@ mod tests {
     #[case::user("user")]
     #[case::machine("machine")]
     #[tokio::test]
-    async fn agent_uninstall_is_refused_before_any_grant_can_be_issued(#[case] scope: &str) -> anyhow::Result<()> {
+    async fn agent_uninstall_is_refused_before_any_bypass_token_can_be_issued(
+        #[case] scope: &str,
+    ) -> anyhow::Result<()> {
         let request = PackageOperationRequest {
             package_id: "Devolutions.Agent".to_owned(),
             ..request(PackageOperationType::Uninstall, "winget", "", scope)
         };
 
-        // Only a Broker issues grants, and the context has none.
+        // Only a Broker issues bypass tokens, and the context has none.
         let (settled, redelivery) = executed_without_services(request, || Ok(None)).await?;
 
         assert_eq!(settled, agent_uninstall_refused());
@@ -3984,7 +4004,7 @@ mod tests {
             ..request(PackageOperationType::Update, "PowerShell", "", "user")
         })
         .expect("update with a version is accepted");
-        assert_eq!(plan.grant.source_name, "");
+        assert_eq!(plan.bypass_request.source_name, "");
         let arguments = plan.arguments("op-1", &Uuid::nil(), "secret");
         assert_eq!(arguments["version"], "1.2.3-beta");
         assert_eq!(arguments["operation"], "Update");
@@ -4017,9 +4037,9 @@ mod tests {
     // oracle: regression DGW-539
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[tokio::test]
-    async fn dgw_539_scoop_update_with_version_fails_before_issuing_a_grant() -> anyhow::Result<()> {
+    async fn dgw_539_scoop_update_with_version_fails_before_issuing_a_bypass_token() -> anyhow::Result<()> {
         let (_root, journal) = test_journal()?;
-        // Only a Broker issues grants, and the context has neither a Broker nor a UniGetUI endpoint.
+        // Only a Broker issues bypass tokens, and the context has neither a Broker nor a UniGetUI endpoint.
         let context = DeviceManagementContext::default().with_journal_for_test(journal);
         let unversioned = PackageOperationRequest {
             operation_id: "11111111-2222-4333-8444-555555555550".to_owned(),
@@ -4114,7 +4134,7 @@ mod tests {
         request(PackageOperationType::Install, "Winget", "win\u{200B}get", "user")
     )]
     #[tokio::test]
-    async fn broker_rejected_request_fails_before_issuing_a_grant(
+    async fn broker_rejected_request_fails_before_issuing_a_bypass_token(
         #[case] mut baseline: PackageOperationRequest,
         #[case] mut invalid: PackageOperationRequest,
     ) -> anyhow::Result<()> {
@@ -4343,8 +4363,8 @@ mod tests {
     /// its wait in time.
     async fn dispatched_result<E: RescanEndpoint>(
         pending: Pending,
-        grants: &RemoteGrantStore,
-        issued: &IssuedGrant,
+        bypass_tokens: &BypassTokenStore,
+        issued: &IssuedBypassToken,
         shutdown: Option<ShutdownSignal>,
         delivery: impl Future<Output = anyhow::Result<serde_json::Value>>,
         remote_inventory_enabled: bool,
@@ -4356,7 +4376,7 @@ mod tests {
             SETTLE_GUARD,
             finish_dispatched(
                 pending,
-                grants,
+                bypass_tokens,
                 issued,
                 shutdown,
                 delivery,
@@ -4395,7 +4415,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -4407,7 +4427,7 @@ mod tests {
         });
 
         let delivery = exiting_delivery_with(record, exit_code, Ok(serde_json::json!({"status": "Unknown"})));
-        let settled = dispatched_result(pending, &grants, &issued, None, delivery, true, &endpoint).await?;
+        let settled = dispatched_result(pending, &bypass_tokens, &issued, None, delivery, true, &endpoint).await?;
 
         let expected = Settled {
             outcome,
@@ -4424,7 +4444,7 @@ mod tests {
         let IssuedOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             ..
         } = issued_operation()?;
@@ -4434,7 +4454,7 @@ mod tests {
             tokio::task::yield_now().await;
             Err(RequestError::NotSent("not sent").into())
         };
-        let settled = dispatched_result(pending, &grants, &issued, None, delivery, true, &endpoint).await?;
+        let settled = dispatched_result(pending, &bypass_tokens, &issued, None, delivery, true, &endpoint).await?;
 
         assert_eq!(settled, unknown(false));
         assert_eq!(endpoint.requests(), 0);
@@ -4448,7 +4468,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -4456,7 +4476,7 @@ mod tests {
         let endpoint = FakeRescan::new(Some(Ok(())), || {});
 
         let delivery = exiting_delivery(record, Ok(serde_json::json!({"status": "Unknown"})));
-        let settled = dispatched_result(pending, &grants, &issued, None, delivery, true, &endpoint).await?;
+        let settled = dispatched_result(pending, &bypass_tokens, &issued, None, delivery, true, &endpoint).await?;
 
         assert_eq!(settled, unknown(true));
         assert_eq!(endpoint.requests(), 0);
@@ -4469,7 +4489,7 @@ mod tests {
         let SentOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
             ..
@@ -4477,7 +4497,7 @@ mod tests {
         let endpoint = FakeRescan::new(Some(Ok(())), || {});
 
         let delivery = exiting_delivery(record, Ok(serde_json::json!({"status": "Unknown"})));
-        let settled = dispatched_result(pending, &grants, &issued, None, delivery, false, &endpoint).await?;
+        let settled = dispatched_result(pending, &bypass_tokens, &issued, None, delivery, false, &endpoint).await?;
 
         assert_eq!(settled, succeeded());
         assert_eq!(endpoint.requests(), 0);
@@ -4490,7 +4510,7 @@ mod tests {
         let SentOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
             ..
@@ -4503,7 +4523,16 @@ mod tests {
             shutdown.signal();
             response
         };
-        let settled = dispatched_result(pending, &grants, &issued, Some(signal), delivery, true, &endpoint).await?;
+        let settled = dispatched_result(
+            pending,
+            &bypass_tokens,
+            &issued,
+            Some(signal),
+            delivery,
+            true,
+            &endpoint,
+        )
+        .await?;
 
         assert_eq!(settled, succeeded());
         assert_eq!(endpoint.requests(), 0);
@@ -4517,7 +4546,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -4530,7 +4559,16 @@ mod tests {
             shutdown.signal();
             std::future::pending().await
         };
-        let settled = dispatched_result(pending, &grants, &issued, Some(signal), delivery, true, &endpoint).await?;
+        let settled = dispatched_result(
+            pending,
+            &bypass_tokens,
+            &issued,
+            Some(signal),
+            delivery,
+            true,
+            &endpoint,
+        )
+        .await?;
 
         assert_eq!(settled, unknown(true));
         assert_eq!(journal.admit("authority", &request)?, Admission::Recorded(settled));
@@ -4544,7 +4582,7 @@ mod tests {
         let SentOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
             ..
@@ -4553,7 +4591,16 @@ mod tests {
         let endpoint = FakeRescan::new(None, || shutdown.signal());
 
         let delivery = exiting_delivery(record, Ok(serde_json::json!({"status": "Unknown"})));
-        let settled = dispatched_result(pending, &grants, &issued, Some(signal), delivery, true, &endpoint).await?;
+        let settled = dispatched_result(
+            pending,
+            &bypass_tokens,
+            &issued,
+            Some(signal),
+            delivery,
+            true,
+            &endpoint,
+        )
+        .await?;
 
         assert_eq!(settled, succeeded());
         assert_eq!(endpoint.requests(), 1);
@@ -4566,7 +4613,7 @@ mod tests {
         let SentOperation {
             _root,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record: _record,
             ..
@@ -4579,7 +4626,7 @@ mod tests {
             SETTLE_GUARD,
             finish_dispatched(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 None,
                 std::future::pending(),
@@ -4623,7 +4670,7 @@ mod tests {
             _root,
             journal,
             pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -4636,7 +4683,7 @@ mod tests {
             SETTLE_GUARD,
             finish_dispatched(
                 pending,
-                &grants,
+                &bypass_tokens,
                 &issued,
                 None,
                 delivery,
@@ -4657,20 +4704,20 @@ mod tests {
         Ok(())
     }
 
-    /// A consumed grant and the Broker record of its operation.
-    struct ConsumedGrant {
-        grants: RemoteGrantStore,
-        issued: IssuedGrant,
+    /// A consumed bypass token and the Broker record of its operation.
+    struct ConsumedBypassToken {
+        bypass_tokens: BypassTokenStore,
+        issued: IssuedBypassToken,
         record: ExecutionRecord,
     }
 
-    /// Returns a consumed grant for an operation that a coordinator admits into a journal of its own.
-    fn consumed_grant() -> anyhow::Result<ConsumedGrant> {
+    /// Returns a consumed bypass token for an operation that a coordinator admits into a journal of its own.
+    fn consumed_bypass_token() -> anyhow::Result<ConsumedBypassToken> {
         let SentOperation {
             _root,
             journal,
             mut pending,
-            grants,
+            bypass_tokens,
             issued,
             record,
         } = sent_operation()?;
@@ -4678,7 +4725,11 @@ mod tests {
         pending.armed = false;
         drop(pending);
         drop(journal);
-        Ok(ConsumedGrant { grants, issued, record })
+        Ok(ConsumedBypassToken {
+            bypass_tokens,
+            issued,
+            record,
+        })
     }
 
     /// Runs an operation whose Broker process exits with code 0 once `exit` resolves and whose rescan is never answered.
@@ -4686,13 +4737,17 @@ mod tests {
     /// `dispatched` is told when the request is dispatched, and `asked` at each rescan request.
     async fn operation_with_unanswered_rescan(
         pending: Pending,
-        grant: ConsumedGrant,
+        bypass_token: ConsumedBypassToken,
         signal: ShutdownSignal,
         dispatched: tokio::sync::oneshot::Sender<()>,
         exit: tokio::sync::oneshot::Receiver<()>,
         asked: tokio::sync::mpsc::UnboundedSender<()>,
     ) -> Settled {
-        let ConsumedGrant { grants, issued, record } = grant;
+        let ConsumedBypassToken {
+            bypass_tokens,
+            issued,
+            record,
+        } = bypass_token;
         let endpoint = FakeRescan::new(None, move || asked.send(()).expect("rescan observer is alive"));
         let waiting = Semaphore::new(1);
         let delivery = async move {
@@ -4702,7 +4757,7 @@ mod tests {
         };
         finish_dispatched(
             pending,
-            &grants,
+            &bypass_tokens,
             &issued,
             Some(signal),
             delivery,
@@ -4730,7 +4785,7 @@ mod tests {
     async fn operation_waiting_for_its_rescan_holds_no_operation_worker() -> anyhow::Result<()> {
         let (_root, journal) = test_journal()?;
         let coordinator = Arc::new(Coordinator::default());
-        let grant = consumed_grant()?;
+        let bypass_token = consumed_bypass_token()?;
         let (shutdown, signal) = devolutions_gateway_task::ShutdownHandle::new();
         let (dispatched, waiting_for_broker) = tokio::sync::oneshot::channel();
         let (exit, exited) = tokio::sync::oneshot::channel();
@@ -4741,7 +4796,7 @@ mod tests {
             "authority".to_owned(),
             request(PackageOperationType::Install, "Winget", "winget", "user"),
             reply,
-            move |pending| operation_with_unanswered_rescan(pending, grant, signal, dispatched, exited, asked),
+            move |pending| operation_with_unanswered_rescan(pending, bypass_token, signal, dispatched, exited, asked),
         );
 
         tokio::time::timeout(SETTLE_GUARD, waiting_for_broker).await??;
@@ -4767,7 +4822,7 @@ mod tests {
         let (_root, journal) = test_journal()?;
         let coordinator = Arc::new(Coordinator::default());
         let request = request(PackageOperationType::Install, "Winget", "winget", "user");
-        let grant = consumed_grant()?;
+        let bypass_token = consumed_bypass_token()?;
         let (shutdown, signal) = devolutions_gateway_task::ShutdownHandle::new();
         let (dispatched, waiting_for_broker) = tokio::sync::oneshot::channel();
         let (exit, exited) = tokio::sync::oneshot::channel();
@@ -4778,7 +4833,7 @@ mod tests {
             "authority".to_owned(),
             request.clone(),
             first_reply,
-            move |pending| operation_with_unanswered_rescan(pending, grant, signal, dispatched, exited, asked),
+            move |pending| operation_with_unanswered_rescan(pending, bypass_token, signal, dispatched, exited, asked),
         );
         tokio::time::timeout(SETTLE_GUARD, waiting_for_broker).await??;
         exit.send(()).expect("operation waits for the Broker");
