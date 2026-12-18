@@ -159,5 +159,15 @@ mod tests {
             admin_token.session_id().expect("query the admin token session"),
             user_token.session_id().expect("query the user token session")
         );
+
+        // The elevator's guard put the privilege back off, so the steps after the elevator must enable it themselves too.
+        assert!(!process_tcb_enabled());
+        let tagged = crate::elevator::elevate_and_tag(|| elevator.elevate_token(&user_token))
+            .expect("elevate and tag the session user token");
+
+        assert_eq!(
+            tagged.session_id().expect("query the tagged token session"),
+            user_token.session_id().expect("query the user token session")
+        );
     }
 }

@@ -234,18 +234,20 @@ impl SharedPrivileges {
             .collect();
 
         if !first_held.is_empty() {
-            let mut token = match held.token.take() {
+            // A token opened here is stored only once the privileges are enabled, so a failure never drops the handle live guards restore through.
+            let mut opened = None;
+            let token = match held.token.as_mut() {
                 Some(token) => token,
-                None => process_token()?,
+                None => opened.insert(process_token()?),
             };
 
-            let result = enable_first_held(&mut token, first_held);
+            let entries = enable_first_held(token, first_held)?;
 
-            if result.is_ok() || !held.entries.is_empty() {
+            if let Some(token) = opened {
                 held.token = Some(token);
             }
 
-            held.entries.extend(result?);
+            held.entries.extend(entries);
         }
 
         for entry in held.entries.iter_mut().filter(|entry| luids.contains(&entry.luid)) {
@@ -282,6 +284,8 @@ impl Drop for SharedPrivileges {
 
         if !to_disable.is_empty() {
             // The lock is still held, so no other guard can observe or change the privileges in between.
+            // UNTESTED: this may run on a thread that impersonates a user who cannot open the process token,
+            // so it restores through the token opened at acquisition; never reopen the process token here.
             let result = match held.token.as_mut() {
                 Some(token) => token
                     .adjust_privileges(&TokenPrivilegesAdjustment::Disable(to_disable))
