@@ -163,6 +163,9 @@ pub(crate) fn try_start_elevated(
 /// Setting a token's session ID, getting a usable linked token and adding a security attribute all need SeTcbPrivilege
 /// enabled on the process token, so the guard covers every step rather than rely on the service account enabling it by default.
 fn elevate_and_tag(elevate: impl FnOnce() -> Result<Token>) -> Result<Token> {
+    // UNTESTED: the guard must be taken before `elevate()`, which gets a UAC administrator's linked token: without
+    // SeTcbPrivilege that token is identification-level and cannot be duplicated. When changing this, elevate a split-token
+    // administrator as LocalSystem with SeTcbPrivilege disabled.
     let _tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("enable SeTcbPrivilege")?;
 
     let mut elevation = elevate()?.duplicate_impersonation()?;
