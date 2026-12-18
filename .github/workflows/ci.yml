@@ -2024,6 +2024,43 @@ jobs:
             throw 'the cross-session capture test did not run'
           }
 
+      # The test takes the logged-on runner user's token under a SeTcbPrivilege guard, as the session manager does, then elevates it as PEDM does.
+      - name: Run PEDM elevation test as LocalSystem
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $artifacts = cargo test --locked -p devolutions-pedm --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $testExe = $artifacts |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $testExe) {
+            throw 'cargo did not report the devolutions-pedm test executable'
+          }
+          $testExe = [System.IO.Path]::GetFullPath($testExe)
+          $testName = 'elevator::local_admin_elevator::tests::local_system_elevates_a_session_user_after_a_tcb_guard_drops'
+          $outPath = Join-Path $env:RUNNER_TEMP 'pedm-elevation.out'
+          $batchPath = Join-Path $env:RUNNER_TEMP 'pedm-elevation.cmd'
+          Set-Content -Path $batchPath -Encoding ascii -Value @(
+            "@`"$testExe`" --ignored --exact $testName > `"$outPath`" 2>&1"
+            '@exit /b %ERRORLEVEL%'
+          )
+          psexec -accepteula -nobanner -s cmd.exe /c $batchPath
+          $exitCode = $LASTEXITCODE
+          if (Test-Path -Path $outPath) {
+            Get-Content -Path $outPath
+          }
+          if ($exitCode -ne 0) {
+            exit $exitCode
+          }
+          if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 1 passed')) {
+            throw 'the PEDM elevation test did not run'
+          }
+
       # The script changes machine ACLs and Chocolatey sources; only safe on this disposable hosted runner.
       - name: Run elevated Chocolatey plan as LocalSystem
         if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
