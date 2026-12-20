@@ -254,6 +254,13 @@ pub(super) fn create_process(
         return Err(anyhow::Error::new(OperationCanceled));
     }
 
+    // App Installer is registered for the requester, not the service. Open the image
+    // in the same security context as the child, without inheriting the user's environment.
+    let winget_user = if requires_elevation && super::executable_is(command, "winget.exe") {
+        Some(crate::impersonation::ThreadImpersonation::enter(token)?)
+    } else {
+        None
+    };
     let spawn_result = process::create_process_as_user(
         Some(token),
         Some(&resolved_exe),
@@ -267,6 +274,7 @@ pub(super) fn create_process(
         None,
         &mut startup_info,
     );
+    drop(winget_user);
     drop(capture_spawn);
 
     let process_info = match spawn_result {

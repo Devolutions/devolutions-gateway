@@ -114,7 +114,7 @@ pub fn build_winget_command(request: &PackageRequest) -> anyhow::Result<Vec<Stri
         command.push("--accept-package-agreements".to_owned());
     }
 
-    // The Windows executor runs WinGet through a generated batch script.
+    // Standard WinGet plans use a batch script. Keep the same argument rules for elevated plans.
     validate_batch_arguments("WinGet", &command)?;
 
     Ok(command)
