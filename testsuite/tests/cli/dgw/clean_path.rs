@@ -17,7 +17,7 @@ use tokio_rustls::rustls;
 use tokio_tungstenite::tungstenite::Message;
 
 const SESSION_ID: &str = "3a6c2f7e-1d0b-4c5e-9a8f-2b7d6e4c1a90";
-const TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
 
 // oracle: contract docs/CONTRACT.clean-path.md §security-tls
 #[tokio::test]
@@ -647,17 +647,17 @@ fn tds_config(password: &str) -> ironsql_tokio::Config {
 
 /// A SQL Server accepting the target credential, with TLS, that reports every query as
 /// affecting [`TdsTarget::ROWS_AFFECTED`] rows.
-struct TdsTarget {
-    port: u16,
+pub(super) struct TdsTarget {
+    pub(super) port: u16,
     /// The DER of the certificate the target presents.
-    certificate: Vec<u8>,
+    pub(super) certificate: Vec<u8>,
     _server: ironsql_server::ServerHandle,
 }
 
 impl TdsTarget {
-    const ROWS_AFFECTED: u64 = 7;
+    pub(super) const ROWS_AFFECTED: u64 = 7;
 
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
         let certificate = certified.cert.der().to_vec();
         let tls =
@@ -863,16 +863,20 @@ async fn ldap_session(http_port: u16, token: &str, password: &str) -> anyhow::Re
 
 /// A directory server with TLS whose one account has the target password, as
 /// [`LdapTarget::LOGON_NAME`] and as [`LdapTarget::ACCOUNT_DN`].
-struct LdapTarget {
-    port: u16,
+pub(super) struct LdapTarget {
+    pub(super) port: u16,
+    /// The port of implicit TLS (LDAPS).
+    pub(super) ldaps_port: u16,
+    /// The DER of the certificate the target presents.
+    pub(super) certificate: Vec<u8>,
 }
 
 impl LdapTarget {
-    const ACCOUNT_DN: &str = "CN=Target,DC=example,DC=com";
+    pub(super) const ACCOUNT_DN: &str = "CN=Target,DC=example,DC=com";
     /// The account as `DOMAIN\user`, the form the server's NTLM matches.
-    const LOGON_NAME: &str = r"EXAMPLE\target-user";
+    pub(super) const LOGON_NAME: &str = r"EXAMPLE\target-user";
 
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let directory = ironldap_server::Directory::new()
             .with_naming_context("DC=example,DC=com", [("objectClass", vec!["domain"])])
             .with_entry(
@@ -884,15 +888,25 @@ impl LdapTarget {
                 ],
             );
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let certificate = certified.cert.der().to_vec();
         let server = ironldap_server::Server::new(directory, ironldap_server::ServerConfig::default()).with_tls(
-            vec![certified.cert.der().to_vec()],
+            vec![certificate.clone()],
             certified.signing_key.serialize_der(),
             None,
         )?;
+        let server = Arc::new(server);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
+        let ldaps_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let ldaps_port = ldaps_listener.local_addr()?.port();
+        let ldaps_server = Arc::clone(&server);
         tokio::spawn(async move { server.listen(listener).await });
-        Ok(Self { port })
+        tokio::spawn(async move { ldaps_server.listen_ldaps(ldaps_listener).await });
+        Ok(Self {
+            port,
+            ldaps_port,
+            certificate,
+        })
     }
 }
 
@@ -997,17 +1011,17 @@ async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Res
 }
 
 /// A file server whose one account is the target credential, with a share holding `hello.txt`.
-struct SmbTarget {
-    port: u16,
+pub(super) struct SmbTarget {
+    pub(super) port: u16,
     share: tempfile::TempDir,
     _server: ironsmb_server::ServerHandle,
 }
 
 impl SmbTarget {
-    const SHARE: &str = "data";
-    const CONTENT: &[u8] = b"served by the target";
+    pub(super) const SHARE: &str = "data";
+    pub(super) const CONTENT: &[u8] = b"served by the target";
 
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let share = tempfile::tempdir()?;
         std::fs::write(share.path().join("hello.txt"), Self::CONTENT)?;
         let config = ironsmb_server::ServerConfig::default()
@@ -1135,17 +1149,46 @@ async fn winrm_session(http_port: u16, token: &str, password: &str) -> anyhow::R
 }
 
 /// A WinRM server accepting the target credential, with two `Win32_Process` instances.
-struct WinRmTarget {
-    address: std::net::SocketAddr,
+pub(super) struct WinRmTarget {
+    pub(super) address: std::net::SocketAddr,
     _server: ironwmi_server::WinRmServer,
 }
 
 impl WinRmTarget {
-    const NAMESPACE: &str = "root\\cimv2";
-    const QUERY: &str = "SELECT * FROM Win32_Process";
+    pub(super) const NAMESPACE: &str = "root\\cimv2";
+    pub(super) const QUERY: &str = "SELECT * FROM Win32_Process";
 
     /// Starts the server, which closes each connection after `requests_per_connection` requests when given.
-    async fn start(requests_per_connection: Option<usize>) -> anyhow::Result<Self> {
+    pub(super) async fn start(requests_per_connection: Option<usize>) -> anyhow::Result<Self> {
+        let mut config = ironwmi_server::ServerConfig::with_user(TARGET_USERNAME, TARGET_PASSWORD);
+        config.requests_per_connection = requests_per_connection;
+        let server = ironwmi_server::WinRmServer::start(config, Self::repository()).await?;
+        Ok(Self {
+            address: server.address(),
+            _server: server,
+        })
+    }
+
+    /// Starts the server over HTTPS, and returns it with the DER of the certificate it presents.
+    pub(super) async fn start_https() -> anyhow::Result<(Self, Vec<u8>)> {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let certificate = certified.cert.der().to_vec();
+        let config = ironwmi_server::ServerConfig::with_user(TARGET_USERNAME, TARGET_PASSWORD);
+        let server = ironwmi_server::WinRmServer::start_tls(
+            config,
+            Self::repository(),
+            vec![certificate.clone()],
+            certified.signing_key.serialize_der(),
+        )
+        .await?;
+        let target = Self {
+            address: server.address(),
+            _server: server,
+        };
+        Ok((target, certificate))
+    }
+
+    fn repository() -> ironwmi_server::Repository {
         let mut repository = ironwmi_server::Repository::new();
         for (name, handle) in [("System", "4"), ("cmd.exe", "100")] {
             repository.add(
@@ -1155,13 +1198,7 @@ impl WinRmTarget {
                     .with("Handle", ironwmi_tokio::wsman::Value::Text(handle.into())),
             );
         }
-        let mut config = ironwmi_server::ServerConfig::with_user(TARGET_USERNAME, TARGET_PASSWORD);
-        config.requests_per_connection = requests_per_connection;
-        let server = ironwmi_server::WinRmServer::start(config, repository).await?;
-        Ok(Self {
-            address: server.address(),
-            _server: server,
-        })
+        repository
     }
 }
 
@@ -1323,21 +1360,21 @@ async fn live_msrpc_injection_maps_an_endpoint_on_the_target() -> anyhow::Result
 
 /// An RPC server accepting the target credential, with one interface that echoes stubs and names
 /// the caller.
-struct MsrpcTarget {
-    address: std::net::SocketAddr,
+pub(super) struct MsrpcTarget {
+    pub(super) address: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl MsrpcTarget {
-    const INTERFACE: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::pdu::SyntaxId::new(
+    pub(super) const INTERFACE: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::pdu::SyntaxId::new(
         ironmsrpc_tokio::pdu::Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]),
         1,
         0,
     );
-    const OP_ECHO: u16 = 0;
-    const OP_WHOAMI: u16 = 1;
+    pub(super) const OP_ECHO: u16 = 0;
+    pub(super) const OP_WHOAMI: u16 = 1;
 
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let services = ironmsrpc_server::Services::new(vec![Arc::new(MsrpcEcho)]);
         let users = vec![ironmsrpc_server::User::new(TARGET_USERNAME, "", TARGET_PASSWORD)];
         let config = ironmsrpc_server::ConnectionConfig::new(Vec::new())
@@ -1371,8 +1408,8 @@ impl ironmsrpc_server::Service for MsrpcEcho {
 
 const PROXY_USERNAME: &str = "proxy-user";
 const PROXY_PASSWORD: &str = "proxy-secret";
-const TARGET_USERNAME: &str = "target-user";
-const TARGET_PASSWORD: &str = "target-secret";
+pub(super) const TARGET_USERNAME: &str = "target-user";
+pub(super) const TARGET_PASSWORD: &str = "target-secret";
 
 /// Scope token for `/jet/preflight`; token validation is disabled, so the signature is fake.
 fn preflight_token() -> String {
@@ -1440,19 +1477,19 @@ fn ssh_config(password: &str, gateway_host_key_sha256: Vec<u8>) -> ironssh_tokio
     )
 }
 
-fn sha256(data: &[u8]) -> Vec<u8> {
+pub(super) fn sha256(data: &[u8]) -> Vec<u8> {
     use sha2::Digest as _;
     sha2::Sha256::digest(data).to_vec()
 }
 
 /// An SSH server accepting the target credential, whose sessions answer `echo X` with `X`.
-struct SshTarget {
-    port: u16,
+pub(super) struct SshTarget {
+    pub(super) port: u16,
     host_key: ironssh_tokio::UserKey,
 }
 
 impl SshTarget {
-    async fn start() -> anyhow::Result<Self> {
+    pub(super) async fn start() -> anyhow::Result<Self> {
         let host_key = ironssh_tokio::UserKey::from_picky(picky::ssh::SshPrivateKey::generate_ed25519(None, None)?)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -1545,7 +1582,7 @@ async fn live_ssh_injection_runs_a_command_on_the_target() -> anyhow::Result<()>
     Ok(())
 }
 
-async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
+pub(super) async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
     let config_handle = DgwConfig::builder()
         .disable_token_validation(true)
         .build()

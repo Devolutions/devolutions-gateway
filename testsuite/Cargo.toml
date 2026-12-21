@@ -27,7 +27,7 @@ serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 test-utils.path = "../crates/test-utils"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process", "io-util"] }
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["compat"] }
 typed-builder = "0.21"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 
@@ -55,6 +55,12 @@ ironsmb-server = { path = "../../ironsmb/crates/ironsmb-server" }
 ironsmb-tokio = { path = "../../ironsmb/crates/ironsmb-tokio" }
 ironmsrpc-server = { path = "../../ironmsrpc/crates/ironmsrpc-server" }
 ironmsrpc-tokio = { path = "../../ironmsrpc/crates/ironmsrpc-tokio" }
+ironldap-async = { path = "../../ironldap/crates/ironldap-async" }
+ironmsrpc-async = { path = "../../ironmsrpc/crates/ironmsrpc-async" }
+ironsmb-async = { path = "../../ironsmb/crates/ironsmb-async" }
+ironsql-async = { path = "../../ironsql/crates/ironsql-async", features = ["rustls"] }
+ironssh-async = { path = "../../ironssh/crates/ironssh-async" }
+ironwmi-winrm = { path = "../../ironwmi/crates/ironwmi-winrm" }
 ironwmi-server = { path = "../../ironwmi/crates/ironwmi-server" }
 ironwmi-tokio = { path = "../../ironwmi/crates/ironwmi-tokio", features = ["winrm"] }
 ipnetwork = "0.20"

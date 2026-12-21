@@ -4,6 +4,7 @@ mod clean_path;
 mod cli_args;
 mod diagnostics;
 mod heartbeat;
+mod jet_fwd;
 mod jrec_push;
 mod kdc_proxy;
 mod preflight;
