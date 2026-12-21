@@ -95,8 +95,10 @@ impl TdsInjection {
 
 /// Runs the MS-TDS session between `client` and the target reached through `target`.
 ///
-/// With `strict`, the login to the target is TDS 8.0 (TLS before PRELOGIN); otherwise TLS is
-/// negotiated in PRELOGIN.
+/// With `strict`, the client's transport is already TLS (`/jet/fwd/tls`, where browser clients
+/// connect with TDS 8.0 and send PRELOGIN directly), and the login to the target is TDS 8.0 too
+/// (TLS before PRELOGIN); otherwise the client's login is unencrypted inside the WebSocket and TLS
+/// to the target is negotiated in PRELOGIN.
 pub(crate) async fn relay<C, T>(
     client: C,
     target: T,
@@ -126,6 +128,7 @@ where
     // The WebSocket to the Gateway carries the client's login: TDS encryption on top of it would
     // need a certificate the client trusts, for no added protection.
     config.acceptor.encryption = ServerEncryption::NotSupported;
+    config.client_transport_is_tls = strict;
 
     let authenticator = ProxyCredentialAuthenticator::new(&injection.credentials, config.acceptor.server_name.clone())?;
 

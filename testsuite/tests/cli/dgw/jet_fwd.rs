@@ -14,9 +14,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
 use super::clean_path::{
-    LdapTarget, MsrpcTarget, PROXY_PASSWORD, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD, TARGET_USERNAME,
-    TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, provision, provision_target, records_per_message,
-    sha256, start_gateway, tds_config, tds_windows_config,
+    LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD,
+    TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, provision, provision_target,
+    records_per_message, sha256, start_gateway, tds_config, tds_windows_config,
 };
 
 const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
@@ -1492,6 +1492,41 @@ async fn tds_injection_logs_in_to_the_target_through_jet_fwd_tcp() -> anyhow::Re
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_logs_in_to_a_strict_target_through_jet_fwd_tls() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let certificate: &'static [u8] = Box::leak(target.certificate.clone().into_boxed_slice());
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &format!("127.0.0.1:{}", target.port),
+        "tds",
+        Route::Tls { certificate },
+    )
+    .await?;
+
+    // As a browser client on /jet/fwd/tls: TDS 8.0 on a transport that is already TLS.
+    let mut config = ironsql_async::Config::new();
+    config.set_server(&format!("127.0.0.1,{}", target.port))?;
+    config.credentials = ironsql_async::Credentials::SqlServer {
+        username: PROXY_USERNAME.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+    };
+    config.encryption = ironsql_async::EncryptionMode::Strict;
+    let options = ironsql_async::ConnectOptions {
+        transport_is_tls: true,
+        ..ironsql_async::ConnectOptions::default()
+    };
+    let mut sql = tokio::time::timeout(TIMEOUT, ironsql_async::Client::connect(stream, config, options))
+        .await
+        .context("TDS login timed out")??;
+    let rows = tokio::time::timeout(TIMEOUT, sql.execute("UPDATE t SET c = 1", &[])).await??;
+
+    assert_eq!(rows, TdsTarget::ROWS_AFFECTED);
+    Ok(())
+}
+
 // oracle: intent devolutions-gateway/src/credential/INTENT.md §Decisions
 #[tokio::test]
 async fn jet_fwd_refuses_a_provisioned_session_of_a_protocol_it_does_not_inject() -> anyhow::Result<()> {
@@ -1570,5 +1605,57 @@ async fn live_tds_injection_logs_in_with_kerberos_through_jet_fwd_tcp() -> anyho
 
     assert!(login.eq_ignore_ascii_case(&live.username), "{login}");
     assert_eq!(scheme, "KERBEROS");
+    Ok(())
+}
+
+// oracle: reference SQL Server, compared live
+#[tokio::test]
+async fn live_tds_injection_serves_a_strict_browser_client_through_jet_fwd_tls() -> anyhow::Result<()> {
+    let Some(live) = Live::start("TDS").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let certificate = target_leaf_certificate(&live.target).await?;
+    let claims = serde_json::json!({
+        "cert_thumb256": hex::encode(sha256(&certificate)),
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "tds",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_target(
+        http_port,
+        &token,
+        (&live.username, &live.password),
+        Some(serde_json::json!({ "krb_kdc": live.kdc })),
+    )
+    .await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tls/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let mut config = ironsql_async::Config::new();
+    config.set_server(&live.target.replacen(':', ",", 1))?;
+    config.credentials = ironsql_async::Credentials::SqlServer {
+        username: PROXY_USERNAME.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+    };
+    config.encryption = ironsql_async::EncryptionMode::Strict;
+    let options = ironsql_async::ConnectOptions {
+        transport_is_tls: true,
+        ..ironsql_async::ConnectOptions::default()
+    };
+    let mut sql = tokio::time::timeout(TIMEOUT, ironsql_async::Client::connect(stream, config, options))
+        .await
+        .context("TDS login timed out")??;
+    let rows = tokio::time::timeout(TIMEOUT, sql.execute("SELECT 1 WHERE SUSER_SNAME() IS NOT NULL", &[])).await??;
+
+    assert_eq!(rows, 1);
     Ok(())
 }
