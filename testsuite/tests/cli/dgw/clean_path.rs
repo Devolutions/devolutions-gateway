@@ -1711,6 +1711,49 @@ async fn winrm_injection_accepts_credssp_with_the_proxy_credential() -> anyhow::
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+// The client and the acceptor reach the KDC with blocking requests: the counting KDC proxy needs a
+// thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn winrm_injection_accepts_credssp_with_kerberos_from_the_gateway_kdc() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = WinRmTarget::start(None).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    // The client's Negotiate tries Kerberos for a host name only, not for an address.
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&format!("localhost:{}", target.address.port()), "winrm-http", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+
+    // An sspi-rs client asks a user-to-user ticket for `HTTP/localhost`, the second service name.
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Kerberos;
+    credentials.kdc_url = Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy"));
+    let mut winrm = winrm_credssp_session(http_port, &token, "localhost", credentials).await?;
+    let processes = tokio::time::timeout(TIMEOUT, winrm.query(WinRmTarget::QUERY)).await??;
+
+    assert_eq!(
+        processes.len(),
+        2,
+        "the target answers the query made with the target credential"
+    );
+    let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        kdc_messages >= 2,
+        "{kdc_messages} Kerberos messages went to the Gateway's KDC"
+    );
+    Ok(())
+}
+
 /// Opens a clean path session for `token` with security `none` and authenticates with CredSSP to
 /// the service host `host`.
 async fn winrm_credssp_session(

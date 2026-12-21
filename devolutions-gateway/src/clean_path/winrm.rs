@@ -31,13 +31,10 @@ use crate::token::{ApplicationProtocol, Protocol};
 const COMPUTER_NAME: &str = "GATEWAY";
 
 /// The service principals WinRM clients ask a ticket for: `WSMAN/<host>` from Windows clients in
-/// CredSSP, `HTTP/<host>` otherwise.
+/// CredSSP, `HTTP/<host>` otherwise. The acceptor answers user-to-user requests for each of them.
 ///
-/// UNTESTED: Kerberos inside CredSSP. The acceptor answers a user-to-user request (a client asking
-/// for its ticket-granting ticket) for the first name only, so `WSMAN/<host>` comes first for
-/// Windows clients, and sspi-rs CredSSP clients, which make that request for `HTTP/<host>`, fail.
-/// With `HTTP/<host>` first, sspi-rs clients get in through the session's KDC. Check both kinds of
-/// client when changing the order or the acceptor.
+/// UNTESTED: Windows CredSSP clients, which ask for `WSMAN/<host>`; the tests use sspi-rs clients,
+/// which ask for `HTTP/<host>`.
 fn winrm_service_names(host: &str) -> Vec<Vec<String>> {
     let mut names = host_service_names("WSMAN", host);
     names.extend(host_service_names("HTTP", host));
