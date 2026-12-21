@@ -186,6 +186,56 @@ async fn invalid_token_is_unauthorized() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference crates/traffic-audit/src/lib.rs, TrafficEvent, with the byte counts the test itself sent
+#[tokio::test]
+async fn relayed_session_is_audited_with_its_byte_counts() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = [0u8; 4];
+        socket.read_exact(&mut request).await?;
+        socket.write_all(b"pong!").await?;
+        anyhow::Ok(())
+    });
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "none" });
+    client.send_request(&request, b"ping").await?;
+    client.read_response().await?;
+    assert_eq!(client.read_exact(5).await?, b"pong!");
+    within(server).await?;
+    client.close().await?;
+    let event = claim_one_traffic_event(config.http_port()).await?;
+
+    assert_eq!(event["session_id"], SESSION_ID);
+    assert_eq!(event["target_port"], port);
+    assert_eq!(event["bytes_tx"], 4);
+    assert_eq!(event["bytes_rx"], 5);
+    Ok(())
+}
+
+// oracle: reference crates/traffic-audit/src/lib.rs, EventOutcome::ConnectFailure
+#[tokio::test]
+async fn refused_connection_is_audited_as_a_connect_failure() -> anyhow::Result<()> {
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        listener.local_addr()?.port()
+    };
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "none" });
+    client.send_request(&request, b"").await?;
+    client.read_response().await?;
+    let event = claim_one_traffic_event(config.http_port()).await?;
+
+    assert_eq!(event["outcome"], "connect_failure");
+    assert_eq!(event["target_port"], port);
+    Ok(())
+}
+
 /// Live check against a directory server, skipped unless `DGW_TEST_LDAP_STARTTLS_TARGET` names one as `host:389`.
 // oracle: spec RFC 4511 §4.14 and §5.1 (root DSE)
 #[tokio::test]
@@ -231,6 +281,37 @@ async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
     wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
 
     Ok((config_handle, process))
+}
+
+/// Claims traffic events until one is recorded, since the Gateway records them after the session ends.
+async fn claim_one_traffic_event(http_port: u16) -> anyhow::Result<serde_json::Value> {
+    let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT","cty":"SCOPE"}"#);
+    let body = serde_json::json!({
+        "scope": "gateway.traffic.claim",
+        "exp": 9999999999u64,
+        "nbf": 0,
+        "jti": uuid::Uuid::new_v4().to_string(),
+    });
+    let token = format!("{header}.{}.ZHVtbXk", BASE64_URL_SAFE_NO_PAD.encode(body.to_string()));
+    let url = format!("http://127.0.0.1:{http_port}/jet/traffic/claim?lease_ms=60000&max=10");
+    let client = reqwest::Client::new();
+
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let events: Vec<serde_json::Value> = client
+            .post(&url)
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if let Some(event) = events.into_iter().next() {
+            return Ok(event);
+        }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "no traffic event recorded");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// An unsigned association token for `127.0.0.1:<port>`.
@@ -292,6 +373,17 @@ impl Client {
             .await
             .context("connect timed out")??;
         Ok(Self { ws, buf: Vec::new() })
+    }
+
+    async fn close(&mut self) -> anyhow::Result<()> {
+        self.ws.close(None).await?;
+        // The Gateway answers with its own Close once the relay has ended.
+        while let Some(Ok(message)) = tokio::time::timeout(TIMEOUT, self.ws.next()).await? {
+            if let Message::Close(_) = message {
+                break;
+            }
+        }
+        Ok(())
     }
 
     async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {

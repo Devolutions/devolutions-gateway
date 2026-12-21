@@ -42,6 +42,7 @@ pub async fn handler(
                     provisioning: state.provisioning,
                     synthetic_kdc_registry: state.synthetic_kdc_registry,
                     agent_tunnel_handle: state.agent_tunnel_handle,
+                    traffic_audit_handle: state.traffic_audit_handle,
                 },
                 stream,
                 source_addr,

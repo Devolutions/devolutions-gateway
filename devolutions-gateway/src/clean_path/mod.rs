@@ -5,6 +5,7 @@
 
 pub mod pdu;
 
+mod audit;
 mod ldap;
 mod tds;
 
@@ -43,6 +44,7 @@ pub struct CleanPathContext {
     pub provisioning: ProvisioningStore,
     pub synthetic_kdc_registry: SyntheticKdcRegistry,
     pub agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
+    pub traffic_audit_handle: crate::traffic_audit::TrafficAuditHandle,
 }
 
 /// A handshake failure, mapped to an error response by [`HandshakeError::response`].
@@ -97,9 +99,14 @@ pub async fn handle(
     mut client_stream: impl AsyncRead + AsyncWrite + Unpin + Send,
     client_addr: SocketAddr,
 ) -> anyhow::Result<()> {
-    let prepared = match prepare(&ctx, &mut client_stream, client_addr).await {
+    let mut traffic = None;
+
+    let prepared = match prepare(&ctx, &mut client_stream, client_addr, &mut traffic).await {
         Ok(prepared) => prepared,
         Err(error) => {
+            if let Some(traffic) = traffic {
+                traffic.finish(&ctx.traffic_audit_handle, audit::Outcome::from_handshake_error(&error));
+            }
             pdu::write_pdu(&mut client_stream, &error.response())
                 .await
                 .context("send clean path error response")?;
@@ -115,9 +122,13 @@ pub async fn handle(
         response,
     } = prepared;
 
-    pdu::write_pdu(&mut client_stream, &response)
-        .await
-        .context("send clean path response")?;
+    let traffic = traffic.expect("INVARIANT: prepare records the traffic item once connected");
+    let session = traffic.count(session);
+
+    if let Err(error) = pdu::write_pdu(&mut client_stream, &response).await {
+        traffic.finish(&ctx.traffic_audit_handle, audit::Outcome::Abnormal);
+        return Err(error.context("send clean path response"));
+    }
 
     let info = SessionInfo::builder()
         .id(claims.jet_aid)
@@ -132,7 +143,7 @@ pub async fn handle(
 
     info!("Clean path forwarding");
 
-    Proxy::builder()
+    let result = Proxy::builder()
         .conf(ctx.conf)
         .session_info(info)
         .address_a(client_addr)
@@ -145,7 +156,16 @@ pub async fn handle(
         .build()
         .select_dissector_and_forward()
         .await
-        .context("clean path traffic proxying failed")
+        .context("clean path traffic proxying failed");
+
+    let outcome = if result.is_ok() {
+        audit::Outcome::Normal
+    } else {
+        audit::Outcome::Abnormal
+    };
+    traffic.finish(&ctx.traffic_audit_handle, outcome);
+
+    result
 }
 
 struct Prepared {
@@ -160,6 +180,7 @@ async fn prepare(
     ctx: &CleanPathContext,
     client_stream: &mut (impl AsyncRead + Unpin),
     client_addr: SocketAddr,
+    traffic: &mut Option<audit::TrafficItem>,
 ) -> Result<Prepared, HandshakeError> {
     let request = pdu::read_request(client_stream).await.map_err(|error| match error {
         pdu::ReadRequestError::Io(error) => HandshakeError::Internal(error.into()),
@@ -184,6 +205,8 @@ async fn prepare(
         unreachable!("authorize accepts only the fwd connection mode");
     };
 
+    let traffic = traffic.insert(audit::TrafficItem::start(claims.jet_aid, targets.first()));
+
     let ConnectedUpstream {
         leg,
         server_addr,
@@ -197,6 +220,7 @@ async fn prepare(
     .await
     .map_err(HandshakeError::Connect)?;
 
+    traffic.connected(&selected_target, server_addr);
     span.record("target", selected_target.to_string());
     debug!(%selected_target, security = ?request.security, "Connected to target");
 
