@@ -4080,6 +4080,7 @@ dependencies = [
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
  "ironsmb-tokio",
+ "picky",
  "rustls",
  "rustls-native-certs 0.8.4",
  "tokio 1.52.3",
@@ -4856,6 +4857,8 @@ dependencies = [
  "ironmsrpc-connector",
  "ironwmi-wmio",
  "ironwmi-wsman",
+ "picky",
+ "picky-asn1-x509",
  "sha1 0.11.0",
  "sha2 0.11.0",
  "tracing",
@@ -8766,7 +8769,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 [[package]]
 name = "sspi"
 version = "0.24.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=2518efd32f886018ee39dc44bb37e8ec392b7bec#2518efd32f886018ee39dc44bb37e8ec392b7bec"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=d6b37b56981207803832aa77050e92285109436a#d6b37b56981207803832aa77050e92285109436a"
 dependencies = [
  "async-dnssd",
  "async-recursion",
@@ -11081,7 +11084,7 @@ dependencies = [
 [[package]]
 name = "winscard"
 version = "0.5.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=2518efd32f886018ee39dc44bb37e8ec392b7bec#2518efd32f886018ee39dc44bb37e8ec392b7bec"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=d6b37b56981207803832aa77050e92285109436a#d6b37b56981207803832aa77050e92285109436a"
 dependencies = [
  "bitflags 2.13.1",
  "crypto-bigint 0.7.12",
