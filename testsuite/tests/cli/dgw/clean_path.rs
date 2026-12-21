@@ -1000,6 +1000,120 @@ async fn live_smb_injection_connects_to_a_share_of_the_target() -> anyhow::Resul
     Ok(())
 }
 
+/// Live session with credential injection whose `krb_kdc` is a KDC proxy URL, skipped unless the
+/// variables of `live_smb_injection_connects_to_a_share_of_the_target` are set with `DGW_TEST_SMB_KRB_KDC`
+/// (`tcp://host:88`) and `DGW_TEST_SMB_KRB_REALM`. The URL is a proxy the test serves, which counts the
+/// messages and forwards them to the Gateway's own `/jet/KdcProxy`, which reaches the KDC.
+// oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+#[tokio::test]
+async fn live_smb_injection_reaches_the_kdc_through_a_kdc_proxy_url() -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password), Ok(krb_kdc), Ok(realm)) = (
+        std::env::var("DGW_TEST_SMB_TARGET"),
+        std::env::var("DGW_TEST_SMB_USERNAME"),
+        std::env::var("DGW_TEST_SMB_PASSWORD"),
+        std::env::var("DGW_TEST_SMB_KRB_KDC"),
+        std::env::var("DGW_TEST_SMB_KRB_REALM"),
+    ) else {
+        eprintln!("DGW_TEST_SMB_* with DGW_TEST_SMB_KRB_KDC and DGW_TEST_SMB_KRB_REALM is not set; skipping");
+        return Ok(());
+    };
+    let (config_handle, _process) = start_gateway().await?;
+    let kdc_token = super::jet_fwd::unsigned_token(
+        "KDC",
+        &serde_json::json!({
+            // The Gateway takes the realm in lower case only.
+            "krb_realm": realm.to_lowercase(),
+            "krb_kdc": krb_kdc,
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "nbf": 0,
+            "exp": 9999999999u64,
+        }),
+    );
+    let upstream = format!(
+        "http://127.0.0.1:{}/jet/KdcProxy/{kdc_token}",
+        config_handle.http_port()
+    );
+    let (proxy_port, messages) = spawn_counting_kdc_proxy(upstream).await?;
+    let token = association_token(&target, "smb");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (&username, &password),
+        Some(serde_json::json!({ "krb_kdc": format!("http://127.0.0.1:{proxy_port}/KdcProxy") })),
+    )
+    .await?;
+
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    tokio::time::timeout(TIMEOUT, session.tree_connect("IPC$")).await??;
+
+    // At least an AS exchange and a TGS exchange for the file server.
+    let messages = messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        messages >= 2,
+        "{messages} Kerberos messages went through the KDC proxy URL"
+    );
+    Ok(())
+}
+
+/// An HTTP KDC proxy on loopback that forwards each request body to `upstream` and counts the requests.
+async fn spawn_counting_kdc_proxy(upstream: String) -> anyhow::Result<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let result: anyhow::Result<()> = async {
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    loop {
+                        let mut length = None;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if tokio::io::AsyncBufReadExt::read_line(&mut socket, &mut line).await? == 0 {
+                                return Ok(());
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                length = Some(value.trim().parse::<usize>()?);
+                            }
+                        }
+                        let mut body = vec![0u8; length.context("no Content-Length")?];
+                        socket.read_exact(&mut body).await?;
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let reply = reqwest::Client::new()
+                            .post(&upstream)
+                            .header("Content-Type", "application/kerberos")
+                            .body(body)
+                            .send()
+                            .await?;
+                        let status = reply.status();
+                        let reply = reply.bytes().await?;
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/kerberos\r\nContent-Length: {}\r\n\r\n",
+                            reply.len()
+                        );
+                        socket.get_mut().write_all(head.as_bytes()).await?;
+                        socket.get_mut().write_all(&reply).await?;
+                    }
+                }
+                .await;
+                if let Err(error) = result {
+                    eprintln!("KDC proxy connection failed: {error:#}");
+                }
+            });
+        }
+    });
+    Ok((port, count))
+}
+
 /// Opens a clean path session for `token` with security `none` and authenticates as the proxy
 /// user with `password`, with NTLM.
 async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironsmb_tokio::Session> {

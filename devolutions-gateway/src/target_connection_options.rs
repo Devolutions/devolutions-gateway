@@ -2,8 +2,11 @@ use url::Url;
 
 /// How the Gateway's internal client should reach the target, provisioned alongside the credentials.
 ///
-/// `krb_kdc` is validated as a URL at construction — supported scheme, host, explicit port, and no
-/// userinfo/path/query/fragment — so CredSSP can use it directly without re-checking or failing late.
+/// `krb_kdc` is validated as a URL at construction so CredSSP can use it directly without re-checking or
+/// failing late: a KDC (`tcp` or `udp`, host, explicit port, no userinfo/path/query/fragment) or a KDC proxy
+/// ([MS-KKDCP]: `http` or `https`, host, any path, no userinfo/query/fragment).
+///
+/// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
 /// `ssh_host_key_sha256` and `tls_certificate_sha256` are decoded at construction for the same reason.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawTargetConnectionOptions")]
@@ -68,6 +71,13 @@ pub(crate) fn is_supported_krb_kdc_scheme(scheme: &str) -> bool {
     matches!(scheme, "tcp" | "udp")
 }
 
+/// Whether `scheme` names a KDC proxy ([MS-KKDCP]), which takes Kerberos messages over HTTP.
+///
+/// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+pub(crate) fn is_kdc_proxy_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https")
+}
+
 /// Parse and validate a KDC address for the target-side CredSSP leg.
 ///
 /// URL syntax is authoritative. Values that `TargetAddr` would accept but `Url` would split
@@ -75,12 +85,21 @@ pub(crate) fn is_supported_krb_kdc_scheme(scheme: &str) -> bool {
 fn parse_krb_kdc(raw: &str) -> Result<Url, InvalidKdcAddr> {
     let url = Url::parse(raw).map_err(|_| InvalidKdcAddr::NotAUrl(raw.to_owned()))?;
 
-    if !is_supported_krb_kdc_scheme(url.scheme()) {
+    let kdc_proxy = is_kdc_proxy_scheme(url.scheme());
+    if !kdc_proxy && !is_supported_krb_kdc_scheme(url.scheme()) {
         return Err(InvalidKdcAddr::UnsupportedScheme(url.scheme().to_owned()));
     }
 
     if url.host_str().is_none_or(str::is_empty) {
         return Err(InvalidKdcAddr::MissingHost(raw.to_owned()));
+    }
+
+    // A KDC proxy is a URL like any other: the scheme's default port and a path, such as `/KdcProxy`.
+    if kdc_proxy {
+        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err(InvalidKdcAddr::UnexpectedComponents(raw.to_owned()));
+        }
+        return Ok(url);
     }
 
     if url.port().is_none() {
@@ -114,7 +133,7 @@ pub(crate) enum InvalidKdcAddr {
     MissingPort(String),
     #[error("kdc address is not a valid url: {0}")]
     NotAUrl(String),
-    #[error("kdc address must not include userinfo, path, query, or fragment: {0}")]
+    #[error("kdc address must not include userinfo, query, fragment, or (except for a KDC proxy) a path: {0}")]
     UnexpectedComponents(String),
 }
 
@@ -178,8 +197,34 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_kdc_protocol() {
-        let error = parse_options("https://dc.example.com:443").expect_err("unsupported KDC protocol");
-        assert!(error.to_string().contains("unsupported kdc protocol: https"));
+        let error = parse_options("ldap://dc.example.com:389").expect_err("unsupported KDC protocol");
+        assert!(error.to_string().contains("unsupported kdc protocol: ldap"));
+    }
+
+    // oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+    #[test]
+    fn accepts_a_kdc_proxy_url_with_a_path_and_the_default_port() {
+        for krb_kdc in [
+            "https://dc.example.com/KdcProxy",
+            "https://dc.example.com:8443/KdcProxy",
+            "http://127.0.0.1:7171/jet/KdcProxy/token",
+        ] {
+            let options = parse_options(krb_kdc).expect("KDC proxy URL");
+            assert_eq!(options.krb_kdc().expect("krb_kdc").as_str(), krb_kdc);
+        }
+    }
+
+    // oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+    #[test]
+    fn rejects_a_kdc_proxy_url_with_userinfo_a_query_a_fragment_or_no_host() {
+        for krb_kdc in [
+            "https://user:pass@dc.example.com/KdcProxy",
+            "https://dc.example.com/KdcProxy?x=1",
+            "https://dc.example.com/KdcProxy#frag",
+            "https://:443/KdcProxy",
+        ] {
+            assert!(parse_options(krb_kdc).is_err(), "{krb_kdc} must be rejected");
+        }
     }
 
     #[test]
@@ -290,6 +335,6 @@ mod tests {
 
     #[test]
     fn new_rejects_unsupported_scheme_for_in_crate_callers() {
-        assert!(TargetConnectionOptions::new(Some("https://dc.example.com:443")).is_err());
+        assert!(TargetConnectionOptions::new(Some("ldap://dc.example.com:389")).is_err());
     }
 }

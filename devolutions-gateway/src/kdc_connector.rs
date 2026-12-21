@@ -263,7 +263,8 @@ impl KdcConnector {
     /// Adapter for `sspi-rs` CredSSP: drain one `NetworkRequest` to its KDC and return the
     /// reply bytes as an `anyhow::Result`.
     ///
-    /// Only handles real-network schemes (`tcp` / `udp`); credential-injection loopback
+    /// Handles real-network schemes (`tcp` / `udp`) and KDC proxies (`http` / `https`, whose
+    /// request sspi-rs has already wrapped in a `KDC-PROXY-MESSAGE`); credential-injection loopback
     /// requests are intercepted by `CredentialInjectionKdc` before reaching this point.
     ///
     /// TODO(sspi-rs#664): once sspi-rs ships a pluggable KDC dispatcher API, this adapter
@@ -277,9 +278,46 @@ impl KdcConnector {
                     .await
                     .map_err(|err| anyhow::anyhow!("failed to send KDC message: {err}"))
             }
+            scheme if crate::target_connection_options::is_kdc_proxy_scheme(scheme) => {
+                if self.explicit_agent_id.is_some() {
+                    anyhow::bail!("a KDC proxy URL cannot be reached through an agent tunnel");
+                }
+                post_to_kdc_proxy(&request.url, &request.data).await
+            }
             unsupported => anyhow::bail!("unsupported KDC request scheme: {unsupported}"),
         }
     }
+}
+
+/// Posts a `KDC-PROXY-MESSAGE` to a KDC proxy ([MS-KKDCP] 2.2.1) and returns the one it answers.
+///
+/// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
+async fn post_to_kdc_proxy(url: &url::Url, message: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use std::sync::LazyLock;
+
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("parameters known to be valid only")
+    });
+
+    let response = CLIENT
+        .post(url.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/kerberos")
+        .body(message.to_vec())
+        .send()
+        .await
+        .map_err(|error| anyhow::anyhow!("failed to send KDC message to the KDC proxy: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        anyhow::bail!("the KDC proxy answered HTTP {status}");
+    }
+    let reply = response
+        .bytes()
+        .await
+        .map_err(|error| anyhow::anyhow!("failed to read the KDC proxy's reply: {error}"))?;
+    Ok(reply.to_vec())
 }
 
 /// A classified direct-KDC failure.
@@ -424,6 +462,101 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// A KDC proxy that answers one request with `status` and `reply`, and hands back the request it read.
+    async fn spawn_fake_kdc_proxy(
+        status: &'static str,
+        reply: &'static [u8],
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut chunk).await.expect("read");
+                request.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length || n == 0 {
+                        break;
+                    }
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            socket.write_all(head.as_bytes()).await.expect("write head");
+            socket.write_all(reply).await.expect("write body");
+            request
+        });
+        (addr, task)
+    }
+
+    fn kdc_proxy_request(addr: SocketAddr) -> NetworkRequest {
+        NetworkRequest {
+            protocol: ironrdp_connector::sspi::network_client::NetworkProtocol::Http,
+            url: url::Url::parse(&format!("http://{addr}/KdcProxy")).expect("url"),
+            data: b"kdc-proxy-message".to_vec(),
+        }
+    }
+
+    // oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+    #[tokio::test]
+    async fn kdc_proxy_url_gets_the_message_posted_and_returns_the_reply() {
+        let (addr, server) = spawn_fake_kdc_proxy("200 OK", b"kdc-proxy-reply").await;
+        let connector = KdcConnector::new(Uuid::new_v4(), None, None);
+
+        let reply = connector
+            .send_network_request(&kdc_proxy_request(addr))
+            .await
+            .expect("reply");
+
+        let request = server.await.expect("server");
+        let text = String::from_utf8_lossy(&request);
+        assert_eq!(reply, b"kdc-proxy-reply");
+        assert!(text.starts_with("POST /KdcProxy HTTP/1.1\r\n"), "{text}");
+        assert!(
+            text.to_lowercase().contains("content-type: application/kerberos\r\n"),
+            "{text}"
+        );
+        assert!(request.ends_with(b"\r\n\r\nkdc-proxy-message"), "{text}");
+    }
+
+    // oracle: mutant returning the body of an error status as the KDC reply
+    #[tokio::test]
+    async fn kdc_proxy_error_status_fails_the_request() {
+        let (addr, _server) = spawn_fake_kdc_proxy("400 Bad Request", b"").await;
+        let connector = KdcConnector::new(Uuid::new_v4(), None, None);
+
+        let error = connector
+            .send_network_request(&kdc_proxy_request(addr))
+            .await
+            .expect_err("an error status");
+
+        assert!(error.to_string().contains("HTTP 400"), "{error:#}");
+    }
+
+    // oracle: mutant dropping the agent check posts to the KDC proxy outside the tunnel
+    #[tokio::test]
+    async fn kdc_proxy_url_is_refused_with_an_explicit_agent() {
+        let connector = KdcConnector::new(Uuid::new_v4(), Some(Uuid::new_v4()), None);
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+
+        let error = connector
+            .send_network_request(&kdc_proxy_request(addr))
+            .await
+            .expect_err("no KDC proxy through an agent");
+
+        assert!(error.to_string().contains("agent tunnel"), "{error:#}");
+    }
 
     fn udp_kdc_addr() -> TargetAddr {
         TargetAddr::parse("udp://127.0.0.1:88", Some(88)).expect("static target addr is valid")

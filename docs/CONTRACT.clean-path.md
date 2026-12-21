@@ -132,6 +132,7 @@ While `credential_injection` is `true` the client authenticates to the Gateway, 
 When the provisioning store holds a credential mapping for the token's `jti`, and the token's `jet_ap` is a protocol for which the Gateway injects credentials, the Gateway accepts the application protocol's authentication from the client with the mapping's proxy credential and authenticates to the target with the mapping's target credential.
 The response then has `credential_injection` `true` and no `server_cert_chain`.
 When the provisioning store holds a mapping for a `jet_ap` for which the Gateway does not inject credentials, the handshake fails with `http` 403 rather than connect without injection.
+The provisioned connection option `krb_kdc`, which the sections below use as the KDC for Kerberos, is either a KDC (`tcp://host:port` or `udp://host:port`) or a KDC proxy URL ([MS-KKDCP], `http://` or `https://`, such as `https://dc.example.com/KdcProxy`), to which the Gateway posts its Kerberos messages.
 
 <a id="ssh-injection"></a>
 ### SSH
@@ -231,6 +232,7 @@ When that bind fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722); 
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+[MS-KKDCP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-kkdcp/
 [MS-RPCE]: https://learn.microsoft.com/openspecs/windows_protocols/ms-rpce/290c38b1-92fe-4229-91e6-4fc376610c15
 [MS-SMB2]: https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2/5606ad47-5ee0-437a-817e-70c366052962
 [MS-TDS]: https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/b46a581a-39de-4745-b076-ec4dbb7d13ec

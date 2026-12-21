@@ -73,7 +73,7 @@ async fn fwd_as(
 }
 
 /// A JWT of content type `cty` with `claims` and a dummy signature, for a Gateway that does not validate tokens.
-fn unsigned_token(cty: &str, claims: &serde_json::Value) -> String {
+pub(super) fn unsigned_token(cty: &str, claims: &serde_json::Value) -> String {
     let header = serde_json::json!({ "alg": "RS256", "typ": "JWT", "cty": cty });
     format!(
         "{}.{}.ZHVtbXk",

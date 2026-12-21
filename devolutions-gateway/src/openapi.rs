@@ -489,9 +489,10 @@ struct PreflightOperation {
 #[allow(unused)]
 #[derive(Deserialize, utoipa::ToSchema)]
 struct TargetConnectionOptions {
-    /// Kerberos KDC address for the target-side CredSSP connection.
+    /// Kerberos KDC address for the Gateway's authentication to the target.
     ///
-    /// Format: `<scheme>://<host>:<port>` (port is required). Supported schemes are `tcp` and `udp`.
+    /// Format: a KDC as `<scheme>://<host>:<port>` (port is required), with scheme `tcp` or `udp`; or a
+    /// KDC proxy (MS-KKDCP) URL with scheme `http` or `https`, such as `https://dc.example.com/KdcProxy`.
     krb_kdc: Option<String>,
     /// SHA-256 fingerprint of the target's SSH host key, which the Gateway checks when it injects
     /// credentials into an SSH session.
