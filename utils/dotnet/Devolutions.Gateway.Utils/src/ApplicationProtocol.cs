@@ -27,6 +27,11 @@ public struct ApplicationProtocol
     public static ApplicationProtocol Ldap = new ApplicationProtocol("ldap");
     public static ApplicationProtocol Ldaps = new ApplicationProtocol("ldaps");
     public static ApplicationProtocol Tunnel = new ApplicationProtocol("tunnel");
+    public static ApplicationProtocol Smb = new ApplicationProtocol("smb");
+    public static ApplicationProtocol Tds = new ApplicationProtocol("tds");
+    public static ApplicationProtocol Msrpc = new ApplicationProtocol("msrpc");
+    public static ApplicationProtocol WinrmHttp = new ApplicationProtocol("winrm-http");
+    public static ApplicationProtocol WinrmHttps = new ApplicationProtocol("winrm-https");
 
     public override string? ToString()
     {

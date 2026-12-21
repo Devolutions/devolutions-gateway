@@ -187,6 +187,16 @@ pub enum ApplicationProtocol {
     Ldap,
     /// Secure LDAP Protocol
     Ldaps,
+    /// Server Message Block
+    Smb,
+    /// Tabular Data Stream (Microsoft SQL Server)
+    Tds,
+    /// Microsoft Remote Procedure Call endpoint mapper
+    Msrpc,
+    /// WS-Management via HTTP transport
+    WinrmHttp,
+    /// WS-Management via HTTPS transport
+    WinrmHttps,
     /// Unknown Protocol
     Unknown,
 }

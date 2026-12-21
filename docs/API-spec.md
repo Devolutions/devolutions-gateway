@@ -53,8 +53,15 @@ Known value are:
 - `vnc`
 - `winrm-http-pwsh`
 - `winrm-https-pwsh`
+- `winrm-http`
+- `winrm-https`
 - `http`
 - `https`
+- `ldap`
+- `ldaps`
+- `smb`
+- `tds` (`mssql` is accepted as an alias)
+- `msrpc`
 
 Any other value is accepted as well, but, notably, default application port is unknown and will be required when providing a `TargetAddr`.
 

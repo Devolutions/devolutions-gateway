@@ -116,6 +116,11 @@ The "ap" (application protocol) claim identifies the application protocol used o
 | "pwsh-ssh" | PowerShell Remoting over SSH | 22 |
 | "winrm-http-pwsh" | PowerShell Remoting (WinRM/HTTP) | 5985 |
 | "winrm-https-pwsh" | PowerShell Remoting (WinRM/HTTPS) | 5986 |
+| "winrm-http" | WS-Management (WinRM/HTTP), such as WMI | 5985 |
+| "winrm-https" | WS-Management (WinRM/HTTPS), such as WMI | 5986 |
+| "smb" | Server Message Block (SMB2/3) over direct TCP | 445 |
+| "tds" | Tabular Data Stream (Microsoft SQL Server); "mssql" is accepted as an alias | 1433 |
+| "msrpc" | Microsoft RPC endpoint mapper (DCE/RPC, DCOM) | 135 |
 | "wayk" | Wayk remote desktop (deprecated) | 4489 |
 
 All protocols except "none" should be identifiable by the relay server. Usage of "none" indicates to the relay server that the protocol is not identified, and therefore not inspectable according to a known protocol.

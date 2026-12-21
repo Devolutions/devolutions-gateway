@@ -223,6 +223,17 @@ pub enum Protocol {
     Ldaps,
     /// Devolutions Gateway Tunnel (generic JMUX tunnel)
     Tunnel,
+    /// Server Message Block, version 2 and 3, over direct TCP
+    Smb,
+    /// Tabular Data Stream (Microsoft SQL Server)
+    #[serde(alias = "mssql")]
+    Tds,
+    /// Microsoft Remote Procedure Call (DCE/RPC) endpoint mapper, including DCOM
+    Msrpc,
+    /// WS-Management (WinRM) via HTTP transport, for any WS-Management client such as WMI
+    WinrmHttp,
+    /// WS-Management (WinRM) via HTTPS transport, for any WS-Management client such as WMI
+    WinrmHttps,
 }
 
 impl Protocol {
@@ -244,6 +255,11 @@ impl Protocol {
             Self::Ldap => Some(389),
             Self::Ldaps => Some(636),
             Self::Tunnel => None,
+            Self::Smb => Some(445),
+            Self::Tds => Some(1433),
+            Self::Msrpc => Some(135),
+            Self::WinrmHttp => Some(5985),
+            Self::WinrmHttps => Some(5986),
         }
     }
 
@@ -265,6 +281,11 @@ impl Protocol {
             Protocol::Ldap => "ldap",
             Protocol::Ldaps => "ldaps",
             Protocol::Tunnel => "tunnel",
+            Protocol::Smb => "smb",
+            Protocol::Tds => "tds",
+            Protocol::Msrpc => "msrpc",
+            Protocol::WinrmHttp => "winrm-http",
+            Protocol::WinrmHttps => "winrm-https",
         }
     }
 }
@@ -2010,5 +2031,31 @@ mod tests {
         for (recording_file_type, expected_content_type) in expected {
             assert_eq!(recording_file_type.content_type(), expected_content_type);
         }
+    }
+
+    // oracle: spec IANA Service Name and Transport Protocol Port Number Registry
+    #[rstest::rstest]
+    #[case::smb("smb", 445)] // microsoft-ds
+    #[case::tds("tds", 1433)] // ms-sql-s
+    #[case::msrpc("msrpc", 135)] // epmap
+    #[case::winrm_http("winrm-http", 5985)] // wsman
+    #[case::winrm_https("winrm-https", 5986)] // wsmans
+    fn application_protocol_wire_value_has_registered_default_port(#[case] wire: &str, #[case] port: u16) {
+        let protocol: ApplicationProtocol = serde_json::from_value(serde_json::json!(wire)).expect("valid protocol");
+
+        assert!(matches!(protocol, ApplicationProtocol::Known(_)));
+        assert_eq!(protocol.as_str(), wire);
+        assert_eq!(protocol.known_default_port(), Some(port));
+        assert_eq!(
+            serde_json::to_value(&protocol).expect("serializes"),
+            serde_json::json!(wire)
+        );
+    }
+
+    #[test]
+    fn mssql_is_accepted_as_tds() {
+        let protocol: ApplicationProtocol = serde_json::from_value(serde_json::json!("mssql")).expect("valid protocol");
+
+        assert_eq!(protocol, ApplicationProtocol::Known(Protocol::Tds));
     }
 }
