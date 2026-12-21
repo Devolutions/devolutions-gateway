@@ -1165,6 +1165,210 @@ impl WinRmTarget {
     }
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
+#[tokio::test]
+async fn msrpc_injection_calls_the_target_as_the_target_credential() -> anyhow::Result<()> {
+    let target = MsrpcTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target.address.to_string(), "msrpc");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let rpc = msrpc_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let caller = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+    )
+    .await??;
+    let echoed = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(
+            &MsrpcTarget::INTERFACE,
+            MsrpcTarget::OP_ECHO,
+            None,
+            b"through the Gateway",
+        ),
+    )
+    .await??;
+
+    assert!(
+        String::from_utf8(caller)?.to_lowercase().ends_with(TARGET_USERNAME),
+        "the target must see the target credential"
+    );
+    assert_eq!(echoed, b"through the Gateway");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
+#[tokio::test]
+async fn msrpc_injection_refuses_an_authentication_other_than_the_proxy_credential() -> anyhow::Result<()> {
+    let target = MsrpcTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target.address.to_string(), "msrpc");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let result = match msrpc_session(config_handle.http_port(), &token, TARGET_PASSWORD).await {
+        Ok(rpc) => tokio::time::timeout(
+            TIMEOUT,
+            rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+        )
+        .await?
+        .map(drop)
+        .map_err(anyhow::Error::from),
+        Err(error) => Err(error),
+    };
+
+    assert!(
+        result.is_err(),
+        "the target password must not authenticate to the Gateway"
+    );
+    Ok(())
+}
+
+/// Opens a clean path session for `token` with security `none` and binds [`MsrpcTarget::INTERFACE`],
+/// authenticated as the proxy user with `password` (NTLM, packet privacy).
+async fn msrpc_session(
+    http_port: u16,
+    token: &str,
+    password: &str,
+) -> anyhow::Result<ironmsrpc_tokio::RpcClient<ironmsrpc_tokio::StreamTransport<tokio::io::DuplexStream>>> {
+    msrpc_session_binding(http_port, token, password, MsrpcTarget::INTERFACE).await
+}
+
+/// [`msrpc_session`] binding `interface`.
+async fn msrpc_session_binding(
+    http_port: u16,
+    token: &str,
+    password: &str,
+    interface: ironmsrpc_tokio::pdu::SyntaxId,
+) -> anyhow::Result<ironmsrpc_tokio::RpcClient<ironmsrpc_tokio::StreamTransport<tokio::io::DuplexStream>>> {
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    anyhow::ensure!(
+        response["credential_injection"] == true,
+        "unexpected response: {response}"
+    );
+
+    let config = ironmsrpc_tokio::connector::BindConfig::new(vec![interface])
+        .with_auth_level(ironmsrpc_tokio::pdu::AuthLevel::PKT_PRIVACY);
+    let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_USERNAME, password);
+    credentials.package = ironmsrpc_tokio::connector::AuthPackage::Ntlm;
+    let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, "host/gateway")?;
+    let rpc = tokio::time::timeout(
+        TIMEOUT,
+        ironmsrpc_tokio::RpcClient::bind(ironmsrpc_tokio::StreamTransport::new(client.into_stream()), binder),
+    )
+    .await
+    .context("MS-RPC bind timed out")??;
+    Ok(rpc)
+}
+
+/// Live endpoint mapper lookup with credential injection, skipped unless `DGW_TEST_MSRPC_TARGET` names a domain
+/// controller's endpoint mapper as `host:135`; the target credential comes from `DGW_TEST_MSRPC_USERNAME`
+/// (`DOMAIN\user`) and `DGW_TEST_MSRPC_PASSWORD`, and `DGW_TEST_MSRPC_KRB_KDC` optionally names the KDC as
+/// `tcp://host:88`.
+// oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
+#[tokio::test]
+async fn live_msrpc_injection_maps_an_endpoint_on_the_target() -> anyhow::Result<()> {
+    /// MS-SAMR, which a domain controller registers on TCP.
+    const SAMR: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::pdu::SyntaxId::new(
+        ironmsrpc_tokio::pdu::Uuid::new(
+            0x1234_5778,
+            0x1234,
+            0xABCD,
+            [0xEF, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAC],
+        ),
+        1,
+        0,
+    );
+
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_MSRPC_TARGET"),
+        std::env::var("DGW_TEST_MSRPC_USERNAME"),
+        std::env::var("DGW_TEST_MSRPC_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_MSRPC_TARGET, DGW_TEST_MSRPC_USERNAME or DGW_TEST_MSRPC_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let connection_options = std::env::var("DGW_TEST_MSRPC_KRB_KDC")
+        .ok()
+        .map(|krb_kdc| serde_json::json!({ "krb_kdc": krb_kdc }));
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target, "msrpc");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (&username, &password),
+        connection_options,
+    )
+    .await?;
+
+    let rpc = msrpc_session_binding(
+        config_handle.http_port(),
+        &token,
+        PROXY_PASSWORD,
+        ironmsrpc_tokio::epm::EPM,
+    )
+    .await?;
+    let port = tokio::time::timeout(TIMEOUT, ironmsrpc_tokio::epm::map_tcp_with(&rpc, SAMR)).await??;
+
+    assert_ne!(port, 0);
+    Ok(())
+}
+
+/// An RPC server accepting the target credential, with one interface that echoes stubs and names
+/// the caller.
+struct MsrpcTarget {
+    address: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MsrpcTarget {
+    const INTERFACE: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::pdu::SyntaxId::new(
+        ironmsrpc_tokio::pdu::Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]),
+        1,
+        0,
+    );
+    const OP_ECHO: u16 = 0;
+    const OP_WHOAMI: u16 = 1;
+
+    async fn start() -> anyhow::Result<Self> {
+        let services = ironmsrpc_server::Services::new(vec![Arc::new(MsrpcEcho)]);
+        let users = vec![ironmsrpc_server::User::new(TARGET_USERNAME, "", TARGET_PASSWORD)];
+        let config = ironmsrpc_server::ConnectionConfig::new(Vec::new())
+            .with_authenticator(Arc::new(ironmsrpc_server::SspiAuthenticator::new("TARGET", users)));
+        let (address, task) = ironmsrpc_server::Server::new(services, config).spawn_local().await?;
+        Ok(Self { address, task })
+    }
+}
+
+impl Drop for MsrpcTarget {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct MsrpcEcho;
+
+impl ironmsrpc_server::Service for MsrpcEcho {
+    fn interface(&self) -> ironmsrpc_tokio::pdu::SyntaxId {
+        MsrpcTarget::INTERFACE
+    }
+
+    fn call(&self, call: &ironmsrpc_server::CallInfo<'_>, opnum: u16, stub: &[u8]) -> Result<Vec<u8>, u32> {
+        match opnum {
+            MsrpcTarget::OP_ECHO => Ok(stub.to_vec()),
+            MsrpcTarget::OP_WHOAMI => Ok(call.client.unwrap_or_default().as_bytes().to_vec()),
+            _ => Err(ironmsrpc_tokio::pdu::status::NCA_S_OP_RNG_ERROR),
+        }
+    }
+}
+
 const PROXY_USERNAME: &str = "proxy-user";
 const PROXY_PASSWORD: &str = "proxy-secret";
 const TARGET_USERNAME: &str = "target-user";

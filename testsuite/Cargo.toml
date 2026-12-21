@@ -53,6 +53,8 @@ ironldap-server = { path = "../../ironldap/crates/ironldap-server" }
 ironldap-tokio = { path = "../../ironldap/crates/ironldap-tokio" }
 ironsmb-server = { path = "../../ironsmb/crates/ironsmb-server" }
 ironsmb-tokio = { path = "../../ironsmb/crates/ironsmb-tokio" }
+ironmsrpc-server = { path = "../../ironmsrpc/crates/ironmsrpc-server" }
+ironmsrpc-tokio = { path = "../../ironmsrpc/crates/ironmsrpc-tokio" }
 ironwmi-server = { path = "../../ironwmi/crates/ironwmi-server" }
 ironwmi-tokio = { path = "../../ironwmi/crates/ironwmi-tokio", features = ["winrm"] }
 ipnetwork = "0.20"

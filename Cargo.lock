@@ -2098,6 +2098,9 @@ dependencies = [
  "hyper 1.10.1",
  "hyper-util",
  "ironldap-tokio",
+ "ironmsrpc-proxy",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
  "ironrdp-acceptor",
  "ironrdp-connector",
  "ironrdp-core 0.3.1",
@@ -4008,6 +4011,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironmsrpc-proxy"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-core",
+ "ironmsrpc-dcom",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
+ "tokio 1.52.3",
+ "tracing",
+]
+
+[[package]]
+name = "ironmsrpc-server"
+version = "0.1.0"
+dependencies = [
+ "ironmsrpc-connector",
+ "ironmsrpc-core",
+ "ironmsrpc-dcom",
+ "ironmsrpc-ndr",
+ "ironmsrpc-pdu",
+ "ironmsrpc-tokio",
+ "picky-krb",
+ "secrecy",
+ "sspi",
+ "tokio 1.52.3",
+ "tracing",
+]
+
+[[package]]
 name = "ironmsrpc-tokio"
 version = "0.1.0"
 dependencies = [
@@ -4016,7 +4050,11 @@ dependencies = [
  "ironmsrpc-dcom",
  "ironmsrpc-ndr",
  "ironmsrpc-pdu",
+ "ironsmb-tokio",
+ "rustls",
+ "rustls-native-certs 0.8.4",
  "tokio 1.52.3",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -8914,6 +8952,8 @@ dependencies = [
  "ipnetwork",
  "ironldap-server",
  "ironldap-tokio",
+ "ironmsrpc-server",
+ "ironmsrpc-tokio",
  "ironsmb-server",
  "ironsmb-tokio",
  "ironsql-server",

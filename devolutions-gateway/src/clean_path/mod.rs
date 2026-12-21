@@ -9,6 +9,7 @@ mod audit;
 mod credentials;
 mod ldap;
 mod ldap_injection;
+mod msrpc;
 mod smb;
 mod sql;
 mod ssh;
@@ -200,6 +201,16 @@ pub async fn handle(
             )
             .await
         }
+        Some(Injection::Msrpc(injection)) => {
+            info!("Clean path MS-RPC session with credential injection");
+            run_session(
+                &ctx,
+                info,
+                disconnect_interest,
+                msrpc::relay(client_stream, session, &selected_target, injection),
+            )
+            .await
+        }
         Some(Injection::Smb(injection)) => {
             info!("Clean path SMB session with credential injection");
             run_session(
@@ -288,6 +299,7 @@ enum Injection {
     Ldap(ldap_injection::LdapInjection),
     Smb(smb::SmbInjection),
     WinRm(winrm::WinRmInjection),
+    Msrpc(msrpc::MsrpcInjection),
 }
 
 impl Injection {
@@ -295,7 +307,7 @@ impl Injection {
     fn ssh_host_key(&self) -> Option<Vec<u8>> {
         match self {
             Self::Ssh { host_key, .. } => Some(host_key.public_key_blob().to_vec()),
-            Self::Tds(_) | Self::Ldap(_) | Self::Smb(_) | Self::WinRm(_) => None,
+            Self::Tds(_) | Self::Ldap(_) | Self::Smb(_) | Self::WinRm(_) | Self::Msrpc(_) => None,
         }
     }
 }
@@ -392,6 +404,7 @@ async fn prepare_injection(
         ldap_injection::injects,
         smb::injects,
         winrm::injects,
+        msrpc::injects,
     ]
     .iter()
     .any(|injects| injects(&claims.jet_ap))
@@ -413,6 +426,11 @@ async fn prepare_injection(
         .provisioning
         .get_mapping(claims.jti, &request.token)
         .map_err(HandshakeError::Forbidden)?;
+
+    if msrpc::injects(&claims.jet_ap) {
+        let injection = msrpc::MsrpcInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+        return Ok(Injection::Msrpc(injection));
+    }
 
     if winrm::injects(&claims.jet_ap) {
         let injection = winrm::WinRmInjection::from_entry(&entry, &claims.jet_ap).map_err(HandshakeError::Internal)?;

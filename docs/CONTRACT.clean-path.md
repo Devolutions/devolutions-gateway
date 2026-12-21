@@ -77,7 +77,7 @@ After a success response the relay starts.
 
 When several failures apply, the response reports the first of these that applies: a malformed or oversized request (`http` 400), a missing or invalid token (`http` 401), a token that is not an association token or whose `jet_cm` is not `fwd` (`http` 403), a failed connection to every target (`wsa`), a refused security mode (`http` 502 or `tls-alert`).
 A request whose `version` is not `1` is malformed.
-A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection), [MS-TDS](#tds-injection), [LDAP](#ldap-injection), [SMB2/3](#smb-injection) and [WinRM](#winrm-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
+A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection), [MS-TDS](#tds-injection), [LDAP](#ldap-injection), [SMB2/3](#smb-injection), [WinRM](#winrm-injection) and [MS-RPC](#msrpc-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
 
 <a id="security-modes"></a>
 ## Security modes
@@ -214,8 +214,22 @@ For `winrm-http` it uses HTTP with message encryption; for `winrm-https` it runs
 The first connection is the one the Gateway opened before the response.
 When the target closes it, as WinRM does with idle connections, the Gateway opens another to the same target, counted in the same traffic event.
 
+<a id="msrpc-injection"></a>
+### MS-RPC
+
+The Gateway injects credentials for `jet_ap` `msrpc`, over `ncacn_ip_tcp` ([MS-RPCE]): the endpoint mapper or any RPC endpoint, since a token names one target address and port.
+The request's `security` must be `none`, and any other mode is malformed (`http` 400).
+
+The client binds to the Gateway any interface it wants, and authenticates with NTLM (or SPNEGO offering NTLM), as the proxy credential's username with its password, at authentication level `RPC_C_AUTHN_LEVEL_CONNECT` or higher.
+A bind with any other credential fails, and a call on an association below that level is refused with `ERROR_ACCESS_DENIED`; the Gateway sends nothing to the target for such a client.
+
+At the client's first call, the Gateway binds the interfaces the client bound to the target, over the connection it opened before the response, authenticated with the target credential at packet privacy: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise, and the service principal `host/<target host>`.
+It then makes each call of the client again there, adding later interfaces with `alter_context`; a call on an interface the target does not offer faults with `nca_s_unk_if`.
+When that bind fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722); the target's refusal of the target credential may instead reach the client as `ERROR_ACCESS_DENIED` at its first call.
+
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+[MS-RPCE]: https://learn.microsoft.com/openspecs/windows_protocols/ms-rpce/290c38b1-92fe-4229-91e6-4fc376610c15
 [MS-SMB2]: https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2/5606ad47-5ee0-437a-817e-70c366052962
 [MS-TDS]: https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/b46a581a-39de-4745-b076-ec4dbb7d13ec
