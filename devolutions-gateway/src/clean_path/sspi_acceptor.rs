@@ -1,9 +1,14 @@
-//! Windows authentication of a client to the Gateway with the provisioned proxy credential: the
-//! Gateway is the NTLM acceptor, as for RDP credential injection, for protocols that carry SSPI
-//! tokens (raw NTLM, or SPNEGO that selects NTLM).
+//! Windows authentication of a client to the Gateway with the provisioned proxy credential, as for
+//! RDP credential injection, for protocols that carry SSPI tokens: raw NTLM, or SPNEGO selecting
+//! NTLM or Kerberos. Kerberos tickets for the proxy account come from the session's synthetic KDC,
+//! which the client reaches through `/jet/KdcProxy`.
+
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use ironrdp_connector::sspi;
+
+use crate::credential_injection::{CredentialInjectionKdc, CredentialInjectionKdcInterception};
 
 /// The NetBIOS name the Gateway gives itself in NTLM challenges.
 const COMPUTER_NAME: &str = "GATEWAY";
@@ -16,26 +21,40 @@ pub(super) enum Step {
     Done,
 }
 
+/// The Kerberos V5 mechanism OID 1.2.840.113554.1.2.2, which follows the application tag and length
+/// of a Kerberos initial context token ([RFC 4121] §4.1).
+///
+/// [RFC 4121]: https://www.rfc-editor.org/rfc/rfc4121
+const KRB5_MECH_OID: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
+
 enum Context {
     Ntlm(Box<(sspi::Ntlm, <sspi::Ntlm as sspi::SspiImpl>::CredentialsHandle)>),
+    Kerberos(Box<(sspi::Kerberos, <sspi::Kerberos as sspi::SspiImpl>::CredentialsHandle)>),
     Negotiate(Box<(sspi::Negotiate, <sspi::Negotiate as sspi::SspiImpl>::CredentialsHandle)>),
 }
 
 /// Accepts one client's SSPI exchange against the proxy credential.
 pub(super) struct ProxyCredentialAcceptor {
     identity: sspi::AuthIdentity,
+    kdc: Option<Arc<CredentialInjectionKdc>>,
     context: Option<Context>,
 }
 
 impl ProxyCredentialAcceptor {
-    /// `username` is the proxy username (`user`, `DOMAIN\user` or `user@realm`).
-    pub(super) fn new(username: &str, password: &str) -> anyhow::Result<Self> {
+    /// `username` is the proxy username (`user`, `DOMAIN\user` or `user@realm`). With `kdc`, the
+    /// session's synthetic KDC, SPNEGO accepts Kerberos as well as NTLM.
+    pub(super) fn new(
+        username: &str,
+        password: &str,
+        kdc: Option<Arc<CredentialInjectionKdc>>,
+    ) -> anyhow::Result<Self> {
         let username = sspi::Username::parse(username).context("parse the proxy username")?;
         Ok(Self {
             identity: sspi::AuthIdentity {
                 username,
                 password: password.to_owned().into(),
             },
+            kdc,
             context: None,
         })
     }
@@ -46,16 +65,36 @@ impl ProxyCredentialAcceptor {
         if self.context.is_none() {
             self.context = Some(self.new_context(token)?);
         }
+        let network = InProcessKdc(self.kdc.clone());
         let status = match self.context.as_mut().expect("set above") {
             Context::Ntlm(ntlm) => {
                 let (ntlm, handle) = &mut **ntlm;
-                accept(ntlm, handle, token)?
+                accept(ntlm, handle, token, &network)?
+            }
+            Context::Kerberos(kerberos) => {
+                let (kerberos, handle) = &mut **kerberos;
+                accept(kerberos, handle, token, &network)?
             }
             Context::Negotiate(negotiate) => {
                 let (negotiate, handle) = &mut **negotiate;
-                accept(negotiate, handle, token)?
+                accept(negotiate, handle, token, &network)?
             }
         };
+        if status.0 == sspi::SecurityStatus::Ok
+            && let Some(Context::Kerberos(kerberos)) = &mut self.context
+        {
+            // The session's KDC knows only the proxy account, and its acceptor: check the name all
+            // the same.
+            use sspi::Sspi as _;
+            let names = kerberos.0.query_context_names().context("query the client name")?;
+            anyhow::ensure!(
+                names
+                    .username
+                    .account_name()
+                    .eq_ignore_ascii_case(self.identity.username.account_name()),
+                "the Kerberos client is not the proxy account"
+            );
+        }
         match status {
             (sspi::SecurityStatus::ContinueNeeded, token) => Ok(Step::Continue(token)),
             (sspi::SecurityStatus::Ok, _) => Ok(Step::Done),
@@ -70,18 +109,49 @@ impl ProxyCredentialAcceptor {
             let handle = inbound(&mut ntlm, &self.identity)?;
             return Ok(Context::Ntlm(Box::new((ntlm, handle))));
         }
-        // SPNEGO: NTLM only, since Kerberos tickets for the Gateway come from a KDC that issues them
-        // for this protocol's service, which is not available.
-        let config = sspi::NegotiateConfig::new(
-            Box::new(ntlm_config()),
-            Some("ntlm,!kerberos".to_owned()),
-            COMPUTER_NAME.to_owned(),
-        );
+        if is_initial_kerberos_token(token) {
+            let kdc = self
+                .kdc
+                .as_ref()
+                .context("Kerberos needs the session's synthetic KDC")?;
+            let sspi::KerberosServerConfig {
+                kerberos_config,
+                server_properties,
+            } = kdc.server_kerberos_config(([127, 0, 0, 1], 0).into())?;
+            let mut kerberos = sspi::Kerberos::new_server_from_config(kerberos_config, server_properties)
+                .context("Kerberos acceptor")?;
+            let handle = inbound(&mut kerberos, &sspi::Credentials::AuthIdentity(self.identity.clone()))?;
+            return Ok(Context::Kerberos(Box::new((kerberos, handle))));
+        }
+        // SPNEGO: Kerberos with tickets from the session's synthetic KDC when there is one, NTLM
+        // otherwise.
+        let config = match &self.kdc {
+            Some(kdc) => sspi::NegotiateConfig::new(
+                Box::new(kdc.server_kerberos_config(([127, 0, 0, 1], 0).into())?),
+                None,
+                COMPUTER_NAME.to_owned(),
+            ),
+            None => sspi::NegotiateConfig::new(
+                Box::new(ntlm_config()),
+                Some("ntlm,!kerberos".to_owned()),
+                COMPUTER_NAME.to_owned(),
+            ),
+        };
         let mut negotiate =
             sspi::Negotiate::new_server(config, vec![self.identity.clone()]).context("SPNEGO acceptor")?;
         let handle = inbound(&mut negotiate, &sspi::Credentials::AuthIdentity(self.identity.clone()))?;
         Ok(Context::Negotiate(Box::new((negotiate, handle))))
     }
+}
+
+/// Whether `token` is a Kerberos initial context token rather than SPNEGO or NTLM.
+fn is_initial_kerberos_token(token: &[u8]) -> bool {
+    let [0x60, length, rest @ ..] = token else {
+        return false;
+    };
+    // DER length: short form, or long form with that many length octets after it.
+    let skip = if *length < 0x80 { 0 } else { usize::from(length & 0x7f) };
+    rest.get(skip..).is_some_and(|rest| rest.starts_with(KRB5_MECH_OID))
 }
 
 fn inbound<S: sspi::Sspi>(context: &mut S, auth_data: &S::AuthenticationData) -> anyhow::Result<S::CredentialsHandle> {
@@ -94,11 +164,33 @@ fn inbound<S: sspi::Sspi>(context: &mut S, auth_data: &S::AuthenticationData) ->
         .credentials_handle)
 }
 
+/// The acceptor's KDC traffic, which goes to the session's synthetic KDC only.
+struct InProcessKdc(Option<Arc<CredentialInjectionKdc>>);
+
+impl sspi::network_client::NetworkClient for InProcessKdc {
+    fn send(&self, request: &sspi::generator::NetworkRequest) -> sspi::Result<Vec<u8>> {
+        let error = |message: String| sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, message);
+        let kdc = self
+            .0
+            .as_ref()
+            .ok_or_else(|| error("no KDC for this session".to_owned()))?;
+        match kdc.intercept_network_request(request) {
+            Ok(CredentialInjectionKdcInterception::Intercepted(reply)) => Ok(reply),
+            Ok(CredentialInjectionKdcInterception::NotInjectionRequest) => Err(error(
+                "the acceptor asked for another KDC than the session's".to_owned(),
+            )),
+            Ok(CredentialInjectionKdcInterception::NotInjectionRealm(mismatch)) => Err(error(mismatch.to_string())),
+            Err(e) => Err(error(format!("{e:#}"))),
+        }
+    }
+}
+
 /// One `AcceptSecurityContext` round: the status and the token to send.
 fn accept<S: sspi::Sspi>(
     context: &mut S,
     handle: &mut S::CredentialsHandle,
     token: &[u8],
+    network: &InProcessKdc,
 ) -> anyhow::Result<(sspi::SecurityStatus, Vec<u8>)> {
     let mut input = [sspi::SecurityBuffer::new(token.to_vec(), sspi::BufferType::Token)];
     let mut output = [sspi::SecurityBuffer::new(Vec::new(), sspi::BufferType::Token)];
@@ -111,7 +203,7 @@ fn accept<S: sspi::Sspi>(
         .with_output(&mut output);
     let mut status = context
         .accept_security_context_impl(builder)?
-        .resolve_to_result()?
+        .resolve_with_client(network)?
         .status;
     if matches!(
         status,

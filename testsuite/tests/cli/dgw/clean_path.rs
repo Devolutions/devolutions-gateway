@@ -530,6 +530,85 @@ async fn tds_injection_accepts_windows_authentication_with_the_proxy_credential(
 }
 
 // oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+// The client reaches the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn tds_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+
+    // SPNEGO, as Windows clients send it, and a bare Kerberos token.
+    for package in [
+        ironsql_tokio::SspiPackage::Negotiate,
+        ironsql_tokio::SspiPackage::Kerberos,
+    ] {
+        let jti = uuid::Uuid::new_v4();
+        let token = association_token_with_jti(&format!("127.0.0.1:{}", target.port), "tds", jti);
+        provision_mapping(
+            http_port,
+            &token,
+            (PROXY_PRINCIPAL, PROXY_PASSWORD),
+            (TARGET_USERNAME, TARGET_PASSWORD),
+            None,
+        )
+        .await?;
+        let kdc_token = super::jet_fwd::unsigned_token(
+            "KDC",
+            &serde_json::json!({
+                "jet_cred_id": jti,
+                "jti": uuid::Uuid::new_v4(),
+                "nbf": 0,
+                "exp": 9999999999u64,
+            }),
+        );
+        let (kdc_proxy_port, kdc_messages) =
+            spawn_counting_kdc_proxy(format!("http://127.0.0.1:{http_port}/jet/KdcProxy/{kdc_token}")).await?;
+
+        let mut client = Client::connect(http_port).await?;
+        client
+            .send_request(
+                &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+                &[],
+            )
+            .await?;
+        client.read_response().await?;
+
+        let mut config = tds_config(PROXY_PASSWORD);
+        config.host = "127.0.0.1".to_owned();
+        config.port = Some(target.port);
+        config.credentials = ironsql_tokio::Credentials::Sspi(ironsql_tokio::SspiCredentials {
+            package,
+            backend: ironsql_tokio::SspiBackend::Portable,
+            username: PROXY_PRINCIPAL.to_owned(),
+            password: PROXY_PASSWORD.to_owned(),
+            kdc_url: Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy")),
+            // The client's SPN, as from a host name the client does not canonicalize through DNS.
+            spn: Some(format!("MSSQLSvc/127.0.0.1:{}", target.port)),
+            ..ironsql_tokio::SspiCredentials::default()
+        });
+        let mut sql = tokio::time::timeout(
+            TIMEOUT,
+            ironsql_tokio::Client::connect_over(client.into_stream(), config),
+        )
+        .await
+        .context("TDS login timed out")?
+        .with_context(|| format!("{package:?} login through the Gateway"))?;
+        let result = tokio::time::timeout(TIMEOUT, sql.execute("UPDATE t SET c = 1", &[])).await??;
+
+        assert_eq!(result.rows_affected, [TdsTarget::ROWS_AFFECTED], "{package:?}");
+        // An AS exchange and a TGS exchange with the Gateway's KDC: the login was Kerberos.
+        let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            kdc_messages >= 2,
+            "{package:?}: {kdc_messages} Kerberos messages went to the Gateway's KDC"
+        );
+    }
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
 #[tokio::test]
 async fn tds_injection_refuses_windows_authentication_with_another_password() -> anyhow::Result<()> {
     let target = TdsTarget::start().await?;
@@ -1663,6 +1742,24 @@ pub(super) async fn provision(http_port: u16, token: &str, ssh_host_key_sha256: 
 pub(super) async fn provision_target(
     http_port: u16,
     token: &str,
+    target: (&str, &str),
+    connection_options: Option<serde_json::Value>,
+) -> anyhow::Result<()> {
+    provision_mapping(
+        http_port,
+        token,
+        (PROXY_USERNAME, PROXY_PASSWORD),
+        target,
+        connection_options,
+    )
+    .await
+}
+
+/// [`provision`] with the given proxy and target credentials.
+pub(super) async fn provision_mapping(
+    http_port: u16,
+    token: &str,
+    (proxy_username, proxy_password): (&str, &str),
     (target_username, target_password): (&str, &str),
     connection_options: Option<serde_json::Value>,
 ) -> anyhow::Result<()> {
@@ -1670,7 +1767,7 @@ pub(super) async fn provision_target(
         "id": uuid::Uuid::new_v4().to_string(),
         "kind": "provision-credentials",
         "token": token,
-        "proxy_credential": { "kind": "username-password", "username": PROXY_USERNAME, "password": PROXY_PASSWORD },
+        "proxy_credential": { "kind": "username-password", "username": proxy_username, "password": proxy_password },
         "target_credential": { "kind": "username-password", "username": target_username, "password": target_password },
         "time_to_live": 300,
     })];
@@ -1908,6 +2005,11 @@ fn token_for(target: &str) -> String {
 
 /// An unsigned association token for `target` and the application protocol `jet_ap`.
 fn association_token(target: &str, jet_ap: &str) -> String {
+    association_token_with_jti(target, jet_ap, uuid::Uuid::new_v4())
+}
+
+/// [`association_token`] with the given `jti`.
+fn association_token_with_jti(target: &str, jet_ap: &str, jti: uuid::Uuid) -> String {
     let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT","cty":"ASSOCIATION"}"#);
     let body = serde_json::json!({
         "dst_hst": target,
@@ -1916,7 +2018,7 @@ fn association_token(target: &str, jet_ap: &str) -> String {
         "jet_ap": jet_ap,
         "jet_cm": "fwd",
         "jet_rec": "none",
-        "jti": uuid::Uuid::new_v4().to_string(),
+        "jti": jti.to_string(),
         "nbf": 0,
     });
     let body = BASE64_URL_SAFE_NO_PAD.encode(body.to_string());

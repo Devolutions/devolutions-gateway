@@ -36,6 +36,8 @@ tracing-appender = { git = "https://github.com/CBenoit/tracing.git", rev = "4209
 # RFC 5958 [1] IMPLICIT publicKey tag for Ed25519 PKCS#8 v2 under AWS-LC (picky-asn1-x509 0.16 builds on these revisions).
 picky-asn1 = { git = "https://github.com/Devolutions/picky-rs", rev = "cf9abbbac015ddbf300c44558977aab2dce120b2" }
 picky-asn1-der = { git = "https://github.com/Devolutions/picky-rs", rev = "cf9abbbac015ddbf300c44558977aab2dce120b2" }
+# Service tickets for the SPNs of every credential-injection protocol, not only TERMSRV.
+kdc = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "41fbee09ce8a88570df841f871dc5a15a4f3abb6" }
 
 [workspace.lints.rust]
 # Declare the custom cfgs.

@@ -452,7 +452,13 @@ async fn prepare_injection(
     }
 
     if sql::injects(&claims.jet_ap) {
-        let injection = sql::TdsInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+        let ConnectionMode::Fwd { targets, .. } = &claims.jet_cm else {
+            return Err(HandshakeError::Internal(anyhow::anyhow!(
+                "connection mode not supported"
+            )));
+        };
+        let injection = sql::TdsInjection::from_entry(&entry, &ctx.synthetic_kdc_registry, claims.jti, targets.first())
+            .map_err(HandshakeError::Internal)?;
         return Ok(Injection::Tds(injection));
     }
 

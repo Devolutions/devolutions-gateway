@@ -5108,8 +5108,7 @@ dependencies = [
 [[package]]
 name = "kdc"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cb9064d6e1cdb62165c2f30b5b2bc8791617331da09f408d784b7e2bf58103e"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=41fbee09ce8a88570df841f871dc5a15a4f3abb6#41fbee09ce8a88570df841f871dc5a15a4f3abb6"
 dependencies = [
  "argon2",
  "picky-asn1",

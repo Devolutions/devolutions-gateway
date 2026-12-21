@@ -3,6 +3,8 @@
 //!
 //! See `docs/CONTRACT.clean-path.md` (`tds-injection`).
 
+use std::sync::Arc;
+
 use anyhow::Context as _;
 use ironsql_proxy::connector::{Config, Credentials, EncryptionMode, SspiBackend, SspiCredentials, SspiPackage};
 use ironsql_proxy::pdu::token::ServerMessage;
@@ -12,9 +14,11 @@ use ironsql_proxy::{
 };
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
+use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
 use super::sspi_acceptor::{ProxyCredentialAcceptor, Step};
+use crate::credential_injection::{CredentialInjectionKdc, SyntheticKdcRegistration, SyntheticKdcRegistry};
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
@@ -33,12 +37,43 @@ pub(crate) struct TdsInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
     certificate_sha256: Option<[u8; 32]>,
+    /// The session's synthetic KDC, published while the connection lasts, which gives the client
+    /// tickets for the Gateway as `MSSQLSvc/<host>:<port>`.
+    kdc: Option<(Arc<CredentialInjectionKdc>, SyntheticKdcRegistration)>,
 }
 
 impl TdsInjection {
-    pub(crate) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
+    /// The injection of the session `jti` to `target` (the token's destination, whose host and port
+    /// the client puts in the service principal name it asks a ticket for).
+    pub(crate) fn from_entry(
+        entry: &ProvisioningEntry,
+        registry: &SyntheticKdcRegistry,
+        jti: Uuid,
+        target: &TargetAddr,
+    ) -> anyhow::Result<Self> {
+        let credentials = MappedCredentials::from_entry(entry)?;
+        let kdc = match entry.kdc_expires_at {
+            Some(expires_at) => {
+                let mapping = entry
+                    .mapping
+                    .as_ref()
+                    .context("provisioned entry has no credential mapping")?;
+                let (proxy_username, _) = credentials.proxy_credential();
+                Some(registry.checkout_service_kdc(jti, entry.generation, expires_at, || {
+                    CredentialInjectionKdc::for_services(
+                        jti,
+                        target.host().to_owned(),
+                        sql_service_names(target),
+                        proxy_username,
+                        &mapping.proxy,
+                    )
+                })?)
+            }
+            None => None,
+        };
         Ok(Self {
-            credentials: MappedCredentials::from_entry(entry)?,
+            credentials,
+            kdc,
             krb_kdc: entry
                 .connection_options
                 .as_ref()
@@ -50,6 +85,10 @@ impl TdsInjection {
                 .and_then(|options| options.tls_certificate_sha256())
                 .copied(),
         })
+    }
+
+    fn kdc(&self) -> Option<Arc<CredentialInjectionKdc>> {
+        self.kdc.as_ref().map(|(kdc, _)| Arc::clone(kdc))
     }
 
     /// Pins the target certificate to the token's thumbprint when the provisioned connection options
@@ -93,6 +132,25 @@ impl TdsInjection {
     }
 }
 
+/// The service principal names a client asks a ticket for to log in to SQL Server at `target`:
+/// `MSSQLSvc/<host>:<port>` ([MS-TDS] clients use the port of a TCP connection), and `MSSQLSvc/<host>`
+/// for clients that leave the default port out, with the host as given and in lower case.
+fn sql_service_names(target: &TargetAddr) -> Vec<Vec<String>> {
+    let mut hosts = vec![target.host().to_owned()];
+    let lower = target.host().to_ascii_lowercase();
+    if lower != hosts[0] {
+        hosts.push(lower);
+    }
+    let mut names = Vec::new();
+    for host in &hosts {
+        names.push(vec!["MSSQLSvc".to_owned(), format!("{host}:{}", target.port())]);
+    }
+    for host in hosts {
+        names.push(vec!["MSSQLSvc".to_owned(), host]);
+    }
+    names
+}
+
 /// Runs the MS-TDS session between `client` and the target reached through `target`.
 ///
 /// With `strict`, the client's transport is already TLS (`/jet/fwd/tls`, where browser clients
@@ -130,7 +188,11 @@ where
     config.acceptor.encryption = ServerEncryption::NotSupported;
     config.client_transport_is_tls = strict;
 
-    let authenticator = ProxyCredentialAuthenticator::new(&injection.credentials, config.acceptor.server_name.clone())?;
+    let authenticator = ProxyCredentialAuthenticator::new(
+        &injection.credentials,
+        injection.kdc(),
+        config.acceptor.server_name.clone(),
+    )?;
 
     terminate_streams(client, target, &config, authenticator, ForwardAll)
         .await
@@ -148,11 +210,15 @@ struct ProxyCredentialAuthenticator<'a> {
 }
 
 impl<'a> ProxyCredentialAuthenticator<'a> {
-    fn new(credentials: &'a MappedCredentials, server_name: String) -> anyhow::Result<Self> {
+    fn new(
+        credentials: &'a MappedCredentials,
+        kdc: Option<Arc<CredentialInjectionKdc>>,
+        server_name: String,
+    ) -> anyhow::Result<Self> {
         let (username, password) = credentials.proxy_credential();
         Ok(Self {
             credentials,
-            windows: ProxyCredentialAcceptor::new(username, password)?,
+            windows: ProxyCredentialAcceptor::new(username, password, kdc)?,
             server_name,
         })
     }

@@ -161,7 +161,9 @@ Channels, requests and data then go through as in a direct SSH session.
 The Gateway injects credentials for `jet_ap` `tds`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client runs its PRELOGIN with the Gateway, which answers that it does not support encryption (`ENCRYPT_NOT_SUP`, [MS-TDS] §2.2.6.5), since the WebSocket already protects the login.
 
-The client logs in with the proxy credential, either with SQL Server authentication, as the proxy credential's username with its password, or with Windows authentication ([MS-TDS] §2.2.6.4 integrated security), with NTLM or SPNEGO selecting NTLM, as the proxy account, the Gateway being the NTLM acceptor.
+The client logs in with the proxy credential, either with SQL Server authentication, as the proxy credential's username with its password, or with Windows authentication ([MS-TDS] §2.2.6.4 integrated security) as the proxy account: NTLM, Kerberos, or SPNEGO selecting either, the Gateway being the acceptor.
+For Kerberos the Gateway runs a KDC of the session's own, reached through `/jet/KdcProxy` with a KDC token whose `jet_cred_id` is the association token's `jti`, as for RDP credential injection: its realm is the part of the proxy username after `@` (so the proxy username is a user principal name), and it issues tickets for the proxy account and for the service principals `MSSQLSvc/<host>:<port>` and `MSSQLSvc/<host>` of the token's destination, as given and in lower case.
+Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
 Any other login fails with error 18456, and the Gateway closes the connection.
 On an accepted login the Gateway logs in to the target over the connection it opened before the response, encrypting the whole connection.
 When the provisioned connection option `tls_certificate_sha256` is present (the SHA-256 of the target certificate's DER, as 64 hexadecimal digits), the target must present exactly that certificate and the login fails otherwise; without it, the Gateway does not verify the target certificate.

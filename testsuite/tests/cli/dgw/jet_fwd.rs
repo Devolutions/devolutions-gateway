@@ -15,8 +15,8 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
 use super::clean_path::{
     LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD,
-    TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, provision, provision_target,
-    records_per_message, sha256, start_gateway, tds_config, tds_windows_config,
+    TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, provision, provision_mapping,
+    provision_target, records_per_message, sha256, start_gateway, tds_config, tds_windows_config,
 };
 
 const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
@@ -1657,5 +1657,81 @@ async fn live_tds_injection_serves_a_strict_browser_client_through_jet_fwd_tls()
     let rows = tokio::time::timeout(TIMEOUT, sql.execute("SELECT 1 WHERE SUSER_SNAME() IS NOT NULL", &[])).await??;
 
     assert_eq!(rows, 1);
+    Ok(())
+}
+
+// oracle: reference SQL Server, compared live
+#[tokio::test(flavor = "multi_thread")]
+async fn live_tds_injection_takes_kerberos_from_the_client_and_gives_kerberos_to_the_target() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let Some(live) = Live::start("TDS").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "tds",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": jti,
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (&live.username, &live.password),
+        Some(serde_json::json!({ "krb_kdc": live.kdc })),
+    )
+    .await?;
+    let kdc_token = unsigned_token(
+        "KDC",
+        &serde_json::json!({ "jet_cred_id": jti, "jti": uuid::Uuid::new_v4(), "nbf": 0, "exp": 9999999999u64 }),
+    );
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    // The client gets a ticket for MSSQLSvc/<target>:<port> from the Gateway's KDC, as the proxy
+    // account; the Gateway logs in to SQL Server with Kerberos as the account.
+    let (host, port) = live.target.rsplit_once(':').context("target port")?;
+    let mut config = tds_config(PROXY_PASSWORD);
+    config.host = host.to_owned();
+    config.port = Some(port.parse()?);
+    config.credentials = ironsql_tokio::Credentials::Sspi(ironsql_tokio::SspiCredentials {
+        package: ironsql_tokio::SspiPackage::Kerberos,
+        backend: ironsql_tokio::SspiBackend::Portable,
+        username: PROXY_PRINCIPAL.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+        kdc_url: Some(format!("http://127.0.0.1:{http_port}/jet/KdcProxy/{kdc_token}")),
+        spn: Some(format!("MSSQLSvc/{}", live.target)),
+        ..ironsql_tokio::SspiCredentials::default()
+    });
+    let mut sql = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(stream.into_inner(), config),
+    )
+    .await
+    .context("TDS login timed out")??;
+    let row = sql
+        .query(
+            "SELECT SUSER_SNAME(), auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID",
+            &[],
+        )
+        .await?
+        .into_row()
+        .await?
+        .context("no row")?;
+    let login: String = row.get(0).context("login name")?;
+    let scheme: String = row.get(1).context("auth scheme")?;
+
+    assert!(login.eq_ignore_ascii_case(&live.username), "{login}");
+    assert_eq!(scheme, "KERBEROS");
     Ok(())
 }

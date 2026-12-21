@@ -45,6 +45,9 @@ const IN_PROCESS_KDC_HOST: &str = "cred.invalid";
 pub(crate) struct CredentialInjectionKdc {
     jti: Uuid,
     target_hostname: String,
+    /// The service principals (name components, without the realm) the KDC issues tickets for and
+    /// the acceptor accepts them for: `TERMSRV/<dst_hst>` for RDP.
+    services: Vec<Vec<String>>,
     realm: String,
     acceptor_principal_name: String,
     acceptor_password: SecretString,
@@ -339,6 +342,21 @@ impl CredentialInjectionKdc {
         proxy_username: &str,
         proxy_credential: &AppCredential,
     ) -> anyhow::Result<Self> {
+        let services = vec![vec!["TERMSRV".to_owned(), target_hostname.clone()]];
+        Self::for_services(jti, target_hostname, services, proxy_username, proxy_credential)
+    }
+
+    /// A synthetic KDC that issues tickets for `services`, each the name components of a service
+    /// principal without the realm (`["MSSQLSvc", "sql.example.com:1433"]`); the first is the
+    /// acceptor's own name.
+    pub(crate) fn for_services(
+        jti: Uuid,
+        target_hostname: String,
+        services: Vec<Vec<String>>,
+        proxy_username: &str,
+        proxy_credential: &AppCredential,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(!services.is_empty(), "a synthetic KDC needs at least one service");
         let realm = realm_from_proxy_username(proxy_username, jti);
         let acceptor_principal_name = "jet".to_owned();
         let acceptor_password = SecretString::from(hex::encode(random_32_bytes()));
@@ -357,6 +375,7 @@ impl CredentialInjectionKdc {
         Ok(Self {
             jti,
             target_hostname,
+            services,
             realm,
             acceptor_principal_name,
             acceptor_password,
@@ -389,20 +408,29 @@ impl CredentialInjectionKdc {
 
         let kdc_url = self.in_process_kdc_url()?;
 
-        // Client AP-REQ SPN is TERMSRV/<dst_hst>. Gateway-as-CredSSP-server impersonates that
-        // session destination, so ServerProperties must claim the same SPN.
+        // The client's AP-REQ names one of the session's services (TERMSRV/<dst_hst> for RDP): the
+        // Gateway impersonates that session destination, so the acceptor claims the same SPNs.
+        let (primary, additional) = self.services.split_first().context("no service")?;
+        let mut server_properties = sspi::kerberos::ServerProperties::new(
+            &names(primary),
+            Some(user),
+            Duration::from_secs(300),
+            Some(self.acceptor_long_term_key.expose_secret().clone().into()),
+            Arc::clone(&self.authenticators_cache),
+        )?;
+        for service in additional {
+            server_properties.add_service_key(
+                &names(service),
+                self.acceptor_long_term_key.expose_secret().clone().into(),
+            )?;
+        }
+
         Ok(sspi::KerberosServerConfig {
             kerberos_config: sspi::KerberosConfig::new(
                 sspi::KdcResolution::KdcUrl(Some(kdc_url)),
                 client_addr.to_string(),
             ),
-            server_properties: sspi::kerberos::ServerProperties::new(
-                &["TERMSRV", &self.target_hostname],
-                Some(user),
-                Duration::from_secs(300),
-                Some(self.acceptor_long_term_key.expose_secret().clone().into()),
-                Arc::clone(&self.authenticators_cache),
-            )?,
+            server_properties,
         })
     }
 
@@ -463,7 +491,13 @@ impl CredentialInjectionKdc {
     }
 
     fn handle_message(&self, kdc_proxy_message: KdcProxyMessage) -> anyhow::Result<Vec<u8>> {
-        let reply = kdc::handle_kdc_proxy_message(kdc_proxy_message, &self.kdc_config, &self.target_hostname)
+        let names = self
+            .services
+            .iter()
+            .map(|service| service.iter().map(String::as_str).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let services = names.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let reply = kdc::handle_kdc_proxy_message_for_services(kdc_proxy_message, &self.kdc_config, &services)
             .context("handle credential-injection KDC message")?;
 
         reply.to_vec().context("encode credential-injection KDC reply")
@@ -677,6 +711,36 @@ impl SyntheticKdcRegistry {
         }
     }
 
+    /// Publishes the synthetic KDC of a credential-injection session of a protocol other than RDP
+    /// for one connection.
+    ///
+    /// Connections of the same provisioning generation share one KDC until `expires_at`, so the
+    /// service tickets a client cached stay valid for its next connection; `build` makes it for the
+    /// first one.
+    pub(crate) fn checkout_service_kdc(
+        &self,
+        jti: Uuid,
+        provision_generation: u64,
+        expires_at: time::OffsetDateTime,
+        build: impl FnOnce() -> anyhow::Result<CredentialInjectionKdc>,
+    ) -> anyhow::Result<(Arc<CredentialInjectionKdc>, SyntheticKdcRegistration)> {
+        self.discard_stale_session_kdc(jti, provision_generation);
+        let material = match self.session_kerberos_material(jti, provision_generation) {
+            Some(material) => material,
+            None => {
+                let synthetic = Arc::new(build()?);
+                let material = KerberosSessionMaterial {
+                    // Read by the RDP client leg only: a session has one application protocol.
+                    target_kdc: synthetic.in_process_kdc_url()?,
+                    synthetic,
+                };
+                self.intern_session_kerberos(jti, provision_generation, expires_at, material)
+            }
+        };
+        let registration = self.register(Arc::clone(&material.synthetic), provision_generation);
+        Ok((material.synthetic, registration))
+    }
+
     pub(crate) fn get(&self, jti: Uuid) -> Option<Arc<CredentialInjectionKdc>> {
         self.inner.lock().live.get(&jti).map(|entry| Arc::clone(&entry.kdc))
     }
@@ -820,6 +884,11 @@ async fn cleanup_task(handle: SyntheticKdcRegistry, mut shutdown_signal: Shutdow
     }
 
     tracing::debug!("Task terminated");
+}
+
+/// The name components of a service principal, as the `kdc` and `sspi` APIs take them.
+fn names(service: &[String]) -> Vec<&str> {
+    service.iter().map(String::as_str).collect()
 }
 
 #[cfg(test)]

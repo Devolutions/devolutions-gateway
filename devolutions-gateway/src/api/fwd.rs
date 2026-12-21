@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::DgwState;
 use crate::clean_path::sql::{self, TdsInjection};
 use crate::config::Conf;
+use crate::credential_injection::SyntheticKdcRegistry;
 use crate::extract::{AssociationToken, BridgeToken, RawAccessToken};
 use crate::http::HttpError;
 use crate::provisioning::{MappingStatus, ProvisioningStore};
@@ -60,6 +61,7 @@ async fn fwd_tcp(
         shutdown_signal,
         agent_tunnel_handle,
         provisioning,
+        synthetic_kdc_registry,
         ..
     }): State<DgwState>,
     AssociationToken(claims): AssociationToken,
@@ -72,7 +74,7 @@ async fn fwd_tcp(
         return Err(HttpError::forbidden().msg("wrong session ID"));
     }
 
-    let injection = checkout_injection(&provisioning, &claims, &token)?;
+    let injection = checkout_injection(&provisioning, &synthetic_kdc_registry, &claims, &token)?;
 
     let conf = conf_handle.get_conf();
     let span = tracing::Span::current();
@@ -104,6 +106,7 @@ async fn fwd_tls(
         shutdown_signal,
         agent_tunnel_handle,
         provisioning,
+        synthetic_kdc_registry,
         ..
     }): State<DgwState>,
     AssociationToken(claims): AssociationToken,
@@ -116,7 +119,7 @@ async fn fwd_tls(
         return Err(HttpError::forbidden().msg("wrong session ID"));
     }
 
-    let injection = checkout_injection(&provisioning, &claims, &token)?;
+    let injection = checkout_injection(&provisioning, &synthetic_kdc_registry, &claims, &token)?;
 
     let conf = conf_handle.get_conf();
     let span = tracing::Span::current();
@@ -324,6 +327,7 @@ where
 /// another application protocol is refused.
 fn checkout_injection(
     provisioning: &ProvisioningStore,
+    registry: &SyntheticKdcRegistry,
     claims: &AssociationTokenClaims,
     token: &str,
 ) -> Result<Option<TdsInjection>, HttpError> {
@@ -338,7 +342,11 @@ fn checkout_injection(
     let entry = provisioning
         .get_mapping(claims.jti, token)
         .map_err(HttpError::forbidden().err())?;
-    let mut injection = TdsInjection::from_entry(&entry).map_err(HttpError::internal().err())?;
+    let ConnectionMode::Fwd { targets, .. } = &claims.jet_cm else {
+        return Err(HttpError::bad_request().msg("connection mode not supported"));
+    };
+    let mut injection =
+        TdsInjection::from_entry(&entry, registry, claims.jti, targets.first()).map_err(HttpError::internal().err())?;
     injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
 
     Ok(Some(injection))
