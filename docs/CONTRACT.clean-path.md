@@ -77,7 +77,7 @@ After a success response the relay starts.
 
 When several failures apply, the response reports the first of these that applies: a malformed or oversized request (`http` 400), a missing or invalid token (`http` 401), a token that is not an association token or whose `jet_cm` is not `fwd` (`http` 403), a failed connection to every target (`wsa`), a refused security mode (`http` 502 or `tls-alert`).
 A request whose `version` is not `1` is malformed.
-A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
+A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection) and [MS-TDS](#tds-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
 
 <a id="security-modes"></a>
 ## Security modes
@@ -152,6 +152,21 @@ Without that option it accepts any target host key.
 A key that does not match ends the target login, which the client sees as a failed login.
 
 Channels, requests and data then go through as in a direct SSH session.
+
+<a id="tds-injection"></a>
+### MS-TDS
+
+The Gateway injects credentials for `jet_ap` `tds`.
+The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client runs its PRELOGIN with the Gateway, which answers that it does not support encryption (`ENCRYPT_NOT_SUP`, [MS-TDS] §2.2.6.5), since the WebSocket already protects the login.
+
+The client logs in with SQL Server authentication, as the proxy credential's username with its password.
+Any other login fails with error 18456, and the Gateway closes the connection.
+On an accepted login the Gateway logs in to the target over the connection it opened before the response, encrypting the whole connection without verifying the target certificate.
+It uses Windows authentication (Negotiate) when the target credential's username names a domain (`DOMAIN\user` or `user@realm`), with the provisioned connection option `krb_kdc` as the KDC when present, and SQL Server authentication otherwise.
+The client's database, language, application name and packet size apply to that login.
+When that login fails, the client gets error 18456, with the target's message when the target sent one, and the Gateway closes the connection.
+
+Requests and responses then go through as on a direct connection.
 
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511

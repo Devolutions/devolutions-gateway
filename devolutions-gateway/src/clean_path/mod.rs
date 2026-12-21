@@ -6,7 +6,9 @@
 pub mod pdu;
 
 mod audit;
+mod credentials;
 mod ldap;
+mod sql;
 mod ssh;
 mod tds;
 
@@ -137,7 +139,7 @@ pub async fn handle(
         .id(claims.jet_aid)
         .application_protocol(claims.jet_ap)
         .details(ConnectionModeDetails::Fwd {
-            destination_host: selected_target,
+            destination_host: selected_target.clone(),
         })
         .time_to_live(claims.jet_ttl)
         .recording_policy(claims.jet_rec)
@@ -153,7 +155,17 @@ pub async fn handle(
                 &ctx,
                 info,
                 disconnect_interest,
-                ssh::relay(client_stream, session, injection, host_key),
+                ssh::relay(client_stream, session, injection, *host_key),
+            )
+            .await
+        }
+        Some(Injection::Tds(injection)) => {
+            info!("Clean path TDS session with credential injection");
+            run_session(
+                &ctx,
+                info,
+                disconnect_interest,
+                sql::relay(client_stream, session, &selected_target, injection),
             )
             .await
         }
@@ -219,8 +231,9 @@ async fn run_session(
 enum Injection {
     Ssh {
         injection: ssh::SshInjection,
-        host_key: ironssh_tokio::UserKey,
+        host_key: Box<ironssh_tokio::UserKey>,
     },
+    Tds(sql::TdsInjection),
 }
 
 impl Injection {
@@ -228,6 +241,7 @@ impl Injection {
     fn ssh_host_key(&self) -> Option<Vec<u8>> {
         match self {
             Self::Ssh { host_key, .. } => Some(host_key.public_key_blob().to_vec()),
+            Self::Tds(_) => None,
         }
     }
 }
@@ -318,7 +332,7 @@ async fn prepare_injection(
     request: &Request,
     claims: &AssociationTokenClaims,
 ) -> Result<Injection, HandshakeError> {
-    if !ssh::injects(&claims.jet_ap) {
+    if !ssh::injects(&claims.jet_ap) && !sql::injects(&claims.jet_ap) {
         return Err(HandshakeError::Forbidden(anyhow::anyhow!(
             "credential injection is not available for application protocol {}",
             claims.jet_ap
@@ -336,10 +350,19 @@ async fn prepare_injection(
         .provisioning
         .get_mapping(claims.jti, &request.token)
         .map_err(HandshakeError::Forbidden)?;
+
+    if sql::injects(&claims.jet_ap) {
+        let injection = sql::TdsInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+        return Ok(Injection::Tds(injection));
+    }
+
     let injection = ssh::SshInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
     let host_key = ssh::gateway_host_key().await.map_err(HandshakeError::Internal)?;
 
-    Ok(Injection::Ssh { injection, host_key })
+    Ok(Injection::Ssh {
+        injection,
+        host_key: Box::new(host_key),
+    })
 }
 
 async fn authorize(

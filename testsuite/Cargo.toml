@@ -47,6 +47,8 @@ gateway-db.path = "../crates/gateway-db"
 hex = "0.4"
 ironssh-connector = { path = "../../ironssh/crates/ironssh-connector" }
 ironssh-tokio = { path = "../../ironssh/crates/ironssh-tokio" }
+ironsql-server = { path = "../../ironsql/crates/ironsql-server" }
+ironsql-tokio = { path = "../../ironsql/crates/ironsql-tokio" }
 ipnetwork = "0.20"
 jmux-proto = { path = "../crates/jmux-proto" }
 libsql = { version = "0.10", default-features = false, features = ["core"] }

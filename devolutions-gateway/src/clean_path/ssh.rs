@@ -13,11 +13,11 @@ use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use ironssh_tokio::ChannelId;
 use ironssh_tokio::proxy::{AuthAttempt, ChannelExit, ProxyFilter, ProxyStream, ServerConfig, Upstream};
 use ironssh_tokio::{Config, Credentials, HostKeyPolicy, UserKey};
-use secrecy::{ExposeSecret as _, SecretString};
-use subtle::ConstantTimeEq as _;
+use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
 
+use super::credentials::MappedCredentials;
 use crate::provisioning::ProvisioningEntry;
 use crate::token::{ApplicationProtocol, Protocol};
 
@@ -37,23 +37,13 @@ pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
 
 /// The decrypted credentials and target host key policy of one SSH session.
 pub(super) struct SshInjection {
-    proxy_username: String,
-    proxy_password: SecretString,
-    target_username: String,
-    target_password: SecretString,
+    credentials: MappedCredentials,
     host_key_policy: HostKeyPolicy,
 }
 
 impl SshInjection {
     pub(super) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
-        let mapping = entry
-            .mapping
-            .as_ref()
-            .context("provisioned entry has no credential mapping")?;
-
-        let (proxy_username, proxy_password) = mapping.proxy.decrypt_password().context("decrypt proxy credential")?;
-        let (target_username, target_password) =
-            mapping.target.decrypt_password().context("decrypt target credential")?;
+        let credentials = MappedCredentials::from_entry(entry)?;
 
         let host_key_policy = match entry
             .connection_options
@@ -65,10 +55,7 @@ impl SshInjection {
         };
 
         Ok(Self {
-            proxy_username,
-            proxy_password,
-            target_username,
-            target_password,
+            credentials,
             host_key_policy,
         })
     }
@@ -214,12 +201,8 @@ impl ProxyFilter for InjectionFilter {
         };
 
         let injection = &self.injection;
-        let user_matches = user.as_bytes().ct_eq(injection.proxy_username.as_bytes());
-        let password_matches = password
-            .as_bytes()
-            .ct_eq(injection.proxy_password.expose_secret().as_bytes());
 
-        if !bool::from(user_matches & password_matches) {
+        if !injection.credentials.is_proxy_credential(user, password) {
             debug!("Refused an SSH login with a credential other than the proxy credential");
             return None;
         }
@@ -230,8 +213,8 @@ impl ProxyFilter for InjectionFilter {
         };
 
         let credentials = Credentials::password(
-            injection.target_username.clone(),
-            injection.target_password.expose_secret().to_owned(),
+            injection.credentials.target_username.clone(),
+            injection.credentials.target_password.expose_secret().to_owned(),
         );
 
         Some(Upstream::new(

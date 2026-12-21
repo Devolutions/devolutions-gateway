@@ -444,6 +444,202 @@ async fn mapping_for_a_protocol_without_injection_is_forbidden() -> anyhow::Resu
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_logs_in_to_the_target_with_the_target_credential() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "tds");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    assert_eq!(response["credential_injection"], true);
+    assert!(response.get("ssh_host_key").is_none());
+
+    let mut sql = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(client.into_stream(), tds_config(PROXY_PASSWORD)),
+    )
+    .await
+    .context("TDS login timed out")?
+    .context("TDS login through the Gateway")?;
+    let result = tokio::time::timeout(TIMEOUT, sql.execute("UPDATE t SET c = 1", &[])).await??;
+
+    assert_eq!(result.rows_affected, [TdsTarget::ROWS_AFFECTED]);
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_refuses_a_login_other_than_the_proxy_credential() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "tds");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(client.into_stream(), tds_config(TARGET_PASSWORD)),
+    )
+    .await
+    .context("TDS login timed out")?;
+
+    let error = result
+        .err()
+        .context("the target password must not log in to the Gateway")?;
+    assert_eq!(error.server_message().map(|message| message.number), Some(18456));
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_with_the_tds_prelogin_security_mode_is_malformed() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "tds");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    let prelogin = BASE64_STANDARD.encode(tds_packet(0x12, &prelogin_body(0x01)));
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "tds-prelogin", "tds_prelogin": prelogin }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 400);
+    Ok(())
+}
+
+/// Live Windows-authentication login with credential injection, skipped unless `DGW_TEST_TDS_TARGET` names a
+/// SQL Server as `host:1433`; the target credential comes from `DGW_TEST_TDS_USERNAME` (`DOMAIN\\user`) and
+/// `DGW_TEST_TDS_PASSWORD`, and `DGW_TEST_TDS_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn live_tds_injection_runs_a_query_on_the_target() -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_TDS_TARGET"),
+        std::env::var("DGW_TEST_TDS_USERNAME"),
+        std::env::var("DGW_TEST_TDS_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_TDS_TARGET, DGW_TEST_TDS_USERNAME or DGW_TEST_TDS_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let connection_options = std::env::var("DGW_TEST_TDS_KRB_KDC")
+        .ok()
+        .map(|krb_kdc| serde_json::json!({ "krb_kdc": krb_kdc }));
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target, "tds");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (&username, &password),
+        connection_options,
+    )
+    .await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+    let mut sql = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(client.into_stream(), tds_config(PROXY_PASSWORD)),
+    )
+    .await
+    .context("TDS login timed out")?
+    .context("TDS login through the Gateway")?;
+    let result = tokio::time::timeout(TIMEOUT, sql.execute("SELECT 1 AS c INTO #t", &[])).await??;
+
+    assert_eq!(result.rows_affected, [1]);
+    Ok(())
+}
+
+fn tds_config(password: &str) -> ironsql_tokio::Config {
+    let mut config = ironsql_tokio::Config::new();
+    config.host = "gateway".to_owned();
+    config.credentials = ironsql_tokio::Credentials::SqlServer {
+        username: PROXY_USERNAME.to_owned(),
+        password: password.to_owned(),
+    };
+    config.encryption = ironsql_tokio::EncryptionMode::NotSupported;
+    config
+}
+
+/// A SQL Server accepting the target credential, with TLS, that reports every query as
+/// affecting [`TdsTarget::ROWS_AFFECTED`] rows.
+struct TdsTarget {
+    port: u16,
+    _server: ironsql_server::ServerHandle,
+}
+
+impl TdsTarget {
+    const ROWS_AFFECTED: u64 = 7;
+
+    async fn start() -> anyhow::Result<Self> {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let tls = ironsql_server::ServerTlsConfig::new(
+            vec![certified.cert.der().to_vec()],
+            certified.signing_key.serialize_der(),
+        )?;
+        let config = ironsql_server::ServerConfig {
+            tls: Some(tls),
+            ..ironsql_server::ServerConfig::default()
+        };
+        let server = ironsql_server::Server::bind("127.0.0.1:0", config, TdsHandler)
+            .await?
+            .spawn()?;
+        let port = server.local_addr().port();
+        Ok(Self { port, _server: server })
+    }
+}
+
+struct TdsHandler;
+
+impl ironsql_server::Handler for TdsHandler {
+    fn login(&self, request: &ironsql_server::LoginRequest) -> ironsql_server::LoginDecision {
+        match &request.credentials {
+            ironsql_server::LoginCredentials::SqlServer { username, password }
+                if username == TARGET_USERNAME && password == TARGET_PASSWORD =>
+            {
+                ironsql_server::LoginDecision::Accept
+            }
+            _ => ironsql_server::LoginDecision::Reject(ironsql_server::message_with(18456, 14, "Login failed.")),
+        }
+    }
+
+    async fn query(
+        &self,
+        _session: &mut ironsql_server::Session,
+        _query: ironsql_server::Query,
+    ) -> Vec<ironsql_server::Reply> {
+        vec![ironsql_server::Reply::Count(TdsTarget::ROWS_AFFECTED)]
+    }
+}
+
 const PROXY_USERNAME: &str = "proxy-user";
 const PROXY_PASSWORD: &str = "proxy-secret";
 const TARGET_USERNAME: &str = "target-user";
@@ -463,13 +659,9 @@ fn preflight_token() -> String {
 
 /// Provisions the proxy and target credentials for `token`, and the target host key fingerprint when given.
 async fn provision(http_port: u16, token: &str, ssh_host_key_sha256: Option<&str>) -> anyhow::Result<()> {
-    provision_target(
-        http_port,
-        token,
-        (TARGET_USERNAME, TARGET_PASSWORD),
-        ssh_host_key_sha256,
-    )
-    .await
+    let connection_options =
+        ssh_host_key_sha256.map(|fingerprint| serde_json::json!({ "ssh_host_key_sha256": fingerprint }));
+    provision_target(http_port, token, (TARGET_USERNAME, TARGET_PASSWORD), connection_options).await
 }
 
 /// [`provision`] with the given target credential.
@@ -477,7 +669,7 @@ async fn provision_target(
     http_port: u16,
     token: &str,
     (target_username, target_password): (&str, &str),
-    ssh_host_key_sha256: Option<&str>,
+    connection_options: Option<serde_json::Value>,
 ) -> anyhow::Result<()> {
     let mut operations = vec![serde_json::json!({
         "id": uuid::Uuid::new_v4().to_string(),
@@ -487,12 +679,12 @@ async fn provision_target(
         "target_credential": { "kind": "username-password", "username": target_username, "password": target_password },
         "time_to_live": 300,
     })];
-    if let Some(fingerprint) = ssh_host_key_sha256 {
+    if let Some(connection_options) = connection_options {
         operations.push(serde_json::json!({
             "id": uuid::Uuid::new_v4().to_string(),
             "kind": "provision-connection-options",
             "token": token,
-            "connection_options": { "ssh_host_key_sha256": fingerprint },
+            "connection_options": connection_options,
             "time_to_live": 300,
         }));
     }

@@ -1,0 +1,117 @@
+//! MS-TDS credential injection: the Gateway is the SQL Server the client logs in to with the
+//! provisioned proxy credential, and logs in to the target with the provisioned target credential.
+//!
+//! See `docs/CONTRACT.clean-path.md` (`tds-injection`).
+
+use anyhow::Context as _;
+use ironsql_proxy::connector::{Config, Credentials, EncryptionMode, SspiBackend, SspiCredentials, SspiPackage};
+use ironsql_proxy::pdu::token::ServerMessage;
+use ironsql_proxy::{
+    ForwardAll, LoginCredentials, LoginDecision, LoginRequest, ServerEncryption, TerminateConfig, terminate_streams,
+};
+use secrecy::ExposeSecret as _;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use super::credentials::MappedCredentials;
+use crate::provisioning::ProvisioningEntry;
+use crate::target_addr::TargetAddr;
+use crate::token::{ApplicationProtocol, Protocol};
+
+/// SQL Server's "login failed" error ([MS-TDS] 2.2.7.10, error 18456, class 14).
+const LOGIN_FAILED: i32 = 18456;
+const LOGIN_FAILED_CLASS: u8 = 14;
+
+/// Whether the Gateway injects credentials into MS-TDS for this application protocol.
+pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
+    matches!(application_protocol, ApplicationProtocol::Known(Protocol::Tds))
+}
+
+/// The decrypted credentials and target settings of one MS-TDS session.
+pub(super) struct TdsInjection {
+    credentials: MappedCredentials,
+    krb_kdc: Option<String>,
+}
+
+impl TdsInjection {
+    pub(super) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
+        Ok(Self {
+            credentials: MappedCredentials::from_entry(entry)?,
+            krb_kdc: entry
+                .connection_options
+                .as_ref()
+                .and_then(|options| options.krb_kdc())
+                .map(|url| url.as_str().to_owned()),
+        })
+    }
+
+    /// The login to the target: Windows authentication for a domain account, SQL Server
+    /// authentication otherwise.
+    fn target_credentials(&self) -> Credentials {
+        let username = self.credentials.target_username.clone();
+        let password = self.credentials.target_password.expose_secret().to_owned();
+
+        if username.contains('\\') || username.contains('@') {
+            Credentials::Sspi(SspiCredentials {
+                package: SspiPackage::Negotiate,
+                backend: SspiBackend::Portable,
+                username,
+                password,
+                kdc_url: self.krb_kdc.clone(),
+                ..SspiCredentials::default()
+            })
+        } else {
+            Credentials::SqlServer { username, password }
+        }
+    }
+}
+
+/// Runs the MS-TDS session between `client` and the target reached through `target`.
+pub(super) async fn relay<C, T>(
+    client: C,
+    target: T,
+    target_addr: &TargetAddr,
+    injection: TdsInjection,
+) -> anyhow::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut upstream = Config::new();
+    upstream.host = target_addr.host().to_owned();
+    upstream.port = Some(target_addr.port());
+    upstream.credentials = injection.target_credentials();
+    upstream.encryption = EncryptionMode::On;
+    // As for RDP credential injection, the target certificate is not verified.
+    upstream.trust_server_certificate = true;
+
+    let mut config = TerminateConfig::new(upstream);
+    // The WebSocket to the Gateway carries the client's login: TDS encryption on top of it would
+    // need a certificate the client trusts, for no added protection.
+    config.acceptor.encryption = ServerEncryption::NotSupported;
+
+    let server_name = config.acceptor.server_name.clone();
+    let authenticator = |request: &LoginRequest| match &request.credentials {
+        LoginCredentials::SqlServer { username, password }
+            if injection.credentials.is_proxy_credential(username, password) =>
+        {
+            LoginDecision::Accept
+        }
+        credentials => {
+            debug!(?credentials, "Refused a TDS login other than the proxy credential");
+            LoginDecision::Reject(ServerMessage {
+                number: LOGIN_FAILED,
+                state: 1,
+                class: LOGIN_FAILED_CLASS,
+                message: "Login failed.".to_owned(),
+                server: server_name.clone(),
+                procedure: String::new(),
+                line: 1,
+            })
+        }
+    };
+
+    terminate_streams(client, target, &config, authenticator, ForwardAll)
+        .await
+        .map(drop)
+        .context("TDS relay")
+}
