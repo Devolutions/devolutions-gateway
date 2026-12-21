@@ -745,7 +745,7 @@ fn default_hostname() -> Option<String> {
     hostname::get().ok()?.into_string().ok()
 }
 
-fn generate_self_signed_certificate(
+pub(crate) fn generate_self_signed_certificate(
     hostname: &str,
 ) -> anyhow::Result<(
     Vec<pki_types::CertificateDer<'static>>,

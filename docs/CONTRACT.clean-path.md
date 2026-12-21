@@ -156,7 +156,7 @@ The Gateway keeps that key in its data directory, so it stays the same across se
 
 The client logs in as the proxy account: with the `password` method, as the proxy credential's username with its password, or with `gssapi-with-mic` and [Kerberos](#session-kdc), with a ticket for `host/<target host>`, the destination's host as given.
 Any other username, password or method is refused as a failed login, and the client may try again.
-On an accepted login the Gateway logs in to the target with the target credential over the connection it opened before the response.
+On an accepted login the Gateway logs in to the target with the target credential over the connection it opened before the response, as the target username: with `gssapi-with-mic` and Kerberos first when the provisioned connection option `krb_kdc` is present and the username names a realm (`user@REALM`, or `DOMAIN\user`, whose domain the KDC takes as its realm), then with the password.
 When that login fails, the client's attempt is refused as a failed login and no further attempt is accepted, since the target connection is spent.
 
 The Gateway checks the target's host key against the provisioned connection option `ssh_host_key_sha256`, written as OpenSSH prints it (`SHA256:` followed by the unpadded base64 of the SHA-256 digest of the public host key blob).
@@ -228,6 +228,7 @@ The Gateway injects credentials for `jet_ap` `winrm-http` and `winrm-https`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client speaks WinRM over HTTP to the Gateway, with the message encryption of its authentication, as to a WinRM server on port 5985.
 
 The client authenticates as the proxy account with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `HTTP/<target host>`, through SPNEGO (`Negotiate`) or the `Kerberos` scheme; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
+The client may also use CredSSP ([MS-CSSP]), in TLS with a certificate the Gateway generates and the client binds to the exchange rather than verify: NTLM inside, as above, with the proxy credential as the delegated credentials, or Kerberos inside, with tickets for `WSMAN/<target host>` from the session's KDC.
 Any other authentication gets HTTP 401, as from a WinRM server.
 
 The Gateway forwards each request on its own connection to the target, authenticated with the target credential: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise.
@@ -254,6 +255,7 @@ On the [forwarding routes](#fwd-injection), the Gateway connects to the target a
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
 [MS-KKDCP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-kkdcp/
+[MS-CSSP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-cssp/
 [MS-RPCE]: https://learn.microsoft.com/openspecs/windows_protocols/ms-rpce/290c38b1-92fe-4229-91e6-4fc376610c15
 [MS-SMB2]: https://learn.microsoft.com/openspecs/windows_protocols/ms-smb2/5606ad47-5ee0-437a-817e-70c366052962
 [MS-TDS]: https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/b46a581a-39de-4745-b076-ec4dbb7d13ec

@@ -63,7 +63,7 @@ ironsql-async = { path = "../../ironsql/crates/ironsql-async", features = ["rust
 ironssh-async = { path = "../../ironssh/crates/ironssh-async" }
 ironwmi-winrm = { path = "../../ironwmi/crates/ironwmi-winrm" }
 ironwmi-server = { path = "../../ironwmi/crates/ironwmi-server" }
-ironwmi-tokio = { path = "../../ironwmi/crates/ironwmi-tokio", features = ["winrm"] }
+ironwmi-tokio = { path = "../../ironwmi/crates/ironwmi-tokio", features = ["winrm", "winrm-credssp"] }
 ipnetwork = "0.20"
 jmux-proto = { path = "../crates/jmux-proto" }
 libsql = { version = "0.10", default-features = false, features = ["core"] }

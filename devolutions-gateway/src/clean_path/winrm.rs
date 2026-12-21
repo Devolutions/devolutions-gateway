@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
 use ironwmi_proxy::{AllowAll, ProxyHandler, UpstreamStream};
-use ironwmi_server::{KerberosService, ServerConfig};
+use ironwmi_server::{CredSspService, KerberosService, ServerConfig};
 use ironwmi_tokio::{AuthPackage, Credentials, WinRmConnector};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,7 +18,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
+use tokio::sync::OnceCell;
+
 use super::session_kdc::{SessionKdc, host_service_names};
+use super::sspi_acceptor::InProcessKdc;
 use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
@@ -27,8 +30,19 @@ use crate::token::{ApplicationProtocol, Protocol};
 /// The NetBIOS computer name the Gateway gives in its NTLM challenges.
 const COMPUTER_NAME: &str = "GATEWAY";
 
-/// The service class of the principal WinRM clients ask a ticket for.
-const SERVICE: &str = "HTTP";
+/// The service principals WinRM clients ask a ticket for: `WSMAN/<host>` from Windows clients in
+/// CredSSP, `HTTP/<host>` otherwise.
+///
+/// UNTESTED: Kerberos inside CredSSP. The acceptor answers a user-to-user request (a client asking
+/// for its ticket-granting ticket) for the first name only, so `WSMAN/<host>` comes first for
+/// Windows clients, and sspi-rs CredSSP clients, which make that request for `HTTP/<host>`, fail.
+/// With `HTTP/<host>` first, sspi-rs clients get in through the session's KDC. Check both kinds of
+/// client when changing the order or the acceptor.
+fn winrm_service_names(host: &str) -> Vec<Vec<String>> {
+    let mut names = host_service_names("WSMAN", host);
+    names.extend(host_service_names("HTTP", host));
+    names
+}
 
 /// A connection to the target.
 pub(crate) trait TargetIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
@@ -69,7 +83,7 @@ impl WinRmInjection {
             jti,
             &credentials,
             target.host(),
-            host_service_names(SERVICE, target.host()),
+            winrm_service_names(target.host()),
         )?;
         Ok(Self {
             credentials,
@@ -101,7 +115,7 @@ impl WinRmInjection {
 
     /// The account clients authenticate to the Gateway with: the proxy credential, as `user` or
     /// `DOMAIN\user`, with NTLM, or with Kerberos tickets from the session's KDC.
-    fn server_config(&self) -> anyhow::Result<ServerConfig> {
+    async fn server_config(&self) -> anyhow::Result<ServerConfig> {
         let (username, password) = self.credentials.proxy_credential();
         let (domain, username) = username.split_once('\\').unwrap_or(("", username));
         let mut config = ServerConfig::with_user(username, password);
@@ -113,8 +127,11 @@ impl WinRmInjection {
             let kerberos = kdc
                 .kdc()
                 .server_kerberos_config(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
-            config = config.with_kerberos(KerberosService::from_config(kerberos));
+            // User-to-user clients make the acceptor ask the session's KDC for a ticket of its own.
+            let kdc_client = Arc::new(InProcessKdc(Some(kdc.kdc())));
+            config = config.with_kerberos(KerberosService::from_config(kerberos).with_kdc_client(kdc_client));
         }
+        config = config.with_credssp(credssp_service().await?);
         Ok(config)
     }
 
@@ -144,7 +161,7 @@ where
     let host = target_addr.host().to_owned();
     let https = injection.https;
     let connector = WinRmConnector::http(&host, injection.target_credentials());
-    let handler = ProxyHandler::new(injection.server_config()?, connector, AllowAll);
+    let handler = ProxyHandler::new(injection.server_config().await?, connector, AllowAll);
     // The KDC stays published while the session lasts; the credentials are not needed any more.
     let WinRmInjection { kdc: _kdc, .. } = injection;
 
@@ -164,6 +181,28 @@ where
     };
 
     handler.serve_dialing(client, None, dial).await.context("WinRM relay")
+}
+
+/// CredSSP with the client: its TLS runs with a self-signed certificate the Gateway generates once
+/// per process, which the client binds to the CredSSP exchange (`pubKeyAuth`) rather than verify.
+async fn credssp_service() -> anyhow::Result<CredSspService> {
+    static CERTIFICATE: OnceCell<(Vec<u8>, Vec<u8>)> = OnceCell::const_new();
+
+    let (certificate, key) = CERTIFICATE
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                let (chain, key) = crate::config::generate_self_signed_certificate("Devolutions Gateway")?;
+                let tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(key) = key else {
+                    anyhow::bail!("the generated key is not PKCS#8");
+                };
+                let certificate = chain.into_iter().next().context("no certificate")?;
+                Ok((certificate.to_vec(), key.secret_pkcs8_der().to_vec()))
+            })
+            .await
+            .context("CredSSP certificate task")?
+        })
+        .await?;
+    CredSspService::new(vec![certificate.clone()], key.clone()).context("CredSSP service")
 }
 
 /// A connection to the target as the proxy uses it: over HTTPS the Gateway runs the TLS

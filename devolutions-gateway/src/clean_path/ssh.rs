@@ -10,7 +10,7 @@ use camino::Utf8Path;
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use ironssh_tokio::ChannelId;
 use ironssh_tokio::proxy::{AuthAttempt, ChannelExit, ProxyFilter, ProxyStream, ServerConfig, Upstream};
-use ironssh_tokio::{Config, Credentials, HostKeyPolicy, UserKey};
+use ironssh_tokio::{AuthMethodKind, Config, Credentials, HostKeyPolicy, KerberosSettings, UserKey};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::OnceCell;
@@ -50,6 +50,7 @@ pub(crate) struct SshInjection {
     /// The session's KDC, which gives the client tickets for the Gateway as `host/<host>`.
     kdc: Option<SessionKdc>,
     target_host: String,
+    krb_kdc: Option<String>,
 }
 
 impl SshInjection {
@@ -86,7 +87,43 @@ impl SshInjection {
             host_key_policy,
             kdc,
             target_host: target.host().to_owned(),
+            krb_kdc: entry
+                .connection_options
+                .as_ref()
+                .and_then(|options| options.krb_kdc())
+                .map(|url| url.as_str().to_owned()),
         })
+    }
+}
+
+impl SshInjection {
+    /// The login to the target, as the target username: with Kerberos (`gssapi-with-mic`) first
+    /// when a KDC is provisioned and the username names a realm (`user@REALM`, or `DOMAIN\user`,
+    /// whose domain the KDC takes as its realm), then with the password.
+    fn target_config(&self) -> Config {
+        let username = &self.credentials.target_username;
+        let password = self.credentials.target_password.expose_secret();
+        let mut config = Config::new(
+            Credentials::password(username.clone(), password.to_owned()),
+            self.host_key_policy.clone(),
+        );
+        let principal = match username.split_once('\\') {
+            Some((domain, user)) => Some(format!("{user}@{}", domain.to_uppercase())),
+            None => username.contains('@').then(|| username.clone()),
+        };
+        if let (Some(kdc_url), Some(principal)) = (&self.krb_kdc, principal) {
+            config.auth_methods = vec![AuthMethodKind::GssapiWithMic, AuthMethodKind::Password];
+            config.kerberos = Some(KerberosSettings {
+                principal,
+                password: Zeroizing::new(password.to_owned()),
+                service_host: self.target_host.clone(),
+                kdc_url: Some(kdc_url.clone()),
+                client_computer_name: "gateway".to_owned(),
+                kdc_proxy_ca_certificate: None,
+                kdc_proxy_exclude_system_roots: false,
+            });
+        }
+        config
     }
 }
 
@@ -218,15 +255,7 @@ impl ProxyFilter for InjectionFilter {
             return None;
         };
 
-        let credentials = Credentials::password(
-            injection.credentials.target_username.clone(),
-            injection.credentials.target_password.expose_secret().to_owned(),
-        );
-
-        Some(Upstream::new(
-            target,
-            Config::new(credentials, injection.host_key_policy.clone()),
-        ))
+        Some(Upstream::new(target, injection.target_config()))
     }
 
     fn upstream_login_failed(&mut self, reason: &str) {

@@ -206,7 +206,7 @@ fn inbound<S: sspi::Sspi>(context: &mut S, auth_data: &S::AuthenticationData) ->
 }
 
 /// The acceptor's KDC traffic, which goes to the session's synthetic KDC only.
-struct InProcessKdc(Option<Arc<CredentialInjectionKdc>>);
+pub(super) struct InProcessKdc(pub(super) Option<Arc<CredentialInjectionKdc>>);
 
 impl sspi::network_client::NetworkClient for InProcessKdc {
     fn send(&self, request: &sspi::generator::NetworkRequest) -> sspi::Result<Vec<u8>> {

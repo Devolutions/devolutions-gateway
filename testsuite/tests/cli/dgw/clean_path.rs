@@ -1328,7 +1328,9 @@ pub(super) fn session_kdc_url(http_port: u16, jti: uuid::Uuid) -> String {
 }
 
 /// An HTTP KDC proxy on loopback that forwards each request body to `upstream` and counts the requests.
-async fn spawn_counting_kdc_proxy(upstream: String) -> anyhow::Result<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
+pub(super) async fn spawn_counting_kdc_proxy(
+    upstream: String,
+) -> anyhow::Result<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1680,6 +1682,61 @@ async fn winrm_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() ->
         "{kdc_messages} Kerberos messages went to the Gateway's KDC"
     );
     Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_accepts_credssp_with_the_proxy_credential() -> anyhow::Result<()> {
+    let target = WinRmTarget::start(None).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target.address.to_string(), "winrm-http");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    let mut winrm = winrm_credssp_session(
+        config_handle.http_port(),
+        &token,
+        &target.address.ip().to_string(),
+        credentials,
+    )
+    .await?;
+    let processes = tokio::time::timeout(TIMEOUT, winrm.query(WinRmTarget::QUERY)).await??;
+
+    assert_eq!(
+        processes.len(),
+        2,
+        "the target answers the query made with the target credential"
+    );
+    Ok(())
+}
+
+/// Opens a clean path session for `token` with security `none` and authenticates with CredSSP to
+/// the service host `host`.
+async fn winrm_credssp_session(
+    http_port: u16,
+    token: &str,
+    host: &str,
+    credentials: ironwmi_tokio::Credentials,
+) -> anyhow::Result<ironwmi_tokio::WinRmClient> {
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+    let winrm = tokio::time::timeout(
+        TIMEOUT,
+        ironwmi_tokio::WinRmConnector::credssp(host, credentials).connect_over(
+            ironwmi_tokio::UpstreamStream::plain(client.into_stream()),
+            WinRmTarget::NAMESPACE,
+        ),
+    )
+    .await
+    .context("WinRM authentication timed out")??;
+    Ok(winrm)
 }
 
 /// Opens a clean path session for `token` with security `none` and authenticates as the proxy

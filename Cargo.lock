@@ -4826,12 +4826,14 @@ dependencies = [
 name = "ironwmi-tokio"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "ironmsrpc-tokio",
  "ironwmi-connector",
  "ironwmi-pdu",
  "ironwmi-winrm",
  "ironwmi-wmio",
  "ironwmi-wsman",
+ "rustls",
  "tokio 1.52.3",
  "tracing",
 ]
@@ -8706,8 +8708,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 [[package]]
 name = "sspi"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e20b6d9616102a3b3359890dd1ecc76960e0e659549e74d8a14ee3b0a26c59d"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=0feec050ed2899630b54e84296df2fde6ec12fa4#0feec050ed2899630b54e84296df2fde6ec12fa4"
 dependencies = [
  "async-dnssd",
  "async-recursion",
@@ -11022,8 +11023,7 @@ dependencies = [
 [[package]]
 name = "winscard"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75f3d016e012991e3ce816ad2fe8bae5dc5787879f684792d65d084d86cd41c4"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=0feec050ed2899630b54e84296df2fde6ec12fa4#0feec050ed2899630b54e84296df2fde6ec12fa4"
 dependencies = [
  "bitflags 2.13.1",
  "crypto-bigint 0.7.12",
