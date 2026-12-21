@@ -219,3 +219,110 @@ async fn ironsql_web_runs_through_jet_fwd_with_injection() -> anyhow::Result<()>
     // which the Gateway does not offer there: the WebSocket already protects the login.
     run_web_tests("ironsql-web", "refusals", &env).await
 }
+
+/// The ironldap-web test suite's directory: `CN=Admin` (`EXAMPLE\admin` for NTLM) and nine users under
+/// `CN=Users,DC=example,DC=com`, on LDAP and LDAPS.
+struct WebLdapTarget {
+    address: std::net::SocketAddr,
+    ldaps_address: std::net::SocketAddr,
+    certificate: Vec<u8>,
+}
+
+impl WebLdapTarget {
+    const ADMIN_LOGON_NAME: &str = r"EXAMPLE\admin";
+    const ADMIN_PASSWORD: &str = "P@ssw0rd";
+
+    async fn start() -> anyhow::Result<Self> {
+        const BASE: &str = "DC=example,DC=com";
+        let mut directory = ironldap_server::Directory::new()
+            .with_naming_context(BASE, [("objectClass", vec!["domain"])])
+            .with_entry(format!("CN=Users,{BASE}"), [("objectClass", vec!["container"])])
+            .with_entry(
+                format!("CN=Admin,CN=Users,{BASE}"),
+                [
+                    ("objectClass", vec!["user"]),
+                    ("cn", vec!["Admin"]),
+                    ("sAMAccountName", vec!["admin"]),
+                    ("userPassword", vec![Self::ADMIN_PASSWORD]),
+                ],
+            );
+        for i in 0..9 {
+            directory = directory.with_entry(
+                format!("CN=User{i},CN=Users,{BASE}"),
+                [
+                    ("objectClass", vec!["user".to_owned()]),
+                    ("cn", vec![format!("User{i}")]),
+                ],
+            );
+        }
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let certificate = certified.cert.der().to_vec();
+        let server = std::sync::Arc::new(
+            ironldap_server::Server::new(directory, ironldap_server::ServerConfig::default()).with_tls(
+                vec![certificate.clone()],
+                certified.signing_key.serialize_der(),
+                None,
+            )?,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let ldaps_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (address, ldaps_address) = (listener.local_addr()?, ldaps_listener.local_addr()?);
+        let ldaps_server = std::sync::Arc::clone(&server);
+        tokio::spawn(async move { server.listen(listener).await });
+        tokio::spawn(async move { ldaps_server.listen_ldaps(ldaps_listener).await });
+        Ok(Self {
+            address,
+            ldaps_address,
+            certificate,
+        })
+    }
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ironldap_web_runs_through_jet_fwd_with_injection() -> anyhow::Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let target = WebLdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let tcp = fwd_token(&target.address.to_string(), "ldap", serde_json::json!({}));
+    let tls = fwd_token(
+        &target.ldaps_address.to_string(),
+        "ldaps",
+        serde_json::json!({ "cert_thumb256": hex::encode(super::clean_path::sha256(&target.certificate)) }),
+    );
+    // The page and the Gateway's bind to the target use the same account here, so the directory's answers
+    // are those the suite expects.
+    for token in [&tcp, &tls] {
+        provision_mapping(
+            http_port,
+            token,
+            (WebLdapTarget::ADMIN_LOGON_NAME, WebLdapTarget::ADMIN_PASSWORD),
+            (WebLdapTarget::ADMIN_LOGON_NAME, WebLdapTarget::ADMIN_PASSWORD),
+            None,
+        )
+        .await?;
+    }
+    let env = [
+        ("IRONLDAP_WEB_TEST_URL", fwd_url(http_port, "tcp", &tcp)?),
+        ("IRONLDAP_WEB_TEST_TLS_URL", fwd_url(http_port, "tls", &tls)?),
+    ];
+
+    // NTLM over GSS-SPNEGO and Sicily with a security layer, writes, search controls and paging, batches,
+    // concurrent calls, extended operations and change notifications, and the binds the Gateway refuses. The
+    // suite's other tests check a simple bind as the account's DN, which is not the proxy username, and
+    // anonymous answers after a failed rebind, where the Gateway answers with an error instead.
+    for filter in [
+        "test_server_through_jet_fwd_tcp",
+        "search_controls_and_directory_helpers",
+        "batches",
+        "concurrent_calls",
+        "extended_operations_and_change_notifications",
+        "refusals",
+    ] {
+        run_web_tests("ironldap-web", filter, &env).await?;
+    }
+    Ok(())
+}
