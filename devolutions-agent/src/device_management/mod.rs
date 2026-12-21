@@ -720,6 +720,7 @@ mod tests {
         assert_eq!(parse_canonical_uuid(value), None);
     }
 
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §instances
     #[test]
     fn a_lowercase_hyphenated_uuid_is_accepted() {
         assert_eq!(
