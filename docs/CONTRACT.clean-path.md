@@ -77,7 +77,7 @@ After a success response the relay starts.
 
 When several failures apply, the response reports the first of these that applies: a malformed or oversized request (`http` 400), a missing or invalid token (`http` 401), a token that is not an association token or whose `jet_cm` is not `fwd` (`http` 403), a failed connection to every target (`wsa`), a refused security mode (`http` 502 or `tls-alert`).
 A request whose `version` is not `1` is malformed.
-A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection) and [MS-TDS](#tds-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
+A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection), [MS-TDS](#tds-injection) and [LDAP](#ldap-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
 
 <a id="security-modes"></a>
 ## Security modes
@@ -166,6 +166,24 @@ It uses Windows authentication (Negotiate) when the target credential's username
 The client's database, language, application name and packet size apply to that login.
 When that login fails, the client gets error 18456, with the target's message when the target sent one, and the Gateway closes the connection.
 
+Requests and responses then go through as on a direct connection.
+
+<a id="ldap-injection"></a>
+### LDAP
+
+The Gateway injects credentials for `jet_ap` `ldap` and `ldaps`.
+The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client speaks plain LDAP to the Gateway, since the WebSocket already protects its bind, and a StartTLS request from the client is answered `unavailable`.
+
+Until it binds, the client may only read the root DSE.
+It binds with a simple bind, as the proxy credential's username with its password; any other name or password gets `invalidCredentials`, and any other bind method `authMethodNotSupported`.
+After the response the Gateway logs in to the target over the connection it opened before the response; when that login fails, the Gateway closes the connection without answering the client.
+
+The target login depends on the target credential's username:
+
+- A distinguished name (it contains `=`) binds with a simple bind, over TLS: LDAPS for `ldaps`, StartTLS ([RFC 4511] §4.14) for `ldap`.
+- Any other username (`DOMAIN\user`, `user@realm` or `user`) binds with SASL `GSS-SPNEGO`: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise; over LDAPS for `ldaps`, and over plain LDAP with a sealing security layer for `ldap`.
+
+The Gateway does not verify the target certificate.
 Requests and responses then go through as on a direct connection.
 
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253

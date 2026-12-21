@@ -50,6 +50,7 @@ ironrdp-acceptor = "0.13"
 ironssh-tokio = { path = "../../ironssh/crates/ironssh-tokio" }
 ironssh-pdu = { path = "../../ironssh/crates/ironssh-pdu" }
 ironsql-proxy = { path = "../../ironsql/crates/ironsql-proxy" }
+ironldap-tokio = { path = "../../ironldap/crates/ironldap-tokio" }
 ceviche = "0.8"
 picky-krb = "0.13"
 kdc = "0.2"

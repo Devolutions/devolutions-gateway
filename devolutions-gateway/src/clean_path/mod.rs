@@ -8,6 +8,7 @@ pub mod pdu;
 mod audit;
 mod credentials;
 mod ldap;
+mod ldap_injection;
 mod sql;
 mod ssh;
 mod tds;
@@ -100,7 +101,7 @@ impl HandshakeError {
 #[instrument("cleanpath", skip_all, fields(session_id = tracing::field::Empty, target = tracing::field::Empty))]
 pub async fn handle(
     ctx: CleanPathContext,
-    mut client_stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    mut client_stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     client_addr: SocketAddr,
 ) -> anyhow::Result<()> {
     let mut traffic = None;
@@ -156,6 +157,16 @@ pub async fn handle(
                 info,
                 disconnect_interest,
                 ssh::relay(client_stream, session, injection, *host_key),
+            )
+            .await
+        }
+        Some(Injection::Ldap(injection)) => {
+            info!("Clean path LDAP session with credential injection");
+            run_session(
+                &ctx,
+                info,
+                disconnect_interest,
+                ldap_injection::relay(client_stream, session, &selected_target, injection),
             )
             .await
         }
@@ -234,6 +245,7 @@ enum Injection {
         host_key: Box<ironssh_tokio::UserKey>,
     },
     Tds(sql::TdsInjection),
+    Ldap(ldap_injection::LdapInjection),
 }
 
 impl Injection {
@@ -241,7 +253,7 @@ impl Injection {
     fn ssh_host_key(&self) -> Option<Vec<u8>> {
         match self {
             Self::Ssh { host_key, .. } => Some(host_key.public_key_blob().to_vec()),
-            Self::Tds(_) => None,
+            Self::Tds(_) | Self::Ldap(_) => None,
         }
     }
 }
@@ -332,7 +344,7 @@ async fn prepare_injection(
     request: &Request,
     claims: &AssociationTokenClaims,
 ) -> Result<Injection, HandshakeError> {
-    if !ssh::injects(&claims.jet_ap) && !sql::injects(&claims.jet_ap) {
+    if !ssh::injects(&claims.jet_ap) && !sql::injects(&claims.jet_ap) && !ldap_injection::injects(&claims.jet_ap) {
         return Err(HandshakeError::Forbidden(anyhow::anyhow!(
             "credential injection is not available for application protocol {}",
             claims.jet_ap
@@ -350,6 +362,12 @@ async fn prepare_injection(
         .provisioning
         .get_mapping(claims.jti, &request.token)
         .map_err(HandshakeError::Forbidden)?;
+
+    if ldap_injection::injects(&claims.jet_ap) {
+        let injection =
+            ldap_injection::LdapInjection::from_entry(&entry, &claims.jet_ap).map_err(HandshakeError::Internal)?;
+        return Ok(Injection::Ldap(injection));
+    }
 
     if sql::injects(&claims.jet_ap) {
         let injection = sql::TdsInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;

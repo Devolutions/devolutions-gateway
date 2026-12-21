@@ -640,6 +640,201 @@ impl ironsql_server::Handler for TdsHandler {
     }
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ldap_injection_binds_to_the_target_with_ntlm_for_a_down_level_logon_name() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ldap");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (LdapTarget::LOGON_NAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+
+    let client = ldap_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let identity = tokio::time::timeout(TIMEOUT, client.who_am_i()).await??;
+
+    assert_eq!(
+        identity.to_lowercase(),
+        format!("dn:{}", LdapTarget::ACCOUNT_DN).to_lowercase()
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ldap_injection_binds_to_the_target_over_starttls_for_a_distinguished_name() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ldap");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (LdapTarget::ACCOUNT_DN, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+
+    let client = ldap_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let identity = tokio::time::timeout(TIMEOUT, client.who_am_i()).await??;
+
+    assert_eq!(
+        identity.to_lowercase(),
+        format!("dn:{}", LdapTarget::ACCOUNT_DN).to_lowercase()
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ldap_injection_refuses_a_bind_other_than_the_proxy_credential() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ldap");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (LdapTarget::LOGON_NAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+
+    let result = ldap_session(config_handle.http_port(), &token, TARGET_PASSWORD).await;
+
+    let error = result
+        .err()
+        .context("the target password must not bind to the Gateway")?;
+    let error = error.downcast::<ironldap_tokio::Error>()?;
+    assert_eq!(
+        error.result_code(),
+        Some(ironldap_tokio::pdu::ResultCode::INVALID_CREDENTIALS)
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ldap_injection_with_the_tls_security_mode_is_malformed() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ldap");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "tls" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 400);
+    Ok(())
+}
+
+/// Live bind with credential injection, skipped unless `DGW_TEST_LDAP_TARGET` names a directory server as
+/// `host:389`; the target credential comes from `DGW_TEST_LDAP_USERNAME` (`DOMAIN\user`) and
+/// `DGW_TEST_LDAP_PASSWORD`, and `DGW_TEST_LDAP_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn live_ldap_injection_binds_to_the_target() -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_LDAP_TARGET"),
+        std::env::var("DGW_TEST_LDAP_USERNAME"),
+        std::env::var("DGW_TEST_LDAP_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_LDAP_TARGET, DGW_TEST_LDAP_USERNAME or DGW_TEST_LDAP_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let connection_options = std::env::var("DGW_TEST_LDAP_KRB_KDC")
+        .ok()
+        .map(|krb_kdc| serde_json::json!({ "krb_kdc": krb_kdc }));
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target, "ldap");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (&username, &password),
+        connection_options,
+    )
+    .await?;
+
+    let client = ldap_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let identity = tokio::time::timeout(TIMEOUT, client.who_am_i()).await??;
+
+    assert!(identity.starts_with("u:"), "unexpected identity: {identity}");
+    Ok(())
+}
+
+/// Opens a clean path session for `token` with security `none` and binds as the proxy user with `password`.
+async fn ldap_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironldap_tokio::Client> {
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    anyhow::ensure!(
+        response["credential_injection"] == true,
+        "unexpected response: {response}"
+    );
+
+    let mut config = ironldap_tokio::ClientConfig::new("gateway").with_auth(ironldap_tokio::Auth::Simple {
+        name: PROXY_USERNAME.to_owned(),
+        password: password.to_owned(),
+    });
+    config.allow_cleartext_password = true;
+    let ldap = tokio::time::timeout(
+        TIMEOUT,
+        ironldap_tokio::Client::connect_with_stream(client.into_stream(), &config),
+    )
+    .await
+    .context("LDAP bind timed out")??;
+    Ok(ldap)
+}
+
+/// A directory server with TLS whose one account has the target password, as
+/// [`LdapTarget::LOGON_NAME`] and as [`LdapTarget::ACCOUNT_DN`].
+struct LdapTarget {
+    port: u16,
+}
+
+impl LdapTarget {
+    const ACCOUNT_DN: &str = "CN=Target,DC=example,DC=com";
+    /// The account as `DOMAIN\user`, the form the server's NTLM matches.
+    const LOGON_NAME: &str = r"EXAMPLE\target-user";
+
+    async fn start() -> anyhow::Result<Self> {
+        let directory = ironldap_server::Directory::new()
+            .with_naming_context("DC=example,DC=com", [("objectClass", vec!["domain"])])
+            .with_entry(
+                Self::ACCOUNT_DN,
+                [
+                    ("objectClass", vec![b"user".to_vec()]),
+                    ("sAMAccountName", vec![TARGET_USERNAME.as_bytes().to_vec()]),
+                    ("userPassword", vec![TARGET_PASSWORD.as_bytes().to_vec()]),
+                ],
+            );
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let server = ironldap_server::Server::new(directory, ironldap_server::ServerConfig::default()).with_tls(
+            vec![certified.cert.der().to_vec()],
+            certified.signing_key.serialize_der(),
+            None,
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move { server.listen(listener).await });
+        Ok(Self { port })
+    }
+}
+
 const PROXY_USERNAME: &str = "proxy-user";
 const PROXY_PASSWORD: &str = "proxy-secret";
 const TARGET_USERNAME: &str = "target-user";

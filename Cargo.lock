@@ -2065,6 +2065,7 @@ dependencies = [
  "http-client-proxy",
  "hyper 1.10.1",
  "hyper-util",
+ "ironldap-tokio",
  "ironrdp-acceptor",
  "ironrdp-connector",
  "ironrdp-core 0.3.1",
@@ -3878,6 +3879,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironldap-connector"
+version = "0.1.0"
+dependencies = [
+ "ironldap-pdu",
+ "sspi",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ironldap-core"
+version = "0.1.0"
+
+[[package]]
+name = "ironldap-pdu"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.1",
+ "ironldap-core",
+]
+
+[[package]]
+name = "ironldap-server"
+version = "0.1.0"
+dependencies = [
+ "ironldap-pdu",
+ "picky-krb",
+ "rustls",
+ "sspi",
+ "tokio 1.52.3",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
+name = "ironldap-tokio"
+version = "0.1.0"
+dependencies = [
+ "ironldap-connector",
+ "ironldap-pdu",
+ "picky",
+ "rustls",
+ "rustls-native-certs 0.8.4",
+ "tokio 1.52.3",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "ironrdp"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4293,6 +4343,8 @@ dependencies = [
  "ironsql-pdu",
  "picky",
  "rsa",
+ "rustls",
+ "rustls-webpki",
  "sha1 0.11.0",
  "sha2 0.11.0",
  "sspi",
@@ -4342,6 +4394,7 @@ dependencies = [
 name = "ironsql-tls"
 version = "0.1.0"
 dependencies = [
+ "ironsql-connector",
  "ironsql-pdu",
  "picky",
  "rustls",
@@ -4378,6 +4431,7 @@ dependencies = [
  "secrecy",
  "sha1 0.11.0",
  "sspi",
+ "zeroize",
 ]
 
 [[package]]
@@ -6438,6 +6492,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
 
 [[package]]
+name = "portpicker"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be97d76faf1bfab666e1375477b23fde79eccf0276e9b63b92a39d676a889ba9"
+dependencies = [
+ "rand 0.8.7",
+]
+
+[[package]]
 name = "postgres-protocol"
 version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7298,6 +7361,7 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes 1.12.1",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2 0.4.15",
@@ -8284,11 +8348,14 @@ dependencies = [
  "picky-asn1-der",
  "picky-asn1-x509",
  "picky-krb",
+ "portpicker",
  "rand 0.10.2",
  "rand_core 0.10.1",
+ "reqwest 0.13.5",
  "rsa",
  "rustls",
  "rustls-native-certs 0.8.4",
+ "rustls-platform-verifier",
  "secrecy",
  "serde",
  "sha1 0.11.0",
@@ -8562,6 +8629,8 @@ dependencies = [
  "gateway-db",
  "hex",
  "ipnetwork",
+ "ironldap-server",
+ "ironldap-tokio",
  "ironsql-server",
  "ironsql-tokio",
  "ironssh-connector",
