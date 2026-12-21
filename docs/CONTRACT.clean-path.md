@@ -161,8 +161,9 @@ The request's `security` must be `none`, and any other mode is malformed (`http`
 
 The client logs in with SQL Server authentication, as the proxy credential's username with its password.
 Any other login fails with error 18456, and the Gateway closes the connection.
-On an accepted login the Gateway logs in to the target over the connection it opened before the response, encrypting the whole connection without verifying the target certificate.
-It uses Windows authentication (Negotiate) when the target credential's username names a domain (`DOMAIN\user` or `user@realm`), with the provisioned connection option `krb_kdc` as the KDC when present, and SQL Server authentication otherwise.
+On an accepted login the Gateway logs in to the target over the connection it opened before the response, encrypting the whole connection.
+When the provisioned connection option `tls_certificate_sha256` is present (the SHA-256 of the target certificate's DER, as 64 hexadecimal digits), the target must present exactly that certificate and the login fails otherwise; without it, the Gateway does not verify the target certificate.
+It uses Windows authentication when the target credential's username names a domain (`DOMAIN\user` or `user@realm`), Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present and NTLM otherwise, and SQL Server authentication otherwise.
 The client's database, language, application name and packet size apply to that login.
 When that login fails, the client gets error 18456, with the target's message when the target sent one, and the Gateway closes the connection.
 

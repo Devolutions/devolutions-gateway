@@ -30,6 +30,7 @@ pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
 pub(super) struct TdsInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
+    certificate_sha256: Option<[u8; 32]>,
 }
 
 impl TdsInjection {
@@ -41,6 +42,11 @@ impl TdsInjection {
                 .as_ref()
                 .and_then(|options| options.krb_kdc())
                 .map(|url| url.as_str().to_owned()),
+            certificate_sha256: entry
+                .connection_options
+                .as_ref()
+                .and_then(|options| options.tls_certificate_sha256())
+                .copied(),
         })
     }
 
@@ -52,7 +58,12 @@ impl TdsInjection {
 
         if username.contains('\\') || username.contains('@') {
             Credentials::Sspi(SspiCredentials {
-                package: SspiPackage::Negotiate,
+                // Without a KDC, Negotiate would look for one for the realm before falling back to NTLM.
+                package: if self.krb_kdc.is_some() {
+                    SspiPackage::Negotiate
+                } else {
+                    SspiPackage::Ntlm
+                },
                 backend: SspiBackend::Portable,
                 username,
                 password,
@@ -81,8 +92,10 @@ where
     upstream.port = Some(target_addr.port());
     upstream.credentials = injection.target_credentials();
     upstream.encryption = EncryptionMode::On;
-    // As for RDP credential injection, the target certificate is not verified.
-    upstream.trust_server_certificate = true;
+    // With a pinned thumbprint only that certificate is accepted; without one, as for RDP
+    // credential injection, the target certificate is not verified.
+    upstream.server_certificate_sha256 = injection.certificate_sha256;
+    upstream.trust_server_certificate = injection.certificate_sha256.is_none();
 
     let mut config = TerminateConfig::new(upstream);
     // The WebSocket to the Gateway carries the client's login: TDS encryption on top of it would

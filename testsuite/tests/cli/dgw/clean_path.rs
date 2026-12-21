@@ -578,6 +578,62 @@ async fn live_tds_injection_runs_a_query_on_the_target() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_logs_in_to_a_target_presenting_the_pinned_certificate() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let result = tds_login_with_pin(&target, &sha256(&target.certificate)).await?;
+
+    result.context("TDS login through the Gateway")?;
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_refuses_a_target_whose_certificate_is_not_the_pinned_one() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let result = tds_login_with_pin(&target, &sha256(b"another certificate")).await?;
+
+    assert!(
+        result.is_err(),
+        "the Gateway must not log in to a target with another certificate"
+    );
+    Ok(())
+}
+
+/// Logs in through the Gateway to `target`, with its certificate pinned to `thumbprint`.
+async fn tds_login_with_pin(
+    target: &TdsTarget,
+    thumbprint: &[u8],
+) -> anyhow::Result<Result<ironsql_tokio::Client, ironsql_tokio::Error>> {
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "tds");
+    let thumbprint: String = thumbprint.iter().map(|byte| format!("{byte:02X}")).collect();
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        Some(serde_json::json!({ "tls_certificate_sha256": thumbprint })),
+    )
+    .await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(client.into_stream(), tds_config(PROXY_PASSWORD)),
+    )
+    .await
+    .context("TDS login timed out")?;
+    Ok(result)
+}
+
 fn tds_config(password: &str) -> ironsql_tokio::Config {
     let mut config = ironsql_tokio::Config::new();
     config.host = "gateway".to_owned();
@@ -593,6 +649,8 @@ fn tds_config(password: &str) -> ironsql_tokio::Config {
 /// affecting [`TdsTarget::ROWS_AFFECTED`] rows.
 struct TdsTarget {
     port: u16,
+    /// The DER of the certificate the target presents.
+    certificate: Vec<u8>,
     _server: ironsql_server::ServerHandle,
 }
 
@@ -601,10 +659,9 @@ impl TdsTarget {
 
     async fn start() -> anyhow::Result<Self> {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
-        let tls = ironsql_server::ServerTlsConfig::new(
-            vec![certified.cert.der().to_vec()],
-            certified.signing_key.serialize_der(),
-        )?;
+        let certificate = certified.cert.der().to_vec();
+        let tls =
+            ironsql_server::ServerTlsConfig::new(vec![certificate.clone()], certified.signing_key.serialize_der())?;
         let config = ironsql_server::ServerConfig {
             tls: Some(tls),
             ..ironsql_server::ServerConfig::default()
@@ -613,7 +670,11 @@ impl TdsTarget {
             .await?
             .spawn()?;
         let port = server.local_addr().port();
-        Ok(Self { port, _server: server })
+        Ok(Self {
+            port,
+            certificate,
+            _server: server,
+        })
     }
 }
 

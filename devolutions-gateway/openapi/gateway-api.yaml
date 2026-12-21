@@ -3047,6 +3047,14 @@ components:
 
             Format: as OpenSSH prints it, `SHA256:` followed by the unpadded base64 of the digest.
           nullable: true
+        tls_certificate_sha256:
+          type: string
+          description: |-
+            SHA-256 thumbprint of the target's TLS certificate (DER), the only certificate the Gateway
+            accepts from the target when it injects credentials into an MS-TDS session.
+
+            Format: 64 hexadecimal digits.
+          nullable: true
     TaskState:
       type: string
       enum:
