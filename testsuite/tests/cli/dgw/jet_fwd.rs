@@ -37,10 +37,21 @@ async fn fwd(
     jet_ap: &str,
     route: Route,
 ) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
+    fwd_as(http_port, SESSION_ID, target, jet_ap, route).await
+}
+
+/// [`fwd`] as the session `session_id`, for tests that open several sessions at once.
+async fn fwd_as(
+    http_port: u16,
+    session_id: &str,
+    target: &str,
+    jet_ap: &str,
+    route: Route,
+) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
     let mut claims = serde_json::json!({
         "dst_hst": target,
         "exp": 9999999999u64,
-        "jet_aid": SESSION_ID,
+        "jet_aid": session_id,
         "jet_ap": jet_ap,
         "jet_cm": "fwd",
         "jet_rec": "none",
@@ -56,7 +67,7 @@ async fn fwd(
     };
     let token = unsigned_token("ASSOCIATION", &claims);
     websocket(&format!(
-        "ws://127.0.0.1:{http_port}/jet/fwd/{path}/{SESSION_ID}?token={token}"
+        "ws://127.0.0.1:{http_port}/jet/fwd/{path}/{session_id}?token={token}"
     ))
     .await
 }
@@ -487,6 +498,13 @@ async fn msrpc_calls_over_a_jmux_channel() -> anyhow::Result<()> {
     let mut rpc = tokio::time::timeout(TIMEOUT, ironmsrpc_async::AsyncRpcClient::bind(channel, binder, None))
         .await
         .context("MS-RPC bind timed out")??;
+    // The first request of an association carries the verification trailer, whose 4-octet alignment reaches the
+    // service as zero octets after the stub ([MS-RPCE] 2.2.2.13): a raw-octet echo comes back exact from the next.
+    tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+    )
+    .await??;
     let echoed = tokio::time::timeout(
         TIMEOUT,
         rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_ECHO, None, b"over JMUX"),
@@ -500,6 +518,350 @@ async fn msrpc_calls_over_a_jmux_channel() -> anyhow::Result<()> {
         refused.is_err(),
         "the Gateway must refuse a host the token does not allow"
     );
+    Ok(())
+}
+
+// oracle: reference ironldap-server (the target)
+#[tokio::test]
+async fn ldap_watches_changes_beside_other_operations_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    use ironldap_async::pdu::ad::Notification;
+    use ironldap_async::pdu::{
+        Change, Control, Filter, ModifyOperation, ModifyRequest, PartialAttribute, ProtocolOp, SearchRequest,
+        SearchScope,
+    };
+
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = fwd(
+        config_handle.http_port(),
+        &format!("127.0.0.1:{}", target.port),
+        "ldap",
+        Route::Tcp,
+    )
+    .await?;
+    let mut watcher = ironldap_async::Client::new(stream);
+    let credentials = ironldap_async::connector::Credentials::new(LdapTarget::LOGON_NAME, TARGET_PASSWORD)
+        .with_package(ironldap_async::connector::SspiPackage::Ntlm);
+    let bind = ironldap_async::connector::Bind::sasl(
+        &credentials,
+        "localhost",
+        &ironldap_async::connector::SaslOptions::default(),
+        Arc::new(ironldap_async::connector::KdcClient),
+    )?;
+    tokio::time::timeout(TIMEOUT, watcher.bind(bind, &ironldap_async::NoNetwork))
+        .await
+        .context("LDAP bind timed out")??;
+    let mut client = watcher.new_handle();
+
+    // A change notification search never ends by itself: the other handle runs operations meanwhile.
+    let request = SearchRequest::new(
+        LdapTarget::ACCOUNT_DN,
+        SearchScope::BaseObject,
+        Filter::present("objectClass"),
+    )
+    .with_attributes(["description"]);
+    let id = watcher
+        .start_search(request, vec![Control::from_value(&Notification, true)?])
+        .await?;
+    let identity = tokio::time::timeout(TIMEOUT, client.who_am_i()).await??;
+    let modify = ModifyRequest {
+        object: LdapTarget::ACCOUNT_DN.to_owned(),
+        changes: vec![Change::new(
+            ModifyOperation::Replace,
+            PartialAttribute::new("description", ["watched through the Gateway"]),
+        )],
+    };
+    let (change, modified) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(watcher.next_response(id), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client.modify(modify, Vec::new()).await
+        })
+    })
+    .await?;
+    modified?;
+    watcher.abandon(id).await?;
+    drop(client);
+
+    let ProtocolOp::SearchResultEntry(entry) = change?.protocol_op else {
+        anyhow::bail!("the change notification is not an entry");
+    };
+    assert_eq!(entry.object_name.to_lowercase(), LdapTarget::ACCOUNT_DN.to_lowercase());
+    assert_eq!(
+        identity.to_lowercase(),
+        format!("dn:{}", LdapTarget::ACCOUNT_DN).to_lowercase()
+    );
+    Ok(())
+}
+
+// oracle: reference ironssh-connector server (the target)
+#[tokio::test]
+async fn ssh_forwards_channels_both_ways_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = fwd(
+        config_handle.http_port(),
+        &format!("127.0.0.1:{}", target.port),
+        "ssh",
+        Route::Tcp,
+    )
+    .await?;
+    let config = ironssh_async::Config::new(
+        ironssh_async::Credentials::password(TARGET_USERNAME, TARGET_PASSWORD),
+        ironssh_async::HostKeyPolicy::AcceptAny,
+    );
+    let (client, connection) = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_async::connect(stream, config, &ironssh_async::NoNetwork),
+    )
+    .await
+    .context("SSH login timed out")??;
+    tokio::spawn(connection.run());
+
+    // Local forwarding: a direct-tcpip channel to the target's echo service.
+    let port = u16::try_from(SshTarget::ECHO_PORT)?;
+    let mut local = tokio::time::timeout(
+        TIMEOUT,
+        client.open_direct_tcpip(SshTarget::ECHO_HOST, port, ("127.0.0.1", 40_000)),
+    )
+    .await??;
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let writer = local.writer();
+    let (echoed, written) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(local.collect(), async {
+            writer.write(&payload).await?;
+            writer.eof().await
+        })
+    })
+    .await?;
+    written?;
+
+    // Remote forwarding: the target opens a channel for a connection to the port it listens on.
+    let mut listener = tokio::time::timeout(TIMEOUT, client.forward_remote("localhost", 0)).await??;
+    let (mut remote, originator) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await?
+        .context("no forwarded connection")?;
+    let forwarded = tokio::time::timeout(TIMEOUT, remote.collect()).await??;
+
+    assert_eq!(echoed?.stdout, payload);
+    assert_ne!(listener.port(), 0);
+    let (address, originator_port) = SshTarget::FORWARD_ORIGINATOR;
+    assert_eq!(originator, (address.to_owned(), originator_port));
+    assert_eq!(forwarded.stdout, SshTarget::FORWARDED);
+    Ok(())
+}
+
+// oracle: reference ironsql-server (the target)
+#[tokio::test]
+async fn tds_runs_mars_sessions_and_a_bulk_load_through_jet_fwd_tls() -> anyhow::Result<()> {
+    use ironsql_async::SqlValue;
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let certificate = certified.cert.der().to_vec();
+    let config = ironsql_server::ServerConfig {
+        acceptor: ironsql_server::AcceptorConfig {
+            mars: true,
+            ..ironsql_server::AcceptorConfig::default()
+        },
+        tls: Some(ironsql_server::ServerTlsConfig::new(
+            vec![certificate.clone()],
+            certified.signing_key.serialize_der(),
+        )?),
+    };
+    let server = ironsql_server::Server::bind("127.0.0.1:0", config, MarsHandler)
+        .await?
+        .spawn()?;
+    let (config_handle, _process) = start_gateway().await?;
+    let mut claims = serde_json::json!({
+        "dst_hst": format!("127.0.0.1:{}", server.local_addr().port()),
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "tds",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    claims["cert_thumb256"] = hex::encode(sha256(&certificate)).into();
+    let url = format!(
+        "ws://127.0.0.1:{}/jet/fwd/tls/{SESSION_ID}?token={}",
+        config_handle.http_port(),
+        unsigned_token("ASSOCIATION", &claims)
+    );
+    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+        .await
+        .context("WebSocket connection timed out")??;
+
+    let mut config = ironsql_async::Config::new();
+    config.set_server(&format!("127.0.0.1,{}", server.local_addr().port()))?;
+    config.credentials = ironsql_async::Credentials::SqlServer {
+        username: TARGET_USERNAME.to_owned(),
+        password: TARGET_PASSWORD.to_owned(),
+    };
+    config.encryption = ironsql_async::EncryptionMode::Strict;
+    config.mars = true;
+    let options = ironsql_async::ConnectOptions {
+        transport_is_tls: true,
+        ..ironsql_async::ConnectOptions::default()
+    };
+    let stream = MessagePerWrite {
+        ws,
+        read: bytes::Bytes::new(),
+    }
+    .compat();
+    let mut first = tokio::time::timeout(TIMEOUT, ironsql_async::Client::connect(stream, config, options))
+        .await
+        .context("TDS login timed out")??;
+    let mut second = first.new_session()?;
+
+    // Both sessions at once on the one connection, then a bulk load on one while the other queries.
+    let scalar = |results: ironsql_async::Results| -> anyhow::Result<String> {
+        Ok(results.into_row().context("one row")?.get::<String>(0)?)
+    };
+    let (a, b) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(
+            first.simple_query("first session"),
+            second.simple_query("second session")
+        )
+    })
+    .await?;
+    let rows = 5_000;
+    let (inserted, during) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(
+            async {
+                let mut bulk = second.bulk_insert("rows").await?;
+                for n in 0..rows {
+                    bulk.send(&[SqlValue::Int(n), SqlValue::String(format!("row {n}"))])
+                        .await?;
+                }
+                bulk.finalize().await
+            },
+            first.simple_query("during the load")
+        )
+    })
+    .await?;
+
+    assert!(first.is_mars());
+    assert_eq!(scalar(a?)?, "first session");
+    assert_eq!(scalar(b?)?, "second session");
+    assert_eq!(inserted?, u64::try_from(rows)?);
+    assert_eq!(scalar(during?)?, "during the load");
+    Ok(())
+}
+
+/// A MARS-capable target: echoes each batch, describes the table `rows`, and counts bulk loads into it.
+struct MarsHandler;
+
+impl ironsql_server::Handler for MarsHandler {
+    fn login(&self, request: &ironsql_server::LoginRequest) -> ironsql_server::LoginDecision {
+        match &request.credentials {
+            ironsql_server::LoginCredentials::SqlServer { username, password }
+                if username == TARGET_USERNAME && password == TARGET_PASSWORD =>
+            {
+                ironsql_server::LoginDecision::Accept
+            }
+            _ => ironsql_server::LoginDecision::Reject(ironsql_server::message_with(18456, 14, "Login failed.")),
+        }
+    }
+
+    async fn query(
+        &self,
+        _session: &mut ironsql_server::Session,
+        query: ironsql_server::Query,
+    ) -> Vec<ironsql_server::Reply> {
+        use ironsql_async::SqlValue;
+        use ironsql_server::pdu::token::{ColumnFlags, ColumnMetadata};
+        use ironsql_server::pdu::types::param_type_info;
+
+        match query.sql.as_str() {
+            "SELECT TOP 0 * FROM rows" => {
+                let column = |name: &str, value: SqlValue| {
+                    let mut column = ColumnMetadata::new(name, param_type_info(&value));
+                    column.flags = ColumnFlags::NULLABLE;
+                    column
+                };
+                vec![ironsql_server::Reply::Rows {
+                    columns: vec![
+                        column("id", SqlValue::Int(0)),
+                        column("name", SqlValue::String(String::new())),
+                    ],
+                    rows: Vec::new(),
+                }]
+            }
+            sql if sql.starts_with("INSERT BULK rows ") => vec![ironsql_server::Reply::Done],
+            sql => vec![ironsql_server::Reply::scalar("sql", sql.to_owned())],
+        }
+    }
+
+    async fn bulk_load(
+        &self,
+        _session: &mut ironsql_server::Session,
+        load: ironsql_server::BulkLoad,
+    ) -> Vec<ironsql_server::Reply> {
+        vec![ironsql_server::Reply::Count(load.rows.len() as u64)]
+    }
+}
+
+// oracle: reference ironmsrpc-server RPC proxy (the target)
+#[tokio::test]
+async fn msrpc_calls_over_http_through_an_rpc_proxy_and_jet_fwd_tcp() -> anyhow::Result<()> {
+    use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, KdcClient, SspiProvider};
+    use ironmsrpc_async::http::{HttpStream, ProxyAuth, ProxyOptions};
+
+    let target = MsrpcTarget::start_rpc_proxy().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    // The OUT and IN channels of the virtual connection are two connections to the proxy: two sessions.
+    let proxy = target.address.to_string();
+    let out_channel = fwd_as(config_handle.http_port(), SESSION_ID, &proxy, "http", Route::Tcp).await?;
+    let in_channel = fwd_as(
+        config_handle.http_port(),
+        "0b5e2c9d-7a41-4f3e-8d26-1c9f4a7e3b58",
+        &proxy,
+        "http",
+        Route::Tcp,
+    )
+    .await?;
+    let credentials = || {
+        let mut credentials = Credentials::new(TARGET_USERNAME, TARGET_PASSWORD);
+        credentials.package = AuthPackage::Ntlm;
+        credentials
+    };
+    let auth = ProxyAuth {
+        scheme: String::from("NTLM"),
+        make: Box::new(move || {
+            let provider = SspiProvider::new(&credentials(), "HTTP/proxy.example", Arc::new(KdcClient))?.for_http();
+            Ok(Box::new(provider) as Box<dyn ironmsrpc_async::connector::SecurityProvider>)
+        }),
+        network: None,
+    };
+    let options = ProxyOptions::new("proxy.example", "server.example", 593);
+    let stream = tokio::time::timeout(
+        TIMEOUT,
+        HttpStream::through_proxy(out_channel, in_channel, &options, Some(&auth)),
+    )
+    .await
+    .context("RPC over HTTP setup timed out")??;
+    let config =
+        BindConfig::new(vec![MsrpcTarget::INTERFACE]).with_auth_level(ironmsrpc_async::pdu::AuthLevel::PKT_PRIVACY);
+    let provider = SspiProvider::new(&credentials(), "host/localhost", Arc::new(KdcClient))?;
+    let binder = Binder::with_security(config, Box::new(provider))?;
+    let mut rpc = tokio::time::timeout(TIMEOUT, ironmsrpc_async::AsyncRpcClient::bind(stream, binder, None))
+        .await
+        .context("MS-RPC bind timed out")??;
+    let caller = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+    )
+    .await??;
+    // Enough both ways for the flow control acknowledgments of RPC over HTTP.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 247) as u8).collect();
+    let echoed = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_ECHO, None, &big),
+    )
+    .await??;
+
+    assert!(String::from_utf8(caller)?.to_lowercase().ends_with(TARGET_USERNAME));
+    assert_eq!(echoed, big);
     Ok(())
 }
 

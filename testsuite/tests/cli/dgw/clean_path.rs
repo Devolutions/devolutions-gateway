@@ -1402,6 +1402,22 @@ impl MsrpcTarget {
         let (address, task) = ironmsrpc_server::Server::new(services, config).spawn_local().await?;
         Ok(Self { address, task })
     }
+
+    /// The service behind an RPC over HTTP proxy ([MS-RPCH]) that authenticates each connection with NTLM, as
+    /// the target user.
+    pub(super) async fn start_rpc_proxy() -> anyhow::Result<Self> {
+        let services = ironmsrpc_server::Services::new(vec![Arc::new(MsrpcEcho)]);
+        let users = || vec![ironmsrpc_server::User::new(TARGET_USERNAME, "", TARGET_PASSWORD)];
+        let config = ironmsrpc_server::ConnectionConfig::new(Vec::new())
+            .with_authenticator(Arc::new(ironmsrpc_server::SspiAuthenticator::new("TARGET", users())));
+        let channels = ironmsrpc_tokio::http::RpcProxyChannels::with_authenticator(Arc::new(
+            ironmsrpc_server::SspiAuthenticator::new("PROXY", users()),
+        ));
+        let (address, task) = ironmsrpc_server::Server::new(services, config)
+            .spawn_local_rpc_proxy(channels)
+            .await?;
+        Ok(Self { address, task })
+    }
 }
 
 impl Drop for MsrpcTarget {
@@ -1509,6 +1525,13 @@ pub(super) struct SshTarget {
 }
 
 impl SshTarget {
+    /// The `direct-tcpip` target the server serves, as an echo of what the channel sends.
+    pub(super) const ECHO_HOST: &str = "echo.example";
+    pub(super) const ECHO_PORT: u32 = 7;
+    /// What the server sends on each connection it forwards for a `tcpip-forward`, from this originator.
+    pub(super) const FORWARDED: &[u8] = b"forwarded by the target";
+    pub(super) const FORWARD_ORIGINATOR: (&str, u32) = ("192.0.2.7", 50_000);
+
     pub(super) async fn start() -> anyhow::Result<Self> {
         let host_key = ironssh_tokio::UserKey::from_picky(picky::ssh::SshPrivateKey::generate_ed25519(None, None)?)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1520,6 +1543,10 @@ impl SshTarget {
                 config
                     .passwords
                     .push((TARGET_USERNAME.to_owned(), TARGET_PASSWORD.to_owned()));
+                config
+                    .direct_tcpip_targets
+                    .push((Self::ECHO_HOST.to_owned(), Self::ECHO_PORT));
+                config.allow_tcpip_forward = true;
                 tokio::spawn(serve_ssh(socket, config));
             }
         });
@@ -1536,15 +1563,39 @@ impl SshTarget {
 }
 
 async fn serve_ssh(mut socket: TcpStream, config: ironssh_connector::ServerConfig) -> anyhow::Result<()> {
+    use ironssh_connector::ServerEvent;
+
     let mut server = ironssh_connector::ServerConnector::new(config)?;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut echoes = std::collections::HashSet::new();
+    let mut forwarded = std::collections::HashSet::new();
     loop {
         while let Some(event) = server.poll_event() {
-            if let ironssh_connector::ServerEvent::Exec { channel, command } = event {
-                let argument = command.strip_prefix("echo ").unwrap_or_default();
-                server.send_data(channel, format!("{argument}\n").as_bytes())?;
-                server.exit_status(channel, 0)?;
-                server.close(channel)?;
+            match event {
+                ServerEvent::Exec { channel, command } => {
+                    let argument = command.strip_prefix("echo ").unwrap_or_default();
+                    server.send_data(channel, format!("{argument}\n").as_bytes())?;
+                    server.exit_status(channel, 0)?;
+                    server.close(channel)?;
+                }
+                ServerEvent::DirectTcpip { channel, .. } => {
+                    echoes.insert(channel);
+                }
+                ServerEvent::Data { channel, data } if echoes.contains(&channel) => server.send_data(channel, &data)?,
+                ServerEvent::Eof(channel) if echoes.contains(&channel) => {
+                    server.send_eof(channel)?;
+                    server.close(channel)?;
+                }
+                ServerEvent::TcpipForward { address, port } => {
+                    let (originator, originator_port) = SshTarget::FORWARD_ORIGINATOR;
+                    forwarded.insert(server.open_forwarded(&address, port, originator, originator_port)?);
+                }
+                ServerEvent::ChannelConfirmed(channel) if forwarded.contains(&channel) => {
+                    server.send_data(channel, SshTarget::FORWARDED)?;
+                    server.send_eof(channel)?;
+                    server.close(channel)?;
+                }
+                _ => {}
             }
         }
         let output = server.take_output();
