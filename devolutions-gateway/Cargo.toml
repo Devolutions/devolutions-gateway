@@ -47,6 +47,7 @@ ironrdp-rdcleanpath = "0.3"
 ironrdp-tokio = "0.13"
 ironrdp-connector = "0.13"
 ironrdp-acceptor = "0.13"
+ironssh-connector = { path = "../../ironssh/crates/ironssh-connector" }
 ironssh-tokio = { path = "../../ironssh/crates/ironssh-tokio" }
 ironssh-pdu = { path = "../../ironssh/crates/ironssh-pdu" }
 ironsql-proxy = { path = "../../ironsql/crates/ironsql-proxy" }

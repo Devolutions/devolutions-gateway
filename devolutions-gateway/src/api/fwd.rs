@@ -21,6 +21,7 @@ use crate::clean_path::ldap_injection::{self, LdapInjection};
 use crate::clean_path::msrpc::{self, MsrpcInjection};
 use crate::clean_path::smb::{self, SmbInjection};
 use crate::clean_path::sql::{self, TdsInjection};
+use crate::clean_path::ssh::{self, SshInjection};
 use crate::clean_path::winrm::{self, WinRmInjection};
 use crate::config::Conf;
 use crate::credential_injection::SyntheticKdcRegistry;
@@ -332,6 +333,7 @@ enum FwdInjection {
     WinRm(WinRmInjection),
     Smb(SmbInjection),
     Ldap(LdapInjection),
+    Ssh(SshInjection),
 }
 
 /// The credential injection of a forwarding session, when the session's token has a provisioned
@@ -355,6 +357,7 @@ fn checkout_injection(
         winrm::injects,
         smb::injects,
         ldap_injection::injects,
+        ssh::injects,
     ];
     if !injects.iter().any(|injects| injects(&claims.jet_ap)) {
         return Err(HttpError::forbidden().msg("credential injection is not available for this application protocol"));
@@ -372,6 +375,11 @@ fn checkout_injection(
             .map_err(HttpError::internal().err())?;
         injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
         FwdInjection::Tds(injection)
+    } else if ssh::injects(&claims.jet_ap) {
+        FwdInjection::Ssh(
+            SshInjection::from_entry(&entry, registry, claims.jti, targets.first())
+                .map_err(HttpError::internal().err())?,
+        )
     } else if ldap_injection::injects(&claims.jet_ap) {
         FwdInjection::Ldap(
             LdapInjection::from_entry(&entry, &claims.jet_ap, registry, claims.jti, targets.first())
@@ -401,8 +409,8 @@ fn checkout_injection(
 /// authenticates to the Gateway with the proxy credential.
 ///
 /// The Gateway terminates MS-TDS and HTTP, so the TLS of `/jet/fwd/tls` is then its own TLS toward
-/// the target: TDS 8.0 strict for MS-TDS, HTTPS for WinRM; MS-RPC and SMB run over the route's TLS
-/// as without injection.
+/// the target: TDS 8.0 strict for MS-TDS, HTTPS for WinRM; MS-RPC, SMB and SSH run over the route's
+/// TLS as without injection.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of `Forward` a session with injection uses, each passed once from `Forward::run`"
@@ -460,6 +468,12 @@ where
             FwdInjection::Ldap(injection) => {
                 // The Gateway's bind to the target runs LDAPS or StartTLS itself, as `jet_ap` says.
                 ldap_injection::relay(client_stream, connected.leg, &selected_target, injection).await
+            }
+            FwdInjection::Ssh(injection) => {
+                let host_key = ssh::gateway_host_key().await?;
+                let PreparedUpstream { session, .. } =
+                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
+                ssh::relay(client_stream, session, injection, host_key).await
             }
             FwdInjection::Smb(injection) => {
                 let PreparedUpstream { session, .. } =

@@ -2111,6 +2111,7 @@ dependencies = [
  "ironsmb-server",
  "ironsmb-tokio",
  "ironsql-proxy",
+ "ironssh-connector",
  "ironssh-pdu",
  "ironssh-tokio",
  "ironwmi-proxy",
@@ -9068,6 +9069,7 @@ dependencies = [
  "webm-iterable",
  "win-api-wrappers",
  "windows 0.61.3",
+ "zeroize",
 ]
 
 [[package]]

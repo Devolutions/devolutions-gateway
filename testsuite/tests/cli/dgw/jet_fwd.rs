@@ -16,8 +16,8 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 use super::clean_path::{
     LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD,
     TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, msrpc_bind_over, provision,
-    provision_mapping, provision_target, records_per_message, session_kdc_url, sha256, start_gateway, tds_config,
-    tds_windows_config,
+    provision_mapping, provision_target, records_per_message, session_kdc_url, sha256, ssh_kerberos_config,
+    start_gateway, tds_config, tds_windows_config,
 };
 
 const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
@@ -2092,6 +2092,103 @@ async fn live_ldap_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp(
     assert!(
         identity.to_lowercase().contains(&account),
         "the directory sees the target account"
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+#[tokio::test]
+async fn ssh_injection_logs_in_to_the_target_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &format!("127.0.0.1:{}", target.port),
+        "ssh",
+        Route::Tcp,
+    )
+    .await?;
+
+    // The WebSocket to the Gateway is what authenticates it here: the forwarding routes do not give
+    // its SSH host key.
+    let config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password(PROXY_USERNAME, PROXY_PASSWORD),
+        ironssh_tokio::HostKeyPolicy::AcceptAny,
+    );
+    let ssh = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_tokio::Client::connect_stream(stream.into_inner(), config),
+    )
+    .await
+    .context("SSH login timed out")?
+    .context("SSH login through the Gateway")?;
+    let output = tokio::time::timeout(TIMEOUT, ssh.exec("echo injected")).await??;
+
+    assert_eq!(output.stdout, b"injected\n");
+    Ok(())
+}
+
+// oracle: reference OpenSSH server, compared live
+#[tokio::test(flavor = "multi_thread")]
+async fn live_ssh_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let Some(live) = Live::start("SSH").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "ssh",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": jti,
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (&live.username, &live.password),
+        None,
+    )
+    .await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let mut config = ssh_kerberos_config(
+        PROXY_PRINCIPAL,
+        live.host(),
+        session_kdc_url(http_port, jti),
+        Vec::new(),
+    );
+    config.host_key_policy = ironssh_tokio::HostKeyPolicy::AcceptAny;
+    let ssh = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_tokio::Client::connect_stream(stream.into_inner(), config),
+    )
+    .await
+    .context("SSH login timed out")?
+    .context("SSH login through the Gateway")?;
+    let output = tokio::time::timeout(TIMEOUT, ssh.exec("whoami")).await??;
+
+    let account = live
+        .username
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&live.username)
+        .to_lowercase();
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains(&account),
+        "the target runs the command as the target account"
     );
     Ok(())
 }

@@ -13,7 +13,7 @@ pub(crate) mod msrpc;
 mod session_kdc;
 pub(crate) mod smb;
 pub(crate) mod sql;
-mod ssh;
+pub(crate) mod ssh;
 mod sspi_acceptor;
 mod tds;
 pub(crate) mod winrm;
@@ -476,7 +476,9 @@ async fn prepare_injection(
         return Ok(Injection::Tds(injection));
     }
 
-    let injection = ssh::SshInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+    let injection =
+        ssh::SshInjection::from_entry(&entry, &ctx.synthetic_kdc_registry, claims.jti, first_target(claims)?)
+            .map_err(HandshakeError::Internal)?;
     let host_key = ssh::gateway_host_key().await.map_err(HandshakeError::Internal)?;
 
     Ok(Injection::Ssh {

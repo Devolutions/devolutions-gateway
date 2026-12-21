@@ -323,6 +323,60 @@ async fn ssh_injection_logs_in_to_the_target_with_the_target_credential() -> any
 }
 
 // oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+// The client may reach the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn ssh_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&format!("127.0.0.1:{}", target.port), "ssh", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        Some(serde_json::json!({ "ssh_host_key_sha256": target.fingerprint() })),
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    let gateway_host_key = BASE64_STANDARD.decode(response["ssh_host_key"].as_str().context("ssh_host_key")?)?;
+    let config = ssh_kerberos_config(
+        PROXY_PRINCIPAL,
+        "127.0.0.1",
+        format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy"),
+        sha256(&gateway_host_key),
+    );
+    let ssh = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_tokio::Client::connect_stream(client.into_stream(), config),
+    )
+    .await
+    .context("SSH login timed out")?
+    .context("SSH login through the Gateway")?;
+    let output = tokio::time::timeout(TIMEOUT, ssh.exec("echo injected")).await??;
+
+    assert_eq!(output.stdout, b"injected\n");
+    let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        kdc_messages >= 2,
+        "{kdc_messages} Kerberos messages went to the Gateway's KDC"
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
 #[tokio::test]
 async fn ssh_injection_refuses_a_password_other_than_the_proxy_password() -> anyhow::Result<()> {
     let target = SshTarget::start().await?;
@@ -2083,6 +2137,31 @@ fn ssh_config(password: &str, gateway_host_key_sha256: Vec<u8>) -> ironssh_tokio
         ironssh_tokio::Credentials::password(PROXY_USERNAME, password),
         ironssh_tokio::HostKeyPolicy::Sha256Fingerprints(vec![gateway_host_key_sha256]),
     )
+}
+
+/// A `gssapi-with-mic` login as `principal` to `host/<service_host>`, with tickets from `kdc_url`.
+pub(super) fn ssh_kerberos_config(
+    principal: &str,
+    service_host: &str,
+    kdc_url: String,
+    gateway_host_key_sha256: Vec<u8>,
+) -> ironssh_tokio::Config {
+    let user = principal.split_once('@').map_or(principal, |(user, _)| user);
+    let mut config = ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password(user, ""),
+        ironssh_tokio::HostKeyPolicy::Sha256Fingerprints(vec![gateway_host_key_sha256]),
+    );
+    config.auth_methods = vec![ironssh_tokio::AuthMethodKind::GssapiWithMic];
+    config.kerberos = Some(ironssh_tokio::KerberosSettings {
+        principal: principal.to_owned(),
+        password: zeroize::Zeroizing::new(PROXY_PASSWORD.to_owned()),
+        service_host: service_host.to_owned(),
+        kdc_url: Some(kdc_url),
+        client_computer_name: "client".to_owned(),
+        kdc_proxy_ca_certificate: None,
+        kdc_proxy_exclude_system_roots: false,
+    });
+    config
 }
 
 pub(super) fn sha256(data: &[u8]) -> Vec<u8> {

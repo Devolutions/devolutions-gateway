@@ -141,7 +141,7 @@ Its realm is the part of the proxy username after `@`, so the proxy username is 
 Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
 
 <a id="fwd-injection"></a>
-The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `tds`, `ldap`, `ldaps`, `msrpc`, `smb`, `winrm-http` and `winrm-https` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
+The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `ssh`, `sftp`, `scp`, `tds`, `ldap`, `ldaps`, `msrpc`, `smb`, `winrm-http` and `winrm-https` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
 A mapping for another `jet_ap` refuses the WebSocket upgrade with 403, so a session whose credentials were provisioned never connects without injection.
 
 <a id="ssh-injection"></a>
@@ -154,7 +154,7 @@ After the response the client runs an SSH session with the Gateway over the WebS
 The Gateway presents the Ed25519 host key named by `ssh_host_key`: a client that trusts the Gateway's WebSocket endpoint checks the SSH host key against it instead of a `known_hosts` entry.
 The Gateway keeps that key in its data directory, so it stays the same across sessions and restarts.
 
-The client logs in with the `password` method, as the proxy credential's username with its password.
+The client logs in as the proxy account: with the `password` method, as the proxy credential's username with its password, or with `gssapi-with-mic` and [Kerberos](#session-kdc), with a ticket for `host/<target host>`, the destination's host as given.
 Any other username, password or method is refused as a failed login, and the client may try again.
 On an accepted login the Gateway logs in to the target with the target credential over the connection it opened before the response.
 When that login fails, the client's attempt is refused as a failed login and no further attempt is accepted, since the target connection is spent.
@@ -164,6 +164,9 @@ Without that option it accepts any target host key.
 A key that does not match ends the target login, which the client sees as a failed login.
 
 Channels, requests and data then go through as in a direct SSH session.
+
+On the [forwarding routes](#fwd-injection) the WebSocket carries the same SSH session, and the Gateway connects to the target as the route does without injection, through TLS on `/jet/fwd/tls`.
+Those routes give no `ssh_host_key`: the client relies on the WebSocket endpoint to authenticate the Gateway.
 
 <a id="tds-injection"></a>
 ### MS-TDS

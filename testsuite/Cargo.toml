@@ -91,6 +91,7 @@ tokio-rustls = "0.26"
 uuid = { version = "1", features = ["v4"] }
 video-streamer.path = "../crates/video-streamer"
 webm-iterable = "0.7"
+zeroize = "1.8"
 
 [target.'cfg(unix)'.dev-dependencies]
 # Sets POSIX ACLs in the private-fs tests, which `setfacl` would need a package for.

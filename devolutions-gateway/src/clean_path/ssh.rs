@@ -1,5 +1,5 @@
 //! SSH credential injection: the Gateway terminates the client's SSH session, accepts the
-//! provisioned proxy credential and logs in to the target with the provisioned target credential.
+//! provisioned proxy credential (its password, or Kerberos as the proxy account) and logs in to the target with the provisioned target credential.
 //!
 //! See `docs/CONTRACT.clean-path.md` (`ssh-injection`).
 
@@ -15,8 +15,15 @@ use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::OnceCell;
 
+use ironssh_connector::KerberosAcceptorSettings;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
 use super::credentials::MappedCredentials;
+use super::session_kdc::SessionKdc;
+use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
+use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
 
 /// File name of the Gateway's SSH host key in its data directory.
@@ -25,8 +32,11 @@ const HOST_KEY_FILE_NAME: &str = "ssh_host_ed25519_key";
 /// Software version of the identification line the Gateway sends to SSH clients.
 const SOFTWARE_VERSION: &str = "DevolutionsGateway";
 
+/// The service class of the principal SSH clients ask a ticket for.
+const SERVICE: &str = "host";
+
 /// Whether the Gateway injects credentials into SSH for this application protocol.
-pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
+pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
     matches!(
         application_protocol,
         ApplicationProtocol::Known(Protocol::Ssh | Protocol::Sftp | Protocol::Scp)
@@ -34,14 +44,33 @@ pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
 }
 
 /// The decrypted credentials and target host key policy of one SSH session.
-pub(super) struct SshInjection {
+pub(crate) struct SshInjection {
     credentials: MappedCredentials,
     host_key_policy: HostKeyPolicy,
+    /// The session's KDC, which gives the client tickets for the Gateway as `host/<host>`.
+    kdc: Option<SessionKdc>,
+    target_host: String,
 }
 
 impl SshInjection {
-    pub(super) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
+    /// The injection of the session `jti` to `target`, the token's destination, whose host the
+    /// client names in the service principal it asks a ticket for.
+    pub(crate) fn from_entry(
+        entry: &ProvisioningEntry,
+        registry: &SyntheticKdcRegistry,
+        jti: Uuid,
+        target: &TargetAddr,
+    ) -> anyhow::Result<Self> {
         let credentials = MappedCredentials::from_entry(entry)?;
+        // The acceptor checks one service principal, so the KDC issues tickets for that one only.
+        let kdc = SessionKdc::checkout(
+            entry,
+            registry,
+            jti,
+            &credentials,
+            target.host(),
+            vec![vec![SERVICE.to_owned(), target.host().to_owned()]],
+        )?;
 
         let host_key_policy = match entry
             .connection_options
@@ -55,13 +84,15 @@ impl SshInjection {
         Ok(Self {
             credentials,
             host_key_policy,
+            kdc,
+            target_host: target.host().to_owned(),
         })
     }
 }
 
 /// The Gateway's SSH host key, loaded from the data directory or generated and saved there on
 /// first use.
-pub(super) async fn gateway_host_key() -> anyhow::Result<UserKey> {
+pub(crate) async fn gateway_host_key() -> anyhow::Result<UserKey> {
     static HOST_KEY: OnceCell<UserKey> = OnceCell::const_new();
 
     HOST_KEY
@@ -116,7 +147,7 @@ fn create_private_file(path: &Utf8Path) -> io::Result<std::fs::File> {
 }
 
 /// Runs the SSH session between `client` and the target reached through `target`.
-pub(super) async fn relay<C, T>(client: C, target: T, injection: SshInjection, host_key: UserKey) -> anyhow::Result<()>
+pub(crate) async fn relay<C, T>(client: C, target: T, injection: SshInjection, host_key: UserKey) -> anyhow::Result<()>
 where
     C: AsyncRead + AsyncWrite + Send + Unpin,
     T: ProxyStream + 'static,
@@ -124,6 +155,13 @@ where
     let mut config = ServerConfig::new(host_key);
     config.software_version = SOFTWARE_VERSION.to_owned();
     config.auth_methods = vec!["password".to_owned()];
+    if let Some(kdc) = &injection.kdc {
+        config.kerberos = Some(KerberosAcceptorSettings::new(
+            injection.target_host.clone(),
+            Zeroizing::new(kdc.acceptor_key()),
+        ));
+        config.auth_methods.insert(0, "gssapi-with-mic".to_owned());
+    }
 
     let filter = InjectionFilter {
         injection,
@@ -135,6 +173,16 @@ where
         .context("SSH relay")
 }
 
+/// Whether `principal` (`user@REALM`, from a verified ticket) is the proxy account.
+fn is_proxy_principal(credentials: &MappedCredentials, principal: &str) -> bool {
+    let (proxy_username, _) = credentials.proxy_credential();
+    let account = |name: &str| {
+        let name = name.rsplit_once('\\').map_or(name, |(_, user)| user);
+        name.split_once('@').map_or(name, |(user, _)| user).to_ascii_lowercase()
+    };
+    account(principal) == account(proxy_username)
+}
+
 struct InjectionFilter {
     injection: SshInjection,
     /// The target connection, until a login spends it.
@@ -143,18 +191,25 @@ struct InjectionFilter {
 
 impl ProxyFilter for InjectionFilter {
     async fn authenticate(&mut self, user: &str, attempt: &AuthAttempt) -> Option<Upstream> {
-        let AuthAttempt::Password(password) = attempt else {
-            debug!(
-                method = attempt.method(),
-                "Refused an SSH login method other than password"
-            );
-            return None;
-        };
-
         let injection = &self.injection;
 
-        if !injection.credentials.is_proxy_credential(user, password) {
-            debug!("Refused an SSH login with a credential other than the proxy credential");
+        let proven = match attempt {
+            AuthAttempt::Password(password) => injection.credentials.is_proxy_credential(user, password),
+            // The session's KDC issues tickets for the proxy account only: check the name all the same.
+            AuthAttempt::GssapiWithMic { principal } => is_proxy_principal(&injection.credentials, principal),
+            attempt => {
+                debug!(
+                    method = attempt.method(),
+                    "Refused an SSH login method other than password or Kerberos"
+                );
+                return None;
+            }
+        };
+        if !proven {
+            debug!(
+                method = attempt.method(),
+                "Refused an SSH login with a credential other than the proxy credential"
+            );
             return None;
         }
 
