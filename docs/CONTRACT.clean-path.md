@@ -143,6 +143,7 @@ Connections of the same provisioning keep the same KDC, so tickets a client cach
 <a id="fwd-injection"></a>
 The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `ssh`, `sftp`, `scp`, `tds`, `ldap`, `ldaps`, `msrpc`, `smb`, `winrm-http` and `winrm-https` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
 A mapping for another `jet_ap` refuses the WebSocket upgrade with 403, so a session whose credentials were provisioned never connects without injection.
+An association token opens one WebSocket on these routes: the same token again is refused, unless its `jet_reuse` claim gives a window in seconds, within which a new WebSocket from the same client address may use it after the previous one closed, as long as the session was not killed. A client that recovers a dropped session on a new WebSocket therefore needs a token with `jet_reuse`, or a new token.
 
 <a id="ssh-injection"></a>
 ### SSH

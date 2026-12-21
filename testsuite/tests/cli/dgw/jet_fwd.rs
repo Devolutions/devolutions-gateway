@@ -2340,3 +2340,120 @@ async fn ldap_injection_binds_to_an_ldaps_target_through_jet_fwd_tls() -> anyhow
     );
     Ok(())
 }
+
+/// A TCP target on loopback that echoes every connection, and its address.
+async fn echo_target() -> anyhow::Result<std::net::SocketAddr> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = socket.split();
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            });
+        }
+    });
+    Ok(address)
+}
+
+/// Opens the forwarding WebSocket at `url`, checks that the target echoes through it, and closes it.
+async fn echo_once(url: &str) -> anyhow::Result<()> {
+    let mut stream = websocket(url).await?.into_inner();
+    stream.write_all(b"ping").await?;
+    let mut echoed = [0u8; 4];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut echoed)).await??;
+    anyhow::ensure!(&echoed == b"ping", "the target echoes through the Gateway");
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// A Gateway that validates tokens against a provisioner key of its own, and that key, for tests of
+/// token reuse, which the Gateway checks only on validated tokens.
+async fn start_validating_gateway() -> anyhow::Result<(
+    testsuite::dgw_config::DgwConfigHandle,
+    tokio::process::Child,
+    picky::key::PrivateKey,
+)> {
+    let key = picky::key::PrivateKey::generate_rsa(2048)?;
+    let public_key_data = format!("m{}", BASE64_STANDARD.encode(key.to_public_key()?.to_der()?));
+    let config_handle = testsuite::dgw_config::DgwConfig::builder()
+        .provisioner_public_key_data(public_key_data)
+        .build()
+        .init()
+        .context("init config")?;
+    let mut process = testsuite::cli::dgw_tokio_cmd()
+        .env("DGATEWAY_CONFIG_PATH", config_handle.config_dir())
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .context("start Devolutions Gateway")?;
+    testsuite::cli::wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
+    Ok((config_handle, process, key))
+}
+
+/// The `/jet/fwd/tcp` URL of a session to `target`, with a token signed by `key` that allows
+/// `jet_reuse` seconds of reuse, if any.
+fn fwd_tcp_url(
+    http_port: u16,
+    key: &picky::key::PrivateKey,
+    target: std::net::SocketAddr,
+    jet_reuse: Option<u32>,
+) -> anyhow::Result<String> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut claims = serde_json::json!({
+        "dst_hst": target.to_string(),
+        "exp": now + 3600,
+        "iat": now,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "tds",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": now - 1,
+    });
+    if let Some(seconds) = jet_reuse {
+        claims["jet_reuse"] = seconds.into();
+    }
+    let token = picky::jose::jwt::CheckedJwtSig::new_with_cty(picky::jose::jws::JwsAlg::RS256, "ASSOCIATION", claims)
+        .encode(key)?;
+    Ok(format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §Credential injection
+#[tokio::test]
+async fn jet_fwd_refuses_an_association_token_a_second_time_without_jet_reuse() -> anyhow::Result<()> {
+    let target = echo_target().await?;
+    let (config_handle, _process, key) = start_validating_gateway().await?;
+    let url = fwd_tcp_url(config_handle.http_port(), &key, target, None)?;
+    echo_once(&url).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let second = echo_once(&url).await;
+
+    assert!(second.is_err(), "the Gateway accepted the same token a second time");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §Credential injection
+#[tokio::test]
+async fn jet_fwd_accepts_an_association_token_again_within_its_jet_reuse_window() -> anyhow::Result<()> {
+    let target = echo_target().await?;
+    let (config_handle, _process, key) = start_validating_gateway().await?;
+    let url = fwd_tcp_url(config_handle.http_port(), &key, target, Some(60))?;
+    echo_once(&url).await?;
+
+    // The Gateway records the disconnection once it has seen the session end.
+    let mut second = Err(anyhow::anyhow!("not tried"));
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        second = echo_once(&url).await;
+        if second.is_ok() {
+            break;
+        }
+    }
+
+    second.context("the same token on a new WebSocket")?;
+    Ok(())
+}
