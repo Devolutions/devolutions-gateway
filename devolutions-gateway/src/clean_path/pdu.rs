@@ -47,6 +47,8 @@ pub struct Response {
     pub tds_prelogin_response: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_injection: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "base64_opt")]
+    pub ssh_host_key: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorInfo>,
 }

@@ -264,6 +264,366 @@ async fn live_ldap_starttls_reads_the_root_dse() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+#[tokio::test]
+async fn ssh_injection_logs_in_to_the_target_with_the_target_credential() -> anyhow::Result<()> {
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ssh");
+    provision(config_handle.http_port(), &token, Some(&target.fingerprint())).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["credential_injection"], true);
+    assert!(response.get("server_cert_chain").is_none());
+    let gateway_host_key = BASE64_STANDARD.decode(response["ssh_host_key"].as_str().context("ssh_host_key")?)?;
+
+    let ssh = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_tokio::Client::connect_stream(
+            client.into_stream(),
+            ssh_config(PROXY_PASSWORD, sha256(&gateway_host_key)),
+        ),
+    )
+    .await
+    .context("SSH login timed out")?
+    .context("SSH login through the Gateway")?;
+    let output = tokio::time::timeout(TIMEOUT, ssh.exec("echo injected")).await??;
+
+    assert_eq!(output.stdout, b"injected\n");
+    assert_eq!(output.exit_status, Some(0));
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+#[tokio::test]
+async fn ssh_injection_refuses_a_password_other_than_the_proxy_password() -> anyhow::Result<()> {
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ssh");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    let gateway_host_key = BASE64_STANDARD.decode(response["ssh_host_key"].as_str().context("ssh_host_key")?)?;
+
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_tokio::Client::connect_stream(
+            client.into_stream(),
+            ssh_config(TARGET_PASSWORD, sha256(&gateway_host_key)),
+        ),
+    )
+    .await
+    .context("SSH login timed out")?;
+
+    assert!(result.is_err(), "the target password must not log in to the Gateway");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+#[tokio::test]
+async fn ssh_injection_refuses_a_target_whose_host_key_is_not_the_provisioned_one() -> anyhow::Result<()> {
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ssh");
+    let other_key = format!("SHA256:{}", BASE64_STANDARD_NO_PAD.encode([0u8; 32]));
+    provision(config_handle.http_port(), &token, Some(&other_key)).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    let gateway_host_key = BASE64_STANDARD.decode(response["ssh_host_key"].as_str().context("ssh_host_key")?)?;
+
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_tokio::Client::connect_stream(
+            client.into_stream(),
+            ssh_config(PROXY_PASSWORD, sha256(&gateway_host_key)),
+        ),
+    )
+    .await
+    .context("SSH login timed out")?;
+
+    assert!(
+        result.is_err(),
+        "the login must fail when the target host key does not match"
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+#[tokio::test]
+async fn ssh_injection_presents_the_same_host_key_to_every_session() -> anyhow::Result<()> {
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+
+    let mut host_keys = Vec::new();
+    for _ in 0..2 {
+        let token = association_token(&format!("127.0.0.1:{}", target.port), "sftp");
+        provision(config_handle.http_port(), &token, None).await?;
+        let mut client = Client::connect(config_handle.http_port()).await?;
+        client
+            .send_request(
+                &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+                &[],
+            )
+            .await?;
+        let response = client.read_response().await?;
+        host_keys.push(response["ssh_host_key"].as_str().context("ssh_host_key")?.to_owned());
+    }
+
+    assert_eq!(host_keys[0], host_keys[1]);
+    assert!(
+        config_handle.config_dir().join("ssh_host_ed25519_key").exists(),
+        "the host key is kept in the data directory"
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+#[tokio::test]
+async fn ssh_injection_with_a_security_mode_other_than_none_is_malformed() -> anyhow::Result<()> {
+    let target = SshTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "ssh");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "tls" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 400);
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+#[tokio::test]
+async fn mapping_for_a_protocol_without_injection_is_forbidden() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{port}"), "unknown");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 403);
+    Ok(())
+}
+
+const PROXY_USERNAME: &str = "proxy-user";
+const PROXY_PASSWORD: &str = "proxy-secret";
+const TARGET_USERNAME: &str = "target-user";
+const TARGET_PASSWORD: &str = "target-secret";
+
+/// Scope token for `/jet/preflight`; token validation is disabled, so the signature is fake.
+fn preflight_token() -> String {
+    let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT","cty":"SCOPE"}"#);
+    let body = serde_json::json!({
+        "scope": "gateway.preflight",
+        "exp": 9999999999u64,
+        "nbf": 0,
+        "jti": uuid::Uuid::new_v4().to_string(),
+    });
+    format!("{header}.{}.ZHVtbXk", BASE64_URL_SAFE_NO_PAD.encode(body.to_string()))
+}
+
+/// Provisions the proxy and target credentials for `token`, and the target host key fingerprint when given.
+async fn provision(http_port: u16, token: &str, ssh_host_key_sha256: Option<&str>) -> anyhow::Result<()> {
+    provision_target(
+        http_port,
+        token,
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        ssh_host_key_sha256,
+    )
+    .await
+}
+
+/// [`provision`] with the given target credential.
+async fn provision_target(
+    http_port: u16,
+    token: &str,
+    (target_username, target_password): (&str, &str),
+    ssh_host_key_sha256: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut operations = vec![serde_json::json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "kind": "provision-credentials",
+        "token": token,
+        "proxy_credential": { "kind": "username-password", "username": PROXY_USERNAME, "password": PROXY_PASSWORD },
+        "target_credential": { "kind": "username-password", "username": target_username, "password": target_password },
+        "time_to_live": 300,
+    })];
+    if let Some(fingerprint) = ssh_host_key_sha256 {
+        operations.push(serde_json::json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "kind": "provision-connection-options",
+            "token": token,
+            "connection_options": { "ssh_host_key_sha256": fingerprint },
+            "time_to_live": 300,
+        }));
+    }
+
+    let outputs: Vec<serde_json::Value> = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{http_port}/jet/preflight"))
+        .bearer_auth(preflight_token())
+        .json(&operations)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    for output in outputs {
+        anyhow::ensure!(output["kind"] == "ack", "preflight operation failed: {output}");
+    }
+    Ok(())
+}
+
+fn ssh_config(password: &str, gateway_host_key_sha256: Vec<u8>) -> ironssh_tokio::Config {
+    ironssh_tokio::Config::new(
+        ironssh_tokio::Credentials::password(PROXY_USERNAME, password),
+        ironssh_tokio::HostKeyPolicy::Sha256Fingerprints(vec![gateway_host_key_sha256]),
+    )
+}
+
+fn sha256(data: &[u8]) -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(data).to_vec()
+}
+
+/// An SSH server accepting the target credential, whose sessions answer `echo X` with `X`.
+struct SshTarget {
+    port: u16,
+    host_key: ironssh_tokio::UserKey,
+}
+
+impl SshTarget {
+    async fn start() -> anyhow::Result<Self> {
+        let host_key = ironssh_tokio::UserKey::from_picky(picky::ssh::SshPrivateKey::generate_ed25519(None, None)?)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let key = host_key.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut config = ironssh_connector::ServerConfig::new(key.clone());
+                config
+                    .passwords
+                    .push((TARGET_USERNAME.to_owned(), TARGET_PASSWORD.to_owned()));
+                tokio::spawn(serve_ssh(socket, config));
+            }
+        });
+        Ok(Self { port, host_key })
+    }
+
+    /// The host key fingerprint as OpenSSH prints it.
+    fn fingerprint(&self) -> String {
+        format!(
+            "SHA256:{}",
+            BASE64_STANDARD_NO_PAD.encode(sha256(self.host_key.public_key_blob()))
+        )
+    }
+}
+
+async fn serve_ssh(mut socket: TcpStream, config: ironssh_connector::ServerConfig) -> anyhow::Result<()> {
+    let mut server = ironssh_connector::ServerConnector::new(config)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        while let Some(event) = server.poll_event() {
+            if let ironssh_connector::ServerEvent::Exec { channel, command } = event {
+                let argument = command.strip_prefix("echo ").unwrap_or_default();
+                server.send_data(channel, format!("{argument}\n").as_bytes())?;
+                server.exit_status(channel, 0)?;
+                server.close(channel)?;
+            }
+        }
+        let output = server.take_output();
+        if !output.is_empty() {
+            socket.write_all(&output).await?;
+        }
+        let n = socket.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        server.receive(&buf[..n])?;
+    }
+}
+
+/// Live SSH login with credential injection, skipped unless `DGW_TEST_SSH_TARGET` names an SSH server as
+/// `host:22`; the target credential comes from `DGW_TEST_SSH_USERNAME` and `DGW_TEST_SSH_PASSWORD`.
+// oracle: contract docs/CONTRACT.clean-path.md §ssh-injection
+#[tokio::test]
+async fn live_ssh_injection_runs_a_command_on_the_target() -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_SSH_TARGET"),
+        std::env::var("DGW_TEST_SSH_USERNAME"),
+        std::env::var("DGW_TEST_SSH_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_SSH_TARGET, DGW_TEST_SSH_USERNAME or DGW_TEST_SSH_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target, "ssh");
+    provision_target(config_handle.http_port(), &token, (&username, &password), None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    let gateway_host_key = BASE64_STANDARD.decode(response["ssh_host_key"].as_str().context("ssh_host_key")?)?;
+    let ssh = tokio::time::timeout(
+        TIMEOUT,
+        ironssh_tokio::Client::connect_stream(
+            client.into_stream(),
+            ssh_config(PROXY_PASSWORD, sha256(&gateway_host_key)),
+        ),
+    )
+    .await
+    .context("SSH login timed out")?
+    .context("SSH login through the Gateway")?;
+    let output = tokio::time::timeout(TIMEOUT, ssh.exec("whoami")).await??;
+
+    assert_eq!(output.exit_status, Some(0));
+    assert!(!output.stdout.is_empty());
+    Ok(())
+}
+
 async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
     let config_handle = DgwConfig::builder()
         .disable_token_validation(true)
@@ -321,12 +681,17 @@ fn token(port: u16) -> String {
 
 /// An unsigned association token for `target`.
 fn token_for(target: &str) -> String {
+    association_token(target, "unknown")
+}
+
+/// An unsigned association token for `target` and the application protocol `jet_ap`.
+fn association_token(target: &str, jet_ap: &str) -> String {
     let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT","cty":"ASSOCIATION"}"#);
     let body = serde_json::json!({
         "dst_hst": target,
         "exp": 9999999999u64,
         "jet_aid": SESSION_ID,
-        "jet_ap": "unknown",
+        "jet_ap": jet_ap,
         "jet_cm": "fwd",
         "jet_rec": "none",
         "jti": uuid::Uuid::new_v4().to_string(),
@@ -384,6 +749,44 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Turns the client into a byte stream for the protocol that runs over the relay.
+    fn into_stream(self) -> tokio::io::DuplexStream {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let Self { ws, buf } = self;
+            let (mut ws_tx, mut ws_rx) = ws.split();
+            let (mut reader, mut writer) = tokio::io::split(ours);
+
+            let to_gateway = async {
+                let mut chunk = vec![0u8; 16 * 1024];
+                loop {
+                    let n = reader.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    ws_tx.send(Message::Binary(chunk[..n].to_vec().into())).await?;
+                }
+                ws_tx.close().await?;
+                anyhow::Ok(())
+            };
+            let from_gateway = async {
+                writer.write_all(&buf).await?;
+                while let Some(message) = ws_rx.next().await {
+                    match message? {
+                        Message::Binary(data) => writer.write_all(&data).await?,
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+                writer.shutdown().await?;
+                anyhow::Ok(())
+            };
+
+            let _ = tokio::join!(to_gateway, from_gateway);
+        });
+        theirs
     }
 
     async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {

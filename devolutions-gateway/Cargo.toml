@@ -47,6 +47,8 @@ ironrdp-rdcleanpath = "0.3"
 ironrdp-tokio = "0.13"
 ironrdp-connector = "0.13"
 ironrdp-acceptor = "0.13"
+ironssh-tokio = { path = "../../ironssh/crates/ironssh-tokio" }
+ironssh-pdu = { path = "../../ironssh/crates/ironssh-pdu" }
 ceviche = "0.8"
 picky-krb = "0.13"
 kdc = "0.2"
@@ -79,7 +81,7 @@ bitflags = "2.9"
 rand = "0.10"
 
 # Security, crypto…
-picky = { version = "7.0.0-rc.31", default-features = false, features = ["jose", "x509", "pkcs12", "time_conversion"] }
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["jose", "x509", "pkcs12", "time_conversion", "ssh"] }
 zeroize = { version = "1.8", features = ["derive"] }
 chacha20poly1305 = "0.10"
 secrecy = { version = "0.10", features = ["serde"] }
@@ -87,6 +89,7 @@ multibase = "0.9"
 argon2 = { version = "0.5", features = ["std"] }
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 sha2 = "0.10"
+subtle = "2.6"
 hex = "0.4"
 rustls-native-certs = "0.8"
 

@@ -58,6 +58,7 @@ A success response has these members.
 | `server_cert_chain` | array of strings | present exactly when the Gateway performed a TLS handshake with the target and credential injection is inactive | base64 of each certificate of the target certificate chain |
 | `tds_prelogin_response` | string | present exactly when `security` is `tds-prelogin` | base64 of the target's PRELOGIN response message, as received |
 | `credential_injection` | boolean | required | `true` when the Gateway terminates the application protocol's authentication for this session |
+| `ssh_host_key` | string | present exactly when `credential_injection` is `true` and `jet_ap` is an SSH protocol | base64 of the public host key blob ([RFC 4253] §6.6) the Gateway presents to the client in the SSH session |
 
 An error response has `version` and `error`, and no other member.
 `error` is an object with `kind`, `code` and an optional `message` string for logs, never for program decisions.
@@ -76,6 +77,7 @@ After a success response the relay starts.
 
 When several failures apply, the response reports the first of these that applies: a malformed or oversized request (`http` 400), a missing or invalid token (`http` 401), a token that is not an association token or whose `jet_cm` is not `fwd` (`http` 403), a failed connection to every target (`wsa`), a refused security mode (`http` 502 or `tls-alert`).
 A request whose `version` is not `1` is malformed.
+A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
 
 <a id="security-modes"></a>
 ## Security modes
@@ -130,6 +132,28 @@ When the provisioning store holds a credential mapping for the token's `jti`, an
 The response then has `credential_injection` `true` and no `server_cert_chain`.
 When the provisioning store holds a mapping for a `jet_ap` for which the Gateway does not inject credentials, the handshake fails with `http` 403 rather than connect without injection.
 
+<a id="ssh-injection"></a>
+### SSH
+
+The Gateway injects credentials for `jet_ap` `ssh`, `sftp` and `scp`.
+The request's `security` must be `none`: SSH protects itself, and any other mode is malformed (`http` 400).
+
+After the response the client runs an SSH session with the Gateway over the WebSocket.
+The Gateway presents the Ed25519 host key named by `ssh_host_key`: a client that trusts the Gateway's WebSocket endpoint checks the SSH host key against it instead of a `known_hosts` entry.
+The Gateway keeps that key in its data directory, so it stays the same across sessions and restarts.
+
+The client logs in with the `password` method, as the proxy credential's username with its password.
+Any other username, password or method is refused as a failed login, and the client may try again.
+On an accepted login the Gateway logs in to the target with the target credential over the connection it opened before the response.
+When that login fails, the client's attempt is refused as a failed login and no further attempt is accepted, since the target connection is spent.
+
+The Gateway checks the target's host key against the provisioned connection option `ssh_host_key_sha256`, written as OpenSSH prints it (`SHA256:` followed by the unpadded base64 of the SHA-256 digest of the public host key blob).
+Without that option it accepts any target host key.
+A key that does not match ends the target login, which the client sees as a failed login.
+
+Channels, requests and data then go through as in a direct SSH session.
+
+[RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
 [RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
 [MS-TDS]: https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/b46a581a-39de-4745-b076-ec4dbb7d13ec

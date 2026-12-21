@@ -4,10 +4,12 @@ use url::Url;
 ///
 /// `krb_kdc` is validated as a URL at construction — supported scheme, host, explicit port, and no
 /// userinfo/path/query/fragment — so CredSSP can use it directly without re-checking or failing late.
+/// `ssh_host_key_sha256` is decoded at construction for the same reason.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawTargetConnectionOptions")]
 pub(crate) struct TargetConnectionOptions {
     krb_kdc: Option<Url>,
+    ssh_host_key_sha256: Option<[u8; 32]>,
 }
 
 impl TargetConnectionOptions {
@@ -16,12 +18,35 @@ impl TargetConnectionOptions {
             Some(raw) => Some(parse_krb_kdc(raw)?),
             None => None,
         };
-        Ok(Self { krb_kdc })
+        Ok(Self {
+            krb_kdc,
+            ssh_host_key_sha256: None,
+        })
     }
 
     pub(crate) fn krb_kdc(&self) -> Option<&Url> {
         self.krb_kdc.as_ref()
     }
+
+    /// The SHA-256 digest of the target's SSH public host key blob, when pinned.
+    pub(crate) fn ssh_host_key_sha256(&self) -> Option<&[u8; 32]> {
+        self.ssh_host_key_sha256.as_ref()
+    }
+}
+
+/// Decodes an SSH host key fingerprint written as OpenSSH prints it: `SHA256:` followed by the
+/// unpadded base64 of the digest.
+fn parse_ssh_host_key_sha256(raw: &str) -> Result<[u8; 32], InvalidConnectionOptions> {
+    use base64::Engine as _;
+
+    let invalid = || InvalidConnectionOptions::SshHostKeyFingerprint(raw.to_owned());
+
+    let encoded = raw.strip_prefix("SHA256:").ok_or_else(invalid)?;
+    let digest = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(encoded.trim_end_matches('='))
+        .map_err(|_| invalid())?;
+
+    <[u8; 32]>::try_from(digest).map_err(|_| invalid())
 }
 
 pub(crate) fn is_supported_krb_kdc_scheme(scheme: &str) -> bool {
@@ -78,17 +103,33 @@ pub(crate) enum InvalidKdcAddr {
     UnexpectedComponents(String),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InvalidConnectionOptions {
+    #[error(transparent)]
+    Kdc(#[from] InvalidKdcAddr),
+    #[error("ssh host key fingerprint is not `SHA256:` followed by a base64 SHA-256 digest: {0}")]
+    SshHostKeyFingerprint(String),
+}
+
 #[derive(Deserialize)]
 struct RawTargetConnectionOptions {
     #[serde(default)]
     krb_kdc: Option<String>,
+    #[serde(default)]
+    ssh_host_key_sha256: Option<String>,
 }
 
 impl TryFrom<RawTargetConnectionOptions> for TargetConnectionOptions {
-    type Error = InvalidKdcAddr;
+    type Error = InvalidConnectionOptions;
 
     fn try_from(raw: RawTargetConnectionOptions) -> Result<Self, Self::Error> {
-        Self::new(raw.krb_kdc.as_deref())
+        let mut options = Self::new(raw.krb_kdc.as_deref())?;
+        options.ssh_host_key_sha256 = raw
+            .ssh_host_key_sha256
+            .as_deref()
+            .map(parse_ssh_host_key_sha256)
+            .transpose()?;
+        Ok(options)
     }
 }
 
@@ -162,6 +203,35 @@ mod tests {
                 error.to_string().contains("must not include"),
                 "unexpected error for {krb_kdc}: {error}"
             );
+        }
+    }
+
+    // oracle: reference OpenSSH ssh-keygen -l: `SHA256:` + unpadded base64 of the digest.
+    #[test]
+    fn ssh_host_key_fingerprint_is_decoded_from_the_openssh_form() {
+        let options: TargetConnectionOptions = serde_json::from_value(serde_json::json!({
+            "ssh_host_key_sha256": "SHA256:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        }))
+        .expect("fingerprint should deserialize");
+
+        let expected: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).expect("i < 32"));
+        assert_eq!(options.ssh_host_key_sha256(), Some(&expected));
+        assert!(options.krb_kdc().is_none());
+    }
+
+    // oracle: reference OpenSSH ssh-keygen -l: `SHA256:` + unpadded base64 of the 32-byte digest.
+    #[test]
+    fn ssh_host_key_fingerprint_without_its_algorithm_or_of_the_wrong_length_is_rejected() {
+        for fingerprint in [
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "MD5:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            "SHA256:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg",
+            "SHA256:not base64!",
+        ] {
+            let result = serde_json::from_value::<TargetConnectionOptions>(serde_json::json!({
+                "ssh_host_key_sha256": fingerprint,
+            }));
+            assert!(result.is_err(), "{fingerprint} should be rejected");
         }
     }
 

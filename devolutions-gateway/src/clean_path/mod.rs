@@ -7,6 +7,7 @@ pub mod pdu;
 
 mod audit;
 mod ldap;
+mod ssh;
 mod tds;
 
 use std::io;
@@ -15,6 +16,7 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as _;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls;
 
@@ -120,6 +122,7 @@ pub async fn handle(
         server_addr,
         selected_target,
         response,
+        injection,
     } = prepared;
 
     let traffic = traffic.expect("INVARIANT: prepare records the traffic item once connected");
@@ -141,22 +144,37 @@ pub async fn handle(
         .filtering_policy(claims.jet_flt)
         .build();
 
-    info!("Clean path forwarding");
+    let disconnect_interest = DisconnectInterest::from_reconnection_policy(claims.jet_reuse);
 
-    let result = Proxy::builder()
-        .conf(ctx.conf)
-        .session_info(info)
-        .address_a(client_addr)
-        .transport_a(client_stream)
-        .address_b(server_addr)
-        .transport_b(session)
-        .sessions(ctx.sessions)
-        .subscriber_tx(ctx.subscriber_tx)
-        .disconnect_interest(DisconnectInterest::from_reconnection_policy(claims.jet_reuse))
-        .build()
-        .select_dissector_and_forward()
-        .await
-        .context("clean path traffic proxying failed");
+    let result = match injection {
+        Some(Injection::Ssh { injection, host_key }) => {
+            info!("Clean path SSH session with credential injection");
+            run_session(
+                &ctx,
+                info,
+                disconnect_interest,
+                ssh::relay(client_stream, session, injection, host_key),
+            )
+            .await
+        }
+        None => {
+            info!("Clean path forwarding");
+            Proxy::builder()
+                .conf(Arc::clone(&ctx.conf))
+                .session_info(info)
+                .address_a(client_addr)
+                .transport_a(client_stream)
+                .address_b(server_addr)
+                .transport_b(session)
+                .sessions(ctx.sessions.clone())
+                .subscriber_tx(ctx.subscriber_tx.clone())
+                .disconnect_interest(disconnect_interest)
+                .build()
+                .select_dissector_and_forward()
+                .await
+                .context("clean path traffic proxying failed")
+        }
+    };
 
     let outcome = if result.is_ok() {
         audit::Outcome::Normal
@@ -168,12 +186,59 @@ pub async fn handle(
     result
 }
 
+/// Registers the session for its lifetime, so it is listed and can be killed, and runs `relay`.
+async fn run_session(
+    ctx: &CleanPathContext,
+    info: SessionInfo,
+    disconnect_interest: Option<DisconnectInterest>,
+    relay: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let session_id = info.id;
+    let notify_kill = Arc::new(Notify::new());
+
+    crate::session::add_session_in_progress(
+        &ctx.sessions,
+        &ctx.subscriber_tx,
+        info,
+        Arc::clone(&notify_kill),
+        disconnect_interest,
+    )
+    .await?;
+
+    let result = tokio::select! {
+        result = relay => result,
+        () = notify_kill.notified() => Ok(()),
+    };
+
+    crate::session::remove_session_in_progress(&ctx.sessions, &ctx.subscriber_tx, session_id).await?;
+
+    result
+}
+
+/// How the Gateway takes part in the application protocol's authentication.
+enum Injection {
+    Ssh {
+        injection: ssh::SshInjection,
+        host_key: ironssh_tokio::UserKey,
+    },
+}
+
+impl Injection {
+    /// The public host key blob the Gateway presents to the client, for an SSH session.
+    fn ssh_host_key(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Ssh { host_key, .. } => Some(host_key.public_key_blob().to_vec()),
+        }
+    }
+}
+
 struct Prepared {
     claims: AssociationTokenClaims,
     session: TargetSession,
     server_addr: SocketAddr,
     selected_target: TargetAddr,
     response: Response,
+    injection: Option<Injection>,
 }
 
 async fn prepare(
@@ -194,12 +259,11 @@ async fn prepare(
 
     // A provisioned credential mapping means the provisioner expects credential injection:
     // connecting without it would expose the target credential's absence to the client instead.
-    if ctx.provisioning.mapping_status(claims.jti) == MappingStatus::Available {
-        return Err(HandshakeError::Forbidden(anyhow::anyhow!(
-            "credential injection is not available for application protocol {}",
-            claims.jet_ap
-        )));
-    }
+    let injection = if ctx.provisioning.mapping_status(claims.jti) == MappingStatus::Available {
+        Some(prepare_injection(ctx, &request, &claims).await?)
+    } else {
+        None
+    };
 
     let ConnectionMode::Fwd { targets, .. } = &claims.jet_cm else {
         unreachable!("authorize accepts only the fwd connection mode");
@@ -227,12 +291,15 @@ async fn prepare(
     let (session, server_cert_chain, tds_prelogin_response) =
         secure(&request, leg, &selected_target, claims.cert_thumb256.as_ref()).await?;
 
+    let ssh_host_key = injection.as_ref().and_then(Injection::ssh_host_key);
+
     let response = Response {
         version: pdu::VERSION,
         server_addr: Some(server_addr.to_string()),
         server_cert_chain,
         tds_prelogin_response,
-        credential_injection: Some(false),
+        credential_injection: Some(injection.is_some()),
+        ssh_host_key,
         error: None,
     };
 
@@ -242,7 +309,37 @@ async fn prepare(
         server_addr,
         selected_target,
         response,
+        injection,
     })
+}
+
+async fn prepare_injection(
+    ctx: &CleanPathContext,
+    request: &Request,
+    claims: &AssociationTokenClaims,
+) -> Result<Injection, HandshakeError> {
+    if !ssh::injects(&claims.jet_ap) {
+        return Err(HandshakeError::Forbidden(anyhow::anyhow!(
+            "credential injection is not available for application protocol {}",
+            claims.jet_ap
+        )));
+    }
+
+    if request.security != Security::None {
+        return Err(HandshakeError::BadRequest(anyhow::anyhow!(
+            "credential injection for application protocol {} requires security mode none",
+            claims.jet_ap
+        )));
+    }
+
+    let entry = ctx
+        .provisioning
+        .get_mapping(claims.jti, &request.token)
+        .map_err(HandshakeError::Forbidden)?;
+    let injection = ssh::SshInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+    let host_key = ssh::gateway_host_key().await.map_err(HandshakeError::Internal)?;
+
+    Ok(Injection::Ssh { injection, host_key })
 }
 
 async fn authorize(

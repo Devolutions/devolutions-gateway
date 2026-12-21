@@ -493,6 +493,11 @@ struct TargetConnectionOptions {
     ///
     /// Format: `<scheme>://<host>:<port>` (port is required). Supported schemes are `tcp` and `udp`.
     krb_kdc: Option<String>,
+    /// SHA-256 fingerprint of the target's SSH host key, which the Gateway checks when it injects
+    /// credentials into an SSH session.
+    ///
+    /// Format: as OpenSSH prints it, `SHA256:` followed by the unpadded base64 of the digest.
+    ssh_host_key_sha256: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
