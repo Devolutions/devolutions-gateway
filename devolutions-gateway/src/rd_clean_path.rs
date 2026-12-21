@@ -738,7 +738,7 @@ fn io_to_rdcleanpath_err(err: &io::Error) -> RDCleanPathPdu {
 #[expect(dead_code, non_camel_case_types, clippy::upper_case_acronyms)]
 #[repr(u16)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WsaError {
+pub(crate) enum WsaError {
     WSA_INVALID_HANDLE = 6,
     WSA_NOT_ENOUGH_MEMORY = 8,
     WSA_INVALID_PARAMATER = 87,

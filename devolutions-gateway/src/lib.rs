@@ -14,6 +14,7 @@ pub mod openapi;
 
 pub mod api;
 pub mod artifacts;
+pub mod clean_path;
 pub mod cli;
 pub mod config;
 pub mod credential;

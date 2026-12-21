@@ -1,0 +1,135 @@
+# Clean path handshake
+
+The clean path handshake lets a client that can only open a WebSocket, such as a browser, reach a TCP target through Devolutions Gateway while the Gateway performs the target's transport security and reports what it saw.
+Parties: Devolutions Gateway, the server; any client of an application protocol over the Gateway, such as a WebAssembly LDAP, SQL Server, SSH or WS-Management client, or a native client.
+RDP has its own handshake, RDCleanPath on `/jet/rdp`, and is out of scope.
+
+<a id="definitions"></a>
+## Definitions
+
+**Target**: the TCP endpoint the association token names in `dst_hst`, or else the first `dst_alt` that accepts a connection.
+
+**Security mode**: what the Gateway does on the target connection before the relay starts, one of the values of [`security`](#request).
+
+**Target certificate chain**: the certificates the target sent in its TLS `Certificate` message, in the order received, leaf first, each as its DER encoding.
+
+**Relay**: the phase after the response, in which the Gateway copies the client's bytes to the target session and the target session's bytes to the client.
+
+**Target session**: the TCP connection to the target, wrapped in the TLS session the Gateway established when the security mode performed one.
+
+<a id="route"></a>
+## Route
+
+The client opens a WebSocket with `GET /jet/cleanpath` on any Gateway HTTP listener.
+The upgrade request carries no token; the Gateway authorizes from the request PDU.
+After the upgrade, binary messages carry one byte stream in each direction, and message boundaries carry no meaning.
+The Gateway ignores text messages.
+
+<a id="framing"></a>
+## Framing
+
+A PDU is a 4-byte unsigned big-endian length `N` followed by `N` bytes of a UTF-8 JSON object.
+The first bytes from the client are one request PDU, and the first bytes from the Gateway are one response PDU.
+A request with `N` greater than 65536 is rejected with error `http` 400 before its body is read.
+A response is at most 1048576 bytes after the length.
+Bytes the client sends after the request PDU belong to the relay: the Gateway delivers them to the target session after the response, in order, so a client may send its first protocol bytes without waiting for the response.
+Unknown JSON members in a request or a response are ignored by the receiver.
+
+<a id="request"></a>
+## Request
+
+| Member | Type | Presence | Meaning |
+| --- | --- | --- | --- |
+| `version` | integer | required | `1` |
+| `token` | string | required | association token with `jet_cm` = `fwd` |
+| `security` | string | required | `none`, `tls`, `ldap-starttls` or `tds-prelogin` |
+| `alpn` | array of strings | optional | ALPN protocol names offered in the TLS ClientHello, in order; for example `["tds/8.0"]` for TDS 8.0 strict encryption |
+| `tds_prelogin` | string | required when `security` is `tds-prelogin`, absent otherwise | base64 of the client's complete PRELOGIN message, as one or more TDS packets |
+
+<a id="response"></a>
+## Response
+
+A success response has these members.
+
+| Member | Type | Presence | Meaning |
+| --- | --- | --- | --- |
+| `version` | integer | required | `1` |
+| `server_addr` | string | required | the target address the Gateway connected to, as `ip:port`, or `0.0.0.0:port` when an agent tunnel resolved the name |
+| `server_cert_chain` | array of strings | present exactly when the Gateway performed a TLS handshake with the target and credential injection is inactive | base64 of each certificate of the target certificate chain |
+| `tds_prelogin_response` | string | present exactly when `security` is `tds-prelogin` | base64 of the target's PRELOGIN response message, as received |
+| `credential_injection` | boolean | required | `true` when the Gateway terminates the application protocol's authentication for this session |
+
+An error response has `version` and `error`, and no other member.
+`error` is an object with `kind`, `code` and an optional `message` string for logs, never for program decisions.
+
+| `kind` | `code` |
+| --- | --- |
+| `http` | an HTTP status: 400 malformed request, 401 missing or invalid token, 403 token not allowed on this route, 500 Gateway failure, 502 the target refused the security mode |
+| `wsa` | a Windows Sockets error number for a failed connection to the target, such as 10061 for a refused connection; a failure with no socket error, such as an agent tunnel refusing the target, is `http` 502 instead |
+| `tls-alert` | the TLS alert number the target sent during the handshake |
+
+After an error response the Gateway closes the WebSocket.
+After a success response the relay starts.
+
+<a id="outcome-precedence"></a>
+## Outcome precedence
+
+When several failures apply, the response reports the first of these that applies: a malformed or oversized request (`http` 400), a missing or invalid token (`http` 401), a token that is not an association token or whose `jet_cm` is not `fwd` (`http` 403), a failed connection to every target (`wsa`), a refused security mode (`http` 502 or `tls-alert`).
+A request whose `version` is not `1` is malformed.
+
+<a id="security-modes"></a>
+## Security modes
+
+<a id="security-none"></a>
+### `none`
+
+The Gateway connects to the target and starts the relay; the response has no `server_cert_chain`.
+
+<a id="security-tls"></a>
+### `tls`
+
+The Gateway sends a TLS ClientHello as the first bytes on the target connection, with the target host as the server name when it is a DNS name and the request's `alpn` when present.
+The Gateway does not verify the target certificate chain against any trust store: the client receives it in `server_cert_chain` and decides whether to trust it.
+When the token carries `cert_thumb256`, a handshake whose leaf certificate has another SHA-256 thumbprint fails with `http` 502.
+The relay carries the application protocol's plaintext; the Gateway encrypts it to the target.
+
+<a id="security-ldap-starttls"></a>
+### `ldap-starttls`
+
+The Gateway sends one LDAP StartTLS extended request ([RFC 4511] §4.14.1, request name `1.3.6.1.4.1.1466.20037`) with message ID 1, and reads one LDAP message.
+When that message is an extended response with message ID 1 and result code `success` (0), the Gateway performs the TLS handshake of [`tls`](#security-tls).
+Any other message, including a Notice of Disconnection, fails with `http` 502.
+The client starts the relay inside the TLS session; it does not send its own StartTLS request, and it may use message ID 1 again, since that request is complete.
+
+<a id="security-tds-prelogin"></a>
+### `tds-prelogin`
+
+The Gateway sends `tds_prelogin` to the target unchanged and reads the target's PRELOGIN response message ([MS-TDS] §2.2.6.5), up to the packet with the end-of-message status bit, and returns it in `tds_prelogin_response`.
+The `ENCRYPTION` option of that response selects what follows.
+
+| Target `ENCRYPTION` | Gateway action |
+| --- | --- |
+| `ENCRYPT_ON` (1) or `ENCRYPT_REQ` (3) | TLS handshake of [`tls`](#security-tls), with each TLS handshake record sent and received inside TDS packets of type PRELOGIN (18), as [MS-TDS] §3.2.5.3 describes; after the handshake, TLS records travel unwrapped |
+| `ENCRYPT_NOT_SUP` (2) | no TLS; the relay carries TDS in plaintext |
+| `ENCRYPT_OFF` (0), any other value, or no `ENCRYPTION` option | `http` 502, because the target would encrypt only the login packet and the Gateway cannot tell where encryption stops |
+
+A client that wants encryption sends `ENCRYPT_ON` or `ENCRYPT_REQ` in its PRELOGIN.
+After a TLS handshake the client continues with LOGIN7 in plaintext inside the relay, as if its own TLS session were established.
+TDS 8.0 strict encryption is not this mode: it is [`tls`](#security-tls) with `alpn` `["tds/8.0"]`.
+
+<a id="channel-binding"></a>
+## Channel binding
+
+A target TLS session terminated by the Gateway is still the session the target binds to, so a client may compute `tls-server-end-point` channel bindings ([RFC 5929] §4) from the leaf of `server_cert_chain` and the target verifies them as for a direct connection.
+While `credential_injection` is `true` the client authenticates to the Gateway, not to the target, and sends no channel bindings.
+
+<a id="credential-injection"></a>
+## Credential injection
+
+When the provisioning store holds a credential mapping for the token's `jti`, and the token's `jet_ap` is a protocol for which the Gateway injects credentials, the Gateway accepts the application protocol's authentication from the client with the mapping's proxy credential and authenticates to the target with the mapping's target credential.
+The response then has `credential_injection` `true` and no `server_cert_chain`.
+When the provisioning store holds a mapping for a `jet_ap` for which the Gateway does not inject credentials, the handshake fails with `http` 403 rather than connect without injection.
+
+[RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511
+[RFC 5929]: https://www.rfc-editor.org/rfc/rfc5929
+[MS-TDS]: https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/b46a581a-39de-4745-b076-ec4dbb7d13ec

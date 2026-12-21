@@ -46,6 +46,12 @@ const AUTH_EXCEPTIONS: &[AuthException] = &[
         path: "/jet/rdp",
         exact_match: true,
     },
+    // -- Custom authentication via the clean path request PDU -- //
+    AuthException {
+        method: Method::GET,
+        path: "/jet/cleanpath",
+        exact_match: true,
+    },
     // -- KDC proxy -- //
     AuthException {
         method: Method::POST,

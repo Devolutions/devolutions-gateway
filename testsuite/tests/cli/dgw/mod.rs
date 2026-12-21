@@ -1,5 +1,6 @@
 mod ai_analysis;
 mod benign_disconnect;
+mod clean_path;
 mod cli_args;
 mod diagnostics;
 mod heartbeat;

@@ -54,6 +54,7 @@ kdc = "0.1"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.23"
 serde_urlencoded = "0.7"
 serde-querystring = "0.3.0"
 
@@ -157,7 +158,6 @@ windows-sys = { version = "0.61", features = [
 embed-resource = "3.0"
 
 [dev-dependencies]
-base64 = "0.23"
 tokio-test = "0.4"
 proptest = "1.7"
 tempfile = "3"

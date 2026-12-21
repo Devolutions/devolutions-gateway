@@ -2033,7 +2033,7 @@ mod tests {
         }
     }
 
-    // oracle: spec IANA Service Name and Transport Protocol Port Number Registry
+    // oracle: reference IANA Service Name and Transport Protocol Port Number Registry
     #[rstest::rstest]
     #[case::smb("smb", 445)] // microsoft-ds
     #[case::tds("tds", 1433)] // ms-sql-s
@@ -2052,6 +2052,7 @@ mod tests {
         );
     }
 
+    // oracle: spec docs/JET-spec.md §"jet_ap" (Jet Application Protocol) Claim
     #[test]
     fn mssql_is_accepted_as_tds() {
         let protocol: ApplicationProtocol = serde_json::from_value(serde_json::json!("mssql")).expect("valid protocol");

@@ -1,0 +1,431 @@
+//! Clean path handshake on `/jet/cleanpath`, as `docs/CONTRACT.clean-path.md` specifies it.
+
+use std::io::{Read as _, Write as _};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use base64::prelude::*;
+use futures_util::{SinkExt as _, StreamExt as _};
+use testsuite::cli::{dgw_tokio_cmd, wait_for_tcp_port};
+use testsuite::dgw_config::{DgwConfig, DgwConfigHandle};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Child;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls;
+use tokio_tungstenite::tungstenite::Message;
+
+const SESSION_ID: &str = "3a6c2f7e-1d0b-4c5e-9a8f-2b7d6e4c1a90";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+// oracle: contract docs/CONTRACT.clean-path.md §security-tls
+#[tokio::test]
+async fn tls_returns_the_target_chain_and_relays_pipelined_bytes() -> anyhow::Result<()> {
+    let target = TlsTarget::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let acceptor = target.acceptor.clone();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let tls = acceptor.accept(socket).await?;
+        echo_once(tls).await
+    });
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "tls" });
+    client.send_request(&request, b"ping").await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["credential_injection"], false);
+    assert_eq!(cert_chain(&response)?, vec![target.cert_der.clone()]);
+    assert_eq!(client.read_exact(4).await?, b"ping");
+    within(server).await?;
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §security-ldap-starttls
+// oracle: spec RFC 4511 §4.14.1
+#[tokio::test]
+async fn ldap_starttls_runs_before_tls() -> anyhow::Result<()> {
+    let target = TlsTarget::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let acceptor = target.acceptor.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut request = [0u8; 31];
+        socket.read_exact(&mut request).await?;
+        let mut expected = vec![0x30, 0x1D, 0x02, 0x01, 0x01, 0x77, 0x18, 0x80, 0x16];
+        expected.extend_from_slice(b"1.3.6.1.4.1.1466.20037");
+        anyhow::ensure!(request.as_slice() == expected, "unexpected StartTLS request");
+        socket
+            .write_all(&[
+                0x30, 0x0C, 0x02, 0x01, 0x01, 0x78, 0x07, 0x0A, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00,
+            ])
+            .await?;
+        let tls = acceptor.accept(socket).await?;
+        echo_once(tls).await
+    });
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "ldap-starttls" });
+    client.send_request(&request, b"").await?;
+    let response = client.read_response().await?;
+    client.write(b"bind").await?;
+
+    assert_eq!(cert_chain(&response)?, vec![target.cert_der.clone()]);
+    assert_eq!(client.read_exact(4).await?, b"bind");
+    within(server).await?;
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §security-tds-prelogin
+// oracle: spec MS-TDS §2.2.6.5 and §3.2.5.3
+#[tokio::test]
+async fn tds_prelogin_wraps_the_tls_handshake() -> anyhow::Result<()> {
+    let target = TlsTarget::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server_config = Arc::clone(&target.server_config);
+    let prelogin_response = tds_packet(0x04, &prelogin_body(0x01));
+    let expected_response = prelogin_response.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let client_prelogin = read_tds_packet(&mut socket).await?;
+        anyhow::ensure!(client_prelogin == prelogin_body(0x01), "unexpected client PRELOGIN");
+        socket.write_all(&prelogin_response).await?;
+        tds_tls_echo_once(socket, server_config).await
+    });
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({
+        "version": 1,
+        "token": token(port),
+        "security": "tds-prelogin",
+        "tds_prelogin": BASE64_STANDARD.encode(tds_packet(0x12, &prelogin_body(0x01))),
+    });
+    client.send_request(&request, b"login7").await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(cert_chain(&response)?, vec![target.cert_der.clone()]);
+    let returned = BASE64_STANDARD.decode(
+        response["tds_prelogin_response"]
+            .as_str()
+            .context("prelogin response")?,
+    )?;
+    assert_eq!(returned, expected_response);
+    assert_eq!(client.read_exact(6).await?, b"login7");
+    within(server).await?;
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §security-tds-prelogin
+#[tokio::test]
+async fn tds_login_only_encryption_is_refused() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        read_tds_packet(&mut socket).await?;
+        socket.write_all(&tds_packet(0x04, &prelogin_body(0x00))).await?;
+        anyhow::Ok(())
+    });
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({
+        "version": 1,
+        "token": token(port),
+        "security": "tds-prelogin",
+        "tds_prelogin": BASE64_STANDARD.encode(tds_packet(0x12, &prelogin_body(0x00))),
+    });
+    client.send_request(&request, b"").await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 502);
+    within(server).await?;
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §response
+#[tokio::test]
+async fn refused_connection_reports_the_socket_error() -> anyhow::Result<()> {
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        listener.local_addr()?.port()
+    };
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "none" });
+    client.send_request(&request, b"").await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["error"]["kind"], "wsa");
+    assert_eq!(response["error"]["code"], 10061); // WSAECONNREFUSED
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §outcome-precedence
+#[tokio::test]
+async fn invalid_token_is_unauthorized() -> anyhow::Result<()> {
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": "not-a-token", "security": "none" });
+    client.send_request(&request, b"").await?;
+    let response = client.read_response().await?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 401);
+    Ok(())
+}
+
+/// Live check against a directory server, skipped unless `DGW_TEST_LDAP_STARTTLS_TARGET` names one as `host:389`.
+// oracle: spec RFC 4511 §4.14 and §5.1 (root DSE)
+#[tokio::test]
+async fn live_ldap_starttls_reads_the_root_dse() -> anyhow::Result<()> {
+    let Ok(target) = std::env::var("DGW_TEST_LDAP_STARTTLS_TARGET") else {
+        eprintln!("DGW_TEST_LDAP_STARTTLS_TARGET is not set; skipping");
+        return Ok(());
+    };
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token_for(&target), "security": "ldap-starttls" });
+    client.send_request(&request, b"").await?;
+    let response = client.read_response().await?;
+    // searchRequest for the root DSE: base "", scope baseObject, filter (objectClass=*).
+    let mut search = vec![0x30, 0x25, 0x02, 0x01, 0x02, 0x63, 0x20];
+    search.extend_from_slice(&[0x04, 0x00, 0x0A, 0x01, 0x00, 0x0A, 0x01, 0x00, 0x02, 0x01, 0x00]);
+    search.extend_from_slice(&[0x02, 0x01, 0x00, 0x01, 0x01, 0x00, 0x87, 0x0B]);
+    search.extend_from_slice(b"objectClass");
+    search.extend_from_slice(&[0x30, 0x00]);
+    client.write(&search).await?;
+    let entry = client.read_exact(2).await?;
+
+    assert!(!cert_chain(&response)?.is_empty());
+    assert_eq!(entry[0], 0x30, "an LDAPMessage");
+    Ok(())
+}
+
+async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
+    let config_handle = DgwConfig::builder()
+        .disable_token_validation(true)
+        .build()
+        .init()
+        .context("init config")?;
+
+    let mut process = dgw_tokio_cmd()
+        .env("DGATEWAY_CONFIG_PATH", config_handle.config_dir())
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .context("start Devolutions Gateway")?;
+
+    wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
+
+    Ok((config_handle, process))
+}
+
+/// An unsigned association token for `127.0.0.1:<port>`.
+fn token(port: u16) -> String {
+    token_for(&format!("127.0.0.1:{port}"))
+}
+
+/// An unsigned association token for `target`.
+fn token_for(target: &str) -> String {
+    let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT","cty":"ASSOCIATION"}"#);
+    let body = serde_json::json!({
+        "dst_hst": target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "unknown",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    let body = BASE64_URL_SAFE_NO_PAD.encode(body.to_string());
+    format!("{header}.{body}.ZHVtbXk")
+}
+
+fn cert_chain(response: &serde_json::Value) -> anyhow::Result<Vec<Vec<u8>>> {
+    response["server_cert_chain"]
+        .as_array()
+        .context("server_cert_chain")?
+        .iter()
+        .map(|cert| Ok(BASE64_STANDARD.decode(cert.as_str().context("certificate string")?)?))
+        .collect()
+}
+
+async fn within(task: tokio::task::JoinHandle<anyhow::Result<()>>) -> anyhow::Result<()> {
+    tokio::time::timeout(TIMEOUT, task)
+        .await
+        .context("target timed out")?
+        .context("target panicked")?
+}
+
+async fn echo_once(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) -> anyhow::Result<()> {
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).await?;
+    stream.write_all(&buf[..n]).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// A WebSocket client of `/jet/cleanpath` that sees the binary messages as one byte stream.
+struct Client {
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    buf: Vec<u8>,
+}
+
+impl Client {
+    async fn connect(port: u16) -> anyhow::Result<Self> {
+        let url = format!("ws://127.0.0.1:{port}/jet/cleanpath");
+        let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+            .await
+            .context("connect timed out")??;
+        Ok(Self { ws, buf: Vec::new() })
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.ws.send(Message::Binary(bytes.to_vec().into())).await?;
+        Ok(())
+    }
+
+    /// Sends the request PDU and `trailing` in one message, so the trailing bytes arrive before the response.
+    async fn send_request(&mut self, request: &serde_json::Value, trailing: &[u8]) -> anyhow::Result<()> {
+        let body = serde_json::to_vec(request)?;
+        let mut message = u32::try_from(body.len())?.to_be_bytes().to_vec();
+        message.extend_from_slice(&body);
+        message.extend_from_slice(trailing);
+        self.write(&message).await
+    }
+
+    async fn read_response(&mut self) -> anyhow::Result<serde_json::Value> {
+        let len = self.read_exact(4).await?;
+        let len = u32::from_be_bytes(len.try_into().expect("4 bytes"));
+        let body = self.read_exact(usize::try_from(len)?).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    async fn read_exact(&mut self, n: usize) -> anyhow::Result<Vec<u8>> {
+        while self.buf.len() < n {
+            let message = tokio::time::timeout(TIMEOUT, self.ws.next())
+                .await
+                .context("read timed out")?
+                .context("WebSocket closed")??;
+            match message {
+                Message::Binary(data) => self.buf.extend_from_slice(&data),
+                Message::Close(_) => anyhow::bail!("WebSocket closed"),
+                _ => {}
+            }
+        }
+        Ok(self.buf.drain(..n).collect())
+    }
+}
+
+struct TlsTarget {
+    cert_der: Vec<u8>,
+    server_config: Arc<rustls::ServerConfig>,
+    acceptor: TlsAcceptor,
+}
+
+impl TlsTarget {
+    fn new() -> anyhow::Result<Self> {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let cert_der = certified.cert.der().to_vec();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(vec![rustls::pki_types::CertificateDer::from(cert_der.clone())], key)?;
+        let server_config = Arc::new(server_config);
+        Ok(Self {
+            cert_der,
+            acceptor: TlsAcceptor::from(Arc::clone(&server_config)),
+            server_config,
+        })
+    }
+}
+
+/// A PRELOGIN body with VERSION and ENCRYPTION options ([MS-TDS] §2.2.6.5).
+fn prelogin_body(encryption: u8) -> Vec<u8> {
+    vec![
+        0x00, 0x00, 0x0B, 0x00, 0x06, // VERSION at offset 11, 6 bytes
+        0x01, 0x00, 0x11, 0x00, 0x01, // ENCRYPTION at offset 17, 1 byte
+        0xFF, // terminator
+        0x10, 0x00, 0x00, 0x00, 0x00, 0x00, // version data
+        encryption,
+    ]
+}
+
+/// One TDS packet with the end-of-message status ([MS-TDS] §2.2.3.1).
+fn tds_packet(packet_type: u8, payload: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(8 + payload.len()).expect("small payload");
+    let mut packet = vec![packet_type, 0x01];
+    packet.extend_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 1, 0]);
+    packet.extend_from_slice(payload);
+    packet
+}
+
+async fn read_tds_packet(socket: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
+    let mut header = [0u8; 8];
+    socket.read_exact(&mut header).await?;
+    let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    let mut payload = vec![0u8; len - 8];
+    socket.read_exact(&mut payload).await?;
+    Ok(payload)
+}
+
+/// A TDS 7.x server side: the TLS handshake inside PRELOGIN packets, then raw TLS records,
+/// echoing the first application data.
+async fn tds_tls_echo_once(mut socket: TcpStream, config: Arc<rustls::ServerConfig>) -> anyhow::Result<()> {
+    let mut conn = rustls::ServerConnection::new(config)?;
+
+    while conn.is_handshaking() {
+        if conn.wants_write() {
+            let mut out = Vec::new();
+            while conn.wants_write() {
+                conn.write_tls(&mut out)?;
+            }
+            socket.write_all(&tds_packet(0x12, &out)).await?;
+        } else {
+            let payload = read_tds_packet(&mut socket).await?;
+            conn.read_tls(&mut payload.as_slice())?;
+            conn.process_new_packets()?;
+        }
+    }
+
+    let mut plaintext = Vec::new();
+    while plaintext.is_empty() {
+        let mut raw = [0u8; 4096];
+        let n = socket.read(&mut raw).await?;
+        anyhow::ensure!(n != 0, "EOF before application data");
+        conn.read_tls(&mut &raw[..n])?;
+        conn.process_new_packets()?;
+        let mut chunk = [0u8; 64];
+        match conn.reader().read(&mut chunk) {
+            Ok(n) => plaintext.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    conn.writer().write_all(&plaintext)?;
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out)?;
+    }
+    socket.write_all(&out).await?;
+    Ok(())
+}

@@ -1,3 +1,4 @@
+pub mod cleanpath;
 pub mod config;
 pub mod diagnostics;
 pub mod fwd;
@@ -33,6 +34,7 @@ pub fn make_router<S>(state: crate::DgwState) -> axum::Router<S> {
         .nest("/jet/diagnostics", diagnostics::make_router(state.clone()))
         .route("/jet/jmux", axum::routing::get(jmux::handler))
         .route("/jet/rdp", axum::routing::get(rdp::handler))
+        .route("/jet/cleanpath", axum::routing::get(cleanpath::handler))
         .nest("/jet/fwd", fwd::make_router(state.clone()))
         .nest("/jet/webapp", webapp::make_router(state.clone()))
         .nest("/jet/net", net::make_router(state.clone()))

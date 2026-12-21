@@ -1,0 +1,458 @@
+//! Clean path handshake: a WebSocket client reaches a TCP target while the Gateway performs the
+//! target's transport security and reports the target certificate chain.
+//!
+//! See `docs/CONTRACT.clean-path.md`.
+
+pub mod pdu;
+
+mod ldap;
+mod tds;
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock};
+
+use anyhow::Context as _;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls;
+
+use self::pdu::{ErrorKind, Request, Response, Security};
+use crate::config::Conf;
+use crate::credential_injection::SyntheticKdcRegistry;
+use crate::provisioning::{MappingStatus, ProvisioningStore};
+use crate::proxy::Proxy;
+use crate::recording::ActiveRecordings;
+use crate::session::{ConnectionModeDetails, DisconnectInterest, SessionInfo, SessionMessageSender};
+use crate::subscriber::SubscriberSender;
+use crate::target_addr::TargetAddr;
+use crate::tls::thumbprint::{self, Sha256Thumbprint};
+use crate::token::{
+    AccessTokenClaims, AssociationTokenClaims, ConnectionMode, CurrentJrl, RecordingPolicy, TokenCache,
+};
+use crate::upstream::{self, ConnectedUpstream, UpstreamLeg};
+
+/// Shared Gateway state a clean path session needs.
+pub struct CleanPathContext {
+    pub conf: Arc<Conf>,
+    pub token_cache: Arc<TokenCache>,
+    pub jrl: Arc<CurrentJrl>,
+    pub sessions: SessionMessageSender,
+    pub subscriber_tx: SubscriberSender,
+    pub active_recordings: Arc<ActiveRecordings>,
+    pub provisioning: ProvisioningStore,
+    pub synthetic_kdc_registry: SyntheticKdcRegistry,
+    pub agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
+}
+
+/// A handshake failure, mapped to an error response by [`HandshakeError::response`].
+#[derive(Debug, thiserror::Error)]
+enum HandshakeError {
+    #[error("malformed request")]
+    BadRequest(#[source] anyhow::Error),
+    #[error("missing or invalid token")]
+    Unauthorized(#[source] anyhow::Error),
+    #[error("token not allowed")]
+    Forbidden(#[source] anyhow::Error),
+    #[error("connection to the target failed")]
+    Connect(#[source] anyhow::Error),
+    #[error("target sent TLS alert {alert}")]
+    TlsAlert {
+        alert: u8,
+        #[source]
+        source: io::Error,
+    },
+    #[error("target refused the security mode")]
+    Refused(#[source] anyhow::Error),
+    #[error("internal error")]
+    Internal(#[source] anyhow::Error),
+}
+
+impl HandshakeError {
+    fn response(&self) -> Response {
+        let (kind, code) = match self {
+            Self::BadRequest(_) => (ErrorKind::Http, 400),
+            Self::Unauthorized(_) => (ErrorKind::Http, 401),
+            Self::Forbidden(_) => (ErrorKind::Http, 403),
+            Self::Connect(error) => match error.chain().find_map(|e| e.downcast_ref::<io::Error>()) {
+                Some(io_error) => (
+                    ErrorKind::Wsa,
+                    u32::from(crate::rd_clean_path::WsaError::from(io_error).as_u16()),
+                ),
+                None => (ErrorKind::Http, 502),
+            },
+            Self::TlsAlert { alert, .. } => (ErrorKind::TlsAlert, u32::from(*alert)),
+            Self::Refused(_) => (ErrorKind::Http, 502),
+            Self::Internal(_) => (ErrorKind::Http, 500),
+        };
+
+        Response::error(kind, code, Some(self.to_string()))
+    }
+}
+
+/// Runs the clean path handshake on `client_stream`, then relays it to the target session.
+#[instrument("cleanpath", skip_all, fields(session_id = tracing::field::Empty, target = tracing::field::Empty))]
+pub async fn handle(
+    ctx: CleanPathContext,
+    mut client_stream: impl AsyncRead + AsyncWrite + Unpin + Send,
+    client_addr: SocketAddr,
+) -> anyhow::Result<()> {
+    let prepared = match prepare(&ctx, &mut client_stream, client_addr).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            pdu::write_pdu(&mut client_stream, &error.response())
+                .await
+                .context("send clean path error response")?;
+            return Err(anyhow::Error::new(error).context("clean path handshake failed"));
+        }
+    };
+
+    let Prepared {
+        claims,
+        session,
+        server_addr,
+        selected_target,
+        response,
+    } = prepared;
+
+    pdu::write_pdu(&mut client_stream, &response)
+        .await
+        .context("send clean path response")?;
+
+    let info = SessionInfo::builder()
+        .id(claims.jet_aid)
+        .application_protocol(claims.jet_ap)
+        .details(ConnectionModeDetails::Fwd {
+            destination_host: selected_target,
+        })
+        .time_to_live(claims.jet_ttl)
+        .recording_policy(claims.jet_rec)
+        .filtering_policy(claims.jet_flt)
+        .build();
+
+    info!("Clean path forwarding");
+
+    Proxy::builder()
+        .conf(ctx.conf)
+        .session_info(info)
+        .address_a(client_addr)
+        .transport_a(client_stream)
+        .address_b(server_addr)
+        .transport_b(session)
+        .sessions(ctx.sessions)
+        .subscriber_tx(ctx.subscriber_tx)
+        .disconnect_interest(DisconnectInterest::from_reconnection_policy(claims.jet_reuse))
+        .build()
+        .select_dissector_and_forward()
+        .await
+        .context("clean path traffic proxying failed")
+}
+
+struct Prepared {
+    claims: AssociationTokenClaims,
+    session: TargetSession,
+    server_addr: SocketAddr,
+    selected_target: TargetAddr,
+    response: Response,
+}
+
+async fn prepare(
+    ctx: &CleanPathContext,
+    client_stream: &mut (impl AsyncRead + Unpin),
+    client_addr: SocketAddr,
+) -> Result<Prepared, HandshakeError> {
+    let request = pdu::read_request(client_stream).await.map_err(|error| match error {
+        pdu::ReadRequestError::Io(error) => HandshakeError::Internal(error.into()),
+        error => HandshakeError::BadRequest(error.into()),
+    })?;
+
+    let claims = authorize(ctx, &request.token, client_addr).await?;
+
+    let span = tracing::Span::current();
+    span.record("session_id", claims.jet_aid.to_string());
+
+    // A provisioned credential mapping means the provisioner expects credential injection:
+    // connecting without it would expose the target credential's absence to the client instead.
+    if ctx.provisioning.mapping_status(claims.jti) == MappingStatus::Available {
+        return Err(HandshakeError::Forbidden(anyhow::anyhow!(
+            "credential injection is not available for application protocol {}",
+            claims.jet_ap
+        )));
+    }
+
+    let ConnectionMode::Fwd { targets, .. } = &claims.jet_cm else {
+        unreachable!("authorize accepts only the fwd connection mode");
+    };
+
+    let ConnectedUpstream {
+        leg,
+        server_addr,
+        selected_target,
+    } = upstream::connect_upstream(
+        targets,
+        claims.jet_agent_id,
+        claims.jet_aid,
+        ctx.agent_tunnel_handle.as_deref(),
+    )
+    .await
+    .map_err(HandshakeError::Connect)?;
+
+    span.record("target", selected_target.to_string());
+    debug!(%selected_target, security = ?request.security, "Connected to target");
+
+    let (session, server_cert_chain, tds_prelogin_response) =
+        secure(&request, leg, &selected_target, claims.cert_thumb256.as_ref()).await?;
+
+    let response = Response {
+        version: pdu::VERSION,
+        server_addr: Some(server_addr.to_string()),
+        server_cert_chain,
+        tds_prelogin_response,
+        credential_injection: Some(false),
+        error: None,
+    };
+
+    Ok(Prepared {
+        claims,
+        session,
+        server_addr,
+        selected_target,
+        response,
+    })
+}
+
+async fn authorize(
+    ctx: &CleanPathContext,
+    token: &str,
+    client_addr: SocketAddr,
+) -> Result<AssociationTokenClaims, HandshakeError> {
+    let disconnected_info = match crate::token::extract_session_id(token) {
+        Ok(session_id) => ctx.sessions.get_disconnected_info(session_id).await.ok().flatten(),
+        Err(_) => None,
+    };
+
+    let claims = crate::middleware::auth::authenticate(
+        client_addr,
+        token,
+        &ctx.conf,
+        &ctx.token_cache,
+        &ctx.jrl,
+        &ctx.active_recordings,
+        disconnected_info,
+    )
+    .map_err(|e| HandshakeError::Unauthorized(e.into()))?;
+
+    let AccessTokenClaims::Association(claims) = claims else {
+        return Err(HandshakeError::Forbidden(anyhow::anyhow!("not an association token")));
+    };
+
+    if !matches!(claims.jet_cm, ConnectionMode::Fwd { .. }) {
+        return Err(HandshakeError::Forbidden(anyhow::anyhow!("connection mode is not fwd")));
+    }
+
+    if claims.jet_rec == RecordingPolicy::Proxy {
+        return Err(HandshakeError::Forbidden(anyhow::anyhow!(
+            "proxy recording is not supported on this route"
+        )));
+    }
+
+    Ok(claims)
+}
+
+type SecuredTarget = (TargetSession, Option<Vec<Vec<u8>>>, Option<Vec<u8>>);
+
+/// Applies the requested security mode to the target connection.
+///
+/// Returns the target session, the target certificate chain when a TLS handshake took place,
+/// and the target's PRELOGIN response for `tds-prelogin`.
+async fn secure(
+    request: &Request,
+    mut leg: UpstreamLeg,
+    target: &TargetAddr,
+    cert_thumb256: Option<&Sha256Thumbprint>,
+) -> Result<SecuredTarget, HandshakeError> {
+    match request.security {
+        Security::None => Ok((TargetSession::Plain(leg), None, None)),
+        Security::Tls => {
+            let tls = tls_connect(target, leg, &request.alpn, cert_thumb256).await?;
+            let chain = peer_chain(&tls)?;
+            Ok((TargetSession::Tls(Box::new(tls)), Some(chain), None))
+        }
+        Security::LdapStarttls => {
+            ldap::start_tls(&mut leg).await.map_err(|error| match error {
+                ldap::StartTlsError::Io(error) => HandshakeError::Refused(error.into()),
+                error => HandshakeError::Refused(error.into()),
+            })?;
+            let tls = tls_connect(target, leg, &request.alpn, cert_thumb256).await?;
+            let chain = peer_chain(&tls)?;
+            Ok((TargetSession::Tls(Box::new(tls)), Some(chain), None))
+        }
+        Security::TdsPrelogin => {
+            let client_prelogin = request
+                .tds_prelogin
+                .as_deref()
+                .expect("INVARIANT: read_request requires tds_prelogin for tds-prelogin");
+
+            let response = tds::exchange_prelogin(&mut leg, client_prelogin)
+                .await
+                .map_err(HandshakeError::Refused)?;
+
+            match response.encryption {
+                Some(tds::Encryption::On | tds::Encryption::Required) => {
+                    let framed = tds::PreloginFraming::new(leg);
+                    let mut tls = tls_connect(target, framed, &request.alpn, cert_thumb256).await?;
+                    tls.get_mut().0.end_framing();
+                    let chain = peer_chain(&tls)?;
+                    Ok((TargetSession::TdsTls(Box::new(tls)), Some(chain), Some(response.raw)))
+                }
+                Some(tds::Encryption::NotSupported) => Ok((TargetSession::Plain(leg), None, Some(response.raw))),
+                encryption => Err(HandshakeError::Refused(anyhow::anyhow!(
+                    "target selected TDS encryption {encryption:?}, which would encrypt the login packet only"
+                ))),
+            }
+        }
+    }
+}
+
+/// TLS client config for target handshakes: the client, not the Gateway, decides whether to trust
+/// the target certificate chain, so no verification happens here.
+static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| Arc::new(tls_config(&[])));
+
+fn tls_config(alpn: &[String]) -> rustls::ClientConfig {
+    let mut config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::tls::danger::NoCertificateVerification))
+        .with_no_client_auth();
+    // The client may use tls-server-end-point channel bindings, which a resumed session would not change,
+    // but services such as CredSSP do not support resumption at all.
+    config.resumption = rustls::client::Resumption::disabled();
+    config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+    config
+}
+
+async fn tls_connect<IO>(
+    target: &TargetAddr,
+    stream: IO,
+    alpn: &[String],
+    cert_thumb256: Option<&Sha256Thumbprint>,
+) -> Result<TlsStream<IO>, HandshakeError>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    let config = if alpn.is_empty() {
+        Arc::clone(&TLS_CONFIG)
+    } else {
+        Arc::new(tls_config(alpn))
+    };
+
+    let server_name = rustls::pki_types::ServerName::try_from(target.host().to_owned())
+        .map_err(|e| HandshakeError::Internal(anyhow::Error::new(e).context("invalid target server name")))?;
+
+    let result = async {
+        let mut tls = tokio_rustls::TlsConnector::from(config)
+            .connect(server_name, stream)
+            .await?;
+        tls.flush().await?;
+        Ok::<_, io::Error>(tls)
+    }
+    .await;
+
+    let tls = result.map_err(|source| {
+        let alert = source
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rustls::Error>())
+            .and_then(|e| match e {
+                rustls::Error::AlertReceived(alert) => Some(u8::from(*alert)),
+                _ => None,
+            });
+
+        match alert {
+            Some(alert) => HandshakeError::TlsAlert { alert, source },
+            None => HandshakeError::Refused(anyhow::Error::new(source).context("TLS handshake with the target")),
+        }
+    })?;
+
+    if let Some(expected) = cert_thumb256 {
+        let leaf = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .ok_or_else(|| HandshakeError::Refused(anyhow::anyhow!("target sent no certificate")))?;
+        let actual = thumbprint::compute_sha256_thumbprint(leaf);
+        if actual != *expected {
+            return Err(HandshakeError::Refused(anyhow::anyhow!(
+                "target certificate thumbprint {actual} does not match the token"
+            )));
+        }
+    }
+
+    Ok(tls)
+}
+
+fn peer_chain<IO>(tls: &TlsStream<IO>) -> Result<Vec<Vec<u8>>, HandshakeError> {
+    tls.get_ref()
+        .1
+        .peer_certificates()
+        .map(|chain| chain.iter().map(|cert| cert.to_vec()).collect())
+        .ok_or_else(|| HandshakeError::Refused(anyhow::anyhow!("target sent no certificate")))
+}
+
+/// The target connection after the security mode, as the relay sees it.
+enum TargetSession {
+    Plain(UpstreamLeg),
+    Tls(Box<TlsStream<UpstreamLeg>>),
+    TdsTls(Box<TlsStream<tds::PreloginFraming<UpstreamLeg>>>),
+}
+
+macro_rules! dispatch {
+    ($self:ident, $stream:ident => $body:expr) => {
+        match $self.get_mut() {
+            TargetSession::Plain($stream) => {
+                let $stream = std::pin::Pin::new($stream);
+                $body
+            }
+            TargetSession::Tls($stream) => {
+                let $stream = std::pin::Pin::new($stream.as_mut());
+                $body
+            }
+            TargetSession::TdsTls($stream) => {
+                let $stream = std::pin::Pin::new($stream.as_mut());
+                $body
+            }
+        }
+    };
+}
+
+impl AsyncRead for TargetSession {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        dispatch!(self, stream => stream.poll_read(cx, buf))
+    }
+}
+
+impl AsyncWrite for TargetSession {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        dispatch!(self, stream => stream.poll_write(cx, buf))
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        dispatch!(self, stream => stream.poll_flush(cx))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        dispatch!(self, stream => stream.poll_shutdown(cx))
+    }
+}
