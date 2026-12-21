@@ -28,9 +28,7 @@ hyper-util = { version = "0.1", features = [
     "tokio",
     "service",
 ] }
-# Pinned to the RC: `picky` pins `=0.14.0-rc.14` and the resolver cannot hold two
-# semver-compatible p384 versions.
-p384 = { version = "=0.14.0-rc.14", features = ["ecdsa", "pkcs8"] }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 prost = "0.14"
 prost-types = "0.14"
 rand = "0.10"

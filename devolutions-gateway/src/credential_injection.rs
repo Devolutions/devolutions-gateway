@@ -26,7 +26,6 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use url::Url;
 use uuid::Uuid;
-use zeroize::Zeroize as _;
 
 use crate::credential::{AppCredential, AppCredentialMapping};
 use crate::provisioning::{ProvisioningEntry, ProvisioningStore};
@@ -50,6 +49,8 @@ pub(crate) struct CredentialInjectionKdc {
     acceptor_principal_name: String,
     acceptor_password: SecretString,
     acceptor_long_term_key: SecretBox<Vec<u8>>,
+    /// Authenticators seen by the acceptor of this session's service, to detect replayed AP-REQs.
+    authenticators_cache: Arc<std::sync::Mutex<sspi::kerberos::AuthenticatorsCache>>,
     // Built once from acceptor + proxy material; kdc crate API takes this by ref on each message.
     kdc_config: kdc::config::KerberosServer,
 }
@@ -300,7 +301,10 @@ pub(crate) fn select_kerberos_for_target(kerberos_enabled: bool, target_username
     }
     sspi::Username::parse(target_username)
         .ok()
-        .is_some_and(|username| username.domain_name().is_some())
+        .is_some_and(|username| match username.parts() {
+            sspi::UsernameParts::UserPrincipalName(_) => true,
+            sspi::UsernameParts::DownLevelLogonName(parts) => parts.netbios_domain().is_some(),
+        })
 }
 
 pub(crate) struct CredentialInjectionKdcRequest {
@@ -325,12 +329,6 @@ impl fmt::Debug for CredentialInjectionKdc {
             .field("realm", &self.realm)
             .field("kdc_config", &"<redacted>")
             .finish()
-    }
-}
-
-impl Drop for CredentialInjectionKdc {
-    fn drop(&mut self) {
-        zeroize_kdc_config(&mut self.kdc_config);
     }
 }
 
@@ -363,6 +361,7 @@ impl CredentialInjectionKdc {
             acceptor_principal_name,
             acceptor_password,
             acceptor_long_term_key,
+            authenticators_cache: Arc::default(),
             kdc_config,
         })
     }
@@ -393,15 +392,16 @@ impl CredentialInjectionKdc {
         // Client AP-REQ SPN is TERMSRV/<dst_hst>. Gateway-as-CredSSP-server impersonates that
         // session destination, so ServerProperties must claim the same SPN.
         Ok(sspi::KerberosServerConfig {
-            kerberos_config: sspi::KerberosConfig {
-                kdc_url: Some(kdc_url),
-                client_computer_name: client_addr.to_string(),
-            },
+            kerberos_config: sspi::KerberosConfig::new(
+                sspi::KdcResolution::KdcUrl(Some(kdc_url)),
+                client_addr.to_string(),
+            ),
             server_properties: sspi::kerberos::ServerProperties::new(
                 &["TERMSRV", &self.target_hostname],
                 Some(user),
                 Duration::from_secs(300),
-                Some(sspi::Secret::new(self.acceptor_long_term_key.expose_secret().clone())),
+                Some(self.acceptor_long_term_key.expose_secret().clone().into()),
+                Arc::clone(&self.authenticators_cache),
             )?,
         })
     }
@@ -522,37 +522,24 @@ fn build_kdc_config(
         users: vec![
             kdc::config::DomainUser {
                 username: proxy_user_name.clone(),
-                password: proxy_password.expose_secret().to_owned(),
+                password: proxy_password.expose_secret().into(),
                 salt: kerberos_salt(realm, &proxy_user_name),
             },
             kdc::config::DomainUser {
                 username: acceptor_principal_name.clone(),
-                password: acceptor_password.to_owned(),
+                password: acceptor_password.into(),
                 salt: kerberos_salt(realm, &acceptor_principal_name),
             },
         ],
         max_time_skew: 300,
-        krbtgt_key: krbtgt_key.to_vec(),
-        ticket_decryption_key: Some(acceptor_long_term_key.to_vec()),
+        krbtgt_key: krbtgt_key.to_vec().into(),
+        ticket_decryption_key: Some(acceptor_long_term_key.to_vec().into()),
         service_user: Some(kdc::config::DomainUser {
             username: acceptor_principal_name.clone(),
-            password: acceptor_password.to_owned(),
+            password: acceptor_password.into(),
             salt: kerberos_salt(realm, &acceptor_principal_name),
         }),
     })
-}
-
-fn zeroize_kdc_config(config: &mut kdc::config::KerberosServer) {
-    for user in &mut config.users {
-        user.password.zeroize();
-    }
-    config.krbtgt_key.zeroize();
-    if let Some(key) = &mut config.ticket_decryption_key {
-        key.zeroize();
-    }
-    if let Some(user) = &mut config.service_user {
-        user.password.zeroize();
-    }
 }
 
 fn principal_for_realm(user_name: &str, realm: &str) -> String {
@@ -1089,37 +1076,6 @@ mod tests {
         assert!(Arc::ptr_eq(&registry.get(jti).expect("active KDC"), &kdc));
         drop(registration);
         assert!(registry.get(jti).is_none());
-    }
-
-    #[test]
-    fn zeroize_kdc_config_clears_secret_copies() {
-        let mut kdc = dummy_kdc(Uuid::new_v4());
-        assert!(kdc.kdc_config.users.iter().any(|user| !user.password.is_empty()));
-        assert!(!kdc.kdc_config.krbtgt_key.is_empty());
-        assert!(
-            kdc.kdc_config
-                .ticket_decryption_key
-                .as_ref()
-                .is_some_and(|key| !key.is_empty())
-        );
-        assert!(
-            kdc.kdc_config
-                .service_user
-                .as_ref()
-                .is_some_and(|user| !user.password.is_empty())
-        );
-
-        zeroize_kdc_config(&mut kdc.kdc_config);
-
-        assert!(kdc.kdc_config.users.iter().all(|user| user.password.is_empty()));
-        assert!(kdc.kdc_config.krbtgt_key.is_empty());
-        assert!(kdc.kdc_config.ticket_decryption_key.as_ref().is_some_and(Vec::is_empty));
-        assert!(
-            kdc.kdc_config
-                .service_user
-                .as_ref()
-                .is_some_and(|user| user.password.is_empty())
-        );
     }
 
     #[test]

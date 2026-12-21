@@ -63,7 +63,7 @@ uuid = { version = "1.23", features = ["v4", "serde"] }
 zeroize = "1"
 
 [dependencies.ironrdp]
-version = "0.17"
+version = "0.18"
 default-features = false
 features = [
     "server", # FIXME(@CBenoit): this is enabling AWS LC unconditionally.

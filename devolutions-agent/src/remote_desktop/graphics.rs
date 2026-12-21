@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ironrdp::server::{
-    BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
+    BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
+    ServerResult,
 };
 
 const WIDTH: u16 = 1024;
@@ -26,7 +27,7 @@ impl RdpServerDisplay for DisplayHandler {
         }
     }
 
-    async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, _ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         Ok(Box::new(DisplayUpdates))
     }
 }
@@ -35,7 +36,7 @@ struct DisplayUpdates;
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for DisplayUpdates {
-    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         use rand::Rng as _;
 
         tokio::time::sleep(Duration::from_millis(100)).await;

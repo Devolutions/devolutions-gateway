@@ -189,7 +189,7 @@ where
 {
     use ironrdp_tokio::FramedWrite as _;
 
-    let mut buf = Vec::with_capacity(usize::from(request.buffer_len()));
+    let mut buf = Vec::with_capacity(usize::from(request.buffer_len().context("compute TSRequest length")?));
     request.encode_ts_request(&mut buf).context("encode TSRequest")?;
     framed.write_all(&buf).await.context("write TSRequest")?;
     Ok(())
@@ -324,7 +324,7 @@ impl SecurityContext {
     fn acquire(identity: &sspi::AuthIdentityBuffers, package: Package, target_name: &str) -> anyhow::Result<Self> {
         let mut user = identity.user.as_slice().to_vec();
         let mut domain = identity.domain.as_slice().to_vec();
-        let mut password = Zeroizing::new(identity.password.as_ref().0.as_slice().to_vec());
+        let mut password = Zeroizing::new(identity.password.expose_secret().0.as_slice().to_vec());
         let (package_name, mut package_list) = match package {
             Package::Kerberos => ("Negotiate", wide("Kerberos")),
             #[cfg(test)]

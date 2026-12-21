@@ -1868,7 +1868,7 @@ mod tests {
                 bytes[0] >>= 8 * bytes.len() - exponent;
                 rsa::BoxedUint::from_be_slice_vartime(&bytes)
             };
-            let key = rsa::RsaPrivateKey::from_p_q(
+            let key = rsa::PrivateKey::from_p_q(
                 mersenne_prime(521),
                 mersenne_prime(607),
                 rsa::BoxedUint::from(65_537u32),

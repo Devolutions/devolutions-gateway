@@ -210,7 +210,7 @@ fn client_kerberos_config(
     // Target-leg Kerberos uses the same session destination as the synthetic KDC (association
     // `dst_hst`). conf.hostname is Gateway identity only and is not the RDP destination.
     Ok(Some(ironrdp_connector::credssp::KerberosConfig {
-        kdc_proxy_url: Some(kerberos.target_kdc().clone()),
+        kdc_resolution: ironrdp_connector::credssp::KdcResolution::KdcUrl(Some(kerberos.target_kdc().clone())),
         hostname: kerberos.synthetic_kdc().target_hostname().to_owned(),
     }))
 }
@@ -267,7 +267,10 @@ where
         security_protocol,
         ironrdp_connector::ServerName::new(server_name.clone()),
         server_public_key,
-        kerberos_config,
+        match kerberos_config {
+            Some(kerberos_config) => ironrdp_connector::credssp::CredsspAuth::Negotiate(Some(kerberos_config)),
+            None => ironrdp_connector::credssp::CredsspAuth::Ntlm,
+        },
     )?;
 
     let mut buf = ironrdp_pdu::WriteBuf::new();
@@ -478,7 +481,7 @@ where
             }; // drop generator
 
             buf.clear();
-            let written = sequence.handle_process_result(result, buf)?;
+            let (written, _) = sequence.handle_process_result(result, buf)?;
 
             if let Some(response_len) = written.size() {
                 let response = &buf[..response_len];
@@ -554,10 +557,13 @@ mod tests {
             .expect("config builds")
             .expect("kerberos client leg");
 
+        let ironrdp_connector::credssp::KdcResolution::KdcUrl(kdc_url) = &config.kdc_resolution else {
+            panic!("the target leg must resolve the KDC through the provisioned URL");
+        };
         assert_eq!(
-            config.kdc_proxy_url.as_ref().map(url::Url::as_str),
+            kdc_url.as_ref().map(url::Url::as_str),
             Some("tcp://dc.example.com:88"),
-            "CredSSP kdc_proxy_url must be the provisioned krb_kdc",
+            "CredSSP KDC URL must be the provisioned krb_kdc",
         );
         assert_eq!(
             config.hostname, "target.example",

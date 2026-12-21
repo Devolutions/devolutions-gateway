@@ -41,15 +41,15 @@ agent-tunnel-libsql.path = "../crates/agent-tunnel-libsql"
 gateway-db.path = "../crates/gateway-db"
 provisioner-task.path = "../crates/provisioner-task"
 provisioner-task-libsql.path = "../crates/provisioner-task-libsql"
-ironrdp-pdu = { version = "0.9", features = ["std"] }
-ironrdp-core = { version = "0.2", features = ["std"] }
-ironrdp-rdcleanpath = "0.2"
-ironrdp-tokio = "0.10"
-ironrdp-connector = "0.10"
-ironrdp-acceptor = "0.10"
+ironrdp-pdu = { version = "0.11", features = ["std"] }
+ironrdp-core = { version = "0.3", features = ["std"] }
+ironrdp-rdcleanpath = "0.3"
+ironrdp-tokio = "0.13"
+ironrdp-connector = "0.13"
+ironrdp-acceptor = "0.13"
 ceviche = "0.8"
-picky-krb = "0.12"
-kdc = "0.1"
+picky-krb = "0.13"
+kdc = "0.2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -79,7 +79,7 @@ bitflags = "2.9"
 rand = "0.10"
 
 # Security, crypto…
-picky = { version = "7.0.0-rc.25", default-features = false, features = ["jose", "x509", "pkcs12", "time_conversion"] }
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["jose", "x509", "pkcs12", "time_conversion"] }
 zeroize = { version = "1.8", features = ["derive"] }
 chacha20poly1305 = "0.10"
 secrecy = { version = "0.10", features = ["serde"] }
