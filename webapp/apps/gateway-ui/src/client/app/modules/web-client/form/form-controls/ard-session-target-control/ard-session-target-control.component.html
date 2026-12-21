@@ -1,0 +1,10 @@
+<div [formGroup]="parentForm">
+  <label for="ardSessionTarget">Session Target</label>
+  <div class="gateway-form-input">
+    <p-select id="ardSessionTarget"
+                class="full-width-dropdown"
+                appendTo="body"
+                formControlName="ardSessionTarget"
+                [options]="ardSessionTargetOptions"></p-select>
+  </div>
+</div>

@@ -1,5 +1,6 @@
 import { DesktopSize } from '@shared/models/desktop-size';
 import { ArdControlMode } from './ard-control.interfaces';
+import { ArdSessionTarget } from './ard-session-target.interfaces';
 
 export interface SessionTokenParameters {
   content_type: string;
@@ -52,6 +53,7 @@ export interface IronARDConnectionParameters {
   token?: string;
   ardQualityMode?: string;
   ardStartMode: ArdControlMode;
+  ardSessionTarget: ArdSessionTarget;
   wheelSpeedFactor: number;
   sessionId?: string;
   ardOnlyInputEncryption: boolean;
