@@ -1,5 +1,5 @@
 //! WS-Management (WinRM) credential injection: the Gateway is the WinRM server the client
-//! authenticates to with the provisioned proxy credential (NTLM), and authenticates to the target
+//! authenticates to with the provisioned proxy credential (NTLM or Kerberos), and authenticates to the target
 //! with the provisioned target credential on connections it opens itself.
 //!
 //! See `docs/CONTRACT.clean-path.md` (`winrm-injection`).
@@ -10,12 +10,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
 use ironwmi_proxy::{AllowAll, ProxyHandler, UpstreamStream};
-use ironwmi_server::ServerConfig;
+use ironwmi_server::{KerberosService, ServerConfig};
 use ironwmi_tokio::{AuthPackage, Credentials, WinRmConnector};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use uuid::Uuid;
+
 use super::credentials::MappedCredentials;
+use super::session_kdc::{SessionKdc, host_service_names};
+use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
@@ -23,13 +27,16 @@ use crate::token::{ApplicationProtocol, Protocol};
 /// The NetBIOS computer name the Gateway gives in its NTLM challenges.
 const COMPUTER_NAME: &str = "GATEWAY";
 
+/// The service class of the principal WinRM clients ask a ticket for.
+const SERVICE: &str = "HTTP";
+
 /// A connection to the target.
-pub(super) trait TargetIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+pub(crate) trait TargetIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TargetIo for T {}
 
 /// Whether the Gateway injects credentials into WinRM for this application protocol.
-pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
+pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
     matches!(
         application_protocol,
         ApplicationProtocol::Known(Protocol::WinrmHttp | Protocol::WinrmHttps)
@@ -37,19 +44,36 @@ pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
 }
 
 /// The decrypted credentials and target settings of one WinRM session.
-pub(super) struct WinRmInjection {
+pub(crate) struct WinRmInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
     https: bool,
+    /// The session's KDC, which gives the client tickets for the Gateway as `HTTP/<host>`.
+    kdc: Option<SessionKdc>,
 }
 
 impl WinRmInjection {
-    pub(super) fn from_entry(
+    /// The injection of the session `jti` to `target`, the token's destination, whose host the
+    /// client names in the service principal it asks a ticket for.
+    pub(crate) fn from_entry(
         entry: &ProvisioningEntry,
         application_protocol: &ApplicationProtocol,
+        registry: &SyntheticKdcRegistry,
+        jti: Uuid,
+        target: &TargetAddr,
     ) -> anyhow::Result<Self> {
+        let credentials = MappedCredentials::from_entry(entry)?;
+        let kdc = SessionKdc::checkout(
+            entry,
+            registry,
+            jti,
+            &credentials,
+            target.host(),
+            host_service_names(SERVICE, target.host()),
+        )?;
         Ok(Self {
-            credentials: MappedCredentials::from_entry(entry)?,
+            credentials,
+            kdc,
             krb_kdc: entry
                 .connection_options
                 .as_ref()
@@ -76,21 +100,34 @@ impl WinRmInjection {
     }
 
     /// The account clients authenticate to the Gateway with: the proxy credential, as `user` or
-    /// `DOMAIN\user`.
-    fn server_config(&self) -> ServerConfig {
+    /// `DOMAIN\user`, with NTLM, or with Kerberos tickets from the session's KDC.
+    fn server_config(&self) -> anyhow::Result<ServerConfig> {
         let (username, password) = self.credentials.proxy_credential();
         let (domain, username) = username.split_once('\\').unwrap_or(("", username));
         let mut config = ServerConfig::with_user(username, password);
         config.computer_name = COMPUTER_NAME.to_owned();
         config.domain = domain.to_owned();
-        config
+        if let Some(kdc) = &self.kdc {
+            // The acceptor decrypts tickets with the service key alone: the client address only
+            // matters to a KDC exchange, which the acceptor does not make.
+            let kerberos = kdc
+                .kdc()
+                .server_kerberos_config(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+            config = config.with_kerberos(KerberosService::from_config(kerberos));
+        }
+        Ok(config)
+    }
+
+    /// Runs the TLS handshake with the target, as for `winrm-https`, even for `winrm-http`.
+    pub(crate) fn connect_with_tls(&mut self) {
+        self.https = true;
     }
 }
 
 /// Runs the WinRM session between `client` and the target. The first request goes over `target`,
 /// and `reconnect` opens the connections that replace it when the target closes them, as WinRM
 /// does with idle connections.
-pub(super) async fn relay<C, T, R, F, S>(
+pub(crate) async fn relay<C, T, R, F, S>(
     client: C,
     target: T,
     reconnect: R,
@@ -107,8 +144,9 @@ where
     let host = target_addr.host().to_owned();
     let https = injection.https;
     let connector = WinRmConnector::http(&host, injection.target_credentials());
-    let handler = ProxyHandler::new(injection.server_config(), connector, AllowAll);
-    drop(injection);
+    let handler = ProxyHandler::new(injection.server_config()?, connector, AllowAll);
+    // The KDC stays published while the session lasts; the credentials are not needed any more.
+    let WinRmInjection { kdc: _kdc, .. } = injection;
 
     let first: Arc<Mutex<Option<Box<dyn TargetIo>>>> = Arc::new(Mutex::new(Some(Box::new(target))));
     let reconnect = Arc::new(reconnect);

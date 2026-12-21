@@ -1832,3 +1832,87 @@ async fn live_msrpc_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp
     assert_ne!(port, 0);
     Ok(())
 }
+
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_queries_the_target_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let target = WinRmTarget::start(None).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &target.address.to_string(),
+        "winrm-http",
+        Route::Tcp,
+    )
+    .await?;
+
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    let mut client = tokio::time::timeout(
+        TIMEOUT,
+        ironwmi_tokio::WinRmConnector::http("gateway", credentials).connect_over(
+            ironwmi_tokio::UpstreamStream::plain(stream.into_inner()),
+            WinRmTarget::NAMESPACE,
+        ),
+    )
+    .await
+    .context("WinRM authentication timed out")??;
+    let instances = tokio::time::timeout(TIMEOUT, client.query(WinRmTarget::QUERY)).await??;
+
+    assert_eq!(
+        instances.len(),
+        2,
+        "the target answers the query made with the target credential"
+    );
+    Ok(())
+}
+
+// oracle: reference Windows WinRM service, compared live
+#[tokio::test(flavor = "multi_thread")]
+async fn live_winrm_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let Some(live) = Live::start("WINRM").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "winrm-http",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": jti,
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (&live.username, &live.password),
+        Some(serde_json::json!({ "krb_kdc": live.kdc })),
+    )
+    .await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Kerberos;
+    credentials.kdc_url = Some(session_kdc_url(http_port, jti));
+    let mut client = tokio::time::timeout(
+        TIMEOUT,
+        ironwmi_tokio::WinRmConnector::http(live.host(), credentials)
+            .connect_over(ironwmi_tokio::UpstreamStream::plain(stream.into_inner()), "root/cimv2"),
+    )
+    .await
+    .context("WinRM authentication timed out")??;
+    let systems = tokio::time::timeout(TIMEOUT, client.query("SELECT * FROM Win32_OperatingSystem")).await??;
+
+    assert_eq!(systems.len(), 1);
+    Ok(())
+}

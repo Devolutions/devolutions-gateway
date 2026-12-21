@@ -16,7 +16,7 @@ pub(crate) mod sql;
 mod ssh;
 mod sspi_acceptor;
 mod tds;
-mod winrm;
+pub(crate) mod winrm;
 
 use std::io;
 use std::net::SocketAddr;
@@ -439,7 +439,14 @@ async fn prepare_injection(
     }
 
     if winrm::injects(&claims.jet_ap) {
-        let injection = winrm::WinRmInjection::from_entry(&entry, &claims.jet_ap).map_err(HandshakeError::Internal)?;
+        let injection = winrm::WinRmInjection::from_entry(
+            &entry,
+            &claims.jet_ap,
+            &ctx.synthetic_kdc_registry,
+            claims.jti,
+            first_target(claims)?,
+        )
+        .map_err(HandshakeError::Internal)?;
         return Ok(Injection::WinRm(injection));
     }
 

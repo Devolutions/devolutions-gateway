@@ -1410,6 +1410,63 @@ async fn live_winrm_injection_queries_the_target() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+// The client may reach the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn winrm_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = WinRmTarget::start(None).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&target.address.to_string(), "winrm-http", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+
+    for package in [
+        ironwmi_tokio::AuthPackage::Kerberos,
+        ironwmi_tokio::AuthPackage::Negotiate,
+    ] {
+        let mut client = Client::connect(http_port).await?;
+        client
+            .send_request(
+                &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+                &[],
+            )
+            .await?;
+        client.read_response().await?;
+        let mut credentials = ironwmi_tokio::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD);
+        credentials.package = package;
+        credentials.kdc_url = Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy"));
+        let mut winrm = tokio::time::timeout(
+            TIMEOUT,
+            ironwmi_tokio::WinRmConnector::http(&target.address.ip().to_string(), credentials).connect_over(
+                ironwmi_tokio::UpstreamStream::plain(client.into_stream()),
+                WinRmTarget::NAMESPACE,
+            ),
+        )
+        .await
+        .context("WinRM authentication timed out")??;
+        let processes = tokio::time::timeout(TIMEOUT, winrm.query(WinRmTarget::QUERY)).await??;
+
+        assert_eq!(processes.len(), 2, "{package:?}");
+    }
+    let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        kdc_messages >= 2,
+        "{kdc_messages} Kerberos messages went to the Gateway's KDC"
+    );
+    Ok(())
+}
+
 /// Opens a clean path session for `token` with security `none` and authenticates as the proxy
 /// user with `password`, with NTLM.
 async fn winrm_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironwmi_tokio::WinRmClient> {

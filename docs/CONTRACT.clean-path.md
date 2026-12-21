@@ -141,7 +141,7 @@ Its realm is the part of the proxy username after `@`, so the proxy username is 
 Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
 
 <a id="fwd-injection"></a>
-The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `tds` and `msrpc` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
+The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `tds`, `msrpc`, `winrm-http` and `winrm-https` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
 A mapping for another `jet_ap` refuses the WebSocket upgrade with 403, so a session whose credentials were provisioned never connects without injection.
 
 <a id="ssh-injection"></a>
@@ -221,13 +221,14 @@ The Gateway then makes each request of the client again on its own session to th
 The Gateway injects credentials for `jet_ap` `winrm-http` and `winrm-https`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client speaks WinRM over HTTP to the Gateway, with the message encryption of its authentication, as to a WinRM server on port 5985.
 
-The client authenticates with NTLM, as the proxy credential's username with its password; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
+The client authenticates as the proxy account with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `HTTP/<target host>`, through SPNEGO (`Negotiate`) or the `Kerberos` scheme; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
 Any other authentication gets HTTP 401, as from a WinRM server.
 
 The Gateway forwards each request on its own connection to the target, authenticated with the target credential: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise.
 For `winrm-http` it uses HTTP with message encryption; for `winrm-https` it runs TLS with the target, without verifying the target certificate, and binds the authentication to that certificate.
 The first connection is the one the Gateway opened before the response.
 When the target closes it, as WinRM does with idle connections, the Gateway opens another to the same target, counted in the same traffic event.
+On the [forwarding routes](#fwd-injection) the client speaks WinRM over HTTP inside the WebSocket on both routes; on `/jet/fwd/tls` the Gateway runs TLS with the target as for `winrm-https`.
 
 <a id="msrpc-injection"></a>
 ### MS-RPC
