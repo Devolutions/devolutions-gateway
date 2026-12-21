@@ -77,7 +77,7 @@ After a success response the relay starts.
 
 When several failures apply, the response reports the first of these that applies: a malformed or oversized request (`http` 400), a missing or invalid token (`http` 401), a token that is not an association token or whose `jet_cm` is not `fwd` (`http` 403), a failed connection to every target (`wsa`), a refused security mode (`http` 502 or `tls-alert`).
 A request whose `version` is not `1` is malformed.
-A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection), [MS-TDS](#tds-injection), [LDAP](#ldap-injection) and [SMB2/3](#smb-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
+A `security` mode that credential injection does not allow for the token's `jet_ap` (see [SSH](#ssh-injection), [MS-TDS](#tds-injection), [LDAP](#ldap-injection), [SMB2/3](#smb-injection) and [WinRM](#winrm-injection)) is malformed too, but is found only once the token is valid: it is reported after the 403 checks and before the connection to the target.
 
 <a id="security-modes"></a>
 ## Security modes
@@ -199,6 +199,20 @@ When that fails, the Gateway closes the connection before reading from the clien
 The client negotiates with the Gateway, which offers SMB 2.0.2 to 3.1.1 and requires signing, and authenticates with NTLM (in SPNEGO) as the proxy credential's username with its password; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
 Any other authentication fails as with a file server.
 The Gateway then makes each request of the client again on its own session to the target ([MS-SMB2]), without oplocks, leases or durable handles, which belong to a connection the client does not have.
+
+<a id="winrm-injection"></a>
+### WS-Management (WinRM)
+
+The Gateway injects credentials for `jet_ap` `winrm-http` and `winrm-https`.
+The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client speaks WinRM over HTTP to the Gateway, with the message encryption of its authentication, as to a WinRM server on port 5985.
+
+The client authenticates with NTLM, as the proxy credential's username with its password; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
+Any other authentication gets HTTP 401, as from a WinRM server.
+
+The Gateway forwards each request on its own connection to the target, authenticated with the target credential: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise.
+For `winrm-http` it uses HTTP with message encryption; for `winrm-https` it runs TLS with the target, without verifying the target certificate, and binds the authentication to that certificate.
+The first connection is the one the Gateway opened before the response.
+When the target closes it, as WinRM does with idle connections, the Gateway opens another to the same target, counted in the same traffic event.
 
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511

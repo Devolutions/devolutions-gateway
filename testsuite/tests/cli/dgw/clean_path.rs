@@ -1023,6 +1023,148 @@ impl SmbTarget {
     }
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_queries_the_target_with_the_target_credential() -> anyhow::Result<()> {
+    let target = WinRmTarget::start(None).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target.address.to_string(), "winrm-http");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = winrm_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let processes = tokio::time::timeout(TIMEOUT, client.query(WinRmTarget::QUERY)).await??;
+
+    assert_eq!(processes.len(), 2);
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_reconnects_to_the_target_when_it_closes_the_connection() -> anyhow::Result<()> {
+    let target = WinRmTarget::start(Some(1)).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target.address.to_string(), "winrm-http");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = winrm_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let first = tokio::time::timeout(TIMEOUT, client.query(WinRmTarget::QUERY)).await??;
+    let second = tokio::time::timeout(TIMEOUT, client.query(WinRmTarget::QUERY)).await??;
+
+    assert_eq!((first.len(), second.len()), (2, 2));
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_refuses_an_authentication_other_than_the_proxy_credential() -> anyhow::Result<()> {
+    let target = WinRmTarget::start(None).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target.address.to_string(), "winrm-http");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let result = winrm_session(config_handle.http_port(), &token, TARGET_PASSWORD).await;
+
+    assert!(
+        result.is_err(),
+        "the target password must not authenticate to the Gateway"
+    );
+    Ok(())
+}
+
+/// Live query with credential injection, skipped unless `DGW_TEST_WINRM_TARGET` names a WinRM server as
+/// `host:5985`; the target credential comes from `DGW_TEST_WINRM_USERNAME` (`DOMAIN\user`) and
+/// `DGW_TEST_WINRM_PASSWORD`, and `DGW_TEST_WINRM_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn live_winrm_injection_queries_the_target() -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_WINRM_TARGET"),
+        std::env::var("DGW_TEST_WINRM_USERNAME"),
+        std::env::var("DGW_TEST_WINRM_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_WINRM_TARGET, DGW_TEST_WINRM_USERNAME or DGW_TEST_WINRM_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let connection_options = std::env::var("DGW_TEST_WINRM_KRB_KDC")
+        .ok()
+        .map(|krb_kdc| serde_json::json!({ "krb_kdc": krb_kdc }));
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target, "winrm-http");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (&username, &password),
+        connection_options,
+    )
+    .await?;
+
+    let mut client = winrm_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let systems = tokio::time::timeout(TIMEOUT, client.query("SELECT * FROM Win32_OperatingSystem")).await??;
+
+    assert_eq!(systems.len(), 1);
+    Ok(())
+}
+
+/// Opens a clean path session for `token` with security `none` and authenticates as the proxy
+/// user with `password`, with NTLM.
+async fn winrm_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironwmi_tokio::WinRmClient> {
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    anyhow::ensure!(
+        response["credential_injection"] == true,
+        "unexpected response: {response}"
+    );
+
+    let credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME.to_owned(), password.to_owned());
+    let winrm = tokio::time::timeout(
+        TIMEOUT,
+        ironwmi_tokio::WinRmConnector::http("gateway", credentials).connect_over(
+            ironwmi_tokio::UpstreamStream::plain(client.into_stream()),
+            WinRmTarget::NAMESPACE,
+        ),
+    )
+    .await
+    .context("WinRM authentication timed out")??;
+    Ok(winrm)
+}
+
+/// A WinRM server accepting the target credential, with two `Win32_Process` instances.
+struct WinRmTarget {
+    address: std::net::SocketAddr,
+    _server: ironwmi_server::WinRmServer,
+}
+
+impl WinRmTarget {
+    const NAMESPACE: &str = "root\\cimv2";
+    const QUERY: &str = "SELECT * FROM Win32_Process";
+
+    /// Starts the server, which closes each connection after `requests_per_connection` requests when given.
+    async fn start(requests_per_connection: Option<usize>) -> anyhow::Result<Self> {
+        let mut repository = ironwmi_server::Repository::new();
+        for (name, handle) in [("System", "4"), ("cmd.exe", "100")] {
+            repository.add(
+                Self::NAMESPACE,
+                ironwmi_tokio::wsman::Instance::new("Win32_Process", "")
+                    .with("Name", ironwmi_tokio::wsman::Value::Text(name.into()))
+                    .with("Handle", ironwmi_tokio::wsman::Value::Text(handle.into())),
+            );
+        }
+        let mut config = ironwmi_server::ServerConfig::with_user(TARGET_USERNAME, TARGET_PASSWORD);
+        config.requests_per_connection = requests_per_connection;
+        let server = ironwmi_server::WinRmServer::start(config, repository).await?;
+        Ok(Self {
+            address: server.address(),
+            _server: server,
+        })
+    }
+}
+
 const PROXY_USERNAME: &str = "proxy-user";
 const PROXY_PASSWORD: &str = "proxy-secret";
 const TARGET_USERNAME: &str = "target-user";

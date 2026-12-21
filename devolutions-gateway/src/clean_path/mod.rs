@@ -7,12 +7,14 @@ pub mod pdu;
 
 mod audit;
 mod credentials;
+mod flush;
 mod ldap;
 mod ldap_injection;
 mod smb;
 mod sql;
 mod ssh;
 mod tds;
+mod winrm;
 
 use std::io;
 use std::net::SocketAddr;
@@ -171,6 +173,34 @@ pub async fn handle(
             )
             .await
         }
+        Some(Injection::WinRm(injection)) => {
+            info!("Clean path WinRM session with credential injection");
+            let reconnect = {
+                let counter = traffic.counter();
+                let targets = nonempty::NonEmpty::new(selected_target.clone());
+                let agent_id = claims.jet_agent_id;
+                let session_id = claims.jet_aid;
+                let agent_tunnel_handle = ctx.agent_tunnel_handle.clone();
+                move || {
+                    let (counter, targets, agent_tunnel_handle) =
+                        (counter.clone(), targets.clone(), agent_tunnel_handle.clone());
+                    async move {
+                        let connected =
+                            upstream::connect_upstream(&targets, agent_id, session_id, agent_tunnel_handle.as_deref())
+                                .await
+                                .map_err(io::Error::other)?;
+                        Ok(counter.count(connected.leg))
+                    }
+                }
+            };
+            run_session(
+                &ctx,
+                info,
+                disconnect_interest,
+                winrm::relay(client_stream, session, reconnect, &selected_target, injection),
+            )
+            .await
+        }
         Some(Injection::Smb(injection)) => {
             info!("Clean path SMB session with credential injection");
             run_session(
@@ -258,6 +288,7 @@ enum Injection {
     Tds(sql::TdsInjection),
     Ldap(ldap_injection::LdapInjection),
     Smb(smb::SmbInjection),
+    WinRm(winrm::WinRmInjection),
 }
 
 impl Injection {
@@ -265,7 +296,7 @@ impl Injection {
     fn ssh_host_key(&self) -> Option<Vec<u8>> {
         match self {
             Self::Ssh { host_key, .. } => Some(host_key.public_key_blob().to_vec()),
-            Self::Tds(_) | Self::Ldap(_) | Self::Smb(_) => None,
+            Self::Tds(_) | Self::Ldap(_) | Self::Smb(_) | Self::WinRm(_) => None,
         }
     }
 }
@@ -356,9 +387,15 @@ async fn prepare_injection(
     request: &Request,
     claims: &AssociationTokenClaims,
 ) -> Result<Injection, HandshakeError> {
-    if ![ssh::injects, sql::injects, ldap_injection::injects, smb::injects]
-        .iter()
-        .any(|injects| injects(&claims.jet_ap))
+    if ![
+        ssh::injects,
+        sql::injects,
+        ldap_injection::injects,
+        smb::injects,
+        winrm::injects,
+    ]
+    .iter()
+    .any(|injects| injects(&claims.jet_ap))
     {
         return Err(HandshakeError::Forbidden(anyhow::anyhow!(
             "credential injection is not available for application protocol {}",
@@ -377,6 +414,11 @@ async fn prepare_injection(
         .provisioning
         .get_mapping(claims.jti, &request.token)
         .map_err(HandshakeError::Forbidden)?;
+
+    if winrm::injects(&claims.jet_ap) {
+        let injection = winrm::WinRmInjection::from_entry(&entry, &claims.jet_ap).map_err(HandshakeError::Internal)?;
+        return Ok(Injection::WinRm(injection));
+    }
 
     if smb::injects(&claims.jet_ap) {
         let injection = smb::SmbInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;

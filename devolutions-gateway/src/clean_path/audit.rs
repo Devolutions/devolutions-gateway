@@ -66,8 +66,12 @@ impl TrafficItem {
 
     /// Wraps the target session so the bytes sent to and received from the target are counted.
     pub(super) fn count<S>(&self, inner: S) -> Counted<S> {
-        Counted {
-            inner,
+        self.counter().count(inner)
+    }
+
+    /// Counts the bytes of other connections to the target in this item.
+    pub(super) fn counter(&self) -> TrafficCounter {
+        TrafficCounter {
             bytes_tx: Arc::clone(&self.bytes_tx),
             bytes_rx: Arc::clone(&self.bytes_rx),
         }
@@ -112,6 +116,23 @@ impl TrafficItem {
 fn epoch_ms(at: SystemTime) -> i64 {
     let ms = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
+/// The byte counters of a [`TrafficItem`].
+#[derive(Clone)]
+pub(super) struct TrafficCounter {
+    bytes_tx: Arc<AtomicU64>,
+    bytes_rx: Arc<AtomicU64>,
+}
+
+impl TrafficCounter {
+    pub(super) fn count<S>(&self, inner: S) -> Counted<S> {
+        Counted {
+            inner,
+            bytes_tx: Arc::clone(&self.bytes_tx),
+            bytes_rx: Arc::clone(&self.bytes_rx),
+        }
+    }
 }
 
 /// A stream that counts the bytes written to it (`bytes_tx`) and read from it (`bytes_rx`).
