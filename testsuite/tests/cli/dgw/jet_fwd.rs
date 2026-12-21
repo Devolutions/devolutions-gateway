@@ -1531,15 +1531,9 @@ async fn tds_injection_logs_in_to_a_strict_target_through_jet_fwd_tls() -> anyho
 // oracle: intent devolutions-gateway/src/credential/INTENT.md §Decisions
 #[tokio::test]
 async fn jet_fwd_refuses_a_provisioned_session_of_a_protocol_it_does_not_inject() -> anyhow::Result<()> {
-    let target = LdapTarget::start().await?;
     let (config_handle, _process) = start_gateway().await?;
-    let (path, token) = provisioned_fwd_token(
-        config_handle.http_port(),
-        &format!("127.0.0.1:{}", target.port),
-        "ldap",
-        Route::Tcp,
-    )
-    .await?;
+    // The Gateway refuses before it connects anywhere, so nothing listens at the destination.
+    let (path, token) = provisioned_fwd_token(config_handle.http_port(), "127.0.0.1:5900", "vnc", Route::Tcp).await?;
 
     let result = tokio_tungstenite::connect_async(format!(
         "ws://127.0.0.1:{}/jet/fwd/{path}/{SESSION_ID}?token={token}",
@@ -1995,5 +1989,109 @@ async fn live_smb_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp()
         .await
         .context("SMB authentication timed out")??;
     tokio::time::timeout(TIMEOUT, session.tree_connect("IPC$")).await??;
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ldap_injection_binds_to_the_target_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let claims = serde_json::json!({
+        "dst_hst": format!("127.0.0.1:{}", target.port),
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "ldap",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4(),
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_target(http_port, &token, (LdapTarget::LOGON_NAME, TARGET_PASSWORD), None).await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let mut config = ironldap_tokio::ClientConfig::new("gateway").with_auth(ironldap_tokio::Auth::Simple {
+        name: PROXY_USERNAME.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+    });
+    config.allow_cleartext_password = true;
+    let ldap = tokio::time::timeout(
+        TIMEOUT,
+        ironldap_tokio::Client::connect_with_stream(stream.into_inner(), &config),
+    )
+    .await
+    .context("LDAP bind timed out")??;
+    let identity = tokio::time::timeout(TIMEOUT, ldap.who_am_i()).await??;
+
+    assert_eq!(
+        identity.to_lowercase(),
+        format!("dn:{}", LdapTarget::ACCOUNT_DN).to_lowercase()
+    );
+    Ok(())
+}
+
+// oracle: reference Active Directory domain controller, compared live
+#[tokio::test(flavor = "multi_thread")]
+async fn live_ldap_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let Some(live) = Live::start("LDAP").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "ldap",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": jti,
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (&live.username, &live.password),
+        Some(serde_json::json!({ "krb_kdc": live.kdc })),
+    )
+    .await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let credentials = ironldap_tokio::connector::Credentials {
+        package: ironldap_tokio::connector::SspiPackage::Kerberos,
+        kdc_url: Some(session_kdc_url(http_port, jti)),
+        ..ironldap_tokio::connector::Credentials::new(PROXY_PRINCIPAL.to_owned(), PROXY_PASSWORD.to_owned())
+    };
+    let config = ironldap_tokio::ClientConfig::new(live.host()).with_auth(ironldap_tokio::Auth::Sasl(credentials));
+    let ldap = tokio::time::timeout(
+        TIMEOUT,
+        ironldap_tokio::Client::connect_with_stream(stream.into_inner(), &config),
+    )
+    .await
+    .context("LDAP bind timed out")??;
+    let identity = tokio::time::timeout(TIMEOUT, ldap.who_am_i()).await??;
+
+    let account = live
+        .username
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&live.username)
+        .to_lowercase();
+    assert!(
+        identity.to_lowercase().contains(&account),
+        "the directory sees the target account"
+    );
     Ok(())
 }

@@ -8,7 +8,7 @@ pub mod pdu;
 mod audit;
 mod credentials;
 mod ldap;
-mod ldap_injection;
+pub(crate) mod ldap_injection;
 pub(crate) mod msrpc;
 mod session_kdc;
 pub(crate) mod smb;
@@ -458,8 +458,14 @@ async fn prepare_injection(
     }
 
     if ldap_injection::injects(&claims.jet_ap) {
-        let injection =
-            ldap_injection::LdapInjection::from_entry(&entry, &claims.jet_ap).map_err(HandshakeError::Internal)?;
+        let injection = ldap_injection::LdapInjection::from_entry(
+            &entry,
+            &claims.jet_ap,
+            &ctx.synthetic_kdc_registry,
+            claims.jti,
+            first_target(claims)?,
+        )
+        .map_err(HandshakeError::Internal)?;
         return Ok(Injection::Ldap(injection));
     }
 

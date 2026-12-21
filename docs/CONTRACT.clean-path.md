@@ -141,7 +141,7 @@ Its realm is the part of the proxy username after `@`, so the proxy username is 
 Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
 
 <a id="fwd-injection"></a>
-The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `tds`, `msrpc`, `smb`, `winrm-http` and `winrm-https` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
+The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `tds`, `ldap`, `ldaps`, `msrpc`, `smb`, `winrm-http` and `winrm-https` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
 A mapping for another `jet_ap` refuses the WebSocket upgrade with 403, so a session whose credentials were provisioned never connects without injection.
 
 <a id="ssh-injection"></a>
@@ -191,7 +191,8 @@ The Gateway injects credentials for `jet_ap` `ldap` and `ldaps`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client speaks plain LDAP to the Gateway, since the WebSocket already protects its bind, and a StartTLS request from the client is answered `unavailable`.
 
 Until it binds, the client may only read the root DSE.
-It binds with a simple bind, as the proxy credential's username with its password; any other name or password gets `invalidCredentials`, and any other bind method `authMethodNotSupported`.
+It binds as the proxy account: with a simple bind, as the proxy credential's username with its password, or with SASL, either `GSS-SPNEGO` with NTLM, as that username and password (a proxy username of the form `DOMAIN\user` also accepts `user` alone), or `GSS-SPNEGO` or `GSSAPI` with [Kerberos](#session-kdc), with tickets for `ldap/<target host>`, the destination's host as given.
+Any other name or password gets `invalidCredentials`, and any other bind method `authMethodNotSupported`.
 After the response the Gateway logs in to the target over the connection it opened before the response; when that login fails, the Gateway closes the connection without answering the client.
 
 The target login depends on the target credential's username:
@@ -201,6 +202,7 @@ The target login depends on the target credential's username:
 
 The Gateway does not verify the target certificate.
 Requests and responses then go through as on a direct connection.
+On the [forwarding routes](#fwd-injection) the client speaks plain LDAP inside the WebSocket on both routes, and the target login uses TLS as `jet_ap` says.
 
 <a id="smb-injection"></a>
 ### SMB2/3

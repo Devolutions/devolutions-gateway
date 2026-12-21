@@ -1000,6 +1000,67 @@ async fn live_ldap_injection_binds_to_the_target() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+// The client may reach the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn ldap_injection_accepts_sasl_binds_with_ntlm_and_kerberos_as_the_proxy_account() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&format!("127.0.0.1:{}", target.port), "ldap", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (LdapTarget::LOGON_NAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+
+    for package in [
+        ironldap_tokio::connector::SspiPackage::Ntlm,
+        ironldap_tokio::connector::SspiPackage::Kerberos,
+    ] {
+        let mut client = Client::connect(http_port).await?;
+        client
+            .send_request(
+                &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+                &[],
+            )
+            .await?;
+        client.read_response().await?;
+        let credentials = ironldap_tokio::connector::Credentials {
+            package,
+            kdc_url: Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy")),
+            ..ironldap_tokio::connector::Credentials::new(PROXY_PRINCIPAL.to_owned(), PROXY_PASSWORD.to_owned())
+        };
+        let config = ironldap_tokio::ClientConfig::new("127.0.0.1").with_auth(ironldap_tokio::Auth::Sasl(credentials));
+        let ldap = tokio::time::timeout(
+            TIMEOUT,
+            ironldap_tokio::Client::connect_with_stream(client.into_stream(), &config),
+        )
+        .await
+        .context("LDAP bind timed out")??;
+        let identity = tokio::time::timeout(TIMEOUT, ldap.who_am_i()).await??;
+
+        assert_eq!(
+            identity.to_lowercase(),
+            format!("dn:{}", LdapTarget::ACCOUNT_DN).to_lowercase(),
+            "{package:?}"
+        );
+    }
+    let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        kdc_messages >= 2,
+        "{kdc_messages} Kerberos messages went to the Gateway's KDC"
+    );
+    Ok(())
+}
+
 /// Opens a clean path session for `token` with security `none` and binds as the proxy user with `password`.
 async fn ldap_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironldap_tokio::Client> {
     let mut client = Client::connect(http_port).await?;

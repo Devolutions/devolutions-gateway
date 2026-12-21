@@ -17,6 +17,7 @@ use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use crate::DgwState;
+use crate::clean_path::ldap_injection::{self, LdapInjection};
 use crate::clean_path::msrpc::{self, MsrpcInjection};
 use crate::clean_path::smb::{self, SmbInjection};
 use crate::clean_path::sql::{self, TdsInjection};
@@ -330,6 +331,7 @@ enum FwdInjection {
     Msrpc(MsrpcInjection),
     WinRm(WinRmInjection),
     Smb(SmbInjection),
+    Ldap(LdapInjection),
 }
 
 /// The credential injection of a forwarding session, when the session's token has a provisioned
@@ -347,7 +349,13 @@ fn checkout_injection(
         return Ok(None);
     }
 
-    let injects = [sql::injects, msrpc::injects, winrm::injects, smb::injects];
+    let injects = [
+        sql::injects,
+        msrpc::injects,
+        winrm::injects,
+        smb::injects,
+        ldap_injection::injects,
+    ];
     if !injects.iter().any(|injects| injects(&claims.jet_ap)) {
         return Err(HttpError::forbidden().msg("credential injection is not available for this application protocol"));
     }
@@ -364,6 +372,11 @@ fn checkout_injection(
             .map_err(HttpError::internal().err())?;
         injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
         FwdInjection::Tds(injection)
+    } else if ldap_injection::injects(&claims.jet_ap) {
+        FwdInjection::Ldap(
+            LdapInjection::from_entry(&entry, &claims.jet_ap, registry, claims.jti, targets.first())
+                .map_err(HttpError::internal().err())?,
+        )
     } else if smb::injects(&claims.jet_ap) {
         FwdInjection::Smb(
             SmbInjection::from_entry(&entry, registry, claims.jti, targets.first())
@@ -443,6 +456,10 @@ where
                 let PreparedUpstream { session, .. } =
                     upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
                 msrpc::relay(client_stream, session, &selected_target, injection).await
+            }
+            FwdInjection::Ldap(injection) => {
+                // The Gateway's bind to the target runs LDAPS or StartTLS itself, as `jet_ap` says.
+                ldap_injection::relay(client_stream, connected.leg, &selected_target, injection).await
             }
             FwdInjection::Smb(injection) => {
                 let PreparedUpstream { session, .. } =

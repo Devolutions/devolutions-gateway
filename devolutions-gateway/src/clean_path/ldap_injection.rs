@@ -1,23 +1,34 @@
 //! LDAP credential injection: the Gateway is the directory server the client binds to with the
-//! provisioned proxy credential, and binds to the target with the provisioned target credential.
+//! provisioned proxy credential (a simple bind, or NTLM or Kerberos in SASL), and binds to the target with the provisioned target credential.
 //!
 //! See `docs/CONTRACT.clean-path.md` (`ldap-injection`).
 
 use anyhow::Context as _;
+use ironldap_tokio::connector::acceptor::{KerberosService, NtlmUser};
 use ironldap_tokio::connector::{Credentials, SspiBackend, SspiPackage, Verdict};
 use ironldap_tokio::pdu::{Authentication, BindRequest, LdapResult, ResultCode};
-use ironldap_tokio::proxy::{ProxyConfig, terminate_streams};
+use ironldap_tokio::proxy::{ClientSasl, ProxyConfig, terminate_streams};
 use ironldap_tokio::{Auth, ClientConfig, TlsMode};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use uuid::Uuid;
+
 use super::credentials::MappedCredentials;
+use super::session_kdc::SessionKdc;
+use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
 
+/// The NetBIOS computer name the Gateway gives in its NTLM challenges.
+const COMPUTER_NAME: &str = "GATEWAY";
+
+/// The service class of the principal LDAP clients ask a ticket for.
+const SERVICE: &str = "ldap";
+
 /// Whether the Gateway injects credentials into LDAP for this application protocol.
-pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
+pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
     matches!(
         application_protocol,
         ApplicationProtocol::Known(Protocol::Ldap | Protocol::Ldaps)
@@ -25,19 +36,37 @@ pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
 }
 
 /// The decrypted credentials and target settings of one LDAP session.
-pub(super) struct LdapInjection {
+pub(crate) struct LdapInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
     ldaps: bool,
+    /// The session's KDC, which gives the client tickets for the Gateway as `ldap/<host>`.
+    kdc: Option<SessionKdc>,
 }
 
 impl LdapInjection {
-    pub(super) fn from_entry(
+    /// The injection of the session `jti` to `target`, the token's destination, whose host the
+    /// client names in the service principal it asks a ticket for.
+    pub(crate) fn from_entry(
         entry: &ProvisioningEntry,
         application_protocol: &ApplicationProtocol,
+        registry: &SyntheticKdcRegistry,
+        jti: Uuid,
+        target: &TargetAddr,
     ) -> anyhow::Result<Self> {
+        let credentials = MappedCredentials::from_entry(entry)?;
+        // The acceptor knows one service principal, so the KDC issues tickets for that one only.
+        let kdc = SessionKdc::checkout(
+            entry,
+            registry,
+            jti,
+            &credentials,
+            target.host(),
+            vec![vec![SERVICE.to_owned(), target.host().to_owned()]],
+        )?;
         Ok(Self {
-            credentials: MappedCredentials::from_entry(entry)?,
+            credentials,
+            kdc,
             krb_kdc: entry
                 .connection_options
                 .as_ref()
@@ -82,6 +111,19 @@ impl LdapInjection {
         config
     }
 
+    /// The SASL binds clients may make as the proxy account: NTLM in `GSS-SPNEGO`, and Kerberos in
+    /// `GSS-SPNEGO` or `GSSAPI` with tickets from the session's KDC.
+    fn client_sasl(&self, target_addr: &TargetAddr) -> ClientSasl {
+        let (username, password) = self.credentials.proxy_credential();
+        let (domain, account) = username.split_once('\\').unwrap_or(("", username));
+        let mut sasl = ClientSasl::new(COMPUTER_NAME, domain, vec![NtlmUser::new(account, password)]);
+        if let Some(kdc) = &self.kdc {
+            let spn = format!("{SERVICE}/{}", target_addr.host());
+            sasl = sasl.with_kerberos(KerberosService::new(spn, kdc.acceptor_key()));
+        }
+        sasl
+    }
+
     fn authenticate(&self, request: &BindRequest) -> Result<(), LdapResult> {
         let Authentication::Simple(password) = &request.authentication else {
             return Err(LdapResult::new(
@@ -103,7 +145,7 @@ impl LdapInjection {
 }
 
 /// Runs the LDAP session between `client` and the target reached through `target`.
-pub(super) async fn relay<C, T>(
+pub(crate) async fn relay<C, T>(
     client: C,
     target: T,
     target_addr: &TargetAddr,
@@ -113,7 +155,8 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let config = ProxyConfig::new(injection.upstream_config(target_addr));
+    let mut config = ProxyConfig::new(injection.upstream_config(target_addr));
+    config.client_sasl = Some(injection.client_sasl(target_addr));
     let authenticator = |request: &BindRequest| injection.authenticate(request);
     let forward_all = |_: ironldap_tokio::connector::Direction, _: &ironldap_tokio::pdu::LdapMessage| Verdict::Forward;
 
