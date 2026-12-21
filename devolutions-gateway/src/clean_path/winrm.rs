@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
 use ironwmi_proxy::{AllowAll, ProxyHandler, UpstreamStream};
-use ironwmi_server::{ServerConfig, User};
+use ironwmi_server::ServerConfig;
 use ironwmi_tokio::{AuthPackage, Credentials, WinRmConnector};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -80,17 +80,10 @@ impl WinRmInjection {
     fn server_config(&self) -> ServerConfig {
         let (username, password) = self.credentials.proxy_credential();
         let (domain, username) = username.split_once('\\').unwrap_or(("", username));
-        ServerConfig {
-            computer_name: COMPUTER_NAME.to_owned(),
-            domain: domain.to_owned(),
-            users: vec![User {
-                username: username.to_owned(),
-                password: password.to_owned(),
-            }],
-            idle_timeout: None,
-            requests_per_connection: None,
-            kerberos: None,
-        }
+        let mut config = ServerConfig::with_user(username, password);
+        config.computer_name = COMPUTER_NAME.to_owned();
+        config.domain = domain.to_owned();
+        config
     }
 }
 
