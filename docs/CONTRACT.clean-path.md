@@ -161,7 +161,7 @@ Channels, requests and data then go through as in a direct SSH session.
 The Gateway injects credentials for `jet_ap` `tds`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client runs its PRELOGIN with the Gateway, which answers that it does not support encryption (`ENCRYPT_NOT_SUP`, [MS-TDS] §2.2.6.5), since the WebSocket already protects the login.
 
-The client logs in with SQL Server authentication, as the proxy credential's username with its password.
+The client logs in with the proxy credential, either with SQL Server authentication, as the proxy credential's username with its password, or with Windows authentication ([MS-TDS] §2.2.6.4 integrated security), with NTLM or SPNEGO selecting NTLM, as the proxy account, the Gateway being the NTLM acceptor.
 Any other login fails with error 18456, and the Gateway closes the connection.
 On an accepted login the Gateway logs in to the target over the connection it opened before the response, encrypting the whole connection.
 When the provisioned connection option `tls_certificate_sha256` is present (the SHA-256 of the target certificate's DER, as 64 hexadecimal digits), the target must present exactly that certificate and the login fails otherwise; without it, the Gateway does not verify the target certificate.
@@ -170,6 +170,9 @@ The client's database, language, application name and packet size apply to that 
 When that login fails, the client gets error 18456, with the target's message when the target sent one, and the Gateway closes the connection.
 
 Requests and responses then go through as on a direct connection.
+
+The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials the same way when the association token's `jti` has a provisioned credential mapping for that token; a mapping for another `jet_ap` refuses the WebSocket upgrade with 403, so a session whose credentials were provisioned never connects without injection.
+On `/jet/fwd/tcp` the Gateway's login to the target negotiates encryption in PRELOGIN; on `/jet/fwd/tls` it is a TDS 8.0 strict connection, TLS first, pinned to `tls_certificate_sha256` or else to the token's `cert_thumb256`.
 
 <a id="ldap-injection"></a>
 ### LDAP

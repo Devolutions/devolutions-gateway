@@ -11,14 +11,17 @@ use bytes::Bytes;
 use devolutions_gateway_task::ShutdownSignal;
 use tap::Pipe as _;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tracing::{Instrument as _, field};
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use crate::DgwState;
+use crate::clean_path::sql::{self, TdsInjection};
 use crate::config::Conf;
-use crate::extract::{AssociationToken, BridgeToken};
+use crate::extract::{AssociationToken, BridgeToken, RawAccessToken};
 use crate::http::HttpError;
+use crate::provisioning::{MappingStatus, ProvisioningStore};
 use crate::proxy::Proxy;
 use crate::session::{ConnectionModeDetails, DisconnectInterest, SessionInfo, SessionMessageSender};
 use crate::subscriber::SubscriberSender;
@@ -56,9 +59,11 @@ async fn fwd_tcp(
         subscriber_tx,
         shutdown_signal,
         agent_tunnel_handle,
+        provisioning,
         ..
     }): State<DgwState>,
     AssociationToken(claims): AssociationToken,
+    RawAccessToken(token): RawAccessToken,
     extract::Path(session_id): extract::Path<Uuid>,
     ConnectInfo(source_addr): ConnectInfo<SocketAddr>,
     ws: WebSocketUpgrade,
@@ -66,6 +71,8 @@ async fn fwd_tcp(
     if session_id != claims.jet_aid {
         return Err(HttpError::forbidden().msg("wrong session ID"));
     }
+
+    let injection = checkout_injection(&provisioning, &claims, &token)?;
 
     let conf = conf_handle.get_conf();
     let span = tracing::Span::current();
@@ -81,6 +88,7 @@ async fn fwd_tcp(
             source_addr,
             false,
             agent_tunnel_handle,
+            injection,
         )
         .instrument(span)
     });
@@ -95,9 +103,11 @@ async fn fwd_tls(
         subscriber_tx,
         shutdown_signal,
         agent_tunnel_handle,
+        provisioning,
         ..
     }): State<DgwState>,
     AssociationToken(claims): AssociationToken,
+    RawAccessToken(token): RawAccessToken,
     extract::Path(session_id): extract::Path<Uuid>,
     ConnectInfo(source_addr): ConnectInfo<SocketAddr>,
     ws: WebSocketUpgrade,
@@ -105,6 +115,8 @@ async fn fwd_tls(
     if session_id != claims.jet_aid {
         return Err(HttpError::forbidden().msg("wrong session ID"));
     }
+
+    let injection = checkout_injection(&provisioning, &claims, &token)?;
 
     let conf = conf_handle.get_conf();
     let span = tracing::Span::current();
@@ -120,6 +132,7 @@ async fn fwd_tls(
             source_addr,
             true,
             agent_tunnel_handle,
+            injection,
         )
         .instrument(span)
     });
@@ -138,6 +151,7 @@ async fn handle_fwd(
     source_addr: SocketAddr,
     with_tls: bool,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
+    injection: Option<TdsInjection>,
 ) {
     let crate::ws::HandledWebSocket {
         stream, close_handle, ..
@@ -163,6 +177,7 @@ async fn handle_fwd(
         .subscriber_tx(subscriber_tx)
         .mode(if with_tls { UpstreamMode::Tls } else { UpstreamMode::Tcp })
         .agent_tunnel_handle(agent_tunnel_handle)
+        .injection(injection)
         .build()
         .run()
         .instrument(span.clone())
@@ -195,6 +210,8 @@ struct Forward<S> {
     mode: UpstreamMode,
     #[builder(default)]
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
+    #[builder(default)]
+    injection: Option<TdsInjection>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -219,6 +236,7 @@ where
             subscriber_tx,
             mode,
             agent_tunnel_handle,
+            injection,
         } = self;
 
         validate_forward_request(&claims)?;
@@ -236,6 +254,19 @@ where
         )
         .await
         .map_err(ForwardError::BadGateway)?;
+
+        if let Some(injection) = injection {
+            return relay_with_injection(
+                connected,
+                mode,
+                client_stream,
+                injection,
+                &claims,
+                &sessions,
+                &subscriber_tx,
+            )
+            .await;
+        }
 
         let PreparedUpstream {
             session,
@@ -284,6 +315,92 @@ where
             .context("forward websocket traffic")
             .map_err(ForwardError::Internal)
     }
+}
+
+/// The credential injection of a forwarding session: MS-TDS when the session's token has a
+/// provisioned credential mapping, none without one.
+///
+/// A session whose credentials were provisioned never connects without injection, so a mapping for
+/// another application protocol is refused.
+fn checkout_injection(
+    provisioning: &ProvisioningStore,
+    claims: &AssociationTokenClaims,
+    token: &str,
+) -> Result<Option<TdsInjection>, HttpError> {
+    if provisioning.mapping_status(claims.jti) != MappingStatus::Available {
+        return Ok(None);
+    }
+
+    if !sql::injects(&claims.jet_ap) {
+        return Err(HttpError::forbidden().msg("credential injection is not available for this application protocol"));
+    }
+
+    let entry = provisioning
+        .get_mapping(claims.jti, token)
+        .map_err(HttpError::forbidden().err())?;
+    let mut injection = TdsInjection::from_entry(&entry).map_err(HttpError::internal().err())?;
+    injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
+
+    Ok(Some(injection))
+}
+
+/// Logs in to the target with the target credential and relays the client's MS-TDS session, which
+/// logs in to the Gateway with the proxy credential.
+///
+/// The Gateway terminates MS-TDS, so the TLS of `/jet/fwd/tls` is the login's own TDS 8.0 TLS
+/// toward the target rather than a byte-level wrapper.
+async fn relay_with_injection<S>(
+    connected: upstream::ConnectedUpstream,
+    mode: UpstreamMode,
+    client_stream: S,
+    injection: TdsInjection,
+    claims: &AssociationTokenClaims,
+    sessions: &SessionMessageSender,
+    subscriber_tx: &SubscriberSender,
+) -> Result<(), ForwardError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let upstream::ConnectedUpstream {
+        leg, selected_target, ..
+    } = connected;
+
+    tracing::Span::current().record("target", selected_target.to_string());
+    info!(mode = ?mode, "WebSocket TDS forwarding with credential injection");
+
+    let info = SessionInfo::builder()
+        .id(claims.jet_aid)
+        .application_protocol(claims.jet_ap.clone())
+        .details(ConnectionModeDetails::Fwd {
+            destination_host: selected_target.clone(),
+        })
+        .time_to_live(claims.jet_ttl)
+        .recording_policy(claims.jet_rec)
+        .filtering_policy(claims.jet_flt)
+        .build();
+
+    let notify_kill = Arc::new(Notify::new());
+    crate::session::add_session_in_progress(
+        sessions,
+        subscriber_tx,
+        info,
+        Arc::clone(&notify_kill),
+        DisconnectInterest::from_reconnection_policy(claims.jet_reuse),
+    )
+    .await
+    .map_err(ForwardError::Internal)?;
+
+    let strict = matches!(mode, UpstreamMode::Tls);
+    let result = tokio::select! {
+        result = sql::relay(client_stream, leg, &selected_target, injection, strict) => result,
+        () = notify_kill.notified() => Ok(()),
+    };
+
+    crate::session::remove_session_in_progress(sessions, subscriber_tx, claims.jet_aid)
+        .await
+        .map_err(ForwardError::Internal)?;
+
+    result.map_err(ForwardError::Internal)
 }
 
 fn validate_forward_request(claims: &AssociationTokenClaims) -> Result<(), ForwardError> {

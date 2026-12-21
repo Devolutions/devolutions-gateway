@@ -148,6 +148,8 @@ pub async fn auth_middleware(
             }
         };
 
+        let token_string = token.to_owned();
+
         let disconnected_info = if let Ok(session_id) = crate::token::extract_session_id(token) {
             sessions.get_disconnected_info(session_id).await.ok().flatten()
         } else {
@@ -188,6 +190,9 @@ pub async fn auth_middleware(
         let mut request = Request::from_parts(parts, body);
 
         request.extensions_mut().insert(access_token_claims);
+        request
+            .extensions_mut()
+            .insert(crate::extract::RawAccessToken(token_string));
 
         Ok(next.run(request).await)
     }

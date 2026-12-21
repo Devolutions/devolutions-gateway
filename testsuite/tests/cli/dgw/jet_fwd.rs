@@ -14,8 +14,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
 use super::clean_path::{
-    LdapTarget, MsrpcTarget, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD, TARGET_USERNAME, TIMEOUT,
-    TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, records_per_message, sha256, start_gateway,
+    LdapTarget, MsrpcTarget, PROXY_PASSWORD, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD, TARGET_USERNAME,
+    TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, provision, provision_target, records_per_message,
+    sha256, start_gateway, tds_config, tds_windows_config,
 };
 
 const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
@@ -68,6 +69,50 @@ async fn fwd_as(
     let token = unsigned_token("ASSOCIATION", &claims);
     websocket(&format!(
         "ws://127.0.0.1:{http_port}/jet/fwd/{path}/{session_id}?token={token}"
+    ))
+    .await
+}
+
+/// The association token of a forwarding session to `target` for `jet_ap`, with the credentials
+/// of credential injection provisioned for it.
+async fn provisioned_fwd_token(
+    http_port: u16,
+    target: &str,
+    jet_ap: &str,
+    route: Route,
+) -> anyhow::Result<(&'static str, String)> {
+    let mut claims = serde_json::json!({
+        "dst_hst": target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": jet_ap,
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    let path = match route {
+        Route::Tcp => "tcp",
+        Route::Tls { certificate } => {
+            claims["cert_thumb256"] = hex::encode(sha256(certificate)).into();
+            "tls"
+        }
+    };
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision(http_port, &token, None).await?;
+    Ok((path, token))
+}
+
+/// [`fwd`] for a session whose credentials are provisioned, so the Gateway injects them.
+async fn injected_fwd(
+    http_port: u16,
+    target: &str,
+    jet_ap: &str,
+    route: Route,
+) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
+    let (path, token) = provisioned_fwd_token(http_port, target, jet_ap, route).await?;
+    websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/{path}/{SESSION_ID}?token={token}"
     ))
     .await
 }
@@ -874,6 +919,7 @@ async fn msrpc_calls_over_http_through_an_rpc_proxy_and_jet_fwd_tcp() -> anyhow:
 struct Live {
     username: String,
     password: String,
+    kdc: String,
     kdc_proxy_url: String,
     target: String,
     _gateway: (testsuite::dgw_config::DgwConfigHandle, tokio::process::Child),
@@ -897,7 +943,7 @@ impl Live {
         let claims = serde_json::json!({
             // The Gateway takes the realm in lower case only.
             "krb_realm": realm.to_lowercase(),
-            "krb_kdc": kdc,
+            "krb_kdc": &kdc,
             "jti": uuid::Uuid::new_v4().to_string(),
             "nbf": 0,
             "exp": 9999999999u64,
@@ -910,6 +956,7 @@ impl Live {
         Ok(Some(Self {
             username,
             password,
+            kdc,
             kdc_proxy_url,
             target,
             _gateway: gateway,
@@ -1409,5 +1456,119 @@ async fn live_ssh_logs_in_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyho
     let output = tokio::time::timeout(TIMEOUT, client.exec("whoami")).await??;
 
     assert_eq!(output.exit_status, Some(0));
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_logs_in_to_the_target_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+
+    for (name, config) in [
+        ("SQL Server", tds_config(PROXY_PASSWORD)),
+        (
+            "NTLM",
+            tds_windows_config(ironsql_tokio::SspiPackage::Ntlm, PROXY_PASSWORD),
+        ),
+    ] {
+        let stream = injected_fwd(
+            config_handle.http_port(),
+            &format!("127.0.0.1:{}", target.port),
+            "tds",
+            Route::Tcp,
+        )
+        .await?;
+        let mut sql = tokio::time::timeout(
+            TIMEOUT,
+            ironsql_tokio::Client::connect_over(stream.into_inner(), config),
+        )
+        .await
+        .context("TDS login timed out")?
+        .with_context(|| format!("{name} login through /jet/fwd/tcp"))?;
+        let result = tokio::time::timeout(TIMEOUT, sql.execute("UPDATE t SET c = 1", &[])).await??;
+        assert_eq!(result.rows_affected, [TdsTarget::ROWS_AFFECTED], "{name}");
+    }
+    Ok(())
+}
+
+// oracle: intent devolutions-gateway/src/credential/INTENT.md §Decisions
+#[tokio::test]
+async fn jet_fwd_refuses_a_provisioned_session_of_a_protocol_it_does_not_inject() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let (path, token) = provisioned_fwd_token(
+        config_handle.http_port(),
+        &format!("127.0.0.1:{}", target.port),
+        "ldap",
+        Route::Tcp,
+    )
+    .await?;
+
+    let result = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{}/jet/fwd/{path}/{SESSION_ID}?token={token}",
+        config_handle.http_port()
+    ))
+    .await;
+
+    let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = result else {
+        anyhow::bail!("the Gateway must refuse the WebSocket: {result:?}");
+    };
+    assert_eq!(response.status(), 403);
+    Ok(())
+}
+
+// oracle: reference SQL Server, compared live
+#[tokio::test]
+async fn live_tds_injection_logs_in_with_kerberos_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let Some(live) = Live::start("TDS").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "tds",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_target(
+        http_port,
+        &token,
+        (&live.username, &live.password),
+        Some(serde_json::json!({ "krb_kdc": live.kdc })),
+    )
+    .await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    // The client proves only the proxy credential, with NTLM; the target sees the account.
+    let config = tds_windows_config(ironsql_tokio::SspiPackage::Ntlm, PROXY_PASSWORD);
+    let mut sql = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(stream.into_inner(), config),
+    )
+    .await
+    .context("TDS login timed out")??;
+    let row = sql
+        .query(
+            "SELECT SUSER_SNAME(), auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID",
+            &[],
+        )
+        .await?
+        .into_row()
+        .await?
+        .context("no row")?;
+    let login: String = row.get(0).context("login name")?;
+    let scheme: String = row.get(1).context("auth scheme")?;
+
+    assert!(login.eq_ignore_ascii_case(&live.username), "{login}");
+    assert_eq!(scheme, "KERBEROS");
     Ok(())
 }

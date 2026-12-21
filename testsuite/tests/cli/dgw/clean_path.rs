@@ -498,6 +498,73 @@ async fn tds_injection_logs_in_to_the_target_with_the_target_credential() -> any
 
 // oracle: contract docs/CONTRACT.clean-path.md §tds-injection
 #[tokio::test]
+async fn tds_injection_accepts_windows_authentication_with_the_proxy_credential() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+
+    for package in [ironsql_tokio::SspiPackage::Ntlm, ironsql_tokio::SspiPackage::Negotiate] {
+        let token = association_token(&format!("127.0.0.1:{}", target.port), "tds");
+        provision(config_handle.http_port(), &token, None).await?;
+
+        let mut client = Client::connect(config_handle.http_port()).await?;
+        client
+            .send_request(
+                &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+                &[],
+            )
+            .await?;
+        client.read_response().await?;
+
+        let mut sql = tokio::time::timeout(
+            TIMEOUT,
+            ironsql_tokio::Client::connect_over(client.into_stream(), tds_windows_config(package, PROXY_PASSWORD)),
+        )
+        .await
+        .context("TDS login timed out")?
+        .with_context(|| format!("{package:?} login through the Gateway"))?;
+        let result = tokio::time::timeout(TIMEOUT, sql.execute("UPDATE t SET c = 1", &[])).await??;
+
+        assert_eq!(result.rows_affected, [TdsTarget::ROWS_AFFECTED], "{package:?}");
+    }
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_refuses_windows_authentication_with_another_password() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "tds");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(
+            client.into_stream(),
+            tds_windows_config(ironsql_tokio::SspiPackage::Ntlm, TARGET_PASSWORD),
+        ),
+    )
+    .await
+    .context("TDS login timed out")?;
+
+    let error = result
+        .err()
+        .context("the target password must not log in to the Gateway")?;
+    assert_eq!(error.server_message().map(|message| message.number), Some(18456));
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
 async fn tds_injection_refuses_a_login_other_than_the_proxy_credential() -> anyhow::Result<()> {
     let target = TdsTarget::start().await?;
     let (config_handle, _process) = start_gateway().await?;
@@ -654,7 +721,7 @@ async fn tds_login_with_pin(
     Ok(result)
 }
 
-fn tds_config(password: &str) -> ironsql_tokio::Config {
+pub(super) fn tds_config(password: &str) -> ironsql_tokio::Config {
     let mut config = ironsql_tokio::Config::new();
     config.host = "gateway".to_owned();
     config.credentials = ironsql_tokio::Credentials::SqlServer {
@@ -662,6 +729,18 @@ fn tds_config(password: &str) -> ironsql_tokio::Config {
         password: password.to_owned(),
     };
     config.encryption = ironsql_tokio::EncryptionMode::NotSupported;
+    config
+}
+
+pub(super) fn tds_windows_config(package: ironsql_tokio::SspiPackage, password: &str) -> ironsql_tokio::Config {
+    let mut config = tds_config(password);
+    config.credentials = ironsql_tokio::Credentials::Sspi(ironsql_tokio::SspiCredentials {
+        package,
+        backend: ironsql_tokio::SspiBackend::Portable,
+        username: PROXY_USERNAME.to_owned(),
+        password: password.to_owned(),
+        ..ironsql_tokio::SspiCredentials::default()
+    });
     config
 }
 
@@ -1556,8 +1635,8 @@ impl ironmsrpc_server::Service for MsrpcEcho {
     }
 }
 
-const PROXY_USERNAME: &str = "proxy-user";
-const PROXY_PASSWORD: &str = "proxy-secret";
+pub(super) const PROXY_USERNAME: &str = "proxy-user";
+pub(super) const PROXY_PASSWORD: &str = "proxy-secret";
 pub(super) const TARGET_USERNAME: &str = "target-user";
 pub(super) const TARGET_PASSWORD: &str = "target-secret";
 
@@ -1574,14 +1653,14 @@ fn preflight_token() -> String {
 }
 
 /// Provisions the proxy and target credentials for `token`, and the target host key fingerprint when given.
-async fn provision(http_port: u16, token: &str, ssh_host_key_sha256: Option<&str>) -> anyhow::Result<()> {
+pub(super) async fn provision(http_port: u16, token: &str, ssh_host_key_sha256: Option<&str>) -> anyhow::Result<()> {
     let connection_options =
         ssh_host_key_sha256.map(|fingerprint| serde_json::json!({ "ssh_host_key_sha256": fingerprint }));
     provision_target(http_port, token, (TARGET_USERNAME, TARGET_PASSWORD), connection_options).await
 }
 
 /// [`provision`] with the given target credential.
-async fn provision_target(
+pub(super) async fn provision_target(
     http_port: u16,
     token: &str,
     (target_username, target_password): (&str, &str),

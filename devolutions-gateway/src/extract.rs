@@ -29,6 +29,25 @@ where
     }
 }
 
+/// The access token of the request as the client sent it, for checks that compare it with the token
+/// a provisioner gave (credential injection).
+#[derive(Clone)]
+pub struct RawAccessToken(pub String);
+
+impl<S> FromRequestParts<S> for RawAccessToken
+where
+    S: Send + Sync,
+{
+    type Rejection = HttpError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Extension::<Self>::from_request_parts(parts, state)
+            .await
+            .map_err(HttpError::internal().err())?
+            .0)
+    }
+}
+
 #[derive(Clone)]
 pub struct AssociationToken(pub AssociationTokenClaims);
 

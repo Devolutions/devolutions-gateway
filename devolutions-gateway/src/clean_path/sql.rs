@@ -7,12 +7,14 @@ use anyhow::Context as _;
 use ironsql_proxy::connector::{Config, Credentials, EncryptionMode, SspiBackend, SspiCredentials, SspiPackage};
 use ironsql_proxy::pdu::token::ServerMessage;
 use ironsql_proxy::{
-    ForwardAll, LoginCredentials, LoginDecision, LoginRequest, ServerEncryption, TerminateConfig, terminate_streams,
+    Authenticator, ForwardAll, LoginCredentials, LoginDecision, LoginRequest, ServerEncryption, TerminateConfig,
+    terminate_streams,
 };
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::credentials::MappedCredentials;
+use super::sspi_acceptor::{ProxyCredentialAcceptor, Step};
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
@@ -22,19 +24,19 @@ const LOGIN_FAILED: i32 = 18456;
 const LOGIN_FAILED_CLASS: u8 = 14;
 
 /// Whether the Gateway injects credentials into MS-TDS for this application protocol.
-pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
+pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
     matches!(application_protocol, ApplicationProtocol::Known(Protocol::Tds))
 }
 
 /// The decrypted credentials and target settings of one MS-TDS session.
-pub(super) struct TdsInjection {
+pub(crate) struct TdsInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
     certificate_sha256: Option<[u8; 32]>,
 }
 
 impl TdsInjection {
-    pub(super) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
+    pub(crate) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
         Ok(Self {
             credentials: MappedCredentials::from_entry(entry)?,
             krb_kdc: entry
@@ -48,6 +50,21 @@ impl TdsInjection {
                 .and_then(|options| options.tls_certificate_sha256())
                 .copied(),
         })
+    }
+
+    /// Pins the target certificate to the token's thumbprint when the provisioned connection options
+    /// pin none.
+    pub(crate) fn pin_certificate_if_unpinned(
+        &mut self,
+        thumbprint: Option<&crate::tls::thumbprint::Sha256Thumbprint>,
+    ) {
+        if self.certificate_sha256.is_none() {
+            self.certificate_sha256 = thumbprint.and_then(|thumbprint| {
+                let mut sha256 = [0; 32];
+                hex::decode_to_slice(thumbprint.as_str(), &mut sha256).ok()?;
+                Some(sha256)
+            });
+        }
     }
 
     /// The login to the target: Windows authentication for a domain account, SQL Server
@@ -77,11 +94,15 @@ impl TdsInjection {
 }
 
 /// Runs the MS-TDS session between `client` and the target reached through `target`.
-pub(super) async fn relay<C, T>(
+///
+/// With `strict`, the login to the target is TDS 8.0 (TLS before PRELOGIN); otherwise TLS is
+/// negotiated in PRELOGIN.
+pub(crate) async fn relay<C, T>(
     client: C,
     target: T,
     target_addr: &TargetAddr,
     injection: TdsInjection,
+    strict: bool,
 ) -> anyhow::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -91,7 +112,11 @@ where
     upstream.host = target_addr.host().to_owned();
     upstream.port = Some(target_addr.port());
     upstream.credentials = injection.target_credentials();
-    upstream.encryption = EncryptionMode::On;
+    upstream.encryption = if strict {
+        EncryptionMode::Strict
+    } else {
+        EncryptionMode::On
+    };
     // With a pinned thumbprint only that certificate is accepted; without one, as for RDP
     // credential injection, the target certificate is not verified.
     upstream.server_certificate_sha256 = injection.certificate_sha256;
@@ -102,29 +127,66 @@ where
     // need a certificate the client trusts, for no added protection.
     config.acceptor.encryption = ServerEncryption::NotSupported;
 
-    let server_name = config.acceptor.server_name.clone();
-    let authenticator = |request: &LoginRequest| match &request.credentials {
-        LoginCredentials::SqlServer { username, password }
-            if injection.credentials.is_proxy_credential(username, password) =>
-        {
-            LoginDecision::Accept
-        }
-        credentials => {
-            debug!(?credentials, "Refused a TDS login other than the proxy credential");
-            LoginDecision::Reject(ServerMessage {
-                number: LOGIN_FAILED,
-                state: 1,
-                class: LOGIN_FAILED_CLASS,
-                message: "Login failed.".to_owned(),
-                server: server_name.clone(),
-                procedure: String::new(),
-                line: 1,
-            })
-        }
-    };
+    let authenticator = ProxyCredentialAuthenticator::new(&injection.credentials, config.acceptor.server_name.clone())?;
 
     terminate_streams(client, target, &config, authenticator, ForwardAll)
         .await
         .map(drop)
         .context("TDS relay")
+}
+
+/// Checks that the client logs in with the proxy credential: SQL Server authentication with the
+/// proxy username and password, or Windows authentication (NTLM, or SPNEGO selecting NTLM) for the
+/// proxy account, with the Gateway as the acceptor.
+struct ProxyCredentialAuthenticator<'a> {
+    credentials: &'a MappedCredentials,
+    windows: ProxyCredentialAcceptor,
+    server_name: String,
+}
+
+impl<'a> ProxyCredentialAuthenticator<'a> {
+    fn new(credentials: &'a MappedCredentials, server_name: String) -> anyhow::Result<Self> {
+        let (username, password) = credentials.proxy_credential();
+        Ok(Self {
+            credentials,
+            windows: ProxyCredentialAcceptor::new(username, password)?,
+            server_name,
+        })
+    }
+
+    fn login_failed(&self) -> LoginDecision {
+        LoginDecision::Reject(ServerMessage {
+            number: LOGIN_FAILED,
+            state: 1,
+            class: LOGIN_FAILED_CLASS,
+            message: "Login failed.".to_owned(),
+            server: self.server_name.clone(),
+            procedure: String::new(),
+            line: 1,
+        })
+    }
+}
+
+impl Authenticator for ProxyCredentialAuthenticator<'_> {
+    fn authenticate(&mut self, request: &LoginRequest) -> LoginDecision {
+        match &request.credentials {
+            LoginCredentials::SqlServer { username, password }
+                if self.credentials.is_proxy_credential(username, password) =>
+            {
+                LoginDecision::Accept
+            }
+            LoginCredentials::Sspi(token) => match self.windows.step(token) {
+                Ok(Step::Continue(token)) => LoginDecision::SspiContinue(token),
+                Ok(Step::Done) => LoginDecision::Accept,
+                Err(error) => {
+                    debug!(error = format!("{error:#}"), "Refused a TDS Windows login");
+                    self.login_failed()
+                }
+            },
+            credentials => {
+                debug!(?credentials, "Refused a TDS login other than the proxy credential");
+                self.login_failed()
+            }
+        }
+    }
 }

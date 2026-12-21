@@ -11,8 +11,9 @@ mod ldap;
 mod ldap_injection;
 mod msrpc;
 mod smb;
-mod sql;
+pub(crate) mod sql;
 mod ssh;
+mod sspi_acceptor;
 mod tds;
 mod winrm;
 
@@ -228,7 +229,7 @@ pub async fn handle(
                 &ctx,
                 info,
                 disconnect_interest,
-                sql::relay(client_stream, session, &selected_target, injection),
+                sql::relay(client_stream, session, &selected_target, injection, false),
             )
             .await
         }
