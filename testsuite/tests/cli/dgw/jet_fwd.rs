@@ -3,6 +3,7 @@
 //! build wraps, on a WebSocket stream to the Gateway, against a local server for the protocol.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use base64::prelude::*;
@@ -801,6 +802,219 @@ async fn live_tds_logs_in_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyho
 
     assert_eq!(scheme, "KERBEROS", "Negotiate must not fall back to NTLM");
     Ok(())
+}
+
+// oracle: reference SQL Server, compared live
+#[tokio::test]
+async fn live_tds_strict_bulk_inserts_through_jet_fwd_tls() -> anyhow::Result<()> {
+    use ironsql_async::SqlValue;
+
+    let Some(live) = Live::start("TDS").await? else {
+        return Ok(());
+    };
+    let certificate = target_leaf_certificate(&live.target).await?;
+    let mut claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "tds",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    claims["cert_thumb256"] = hex::encode(sha256(&certificate)).into();
+    let url = format!(
+        "ws://127.0.0.1:{}/jet/fwd/tls/{SESSION_ID}?token={}",
+        live._gateway.0.http_port(),
+        unsigned_token("ASSOCIATION", &claims)
+    );
+    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+        .await
+        .context("WebSocket connection timed out")??;
+
+    let mut config = ironsql_async::Config::new();
+    config.set_server(&live.target.replacen(':', ",", 1))?;
+    config.credentials = ironsql_async::Credentials::Sspi(ironsql_async::SspiCredentials {
+        package: ironsql_async::SspiPackage::Negotiate,
+        backend: ironsql_async::connector::SspiBackend::Portable,
+        username: live.username.clone(),
+        password: live.password.clone(),
+        domain: None,
+        kdc_url: Some(live.kdc_proxy_url.clone()),
+        kdc_proxy_certificate: None,
+        kdc_proxy_exclude_system_roots: false,
+        spn: None,
+        channel_binding: false,
+    });
+    config.encryption = ironsql_async::EncryptionMode::Strict;
+    // The largest packet SQL Server allows under TLS: one TLS record each.
+    config.packet_size = 16_384;
+    let options = ironsql_async::ConnectOptions {
+        transport_is_tls: true,
+        network: Some(&KdcProxyPost),
+        ..ironsql_async::ConnectOptions::default()
+    };
+    let stream = MessagePerWrite {
+        ws,
+        read: bytes::Bytes::new(),
+    }
+    .compat();
+    let mut client = tokio::time::timeout(TIMEOUT, ironsql_async::Client::connect(stream, config, options))
+        .await
+        .context("TDS login timed out")??;
+
+    // A batch of several packets, then a bulk load that sends packets back to back.
+    let literal = "x".repeat(100_000);
+    let length = tokio::time::timeout(TIMEOUT, client.simple_query(&format!("SELECT LEN('{literal}')"))).await??;
+    let length = length.into_row().context("one row")?.get::<i64>(0)?;
+    tokio::time::timeout(
+        TIMEOUT,
+        client.execute("CREATE TABLE #rows (id int, name nvarchar(200))", &[]),
+    )
+    .await??;
+    let rows = 20_000;
+    let inserted = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut bulk = client.bulk_insert("#rows").await?;
+        for n in 0..rows {
+            bulk.send(&[
+                SqlValue::Int(n),
+                SqlValue::String(format!("row {n} {}", "y".repeat(150))),
+            ])
+            .await?;
+        }
+        bulk.finalize().await
+    })
+    .await??;
+    let count = tokio::time::timeout(TIMEOUT, client.simple_query("SELECT COUNT(*) FROM #rows")).await??;
+    let count = count.into_row().context("one row")?.get::<i32>(0)?;
+
+    assert_eq!(length, 100_000);
+    assert_eq!(inserted, u64::try_from(rows)?);
+    assert_eq!(count, rows);
+    Ok(())
+}
+
+/// The leaf certificate a TLS server at `target` (`host:port`) presents, read without verifying it, as a
+/// client that pins it would have recorded it.
+async fn target_leaf_certificate(target: &str) -> anyhow::Result<Vec<u8>> {
+    use tokio_rustls::rustls;
+
+    #[derive(Debug)]
+    struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+        .with_no_client_auth();
+    let host = target.rsplit_once(':').map_or(target, |(host, _)| host);
+    let socket = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect(target)).await??;
+    let tls = tokio::time::timeout(
+        TIMEOUT,
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(rustls::pki_types::ServerName::try_from(host.to_owned())?, socket),
+    )
+    .await??;
+    let leaf = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .context("the target sent no certificate")?;
+    Ok(leaf.to_vec())
+}
+
+/// A WebSocket as a byte stream that sends each write as one binary message, as the browser clients do.
+struct MessagePerWrite {
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    read: bytes::Bytes,
+}
+
+impl tokio::io::AsyncRead for MessagePerWrite {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        while this.read.is_empty() {
+            match std::task::ready!(this.ws.poll_next_unpin(cx)) {
+                Some(Ok(Message::Binary(data))) => this.read = data,
+                Some(Ok(Message::Close(_))) | None => return std::task::Poll::Ready(Ok(())),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return std::task::Poll::Ready(Err(std::io::Error::other(error))),
+            }
+        }
+        let n = buf.remaining().min(this.read.len());
+        buf.put_slice(&this.read.split_to(n));
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for MessagePerWrite {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        std::task::ready!(this.ws.poll_ready_unpin(cx)).map_err(std::io::Error::other)?;
+        this.ws
+            .start_send_unpin(Message::Binary(buf.to_vec().into()))
+            .map_err(std::io::Error::other)?;
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().ws.poll_flush_unpin(cx).map_err(std::io::Error::other)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().ws.poll_close_unpin(cx).map_err(std::io::Error::other)
+    }
 }
 
 // oracle: reference OpenSSH for Windows server, compared live
