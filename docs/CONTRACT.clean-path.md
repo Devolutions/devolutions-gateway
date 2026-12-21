@@ -22,7 +22,7 @@ RDP has its own handshake, RDCleanPath on `/jet/rdp`, and is out of scope.
 
 The client opens a WebSocket with `GET /jet/cleanpath` on any Gateway HTTP listener.
 The upgrade request carries no token; the Gateway authorizes from the request PDU.
-After the upgrade, binary messages carry one byte stream in each direction, and message boundaries carry no meaning.
+After the upgrade, binary messages carry one byte stream in each direction, and message boundaries carry no meaning, except that they set the TLS record boundaries toward a target whose TLS the Gateway runs (see [`tls`](#security-tls)).
 The Gateway ignores text messages.
 
 <a id="framing"></a>
@@ -94,6 +94,7 @@ The Gateway sends a TLS ClientHello as the first bytes on the target connection,
 The Gateway does not verify the target certificate chain against any trust store: the client receives it in `server_cert_chain` and decides whether to trust it.
 When the token carries `cert_thumb256`, a handshake whose leaf certificate has another SHA-256 thumbprint fails with `http` 502.
 The relay carries the application protocol's plaintext; the Gateway encrypts it to the target.
+Each binary message the client sends after the one holding the request PDU reaches the target in TLS records of its own, sent before the next message is read: a message of at most 16384 bytes is one record, and a longer one is cut into records of 16384 bytes and a last shorter one. Some targets need that, such as SQL Server, which reads one TDS packet per TLS record and ends the session on a record that holds part of a packet or two packets; a client sends one such packet per message.
 
 <a id="security-ldap-starttls"></a>
 ### `ldap-starttls`

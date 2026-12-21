@@ -132,6 +132,7 @@ pub async fn handle(
     } = prepared;
 
     let traffic = traffic.expect("INVARIANT: prepare records the traffic item once connected");
+    let target_is_tls = session.is_tls();
     let session = traffic.count(session);
 
     if let Err(error) = pdu::write_pdu(&mut client_stream, &response).await {
@@ -243,6 +244,7 @@ pub async fn handle(
                 .sessions(ctx.sessions.clone())
                 .subscriber_tx(ctx.subscriber_tx.clone())
                 .disconnect_interest(disconnect_interest)
+                .one_record_per_client_message(target_is_tls)
                 .build()
                 .select_dissector_and_forward()
                 .await
@@ -646,6 +648,13 @@ enum TargetSession {
     Plain(UpstreamLeg),
     Tls(Box<TlsStream<UpstreamLeg>>),
     TdsTls(Box<TlsStream<tds::PreloginFraming<UpstreamLeg>>>),
+}
+
+impl TargetSession {
+    /// Whether the Gateway runs TLS to the target.
+    fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_) | Self::TdsTls(_))
+    }
 }
 
 macro_rules! dispatch {

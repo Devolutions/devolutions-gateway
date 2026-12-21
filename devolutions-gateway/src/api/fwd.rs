@@ -277,6 +277,7 @@ where
             .sessions(sessions)
             .subscriber_tx(subscriber_tx)
             .disconnect_interest(DisconnectInterest::from_reconnection_policy(claims.jet_reuse))
+            .one_record_per_client_message(matches!(mode, UpstreamMode::Tls))
             .build()
             .select_dissector_and_forward()
             .await

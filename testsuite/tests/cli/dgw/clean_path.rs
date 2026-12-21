@@ -45,6 +45,26 @@ async fn tls_returns_the_target_chain_and_relays_pipelined_bytes() -> anyhow::Re
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §security-tls
+#[tokio::test]
+async fn tls_sends_each_client_message_in_records_of_its_own() -> anyhow::Result<()> {
+    // Sizes around the TLS record size and the 8 KiB buffer of a plain byte copy, which would split them.
+    let messages = [100, 12_000, TLS_MAX_RECORD_PLAINTEXT, 3_000, 40_000, 9_000, 1];
+    let target = RecordTarget::start(messages.iter().sum())?;
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(target.port), "security": "tls" });
+    client.send_request(&request, b"").await?;
+    client.read_response().await?;
+    for (i, &len) in messages.iter().enumerate() {
+        client.write(&vec![u8::try_from(i)?; len]).await?;
+    }
+
+    assert_eq!(target.records().await?, records_per_message(&messages));
+    Ok(())
+}
+
 // oracle: contract docs/CONTRACT.clean-path.md §security-ldap-starttls
 // oracle: spec RFC 4511 §4.14.1
 #[tokio::test]
@@ -1784,7 +1804,150 @@ impl Client {
     }
 }
 
-struct TlsTarget {
+/// The most plaintext a TLS record carries (RFC 8446 §5.1).
+pub(super) const TLS_MAX_RECORD_PLAINTEXT: usize = 16 * 1024;
+
+/// The plaintext lengths of the TLS records that carry `messages`, when each message gets records of its own.
+pub(super) fn records_per_message(messages: &[usize]) -> Vec<usize> {
+    messages
+        .iter()
+        .flat_map(|&len| {
+            let full = std::iter::repeat_n(TLS_MAX_RECORD_PLAINTEXT, len / TLS_MAX_RECORD_PLAINTEXT);
+            let rest = (len % TLS_MAX_RECORD_PLAINTEXT != 0).then_some(len % TLS_MAX_RECORD_PLAINTEXT);
+            full.chain(rest)
+        })
+        .collect()
+}
+
+/// A TLS 1.3 target that reads slowly through a small receive buffer, so the Gateway's writes meet
+/// backpressure, and reports the plaintext length of each application data record the Gateway sent.
+pub(super) struct RecordTarget {
+    pub(super) port: u16,
+    pub(super) certificate: Vec<u8>,
+    server: tokio::task::JoinHandle<anyhow::Result<Vec<usize>>>,
+}
+
+impl RecordTarget {
+    /// Accepts one connection and reads `expected_bytes` of plaintext from it.
+    pub(super) fn start(expected_bytes: usize) -> anyhow::Result<Self> {
+        let target = TlsTarget::new()?;
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_recv_buffer_size(4096)?;
+        socket.bind("127.0.0.1:0".parse()?)?;
+        let listener = socket.listen(1)?;
+        let port = listener.local_addr()?.port();
+        let acceptor = target.acceptor.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let tap = Arc::new(std::sync::Mutex::new(RecordTap::default()));
+            let mut tls = acceptor
+                .accept(Tapped {
+                    inner: socket,
+                    tap: Arc::clone(&tap),
+                })
+                .await?;
+            anyhow::ensure!(
+                tls.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3),
+                "the record overhead below assumes TLS 1.3"
+            );
+            let mut received = 0;
+            let mut chunk = [0u8; 2048];
+            while received < expected_bytes {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let n = tls.read(&mut chunk).await?;
+                anyhow::ensure!(n != 0, "the Gateway closed after {received} of {expected_bytes} bytes");
+                received += n;
+            }
+            let records = tap.lock().expect("not poisoned").application_data.clone();
+            // The first application data record is the client Finished; each record adds its inner content type
+            // and a 16-byte AEAD tag to the plaintext (RFC 8446 §5.2).
+            Ok(records.iter().skip(1).map(|len| len - 17).collect())
+        });
+        Ok(Self {
+            port,
+            certificate: target.cert_der,
+            server,
+        })
+    }
+
+    /// The plaintext length of each application data record the Gateway sent, in order.
+    pub(super) async fn records(self) -> anyhow::Result<Vec<usize>> {
+        tokio::time::timeout(TIMEOUT, self.server)
+            .await
+            .context("the target did not receive every byte")??
+    }
+}
+
+/// Parses the TLS record headers of the bytes read through it.
+#[derive(Default)]
+struct RecordTap {
+    pending: Vec<u8>,
+    application_data: Vec<usize>,
+}
+
+impl RecordTap {
+    fn feed(&mut self, bytes: &[u8]) {
+        const APPLICATION_DATA: u8 = 23;
+        self.pending.extend_from_slice(bytes);
+        while self.pending.len() >= 5 {
+            let len = usize::from(u16::from_be_bytes([self.pending[3], self.pending[4]]));
+            if self.pending.len() < 5 + len {
+                break;
+            }
+            if self.pending[0] == APPLICATION_DATA {
+                self.application_data.push(len);
+            }
+            self.pending.drain(..5 + len);
+        }
+    }
+}
+
+struct Tapped {
+    inner: TcpStream,
+    tap: Arc<std::sync::Mutex<RecordTap>>,
+}
+
+impl tokio::io::AsyncRead for Tapped {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &result {
+            this.tap.lock().expect("not poisoned").feed(&buf.filled()[before..]);
+        }
+        result
+    }
+}
+
+impl tokio::io::AsyncWrite for Tapped {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+pub(super) struct TlsTarget {
     cert_der: Vec<u8>,
     server_config: Arc<rustls::ServerConfig>,
     acceptor: TlsAcceptor,

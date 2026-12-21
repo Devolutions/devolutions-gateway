@@ -26,6 +26,14 @@ pub struct Proxy<A, B> {
     sessions: SessionMessageSender,
     subscriber_tx: SubscriberSender,
     disconnect_interest: Option<DisconnectInterest>,
+    /// Writes each read from transport A to transport B whole and flushes it before the next read.
+    ///
+    /// Set it when transport A yields one client message per read (a WebSocket) and transport B is a TLS
+    /// stream the Gateway runs: each message up to the TLS record size then leaves in a record of its own.
+    /// Some servers require that, such as SQL Server, which reads one TDS packet per TLS record and ends the
+    /// session on a record that holds part of a packet or two packets.
+    #[builder(default)]
+    one_record_per_client_message: bool,
 }
 
 impl<A, B> Proxy<A, B>
@@ -78,6 +86,7 @@ where
                 sessions: self.sessions,
                 subscriber_tx: self.subscriber_tx,
                 disconnect_interest: self.disconnect_interest,
+                one_record_per_client_message: self.one_record_per_client_message,
             }
             .forward()
             .await
@@ -104,9 +113,18 @@ where
 
         let kill_notified = notify_kill.notified();
 
-        let forward_fut = tokio::io::copy_bidirectional(&mut transport_a, &mut transport_b);
+        let one_record_per_client_message = self.one_record_per_client_message;
+        let forward_fut = async {
+            if one_record_per_client_message {
+                copy_bidirectional_one_write_per_read(&mut transport_a, &mut transport_b).await
+            } else {
+                tokio::io::copy_bidirectional(&mut transport_a, &mut transport_b)
+                    .await
+                    .map(|_| ())
+            }
+        };
         let res = match futures::future::select(pin!(forward_fut), pin!(kill_notified)).await {
-            Either::Left((res, _)) => res.map(|_| ()),
+            Either::Left((res, _)) => res,
             Either::Right(_) => Ok(()),
         };
 
@@ -134,6 +152,46 @@ where
             }
         }
     }
+}
+
+/// The largest plaintext a TLS record carries (RFC 8446 §5.1, RFC 5246 §6.2.1).
+const TLS_MAX_RECORD_PLAINTEXT: usize = 16 * 1024;
+
+/// Copies both ways like [`tokio::io::copy_bidirectional`], except that each read from `a`, of at most one
+/// TLS record of plaintext, is written to `b` whole and flushed before the next read.
+///
+/// A TLS stream with an empty send buffer takes such a write whole and seals it into one record, and the flush
+/// empties the buffer again; `copy_bidirectional` instead splits reads larger than its buffer, joins reads
+/// while a write is pending, and flushes only when the reader has nothing more.
+async fn copy_bidirectional_one_write_per_read<A, B>(a: &mut A, b: &mut B) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+
+    let a_to_b = async {
+        let mut buf = vec![0u8; TLS_MAX_RECORD_PLAINTEXT];
+        loop {
+            let n = a_read.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            b_write.write_all(&buf[..n]).await?;
+            b_write.flush().await?;
+        }
+        b_write.shutdown().await
+    };
+
+    let b_to_a = async {
+        tokio::io::copy(&mut b_read, &mut a_write).await?;
+        a_write.shutdown().await
+    };
+
+    tokio::try_join!(a_to_b, b_to_a).map(|_| ())
 }
 
 /// Walks source chain and check for status codes like ECONNRESET or ECONNABORTED that we don’t consider to be actual errors

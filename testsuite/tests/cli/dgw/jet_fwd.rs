@@ -13,8 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
 use super::clean_path::{
-    LdapTarget, MsrpcTarget, SmbTarget, SshTarget, TARGET_PASSWORD, TARGET_USERNAME, TIMEOUT, TdsTarget, WinRmTarget,
-    sha256, start_gateway,
+    LdapTarget, MsrpcTarget, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD, TARGET_USERNAME, TIMEOUT,
+    TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, records_per_message, sha256, start_gateway,
 };
 
 const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
@@ -106,6 +106,40 @@ async fn websocket(url: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>>
         let _ = tokio::join!(to_gateway, from_gateway);
     });
     Ok(theirs.compat())
+}
+
+// oracle: mutant forwarding with tokio::io::copy_bidirectional in proxy.rs cuts the 12000-byte message at 8 KiB
+#[tokio::test]
+async fn jet_fwd_tls_sends_each_message_in_records_of_its_own() -> anyhow::Result<()> {
+    let messages = [100, 12_000, TLS_MAX_RECORD_PLAINTEXT, 3_000, 40_000, 9_000, 1];
+    let target = RecordTarget::start(messages.iter().sum())?;
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut claims = serde_json::json!({
+        "dst_hst": format!("127.0.0.1:{}", target.port),
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "mssql",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    claims["cert_thumb256"] = hex::encode(sha256(&target.certificate)).into();
+    let token = unsigned_token("ASSOCIATION", &claims);
+    let url = format!(
+        "ws://127.0.0.1:{}/jet/fwd/tls/{SESSION_ID}?token={token}",
+        config.http_port()
+    );
+    let (mut ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+        .await
+        .context("WebSocket connection timed out")??;
+    for (i, &len) in messages.iter().enumerate() {
+        ws.send(Message::Binary(vec![u8::try_from(i)?; len].into())).await?;
+    }
+
+    assert_eq!(target.records().await?, records_per_message(&messages));
+    Ok(())
 }
 
 // oracle: reference ironssh-connector server (the target)
