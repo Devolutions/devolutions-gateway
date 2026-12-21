@@ -9,6 +9,7 @@ mod audit;
 mod credentials;
 mod ldap;
 mod ldap_injection;
+mod smb;
 mod sql;
 mod ssh;
 mod tds;
@@ -170,6 +171,16 @@ pub async fn handle(
             )
             .await
         }
+        Some(Injection::Smb(injection)) => {
+            info!("Clean path SMB session with credential injection");
+            run_session(
+                &ctx,
+                info,
+                disconnect_interest,
+                smb::relay(client_stream, session, &selected_target, injection),
+            )
+            .await
+        }
         Some(Injection::Tds(injection)) => {
             info!("Clean path TDS session with credential injection");
             run_session(
@@ -246,6 +257,7 @@ enum Injection {
     },
     Tds(sql::TdsInjection),
     Ldap(ldap_injection::LdapInjection),
+    Smb(smb::SmbInjection),
 }
 
 impl Injection {
@@ -253,7 +265,7 @@ impl Injection {
     fn ssh_host_key(&self) -> Option<Vec<u8>> {
         match self {
             Self::Ssh { host_key, .. } => Some(host_key.public_key_blob().to_vec()),
-            Self::Tds(_) | Self::Ldap(_) => None,
+            Self::Tds(_) | Self::Ldap(_) | Self::Smb(_) => None,
         }
     }
 }
@@ -344,7 +356,10 @@ async fn prepare_injection(
     request: &Request,
     claims: &AssociationTokenClaims,
 ) -> Result<Injection, HandshakeError> {
-    if !ssh::injects(&claims.jet_ap) && !sql::injects(&claims.jet_ap) && !ldap_injection::injects(&claims.jet_ap) {
+    if ![ssh::injects, sql::injects, ldap_injection::injects, smb::injects]
+        .iter()
+        .any(|injects| injects(&claims.jet_ap))
+    {
         return Err(HandshakeError::Forbidden(anyhow::anyhow!(
             "credential injection is not available for application protocol {}",
             claims.jet_ap
@@ -362,6 +377,11 @@ async fn prepare_injection(
         .provisioning
         .get_mapping(claims.jti, &request.token)
         .map_err(HandshakeError::Forbidden)?;
+
+    if smb::injects(&claims.jet_ap) {
+        let injection = smb::SmbInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+        return Ok(Injection::Smb(injection));
+    }
 
     if ldap_injection::injects(&claims.jet_ap) {
         let injection =

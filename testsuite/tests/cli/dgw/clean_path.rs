@@ -835,6 +835,133 @@ impl LdapTarget {
     }
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn smb_injection_serves_the_target_share_with_the_target_credential() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let tree = tokio::time::timeout(TIMEOUT, session.tree_connect(SmbTarget::SHARE)).await??;
+    let read = tokio::time::timeout(TIMEOUT, tree.read_file("hello.txt")).await??;
+    tokio::time::timeout(TIMEOUT, tree.write_file("written.txt", b"through the Gateway")).await??;
+
+    assert_eq!(read, SmbTarget::CONTENT);
+    assert_eq!(
+        std::fs::read(target.share.path().join("written.txt"))?,
+        b"through the Gateway"
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn smb_injection_refuses_an_authentication_other_than_the_proxy_credential() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let result = smb_session(config_handle.http_port(), &token, TARGET_PASSWORD).await;
+
+    assert!(
+        result.is_err(),
+        "the target password must not authenticate to the Gateway"
+    );
+    Ok(())
+}
+
+/// Live session with credential injection, skipped unless `DGW_TEST_SMB_TARGET` names a file server as
+/// `host:445`; the target credential comes from `DGW_TEST_SMB_USERNAME` (`DOMAIN\user`) and
+/// `DGW_TEST_SMB_PASSWORD`, and `DGW_TEST_SMB_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn live_smb_injection_connects_to_a_share_of_the_target() -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_SMB_TARGET"),
+        std::env::var("DGW_TEST_SMB_USERNAME"),
+        std::env::var("DGW_TEST_SMB_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_SMB_TARGET, DGW_TEST_SMB_USERNAME or DGW_TEST_SMB_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let connection_options = std::env::var("DGW_TEST_SMB_KRB_KDC")
+        .ok()
+        .map(|krb_kdc| serde_json::json!({ "krb_kdc": krb_kdc }));
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target, "smb");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (&username, &password),
+        connection_options,
+    )
+    .await?;
+
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    tokio::time::timeout(TIMEOUT, session.tree_connect("IPC$")).await??;
+    Ok(())
+}
+
+/// Opens a clean path session for `token` with security `none` and authenticates as the proxy
+/// user with `password`, with NTLM.
+async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironsmb_tokio::Session> {
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    anyhow::ensure!(
+        response["credential_injection"] == true,
+        "unexpected response: {response}"
+    );
+
+    let smb = tokio::time::timeout(
+        TIMEOUT,
+        ironsmb_tokio::Client::connect_stream(client.into_stream(), "gateway", ironsmb_tokio::ClientConfig::default()),
+    )
+    .await
+    .context("SMB negotiation timed out")??;
+    let credentials = ironsmb_tokio::Credentials::new(PROXY_USERNAME, password)
+        .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm);
+    let session = tokio::time::timeout(TIMEOUT, smb.authenticate(&credentials))
+        .await
+        .context("SMB authentication timed out")??;
+    Ok(session)
+}
+
+/// A file server whose one account is the target credential, with a share holding `hello.txt`.
+struct SmbTarget {
+    port: u16,
+    share: tempfile::TempDir,
+    _server: ironsmb_server::ServerHandle,
+}
+
+impl SmbTarget {
+    const SHARE: &str = "data";
+    const CONTENT: &[u8] = b"served by the target";
+
+    async fn start() -> anyhow::Result<Self> {
+        let share = tempfile::tempdir()?;
+        std::fs::write(share.path().join("hello.txt"), Self::CONTENT)?;
+        let config = ironsmb_server::ServerConfig::default()
+            .with_user(ironsmb_server::User::new(TARGET_USERNAME, TARGET_PASSWORD))
+            .with_share(ironsmb_server::Share::new(Self::SHARE, share.path()));
+        let server = ironsmb_server::Server::bind("127.0.0.1:0", config).await?;
+        let port = server.local_addr().port();
+        Ok(Self {
+            port,
+            share,
+            _server: server.spawn(),
+        })
+    }
+}
+
 const PROXY_USERNAME: &str = "proxy-user";
 const PROXY_PASSWORD: &str = "proxy-secret";
 const TARGET_USERNAME: &str = "target-user";

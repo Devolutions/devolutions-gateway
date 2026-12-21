@@ -51,6 +51,9 @@ ironssh-tokio = { path = "../../ironssh/crates/ironssh-tokio" }
 ironssh-pdu = { path = "../../ironssh/crates/ironssh-pdu" }
 ironsql-proxy = { path = "../../ironsql/crates/ironsql-proxy" }
 ironldap-tokio = { path = "../../ironldap/crates/ironldap-tokio" }
+ironsmb-proxy = { path = "../../ironsmb/crates/ironsmb-proxy" }
+ironsmb-server = { path = "../../ironsmb/crates/ironsmb-server" }
+ironsmb-tokio = { path = "../../ironsmb/crates/ironsmb-tokio" }
 ceviche = "0.8"
 picky-krb = "0.13"
 kdc = "0.2"

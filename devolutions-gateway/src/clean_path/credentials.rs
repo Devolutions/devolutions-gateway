@@ -34,6 +34,11 @@ impl MappedCredentials {
         })
     }
 
+    /// The proxy credential, for a protocol whose own authentication checks it (NTLM).
+    pub(super) fn proxy_credential(&self) -> (&str, &str) {
+        (&self.proxy_username, self.proxy_password.expose_secret())
+    }
+
     /// Whether `username` and `password` are the proxy credential, compared in constant time.
     pub(super) fn is_proxy_credential(&self, username: &str, password: &str) -> bool {
         let username_matches = username.as_bytes().ct_eq(self.proxy_username.as_bytes());

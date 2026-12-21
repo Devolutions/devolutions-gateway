@@ -1195,6 +1195,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccm"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0be9b34d99d395af800e996c5784f810f8400ccd64202f91859dc677825b5378"
+dependencies = [
+ "aead 0.6.1",
+ "cipher 0.5.2",
+ "ctr",
+ "ctutils",
+]
+
+[[package]]
 name = "ceviche"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1368,6 +1380,17 @@ name = "clap_lex"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
+
+[[package]]
+name = "cmac"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac78aa94ce13e432b332a4d1bf2eff167d3a2520188ee05b337180a42fd2e62e"
+dependencies = [
+ "cipher 0.5.2",
+ "dbl",
+ "digest 0.11.3",
+]
 
 [[package]]
 name = "cmake"
@@ -1777,6 +1800,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbl"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d7a944e61df464668c5f51f56cc667396a8821434273112948ea0b66e405d7"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2072,6 +2104,9 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-rdcleanpath",
  "ironrdp-tokio",
+ "ironsmb-proxy",
+ "ironsmb-server",
+ "ironsmb-tokio",
  "ironsql-proxy",
  "ironssh-pdu",
  "ironssh-tokio",
@@ -3883,6 +3918,7 @@ name = "ironldap-connector"
 version = "0.1.0"
 dependencies = [
  "ironldap-pdu",
+ "picky-krb",
  "sspi",
  "tracing",
  "windows-sys 0.61.2",
@@ -3904,6 +3940,7 @@ dependencies = [
 name = "ironldap-server"
 version = "0.1.0"
 dependencies = [
+ "ironldap-connector",
  "ironldap-pdu",
  "picky-krb",
  "rustls",
@@ -4329,6 +4366,92 @@ dependencies = [
  "reqwest 0.13.5",
  "tokio 1.52.3",
  "url",
+]
+
+[[package]]
+name = "ironsmb-connector"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "ironsmb-core",
+ "ironsmb-crypto",
+ "ironsmb-pdu",
+ "secrecy",
+ "sspi",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ironsmb-core"
+version = "0.1.0"
+
+[[package]]
+name = "ironsmb-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes 0.9.1",
+ "aes-gcm",
+ "ccm",
+ "cmac",
+ "getrandom 0.3.4",
+ "hmac 0.13.0",
+ "ironsmb-core",
+ "ironsmb-pdu",
+ "picky",
+ "sha2 0.11.0",
+]
+
+[[package]]
+name = "ironsmb-pdu"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.1",
+ "ironsmb-core",
+]
+
+[[package]]
+name = "ironsmb-proxy"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "ironsmb-core",
+ "ironsmb-crypto",
+ "ironsmb-pdu",
+ "ironsmb-server",
+ "ironsmb-tokio",
+ "tokio 1.52.3",
+ "tracing",
+]
+
+[[package]]
+name = "ironsmb-server"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "ironsmb-core",
+ "ironsmb-crypto",
+ "ironsmb-pdu",
+ "secrecy",
+ "sspi",
+ "tokio 1.52.3",
+ "tracing",
+]
+
+[[package]]
+name = "ironsmb-tokio"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "ironsmb-connector",
+ "ironsmb-core",
+ "ironsmb-crypto",
+ "ironsmb-pdu",
+ "rustls",
+ "rustls-native-certs 0.8.4",
+ "tokio 1.52.3",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -8631,6 +8754,8 @@ dependencies = [
  "ipnetwork",
  "ironldap-server",
  "ironldap-tokio",
+ "ironsmb-server",
+ "ironsmb-tokio",
  "ironsql-server",
  "ironsql-tokio",
  "ironssh-connector",

@@ -51,6 +51,8 @@ ironsql-server = { path = "../../ironsql/crates/ironsql-server" }
 ironsql-tokio = { path = "../../ironsql/crates/ironsql-tokio" }
 ironldap-server = { path = "../../ironldap/crates/ironldap-server" }
 ironldap-tokio = { path = "../../ironldap/crates/ironldap-tokio" }
+ironsmb-server = { path = "../../ironsmb/crates/ironsmb-server" }
+ironsmb-tokio = { path = "../../ironsmb/crates/ironsmb-tokio" }
 ipnetwork = "0.20"
 jmux-proto = { path = "../crates/jmux-proto" }
 libsql = { version = "0.10", default-features = false, features = ["core"] }
