@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 
-use super::clean_path::{TARGET_PASSWORD, TARGET_USERNAME, provision_mapping, start_gateway};
+use super::clean_path::{MsrpcTarget, TARGET_PASSWORD, TARGET_USERNAME, provision_mapping, start_gateway};
 use super::jet_fwd::unsigned_token;
 
 /// The proxy credential the clients' test suites log in with.
@@ -63,8 +63,13 @@ fn fwd_url(http_port: u16, route: &str, token: &str) -> anyhow::Result<String> {
 }
 
 /// Runs the WebAssembly tests of `crate_name` whose names contain `filter`, with `env` set, and fails unless
-/// they pass.
-async fn run_web_tests(crate_name: &str, filter: &str, env: &[(&str, String)]) -> anyhow::Result<()> {
+/// they pass, with the warnings and errors the Gateway logged in `gateway_dir`.
+async fn run_web_tests(
+    gateway_dir: &std::path::Path,
+    crate_name: &str,
+    filter: &str,
+    env: &[(&str, String)],
+) -> anyhow::Result<()> {
     let mut command = tokio::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
     command
         .current_dir(ironmeta_root())
@@ -89,14 +94,32 @@ async fn run_web_tests(crate_name: &str, filter: &str, env: &[(&str, String)]) -
     let stdout = String::from_utf8_lossy(&output.stdout);
     anyhow::ensure!(
         output.status.success(),
-        "{crate_name} tests failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+        "{crate_name} tests failed:\n{stdout}\n{}\nThe Gateway logged:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        gateway_warnings(gateway_dir)
     );
     anyhow::ensure!(
         stdout.contains("test result: ok") && !stdout.contains(" 0 passed"),
         "{crate_name} ran no test matching {filter}:\n{stdout}"
     );
     Ok(())
+}
+
+/// The warning and error lines of the Gateway's log files in `dir`.
+fn gateway_warnings(dir: &std::path::Path) -> String {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return String::new();
+    };
+    entries
+        .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+        .flat_map(|text| {
+            text.lines()
+                .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A SQL Server that takes the target credential, offers TLS inside PRELOGIN and TDS 8.0, and answers as the
@@ -213,11 +236,11 @@ async fn ironsql_web_runs_through_jet_fwd_with_injection() -> anyhow::Result<()>
     ];
 
     // TDS 8.0 on /jet/fwd/tls: queries, streams, cancellation, prepared statements, a bulk insert.
-    run_web_tests("ironsql-web", "through_jet_fwd_tls", &env).await?;
+    run_web_tests(config_handle.config_dir(), "ironsql-web", "through_jet_fwd_tls", &env).await?;
     // The Gateway refuses a password other than the proxy password, a login to a certificate the page cannot
     // check, and Kerberos without a KDC proxy. The suite's test of /jet/fwd/tcp expects TLS inside PRELOGIN,
     // which the Gateway does not offer there: the WebSocket already protects the login.
-    run_web_tests("ironsql-web", "refusals", &env).await
+    run_web_tests(config_handle.config_dir(), "ironsql-web", "refusals", &env).await
 }
 
 /// The ironldap-web test suite's directory: `CN=Admin` (`EXAMPLE\admin` for NTLM) and nine users under
@@ -322,7 +345,37 @@ async fn ironldap_web_runs_through_jet_fwd_with_injection() -> anyhow::Result<()
         "extended_operations_and_change_notifications",
         "refusals",
     ] {
-        run_web_tests("ironldap-web", filter, &env).await?;
+        run_web_tests(config_handle.config_dir(), "ironldap-web", filter, &env).await?;
     }
     Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
+#[tokio::test]
+async fn ironmsrpc_web_runs_through_jet_fwd_with_injection() -> anyhow::Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let target = MsrpcTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let token = fwd_token(&target.address.to_string(), "msrpc", serde_json::json!({}));
+    // The suite binds as `alice` in `EXAMPLE`, with NTLM.
+    provision_mapping(
+        http_port,
+        &token,
+        (r"EXAMPLE\alice", "Passw0rd!"),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+
+    // NTLM with packet privacy, a call bigger than a fragment, and a fault, on /jet/fwd/tcp.
+    run_web_tests(
+        config_handle.config_dir(),
+        "ironmsrpc-web",
+        "through_jet_fwd_tcp",
+        &[("IRONMSRPC_WEB_TEST_FWD", fwd_url(http_port, "tcp", &token)?)],
+    )
+    .await
 }
