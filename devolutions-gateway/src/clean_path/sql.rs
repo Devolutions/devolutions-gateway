@@ -97,7 +97,11 @@ impl TdsInjection {
 
     /// The login to the target: Windows authentication for a domain account, SQL Server
     /// authentication otherwise.
-    fn target_credentials(&self) -> Credentials {
+    ///
+    /// With `strict` (TDS 8.0, TLS before anything else), Windows authentication carries the
+    /// `tls-server-end-point` channel binding of the target's certificate, as Extended Protection
+    /// requires. TDS 7.x negotiates TLS inside PRELOGIN; the binding is left off there.
+    fn target_credentials(&self, strict: bool) -> Credentials {
         let username = self.credentials.target_username.clone();
         let password = self.credentials.target_password.expose_secret().to_owned();
 
@@ -113,6 +117,7 @@ impl TdsInjection {
                 username,
                 password,
                 kdc_url: self.krb_kdc.clone(),
+                channel_binding: strict,
                 ..SspiCredentials::default()
             })
         } else {
@@ -150,7 +155,7 @@ where
     let mut upstream = Config::new();
     upstream.host = target_addr.host().to_owned();
     upstream.port = Some(target_addr.port());
-    upstream.credentials = injection.target_credentials();
+    upstream.credentials = injection.target_credentials(strict);
     upstream.encryption = if strict {
         EncryptionMode::Strict
     } else {

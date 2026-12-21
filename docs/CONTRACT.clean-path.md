@@ -125,6 +125,9 @@ TDS 8.0 strict encryption is not this mode: it is [`tls`](#security-tls) with `a
 
 A target TLS session terminated by the Gateway is still the session the target binds to, so a client may compute `tls-server-end-point` channel bindings ([RFC 5929] §4) from the leaf of `server_cert_chain` and the target verifies them as for a direct connection.
 While `credential_injection` is `true` the client authenticates to the Gateway, not to the target, and sends no channel bindings.
+With credential injection the Gateway checks no channel bindings from the client, on this route or on the forwarding routes, by design: the client's authentication is with the Gateway, over a connection whose TLS, where there is any, is the Gateway's own listener or the WebSocket's, which a browser page cannot read, so there is no certificate both sides could bind to; the token's validation and the proxy credential are what tie the client to the session.
+On its own leg to the target the Gateway sends the `tls-server-end-point` binding of the target's certificate where the protocol runs authentication inside TLS it established first: TDS 8.0 strict targets with Windows authentication (`/jet/fwd/tls`). It sends none for TDS 7.x, whose TLS is negotiated inside PRELOGIN.
+Without credential injection, on `/jet/fwd/tls` the client's authentication reaches the target inside the Gateway's TLS, so a page that binds needs the target certificate's end-point hash from whoever issued the token: the token's `cert_thumb256` (SHA-256 of the certificate's DER) is that hash for a certificate signed with SHA-256, SHA-1 or MD5, and not for one signed with SHA-384 or SHA-512 ([RFC 5929] §4.1).
 
 <a id="credential-injection"></a>
 ## Credential injection
