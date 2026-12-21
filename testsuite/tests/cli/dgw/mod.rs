@@ -12,4 +12,5 @@ mod recording_search;
 mod subscriber;
 mod tls_anchoring;
 mod traffic_audit;
+mod web_clients;
 mod wildcard_listener;

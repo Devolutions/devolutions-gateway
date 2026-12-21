@@ -1,0 +1,221 @@
+//! The ironmeta browser clients' WebAssembly builds, run in Node.js by their own test suites (whose WebSocket and
+//! fetch are the browser's), through this Gateway's `/jet/fwd` routes with credential injection: the page logs
+//! in with the proxy credential, and the Gateway logs in to a local target with the target credential.
+//!
+//! Each test starts the Gateway and the target, provisions the session, and runs the client crate's tests in the
+//! ironmeta workspace with `cargo test --target wasm32-unknown-unknown`, which needs that target,
+//! `wasm-bindgen-test-runner` and Node.js 22. Set `DGW_TEST_WEB_CLIENTS` to run them; they return at once
+//! otherwise.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context as _;
+
+use super::clean_path::{TARGET_PASSWORD, TARGET_USERNAME, provision_mapping, start_gateway};
+use super::jet_fwd::unsigned_token;
+
+/// The proxy credential the clients' test suites log in with.
+const WEB_PROXY_USERNAME: &str = "sa";
+const WEB_PROXY_PASSWORD: &str = "Passw0rd";
+
+/// How long a client crate's build and tests may take.
+const WEB_TIMEOUT: Duration = Duration::from_secs(900);
+
+fn enabled() -> bool {
+    std::env::var_os("DGW_TEST_WEB_CLIENTS").is_some()
+}
+
+/// The ironmeta workspace that holds the client crates.
+fn ironmeta_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// An association token for a forwarding session to `target` for `jet_ap`, with `extra` claims.
+fn fwd_token(target: &str, jet_ap: &str, extra: serde_json::Value) -> String {
+    let mut claims = serde_json::json!({
+        "dst_hst": target,
+        "exp": 9999999999u64,
+        "jet_aid": uuid::Uuid::new_v4(),
+        "jet_ap": jet_ap,
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4(),
+        "nbf": 0,
+    });
+    if let (Some(claims), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
+        claims.extend(extra.clone());
+    }
+    unsigned_token("ASSOCIATION", &claims)
+}
+
+/// The URL of `route` (`tcp` or `tls`) for `token`.
+fn fwd_url(http_port: u16, route: &str, token: &str) -> anyhow::Result<String> {
+    let claims = token.split('.').nth(1).context("token body")?;
+    let claims: serde_json::Value = serde_json::from_slice(&base64::Engine::decode(
+        &base64::prelude::BASE64_URL_SAFE_NO_PAD,
+        claims,
+    )?)?;
+    let session = claims["jet_aid"].as_str().context("jet_aid")?;
+    Ok(format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/{route}/{session}?token={token}"
+    ))
+}
+
+/// Runs the WebAssembly tests of `crate_name` whose names contain `filter`, with `env` set, and fails unless
+/// they pass.
+async fn run_web_tests(crate_name: &str, filter: &str, env: &[(&str, String)]) -> anyhow::Result<()> {
+    let mut command = tokio::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()));
+    command
+        .current_dir(ironmeta_root())
+        .args([
+            "test",
+            "-p",
+            crate_name,
+            "--target",
+            "wasm32-unknown-unknown",
+            "--",
+            filter,
+        ])
+        .env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", "wasm-bindgen-test-runner")
+        .env_remove("CARGO_TARGET_DIR")
+        .kill_on_drop(true);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = tokio::time::timeout(WEB_TIMEOUT, command.output())
+        .await
+        .context("the WebAssembly tests timed out")??;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    anyhow::ensure!(
+        output.status.success(),
+        "{crate_name} tests failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    anyhow::ensure!(
+        stdout.contains("test result: ok") && !stdout.contains(" 0 passed"),
+        "{crate_name} ran no test matching {filter}:\n{stdout}"
+    );
+    Ok(())
+}
+
+/// A SQL Server that takes the target credential, offers TLS inside PRELOGIN and TDS 8.0, and answers as the
+/// ironsql-web test suite expects of its stand-in: every batch with its text, `SELECT @P1` with its parameter.
+struct WebSqlTarget {
+    address: std::net::SocketAddr,
+    certificate: Vec<u8>,
+    _server: ironsql_server::ServerHandle,
+}
+
+impl WebSqlTarget {
+    async fn start() -> anyhow::Result<Self> {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        let certificate = certified.cert.der().to_vec();
+        let config = ironsql_server::ServerConfig {
+            acceptor: ironsql_server::AcceptorConfig {
+                encryption: ironsql_server::ServerEncryption::Off,
+                mars: true,
+                ..ironsql_server::AcceptorConfig::default()
+            },
+            tls: Some(ironsql_server::ServerTlsConfig::new(
+                vec![certificate.clone()],
+                certified.signing_key.serialize_der(),
+            )?),
+        };
+        let server = ironsql_server::Server::bind("127.0.0.1:0", config, WebSqlHandler)
+            .await?
+            .spawn()?;
+        Ok(Self {
+            address: server.local_addr(),
+            certificate,
+            _server: server,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct WebSqlHandler;
+
+impl ironsql_server::Handler for WebSqlHandler {
+    fn login(&self, request: &ironsql_server::LoginRequest) -> ironsql_server::LoginDecision {
+        match &request.credentials {
+            ironsql_server::LoginCredentials::SqlServer { username, password }
+                if username == TARGET_USERNAME && password == TARGET_PASSWORD =>
+            {
+                ironsql_server::LoginDecision::Accept
+            }
+            _ => ironsql_server::LoginDecision::Reject(ironsql_server::message_with(18456, 14, "Login failed.")),
+        }
+    }
+
+    async fn query(
+        &self,
+        session: &mut ironsql_server::Session,
+        query: ironsql_server::Query,
+    ) -> Vec<ironsql_server::Reply> {
+        use ironsql_server::Reply;
+        use ironsql_server::pdu::types::{SqlValue, param_type_info};
+
+        if let Some(value) = query.param("P1") {
+            return vec![Reply::scalar("p1", value.clone())];
+        }
+        match query.sql.as_str() {
+            "TRAN" => vec![Reply::scalar("transaction", i64::from(session.transaction().is_some()))],
+            "FAIL" => vec![Reply::error(50000, "it failed")],
+            "BIG" => vec![Reply::rows(
+                &["n"],
+                (0..20_000i32).map(|n| vec![SqlValue::Int(n)]).collect(),
+            )],
+            "SELECT TOP 0 * FROM people" => vec![Reply::typed_rows(
+                vec![
+                    ("name", param_type_info(&SqlValue::String(String::new()))),
+                    ("n", param_type_info(&SqlValue::Int(0))),
+                ],
+                Vec::new(),
+            )],
+            sql if sql.starts_with("INSERT BULK people ") => vec![Reply::Done],
+            "SLOW" => vec![Reply::Delay(Duration::from_secs(60)), Reply::scalar("late", 1i32)],
+            sql => vec![Reply::scalar("sql", sql.to_owned())],
+        }
+    }
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn ironsql_web_runs_through_jet_fwd_with_injection() -> anyhow::Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let target = WebSqlTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let target_address = target.address.to_string();
+    let tcp = fwd_token(&target_address, "tds", serde_json::json!({}));
+    let tls = fwd_token(
+        &target_address,
+        "tds",
+        serde_json::json!({ "cert_thumb256": hex::encode(super::clean_path::sha256(&target.certificate)) }),
+    );
+    for token in [&tcp, &tls] {
+        provision_mapping(
+            http_port,
+            token,
+            (WEB_PROXY_USERNAME, WEB_PROXY_PASSWORD),
+            (TARGET_USERNAME, TARGET_PASSWORD),
+            None,
+        )
+        .await?;
+    }
+
+    let env = [
+        ("IRONSQL_WEB_TEST_TCP", fwd_url(http_port, "tcp", &tcp)?),
+        ("IRONSQL_WEB_TEST_TLS", fwd_url(http_port, "tls", &tls)?),
+    ];
+
+    // TDS 8.0 on /jet/fwd/tls: queries, streams, cancellation, prepared statements, a bulk insert.
+    run_web_tests("ironsql-web", "through_jet_fwd_tls", &env).await?;
+    // The Gateway refuses a password other than the proxy password, a login to a certificate the page cannot
+    // check, and Kerberos without a KDC proxy. The suite's test of /jet/fwd/tcp expects TLS inside PRELOGIN,
+    // which the Gateway does not offer there: the WebSocket already protects the login.
+    run_web_tests("ironsql-web", "refusals", &env).await
+}
