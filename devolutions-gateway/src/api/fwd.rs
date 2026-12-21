@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::DgwState;
 use crate::clean_path::msrpc::{self, MsrpcInjection};
+use crate::clean_path::smb::{self, SmbInjection};
 use crate::clean_path::sql::{self, TdsInjection};
 use crate::clean_path::winrm::{self, WinRmInjection};
 use crate::config::Conf;
@@ -328,6 +329,7 @@ enum FwdInjection {
     Tds(TdsInjection),
     Msrpc(MsrpcInjection),
     WinRm(WinRmInjection),
+    Smb(SmbInjection),
 }
 
 /// The credential injection of a forwarding session, when the session's token has a provisioned
@@ -345,7 +347,8 @@ fn checkout_injection(
         return Ok(None);
     }
 
-    if !sql::injects(&claims.jet_ap) && !msrpc::injects(&claims.jet_ap) && !winrm::injects(&claims.jet_ap) {
+    let injects = [sql::injects, msrpc::injects, winrm::injects, smb::injects];
+    if !injects.iter().any(|injects| injects(&claims.jet_ap)) {
         return Err(HttpError::forbidden().msg("credential injection is not available for this application protocol"));
     }
 
@@ -361,6 +364,11 @@ fn checkout_injection(
             .map_err(HttpError::internal().err())?;
         injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
         FwdInjection::Tds(injection)
+    } else if smb::injects(&claims.jet_ap) {
+        FwdInjection::Smb(
+            SmbInjection::from_entry(&entry, registry, claims.jti, targets.first())
+                .map_err(HttpError::internal().err())?,
+        )
     } else if winrm::injects(&claims.jet_ap) {
         FwdInjection::WinRm(
             WinRmInjection::from_entry(&entry, &claims.jet_ap, registry, claims.jti, targets.first())
@@ -380,8 +388,8 @@ fn checkout_injection(
 /// authenticates to the Gateway with the proxy credential.
 ///
 /// The Gateway terminates MS-TDS and HTTP, so the TLS of `/jet/fwd/tls` is then its own TLS toward
-/// the target: TDS 8.0 strict for MS-TDS, HTTPS for WinRM; MS-RPC runs over the route's TLS as
-/// without injection.
+/// the target: TDS 8.0 strict for MS-TDS, HTTPS for WinRM; MS-RPC and SMB run over the route's TLS
+/// as without injection.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of `Forward` a session with injection uses, each passed once from `Forward::run`"
@@ -435,6 +443,11 @@ where
                 let PreparedUpstream { session, .. } =
                     upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
                 msrpc::relay(client_stream, session, &selected_target, injection).await
+            }
+            FwdInjection::Smb(injection) => {
+                let PreparedUpstream { session, .. } =
+                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
+                smb::relay(client_stream, session, &selected_target, injection).await
             }
             FwdInjection::WinRm(mut injection) => {
                 // The Gateway terminates HTTP, so the TLS toward the target is its own.

@@ -227,7 +227,7 @@ impl Authenticator for ProxyCredentialAuthenticator<'_> {
             }
             LoginCredentials::Sspi(token) => match self.windows.step(token) {
                 Ok(Step::Continue(token)) => LoginDecision::SspiContinue(token),
-                Ok(Step::Done) => LoginDecision::Accept,
+                Ok(Step::Done { .. }) => LoginDecision::Accept,
                 Err(error) => {
                     debug!(error = format!("{error:#}"), "Refused a TDS Windows login");
                     self.login_failed()

@@ -17,8 +17,12 @@ const COMPUTER_NAME: &str = "GATEWAY";
 pub(super) enum Step {
     /// Send this token to the client and wait for its next one.
     Continue(Vec<u8>),
-    /// The client proved the proxy credential.
-    Done,
+    /// The client proved the proxy credential: send `token`, when not empty, with the success.
+    Done {
+        token: Vec<u8>,
+        /// The key of the established context, from which SMB derives its signing keys.
+        session_key: Vec<u8>,
+    },
 }
 
 /// The Kerberos V5 mechanism OID 1.2.840.113554.1.2.2, which follows the application tag and length
@@ -97,9 +101,44 @@ impl ProxyCredentialAcceptor {
         }
         match status {
             (sspi::SecurityStatus::ContinueNeeded, token) => Ok(Step::Continue(token)),
-            (sspi::SecurityStatus::Ok, _) => Ok(Step::Done),
+            (sspi::SecurityStatus::Ok, token) => Ok(Step::Done {
+                token,
+                session_key: self.session_key()?,
+            }),
             (status, _) => anyhow::bail!("authentication ended with {status:?}"),
         }
+    }
+
+    fn session_key(&mut self) -> anyhow::Result<Vec<u8>> {
+        use secrecy::ExposeSecret as _;
+        use sspi::Sspi as _;
+
+        let keys = match self.context.as_mut().expect("established") {
+            Context::Ntlm(ntlm) => ntlm.0.query_context_session_key(),
+            Context::Kerberos(kerberos) => kerberos.0.query_context_session_key(),
+            Context::Negotiate(negotiate) => negotiate.0.query_context_session_key(),
+        }
+        .context("query the session key")?;
+        Ok(keys.session_key.expose_secret().to_vec())
+    }
+
+    /// The accounts a SPNEGO client may name: the proxy username, and for `DOMAIN\user` also `user`
+    /// alone, since NTLM matches the domain the client gives.
+    fn identities(&self) -> anyhow::Result<Vec<sspi::AuthIdentity>> {
+        let mut identities = Vec::new();
+        if let Some((_, user)) = self.identity.username.inner().split_once('\\') {
+            identities.push(sspi::AuthIdentity {
+                username: sspi::Username::parse(user).context("parse the proxy user name")?,
+                password: self.identity.password.clone(),
+            });
+        }
+        identities.push(self.identity.clone());
+        Ok(identities)
+    }
+
+    /// The proxy username, as the acceptor names the client it authenticated.
+    pub(super) fn client_name(&self) -> String {
+        self.identity.username.inner().to_owned()
     }
 
     fn new_context(&self, token: &[u8]) -> anyhow::Result<Context> {
@@ -137,9 +176,11 @@ impl ProxyCredentialAcceptor {
                 COMPUTER_NAME.to_owned(),
             ),
         };
-        let mut negotiate =
-            sspi::Negotiate::new_server(config, vec![self.identity.clone()]).context("SPNEGO acceptor")?;
-        let handle = inbound(&mut negotiate, &sspi::Credentials::AuthIdentity(self.identity.clone()))?;
+        let identities = self.identities()?;
+        // The credentials handle carries the first account, as for ironsmb-server's acceptor.
+        let first = sspi::Credentials::AuthIdentity(identities[0].clone());
+        let mut negotiate = sspi::Negotiate::new_server(config, identities).context("SPNEGO acceptor")?;
+        let handle = inbound(&mut negotiate, &first)?;
         Ok(Context::Negotiate(Box::new((negotiate, handle))))
     }
 }

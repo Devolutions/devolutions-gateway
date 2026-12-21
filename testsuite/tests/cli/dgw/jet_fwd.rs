@@ -1916,3 +1916,84 @@ async fn live_winrm_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp
     assert_eq!(systems.len(), 1);
     Ok(())
 }
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn smb_injection_serves_the_target_share_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &format!("127.0.0.1:{}", target.port),
+        "smb",
+        Route::Tcp,
+    )
+    .await?;
+
+    let smb = tokio::time::timeout(
+        TIMEOUT,
+        ironsmb_tokio::Client::connect_stream(stream.into_inner(), "gateway", ironsmb_tokio::ClientConfig::default()),
+    )
+    .await
+    .context("SMB negotiation timed out")??;
+    let credentials = ironsmb_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD)
+        .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm);
+    let session = tokio::time::timeout(TIMEOUT, smb.authenticate(&credentials))
+        .await
+        .context("SMB authentication timed out")??;
+    let tree = tokio::time::timeout(TIMEOUT, session.tree_connect(SmbTarget::SHARE)).await??;
+    let read = tokio::time::timeout(TIMEOUT, tree.read_file("hello.txt")).await??;
+
+    assert_eq!(read, SmbTarget::CONTENT);
+    Ok(())
+}
+
+// oracle: reference Windows file server, compared live
+#[tokio::test(flavor = "multi_thread")]
+async fn live_smb_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let Some(live) = Live::start("SMB").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "smb",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": jti,
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (&live.username, &live.password),
+        Some(serde_json::json!({ "krb_kdc": live.kdc })),
+    )
+    .await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let smb = tokio::time::timeout(
+        TIMEOUT,
+        ironsmb_tokio::Client::connect_stream(stream.into_inner(), live.host(), ironsmb_tokio::ClientConfig::default()),
+    )
+    .await
+    .context("SMB negotiation timed out")??;
+    let mut credentials = ironsmb_tokio::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD)
+        .with_package(ironsmb_tokio::connector::SspiPackage::Kerberos);
+    credentials.kdc_url = Some(session_kdc_url(http_port, jti));
+    let session = tokio::time::timeout(TIMEOUT, smb.authenticate(&credentials))
+        .await
+        .context("SMB authentication timed out")??;
+    tokio::time::timeout(TIMEOUT, session.tree_connect("IPC$")).await??;
+    Ok(())
+}

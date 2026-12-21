@@ -11,7 +11,7 @@ mod ldap;
 mod ldap_injection;
 pub(crate) mod msrpc;
 mod session_kdc;
-mod smb;
+pub(crate) mod smb;
 pub(crate) mod sql;
 mod ssh;
 mod sspi_acceptor;
@@ -451,7 +451,9 @@ async fn prepare_injection(
     }
 
     if smb::injects(&claims.jet_ap) {
-        let injection = smb::SmbInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+        let injection =
+            smb::SmbInjection::from_entry(&entry, &ctx.synthetic_kdc_registry, claims.jti, first_target(claims)?)
+                .map_err(HandshakeError::Internal)?;
         return Ok(Injection::Smb(injection));
     }
 

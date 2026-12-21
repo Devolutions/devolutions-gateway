@@ -1,5 +1,5 @@
 //! SMB2/3 credential injection: the Gateway is the file server the client authenticates to with
-//! the provisioned proxy credential (NTLM), and authenticates to the target with the provisioned
+//! the provisioned proxy credential (NTLM or Kerberos), and authenticates to the target with the provisioned
 //! target credential; each request of the client is made again on the Gateway's own session.
 //!
 //! See `docs/CONTRACT.clean-path.md` (`smb-injection`).
@@ -7,36 +7,59 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use ironsmb_proxy::{AllowAll, InboundConfig, ntlm_users, reoriginate};
-use ironsmb_server::User;
+use ironsmb_proxy::{AllowAll, AuthStep, Authenticator, AuthenticatorFactory, InboundConfig, reoriginate};
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::{Client, ClientConfig, Credentials};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use uuid::Uuid;
+
 use super::credentials::MappedCredentials;
+use super::session_kdc::{SessionKdc, host_service_names};
+use super::sspi_acceptor::{ProxyCredentialAcceptor, Step};
+use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
 
-/// The NetBIOS computer name the Gateway gives in its NTLM challenges.
-const COMPUTER_NAME: &str = "GATEWAY";
+/// The service class of the principal SMB clients ask a ticket for.
+const SERVICE: &str = "cifs";
 
 /// Whether the Gateway injects credentials into SMB for this application protocol.
-pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
+pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
     matches!(application_protocol, ApplicationProtocol::Known(Protocol::Smb))
 }
 
 /// The decrypted credentials and target settings of one SMB session.
-pub(super) struct SmbInjection {
+pub(crate) struct SmbInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
+    /// The session's KDC, which gives the client tickets for the Gateway as `cifs/<host>`.
+    kdc: Option<SessionKdc>,
 }
 
 impl SmbInjection {
-    pub(super) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
+    /// The injection of the session `jti` to `target`, the token's destination, whose host the
+    /// client names in the service principal it asks a ticket for.
+    pub(crate) fn from_entry(
+        entry: &ProvisioningEntry,
+        registry: &SyntheticKdcRegistry,
+        jti: Uuid,
+        target: &TargetAddr,
+    ) -> anyhow::Result<Self> {
+        let credentials = MappedCredentials::from_entry(entry)?;
+        let kdc = SessionKdc::checkout(
+            entry,
+            registry,
+            jti,
+            &credentials,
+            target.host(),
+            host_service_names(SERVICE, target.host()),
+        )?;
         Ok(Self {
-            credentials: MappedCredentials::from_entry(entry)?,
+            credentials,
+            kdc,
             krb_kdc: entry
                 .connection_options
                 .as_ref()
@@ -61,23 +84,38 @@ impl SmbInjection {
         }
     }
 
-    /// The proxy credential as the account clients authenticate to the Gateway with: `user`, or
-    /// `DOMAIN\user`, which also accepts `user` alone.
-    fn proxy_user(&self) -> User {
+    /// Authenticates each session a client sets up against the proxy credential: NTLM, or
+    /// Kerberos with tickets from the session's KDC, in SPNEGO.
+    fn clients(&self) -> AuthenticatorFactory {
         let (username, password) = self.credentials.proxy_credential();
-        match username.split_once('\\') {
-            Some((domain, user)) => User {
-                username: user.to_owned(),
-                domain: Some(domain.to_owned()),
-                password: password.to_owned(),
-            },
-            None => User::new(username, password),
+        let (username, password) = (username.to_owned(), password.to_owned());
+        let kdc = self.kdc.as_ref().map(SessionKdc::kdc);
+        Arc::new(move || {
+            let acceptor =
+                ProxyCredentialAcceptor::new(&username, &password, kdc.clone()).map_err(|e| format!("{e:#}"))?;
+            Ok(Box::new(ProxyCredentialSessions(acceptor)) as Box<dyn Authenticator>)
+        })
+    }
+}
+
+/// One session setup of a client, authenticated as the proxy account.
+struct ProxyCredentialSessions(ProxyCredentialAcceptor);
+
+impl Authenticator for ProxyCredentialSessions {
+    fn step(&mut self, token: &[u8]) -> Result<AuthStep, String> {
+        match self.0.step(token).map_err(|e| format!("{e:#}"))? {
+            Step::Continue(token) => Ok(AuthStep::Continue(token)),
+            Step::Done { token, session_key } => Ok(AuthStep::Done {
+                token,
+                user: self.0.client_name(),
+                session_key,
+            }),
         }
     }
 }
 
 /// Runs the SMB session between `client` and the target reached through `target`.
-pub(super) async fn relay<C, T>(
+pub(crate) async fn relay<C, T>(
     client: C,
     target: T,
     target_addr: &TargetAddr,
@@ -95,8 +133,9 @@ where
         .await
         .context("SMB authentication to the target")?;
 
-    let inbound = InboundConfig::new(ntlm_users(vec![injection.proxy_user()], COMPUTER_NAME));
-    drop(injection);
+    let inbound = InboundConfig::new(injection.clients());
+    // The KDC stays published while the session lasts; the credentials are not needed any more.
+    let SmbInjection { kdc: _kdc, .. } = injection;
 
     reoriginate(client, session, Arc::new(inbound), AllowAll)
         .await

@@ -1271,9 +1271,111 @@ async fn spawn_counting_kdc_proxy(upstream: String) -> anyhow::Result<(u16, Arc<
     Ok((port, count))
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn smb_injection_accepts_the_user_alone_for_a_proxy_username_with_a_domain() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision_mapping(
+        config_handle.http_port(),
+        &token,
+        (&format!("PROXY\\{PROXY_USERNAME}"), PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let tree = tokio::time::timeout(TIMEOUT, session.tree_connect(SmbTarget::SHARE)).await??;
+    let read = tokio::time::timeout(TIMEOUT, tree.read_file("hello.txt")).await??;
+    let with_domain = smb_session_as(
+        config_handle.http_port(),
+        &token,
+        ironsmb_tokio::Credentials {
+            domain: Some("PROXY".to_owned()),
+            ..ironsmb_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD)
+                .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm)
+        },
+    )
+    .await;
+
+    assert_eq!(read, SmbTarget::CONTENT);
+    assert!(with_domain.is_ok(), "the full proxy username: {with_domain:?}");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+// The client may reach the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn smb_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&format!("127.0.0.1:{}", target.port), "smb", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+    let smb = tokio::time::timeout(
+        TIMEOUT,
+        ironsmb_tokio::Client::connect_stream(
+            client.into_stream(),
+            "127.0.0.1",
+            ironsmb_tokio::ClientConfig::default(),
+        ),
+    )
+    .await
+    .context("SMB negotiation timed out")??;
+    let mut credentials = ironsmb_tokio::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD)
+        .with_package(ironsmb_tokio::connector::SspiPackage::Kerberos);
+    credentials.kdc_url = Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy"));
+    let session = tokio::time::timeout(TIMEOUT, smb.authenticate(&credentials))
+        .await
+        .context("SMB authentication timed out")??;
+    let tree = tokio::time::timeout(TIMEOUT, session.tree_connect(SmbTarget::SHARE)).await??;
+    let read = tokio::time::timeout(TIMEOUT, tree.read_file("hello.txt")).await??;
+
+    assert_eq!(read, SmbTarget::CONTENT);
+    let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        kdc_messages >= 2,
+        "{kdc_messages} Kerberos messages went to the Gateway's KDC"
+    );
+    Ok(())
+}
+
 /// Opens a clean path session for `token` with security `none` and authenticates as the proxy
 /// user with `password`, with NTLM.
 async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironsmb_tokio::Session> {
+    let credentials = ironsmb_tokio::Credentials::new(PROXY_USERNAME, password)
+        .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm);
+    smb_session_as(http_port, token, credentials).await
+}
+
+/// Opens a clean path session for `token` with security `none` and authenticates with `credentials`.
+async fn smb_session_as(
+    http_port: u16,
+    token: &str,
+    credentials: ironsmb_tokio::Credentials,
+) -> anyhow::Result<ironsmb_tokio::Session> {
     let mut client = Client::connect(http_port).await?;
     client
         .send_request(
@@ -1293,8 +1395,6 @@ async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Res
     )
     .await
     .context("SMB negotiation timed out")??;
-    let credentials = ironsmb_tokio::Credentials::new(PROXY_USERNAME, password)
-        .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm);
     let session = tokio::time::timeout(TIMEOUT, smb.authenticate(&credentials))
         .await
         .context("SMB authentication timed out")??;
