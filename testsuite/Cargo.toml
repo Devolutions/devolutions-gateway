@@ -57,6 +57,7 @@ ironmsrpc-server = { path = "../../ironmsrpc/crates/ironmsrpc-server" }
 ironmsrpc-tokio = { path = "../../ironmsrpc/crates/ironmsrpc-tokio" }
 ironldap-async = { path = "../../ironldap/crates/ironldap-async" }
 ironmsrpc-async = { path = "../../ironmsrpc/crates/ironmsrpc-async" }
+ironmsrpc-core = { path = "../../ironmsrpc/crates/ironmsrpc-core" }
 ironsmb-async = { path = "../../ironsmb/crates/ironsmb-async" }
 ironsql-async = { path = "../../ironsql/crates/ironsql-async", features = ["rustls"] }
 ironssh-async = { path = "../../ironssh/crates/ironssh-async" }

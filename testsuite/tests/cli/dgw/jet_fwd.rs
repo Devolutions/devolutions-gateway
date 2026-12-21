@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use base64::prelude::*;
 use futures_util::{SinkExt as _, StreamExt as _};
+use ironldap_async::connector::sspi;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
@@ -107,6 +108,7 @@ async fn websocket(url: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>>
     Ok(theirs.compat())
 }
 
+// oracle: reference ironssh-connector server (the target)
 #[tokio::test]
 async fn ssh_runs_a_command_through_jet_fwd_tcp() -> anyhow::Result<()> {
     let target = SshTarget::start().await?;
@@ -137,6 +139,7 @@ async fn ssh_runs_a_command_through_jet_fwd_tcp() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference ironsql-server (the target)
 #[tokio::test]
 async fn tds_runs_a_query_through_jet_fwd_tcp() -> anyhow::Result<()> {
     let target = TdsTarget::start().await?;
@@ -170,6 +173,7 @@ async fn tds_runs_a_query_through_jet_fwd_tcp() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference ironldap-server (the target)
 #[tokio::test]
 async fn ldap_binds_with_sealed_ntlm_through_jet_fwd_tcp() -> anyhow::Result<()> {
     let target = LdapTarget::start().await?;
@@ -203,6 +207,7 @@ async fn ldap_binds_with_sealed_ntlm_through_jet_fwd_tcp() -> anyhow::Result<()>
     Ok(())
 }
 
+// oracle: reference ironldap-server (the target)
 #[tokio::test]
 async fn ldaps_binds_through_jet_fwd_tls() -> anyhow::Result<()> {
     let target = LdapTarget::start().await?;
@@ -229,6 +234,7 @@ async fn ldaps_binds_through_jet_fwd_tls() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference ironsmb-server (the target)
 #[tokio::test]
 async fn smb_reads_a_file_through_jet_fwd_tcp() -> anyhow::Result<()> {
     let target = SmbTarget::start().await?;
@@ -260,6 +266,7 @@ async fn smb_reads_a_file_through_jet_fwd_tcp() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference ironmsrpc-server (the target)
 #[tokio::test]
 async fn msrpc_calls_through_jet_fwd_tcp() -> anyhow::Result<()> {
     use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, KdcClient, SspiProvider};
@@ -304,6 +311,7 @@ async fn msrpc_calls_through_jet_fwd_tcp() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference ironwmi-server (the target)
 #[tokio::test]
 async fn winrm_queries_through_jet_fwd_tcp() -> anyhow::Result<()> {
     let target = WinRmTarget::start(None).await?;
@@ -336,6 +344,7 @@ async fn winrm_queries_through_jet_fwd_tcp() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference ironsql-server (the target)
 #[tokio::test]
 async fn tds_strict_runs_a_query_through_jet_fwd_tls() -> anyhow::Result<()> {
     let target = TdsTarget::start().await?;
@@ -369,6 +378,7 @@ async fn tds_strict_runs_a_query_through_jet_fwd_tls() -> anyhow::Result<()> {
     Ok(())
 }
 
+// oracle: reference ironwmi-server (the target)
 #[tokio::test]
 async fn winrm_https_queries_through_jet_fwd_tls() -> anyhow::Result<()> {
     let (target, certificate) = WinRmTarget::start_https().await?;
@@ -405,6 +415,7 @@ async fn winrm_https_queries_through_jet_fwd_tls() -> anyhow::Result<()> {
 
 /// MS-RPC over a JMUX channel, as the browser's DCOM client reaches the object resolver and the object
 /// exporter's dynamic port: the token's `dst_hst` allows any port on the host (`:0`), and only that host.
+// oracle: reference ironmsrpc-server (the target)
 #[tokio::test]
 async fn msrpc_calls_over_a_jmux_channel() -> anyhow::Result<()> {
     use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, KdcClient, SspiProvider};
@@ -449,9 +460,344 @@ async fn msrpc_calls_over_a_jmux_channel() -> anyhow::Result<()> {
     let refused = tokio::time::timeout(TIMEOUT, mux.open("tcp://127.0.0.2:135")).await?;
 
     assert_eq!(echoed, b"over JMUX");
+    // oracle: mutant a JMUX channel opened to a host the token does not allow
     assert!(
         refused.is_err(),
         "the Gateway must refuse a host the token does not allow"
     );
+    Ok(())
+}
+
+// Live runs against a domain, skipped unless `DGW_TEST_FWD_USERNAME` (`DOMAIN\user`), `DGW_TEST_FWD_PASSWORD`,
+// `DGW_TEST_FWD_KRB_REALM` and `DGW_TEST_FWD_KRB_KDC` (`tcp://host:88`) are set, each test also needing its
+// target as `DGW_TEST_FWD_<PROTOCOL>_TARGET` (`host:port`, the host name the service principal names). Kerberos
+// goes through the Gateway's `/jet/KdcProxy`, as in a browser, which reaches no KDC itself.
+
+/// The account and KDC of the live runs, and the Gateway's KDC proxy for them.
+struct Live {
+    username: String,
+    password: String,
+    kdc_proxy_url: String,
+    target: String,
+    _gateway: (testsuite::dgw_config::DgwConfigHandle, tokio::process::Child),
+}
+
+impl Live {
+    /// Starts a Gateway for a live run to `DGW_TEST_FWD_{protocol}_TARGET`, or `None` when it is not configured.
+    async fn start(protocol: &str) -> anyhow::Result<Option<Self>> {
+        let variable = |name: &str| std::env::var(format!("DGW_TEST_FWD_{name}")).ok();
+        let (Some(username), Some(password), Some(realm), Some(kdc), Some(target)) = (
+            variable("USERNAME"),
+            variable("PASSWORD"),
+            variable("KRB_REALM"),
+            variable("KRB_KDC"),
+            variable(&format!("{protocol}_TARGET")),
+        ) else {
+            eprintln!("DGW_TEST_FWD_* for {protocol} is not set; skipping");
+            return Ok(None);
+        };
+        let gateway = start_gateway().await?;
+        let claims = serde_json::json!({
+            // The Gateway takes the realm in lower case only.
+            "krb_realm": realm.to_lowercase(),
+            "krb_kdc": kdc,
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "nbf": 0,
+            "exp": 9999999999u64,
+        });
+        let kdc_proxy_url = format!(
+            "http://127.0.0.1:{}/jet/KdcProxy/{}",
+            gateway.0.http_port(),
+            unsigned_token("KDC", &claims)
+        );
+        Ok(Some(Self {
+            username,
+            password,
+            kdc_proxy_url,
+            target,
+            _gateway: gateway,
+        }))
+    }
+
+    /// The target's host name.
+    fn host(&self) -> &str {
+        self.target
+            .rsplit_once(':')
+            .map_or(self.target.as_str(), |(host, _)| host)
+    }
+
+    async fn fwd(&self, jet_ap: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
+        fwd(self._gateway.0.http_port(), &self.target, jet_ap, Route::Tcp).await
+    }
+}
+
+/// What a browser client does with `fetch`: posts each `KDC-PROXY-MESSAGE` to the KDC proxy URL.
+#[derive(Clone, Copy)]
+struct KdcProxyPost;
+
+impl KdcProxyPost {
+    async fn post(request: &sspi::NetworkRequest) -> sspi::Result<Vec<u8>> {
+        let error =
+            |e: &dyn std::fmt::Display| sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, e.to_string());
+        let response = reqwest::Client::new()
+            .post(request.url.as_str())
+            .header("Content-Type", "application/kerberos")
+            .body(request.data.clone())
+            .send()
+            .await
+            .map_err(|e| error(&e))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(error(&format!("KDC proxy: HTTP {status}: {body}")));
+        }
+        Ok(response.bytes().await.map_err(|e| error(&e))?.to_vec())
+    }
+}
+
+macro_rules! kdc_proxy_post {
+    ($($trait:path => $future:ident),* $(,)?) => {$(
+        impl $trait for KdcProxyPost {
+            fn send<'a>(&'a self, request: &'a sspi::NetworkRequest) -> $future<'a, sspi::Result<Vec<u8>>> {
+                Box::pin(Self::post(request))
+            }
+        }
+    )*};
+}
+
+use ironldap_async::connector::LocalBoxFuture as LdapFuture;
+use ironmsrpc_async::connector::LocalBoxFuture as MsrpcFuture;
+use ironsmb_async::connector::LocalBoxFuture as SmbFuture;
+use ironsql_async::LocalBoxFuture as SqlFuture;
+use ironssh_async::LocalBoxFuture as SshFuture;
+
+kdc_proxy_post! {
+    ironldap_async::connector::AsyncNetworkClient => LdapFuture,
+    ironmsrpc_async::connector::AsyncNetworkClient => MsrpcFuture,
+    ironsmb_async::connector::AsyncNetworkClient => SmbFuture,
+    ironsql_async::AsyncNetworkClient => SqlFuture,
+    ironssh_async::AsyncNetworkClient => SshFuture,
+}
+
+impl ironwmi_winrm::KdcSender for KdcProxyPost {
+    async fn send(&mut self, request: &sspi::NetworkRequest) -> ironwmi_winrm::Result<Vec<u8>> {
+        Self::post(request)
+            .await
+            .map_err(|e| ironwmi_winrm::Error::Http(e.to_string()))
+    }
+}
+
+/// What a browser client gives sspi-rs for blocking requests: none, so Kerberos goes through [`KdcProxyPost`].
+struct NoBlockingNetwork;
+
+impl sspi::network_client::NetworkClient for NoBlockingNetwork {
+    fn send(&self, _request: &sspi::NetworkRequest) -> sspi::Result<Vec<u8>> {
+        Err(sspi::Error::new(
+            sspi::ErrorKind::NoAuthenticatingAuthority,
+            "the KDC is reached only asynchronously, through the KDC proxy",
+        ))
+    }
+}
+
+// oracle: reference Active Directory domain controller, compared live
+#[tokio::test]
+async fn live_ldap_binds_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyhow::Result<()> {
+    let Some(live) = Live::start("LDAP").await? else {
+        return Ok(());
+    };
+    let stream = live.fwd("ldap").await?;
+
+    let mut client = ironldap_async::Client::new(stream);
+    let credentials = ironldap_async::connector::Credentials::new(&live.username, &live.password)
+        .with_package(ironldap_async::connector::SspiPackage::Kerberos)
+        .with_kdc_url(&live.kdc_proxy_url);
+    let bind = ironldap_async::connector::Bind::sasl(
+        &credentials,
+        live.host(),
+        &ironldap_async::connector::SaslOptions::default(),
+        Arc::new(NoBlockingNetwork),
+    )?;
+    tokio::time::timeout(TIMEOUT, client.bind(bind, &KdcProxyPost))
+        .await
+        .context("LDAP bind timed out")??;
+    let identity = tokio::time::timeout(TIMEOUT, client.who_am_i()).await??;
+
+    assert!(!identity.is_empty());
+    Ok(())
+}
+
+// oracle: reference Windows SMB server, compared live
+#[tokio::test]
+async fn live_smb_authenticates_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyhow::Result<()> {
+    let Some(live) = Live::start("SMB").await? else {
+        return Ok(());
+    };
+    let stream = live.fwd("smb").await?;
+
+    let (client, driver) = tokio::time::timeout(
+        TIMEOUT,
+        ironsmb_async::Client::connect(stream, live.host(), ironsmb_async::ClientConfig::default()),
+    )
+    .await
+    .context("SMB negotiation timed out")??;
+    tokio::spawn(driver);
+    let mut credentials = ironsmb_async::Credentials::new(&live.username, &live.password)
+        .with_package(ironsmb_async::connector::SspiPackage::Kerberos);
+    credentials.kdc_url = Some(live.kdc_proxy_url.clone());
+    let session = tokio::time::timeout(TIMEOUT, client.authenticate(&credentials, &KdcProxyPost))
+        .await
+        .context("SMB authentication timed out")??;
+    tokio::time::timeout(TIMEOUT, session.tree_connect("IPC$")).await??;
+    Ok(())
+}
+
+// oracle: reference Windows endpoint mapper, compared live
+#[tokio::test]
+async fn live_msrpc_maps_an_endpoint_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyhow::Result<()> {
+    use ironmsrpc_async::connector::{AuthPackage, BindConfig, Binder, Credentials, SspiProvider};
+
+    /// MS-SAMR, which a domain controller registers on TCP.
+    const SAMR: ironmsrpc_async::pdu::SyntaxId = ironmsrpc_async::pdu::SyntaxId::new(
+        ironmsrpc_core::Uuid::new(
+            0x1234_5778,
+            0x1234,
+            0xABCD,
+            [0xEF, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAC],
+        ),
+        1,
+        0,
+    );
+
+    let Some(live) = Live::start("MSRPC").await? else {
+        return Ok(());
+    };
+    let stream = live.fwd("msrpc").await?;
+
+    let config =
+        BindConfig::new(vec![ironmsrpc_async::epm::EPM]).with_auth_level(ironmsrpc_async::pdu::AuthLevel::PKT_PRIVACY);
+    let mut credentials = Credentials::new(&live.username, &live.password);
+    credentials.package = AuthPackage::Kerberos;
+    credentials.kdc_url = Some(live.kdc_proxy_url.clone());
+    let provider = SspiProvider::new(
+        &credentials,
+        format!("host/{}", live.host()),
+        Arc::new(NoBlockingNetwork),
+    )?;
+    let binder = Binder::with_security(config, Box::new(provider))?;
+    let mut rpc = tokio::time::timeout(
+        TIMEOUT,
+        ironmsrpc_async::AsyncRpcClient::bind(stream, binder, Some(&KdcProxyPost)),
+    )
+    .await
+    .context("MS-RPC bind timed out")??;
+    let port = tokio::time::timeout(TIMEOUT, ironmsrpc_async::epm::map_tcp(&mut rpc, SAMR)).await??;
+
+    assert_ne!(port, 0);
+    Ok(())
+}
+
+// oracle: reference Windows Remote Management service, compared live
+#[tokio::test]
+async fn live_winrm_queries_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyhow::Result<()> {
+    let Some(live) = Live::start("WINRM").await? else {
+        return Ok(());
+    };
+    let stream = live.fwd("winrm-http").await?;
+
+    let mut credentials = ironwmi_winrm::Credentials::new(&live.username, &live.password);
+    credentials.package = ironwmi_winrm::AuthPackage::Kerberos;
+    credentials.kdc_url = Some(live.kdc_proxy_url.clone());
+    let mut client = tokio::time::timeout(
+        TIMEOUT,
+        ironwmi_winrm::WinRmClient::connect(
+            stream,
+            &ironwmi_winrm::Target::http(&live.target),
+            &credentials,
+            "root\\cimv2",
+            &mut KdcProxyPost,
+        ),
+    )
+    .await
+    .context("WinRM authentication timed out")??;
+    let systems = tokio::time::timeout(TIMEOUT, client.query("SELECT * FROM Win32_OperatingSystem")).await??;
+
+    assert_eq!(systems.len(), 1);
+    Ok(())
+}
+
+// oracle: reference SQL Server, compared live
+#[tokio::test]
+async fn live_tds_logs_in_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyhow::Result<()> {
+    let Some(live) = Live::start("TDS").await? else {
+        return Ok(());
+    };
+    let stream = live.fwd("tds").await?;
+
+    let mut config = ironsql_async::Config::new();
+    config.set_server(&live.target.replacen(':', ",", 1))?;
+    // Negotiate, as SQL Server expects SPNEGO; the KDC proxy makes it Kerberos.
+    config.credentials = ironsql_async::Credentials::Sspi(ironsql_async::SspiCredentials {
+        package: ironsql_async::SspiPackage::Negotiate,
+        backend: ironsql_async::connector::SspiBackend::Portable,
+        username: live.username.clone(),
+        password: live.password.clone(),
+        domain: None,
+        kdc_url: Some(live.kdc_proxy_url.clone()),
+        kdc_proxy_certificate: None,
+        kdc_proxy_exclude_system_roots: false,
+        spn: None,
+        channel_binding: false,
+    });
+    config.trust_server_certificate = true;
+    let tls = ironsql_async::RustlsConnector::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let options = ironsql_async::ConnectOptions {
+        tls: Some(&tls),
+        network: Some(&KdcProxyPost),
+        ..ironsql_async::ConnectOptions::default()
+    };
+    let mut client = tokio::time::timeout(TIMEOUT, ironsql_async::Client::connect(stream, config, options))
+        .await
+        .context("TDS login timed out")??;
+    let scheme = tokio::time::timeout(
+        TIMEOUT,
+        client.simple_query("SELECT auth_scheme FROM sys.dm_exec_connections WHERE session_id = @@SPID"),
+    )
+    .await??;
+    let scheme = scheme.into_row().context("one row")?.get::<String>(0)?;
+
+    assert_eq!(scheme, "KERBEROS", "Negotiate must not fall back to NTLM");
+    Ok(())
+}
+
+// oracle: reference OpenSSH for Windows server, compared live
+#[tokio::test]
+async fn live_ssh_logs_in_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyhow::Result<()> {
+    let Some(live) = Live::start("SSH").await? else {
+        return Ok(());
+    };
+    let stream = live.fwd("ssh").await?;
+
+    let mut config = ironssh_async::Config::new(
+        ironssh_async::Credentials::password(&live.username, &live.password),
+        ironssh_async::HostKeyPolicy::AcceptAny,
+    );
+    config.kerberos = Some(ironssh_async::KerberosSettings {
+        principal: live.username.clone(),
+        password: live.password.clone().into(),
+        service_host: live.host().to_owned(),
+        kdc_url: Some(live.kdc_proxy_url.clone()),
+        client_computer_name: "browser".to_owned(),
+        kdc_proxy_ca_certificate: None,
+        kdc_proxy_exclude_system_roots: false,
+    });
+    // Kerberos only: the password method stays out, so a login proves the GSSAPI one.
+    config.auth_methods = vec![ironssh_async::AuthMethodKind::GssapiWithMic];
+    let (client, connection) = tokio::time::timeout(TIMEOUT, ironssh_async::connect(stream, config, &KdcProxyPost))
+        .await
+        .context("SSH login timed out")??;
+    tokio::spawn(connection.run());
+    let output = tokio::time::timeout(TIMEOUT, client.exec("whoami")).await??;
+
+    assert_eq!(output.exit_status, Some(0));
     Ok(())
 }
