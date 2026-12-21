@@ -4823,6 +4823,7 @@ dependencies = [
  "futures-util",
  "ironwmi-winrm",
  "ironwmi-wsman",
+ "picky-asn1-der",
  "picky-krb",
  "rustls",
  "secrecy",
