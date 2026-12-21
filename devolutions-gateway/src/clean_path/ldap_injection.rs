@@ -76,6 +76,12 @@ impl LdapInjection {
         })
     }
 
+    /// Runs LDAPS to the target whatever `jet_ap` says, for a route that promises TLS to the
+    /// target (`/jet/fwd/tls`): the Gateway's bind must not go out in the clear there.
+    pub(crate) fn require_ldaps(&mut self) {
+        self.ldaps = true;
+    }
+
     /// The bind to the target: a simple bind over TLS for a distinguished name, a SASL bind
     /// otherwise (Negotiate with a KDC, NTLM without).
     fn upstream_config(&self, target_addr: &TargetAddr) -> ClientConfig {

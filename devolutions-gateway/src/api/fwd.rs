@@ -465,8 +465,12 @@ where
                     upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
                 msrpc::relay(client_stream, session, &selected_target, injection).await
             }
-            FwdInjection::Ldap(injection) => {
-                // The Gateway's bind to the target runs LDAPS or StartTLS itself, as `jet_ap` says.
+            FwdInjection::Ldap(mut injection) => {
+                // The Gateway's bind to the target runs LDAPS or StartTLS itself, as `jet_ap` says,
+                // and always LDAPS on a route that promises TLS to the target.
+                if matches!(mode, UpstreamMode::Tls) {
+                    injection.require_ldaps();
+                }
                 ldap_injection::relay(client_stream, connected.leg, &selected_target, injection).await
             }
             FwdInjection::Ssh(injection) => {

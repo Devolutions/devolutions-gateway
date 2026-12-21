@@ -2457,3 +2457,47 @@ async fn jet_fwd_accepts_an_association_token_again_within_its_jet_reuse_window(
     second.context("the same token on a new WebSocket")?;
     Ok(())
 }
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ldap_injection_runs_tls_to_the_target_on_jet_fwd_tls_for_jet_ap_ldap() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    // `ldap` rather than `ldaps`, to the LDAPS port: the route alone asks for TLS to the target.
+    let claims = serde_json::json!({
+        "dst_hst": format!("127.0.0.1:{}", target.ldaps_port),
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "ldap",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4(),
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_target(http_port, &token, (LdapTarget::LOGON_NAME, TARGET_PASSWORD), None).await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tls/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let mut config = ironldap_tokio::ClientConfig::new("gateway").with_auth(ironldap_tokio::Auth::Simple {
+        name: PROXY_USERNAME.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+    });
+    config.allow_cleartext_password = true;
+    let ldap = tokio::time::timeout(
+        TIMEOUT,
+        ironldap_tokio::Client::connect_with_stream(stream.into_inner(), &config),
+    )
+    .await
+    .context("LDAP bind timed out")??;
+    let identity = tokio::time::timeout(TIMEOUT, ldap.who_am_i()).await??;
+
+    assert_eq!(
+        identity.to_lowercase(),
+        format!("dn:{}", LdapTarget::ACCOUNT_DN).to_lowercase()
+    );
+    Ok(())
+}
