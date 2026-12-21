@@ -2258,3 +2258,85 @@ async fn live_ssh_injection_logs_in_to_the_target_with_kerberos_through_jet_fwd_
     );
     Ok(())
 }
+
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_queries_an_https_target_through_jet_fwd_tls() -> anyhow::Result<()> {
+    let (target, certificate) = WinRmTarget::start_https().await?;
+    let certificate: &'static [u8] = Vec::leak(certificate);
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &target.address.to_string(),
+        "winrm-https",
+        Route::Tls { certificate },
+    )
+    .await?;
+
+    // The browser speaks WinRM over HTTP in the WebSocket; the Gateway runs TLS with the target.
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    let mut client = tokio::time::timeout(
+        TIMEOUT,
+        ironwmi_tokio::WinRmConnector::http("gateway", credentials).connect_over(
+            ironwmi_tokio::UpstreamStream::plain(stream.into_inner()),
+            WinRmTarget::NAMESPACE,
+        ),
+    )
+    .await
+    .context("WinRM authentication timed out")??;
+    let instances = tokio::time::timeout(TIMEOUT, client.query(WinRmTarget::QUERY)).await??;
+
+    assert_eq!(
+        instances.len(),
+        2,
+        "the target answers the query made with the target credential"
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
+async fn ldap_injection_binds_to_an_ldaps_target_through_jet_fwd_tls() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let certificate: &'static [u8] = Vec::leak(target.certificate.clone());
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let claims = serde_json::json!({
+        "cert_thumb256": hex::encode(sha256(certificate)),
+        "dst_hst": format!("127.0.0.1:{}", target.ldaps_port),
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "ldaps",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4(),
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_target(http_port, &token, (LdapTarget::LOGON_NAME, TARGET_PASSWORD), None).await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tls/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    // The browser speaks plain LDAP in the WebSocket; the Gateway's bind to the target runs LDAPS.
+    let mut config = ironldap_tokio::ClientConfig::new("gateway").with_auth(ironldap_tokio::Auth::Simple {
+        name: PROXY_USERNAME.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+    });
+    config.allow_cleartext_password = true;
+    let ldap = tokio::time::timeout(
+        TIMEOUT,
+        ironldap_tokio::Client::connect_with_stream(stream.into_inner(), &config),
+    )
+    .await
+    .context("LDAP bind timed out")??;
+    let identity = tokio::time::timeout(TIMEOUT, ldap.who_am_i()).await??;
+
+    assert_eq!(
+        identity.to_lowercase(),
+        format!("dn:{}", LdapTarget::ACCOUNT_DN).to_lowercase()
+    );
+    Ok(())
+}
