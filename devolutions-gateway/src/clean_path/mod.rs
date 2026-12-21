@@ -7,7 +7,6 @@ pub mod pdu;
 
 mod audit;
 mod credentials;
-mod flush;
 mod ldap;
 mod ldap_injection;
 mod smb;

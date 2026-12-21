@@ -16,7 +16,6 @@ use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::credentials::MappedCredentials;
-use super::flush::FlushOnWrite;
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
@@ -133,12 +132,7 @@ where
         }
     };
 
-    // The proxy writes its responses without flushing, which a buffered transport such as the
-    // WebSocket holds back.
-    handler
-        .serve_dialing(FlushOnWrite::new(client), None, dial)
-        .await
-        .context("WinRM relay")
+    handler.serve_dialing(client, None, dial).await.context("WinRM relay")
 }
 
 /// A connection to the target as the proxy uses it: over HTTPS the Gateway runs the TLS
