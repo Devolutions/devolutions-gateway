@@ -134,6 +134,16 @@ The response then has `credential_injection` `true` and no `server_cert_chain`.
 When the provisioning store holds a mapping for a `jet_ap` for which the Gateway does not inject credentials, the handshake fails with `http` 403 rather than connect without injection.
 The provisioned connection option `krb_kdc`, which the sections below use as the KDC for Kerberos, is either a KDC (`tcp://host:port` or `udp://host:port`) or a KDC proxy URL ([MS-KKDCP], `http://` or `https://`, such as `https://dc.example.com/KdcProxy`), to which the Gateway posts its Kerberos messages.
 
+<a id="session-kdc"></a>
+Where a section below says that the client may use Kerberos, it does so as the proxy account with tickets from a KDC of the session's own, as for RDP credential injection.
+The client reaches that KDC through `/jet/KdcProxy` with a KDC token whose `jet_cred_id` is the association token's `jti`.
+Its realm is the part of the proxy username after `@`, so the proxy username is then a user principal name, and it issues tickets for the proxy account and for the service principals the section names, built from the host of the token's destination.
+Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
+
+<a id="fwd-injection"></a>
+The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials for `jet_ap` `tds` and `msrpc` as the sections below describe, when the association token's `jti` has a provisioned credential mapping for that token.
+A mapping for another `jet_ap` refuses the WebSocket upgrade with 403, so a session whose credentials were provisioned never connects without injection.
+
 <a id="ssh-injection"></a>
 ### SSH
 
@@ -161,9 +171,8 @@ Channels, requests and data then go through as in a direct SSH session.
 The Gateway injects credentials for `jet_ap` `tds`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client runs its PRELOGIN with the Gateway, which answers that it does not support encryption (`ENCRYPT_NOT_SUP`, [MS-TDS] §2.2.6.5), since the WebSocket already protects the login.
 
-The client logs in with the proxy credential, either with SQL Server authentication, as the proxy credential's username with its password, or with Windows authentication ([MS-TDS] §2.2.6.4 integrated security) as the proxy account: NTLM, Kerberos, or SPNEGO selecting either, the Gateway being the acceptor.
-For Kerberos the Gateway runs a KDC of the session's own, reached through `/jet/KdcProxy` with a KDC token whose `jet_cred_id` is the association token's `jti`, as for RDP credential injection: its realm is the part of the proxy username after `@` (so the proxy username is a user principal name), and it issues tickets for the proxy account and for the service principals `MSSQLSvc/<host>:<port>` and `MSSQLSvc/<host>` of the token's destination, as given and in lower case.
-Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
+The client logs in with the proxy credential, either with SQL Server authentication, as the proxy credential's username with its password, or with Windows authentication ([MS-TDS] §2.2.6.4 integrated security) as the proxy account: NTLM, [Kerberos](#session-kdc), or SPNEGO selecting either, the Gateway being the acceptor.
+The session's KDC issues tickets for `MSSQLSvc/<host>:<port>` and `MSSQLSvc/<host>`, with the destination's host as given and in lower case.
 Any other login fails with error 18456, and the Gateway closes the connection.
 On an accepted login the Gateway logs in to the target over the connection it opened before the response, encrypting the whole connection.
 When the provisioned connection option `tls_certificate_sha256` is present (the SHA-256 of the target certificate's DER, as 64 hexadecimal digits), the target must present exactly that certificate and the login fails otherwise; without it, the Gateway does not verify the target certificate.
@@ -173,8 +182,7 @@ When that login fails, the client gets error 18456, with the target's message wh
 
 Requests and responses then go through as on a direct connection.
 
-The forwarding routes `/jet/fwd/tcp` and `/jet/fwd/tls` inject credentials the same way when the association token's `jti` has a provisioned credential mapping for that token; a mapping for another `jet_ap` refuses the WebSocket upgrade with 403, so a session whose credentials were provisioned never connects without injection.
-On `/jet/fwd/tcp` the Gateway's login to the target negotiates encryption in PRELOGIN; on `/jet/fwd/tls` it is a TDS 8.0 strict connection, TLS first, pinned to `tls_certificate_sha256` or else to the token's `cert_thumb256`.
+On the [forwarding routes](#fwd-injection), on `/jet/fwd/tcp` the Gateway's login to the target negotiates encryption in PRELOGIN; on `/jet/fwd/tls` it is a TDS 8.0 strict connection, TLS first, pinned to `tls_certificate_sha256` or else to the token's `cert_thumb256`.
 
 <a id="ldap-injection"></a>
 ### LDAP
@@ -227,12 +235,13 @@ When the target closes it, as WinRM does with idle connections, the Gateway open
 The Gateway injects credentials for `jet_ap` `msrpc`, over `ncacn_ip_tcp` ([MS-RPCE]): the endpoint mapper or any RPC endpoint, since a token names one target address and port.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400).
 
-The client binds to the Gateway any interface it wants, and authenticates with NTLM (or SPNEGO offering NTLM), as the proxy credential's username with its password, at authentication level `RPC_C_AUTHN_LEVEL_CONNECT` or higher.
+The client binds to the Gateway any interface it wants, and authenticates as the proxy account with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `host/<target host>`, or SPNEGO offering either, at authentication level `RPC_C_AUTHN_LEVEL_CONNECT` or higher.
 A bind with any other credential fails, and a call on an association below that level is refused with `ERROR_ACCESS_DENIED`; the Gateway sends nothing to the target for such a client.
 
 At the client's first call, the Gateway binds the interfaces the client bound to the target, over the connection it opened before the response, authenticated with the target credential at packet privacy: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise, and the service principal `host/<target host>`.
 It then makes each call of the client again there, adding later interfaces with `alter_context`; a call on an interface the target does not offer faults with `nca_s_unk_if`.
 When that bind fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722); the target's refusal of the target credential may instead reach the client as `ERROR_ACCESS_DENIED` at its first call.
+On the [forwarding routes](#fwd-injection), the Gateway connects to the target as the route does without injection, through TLS on `/jet/fwd/tls`.
 
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253
 [RFC 4511]: https://www.rfc-editor.org/rfc/rfc4511

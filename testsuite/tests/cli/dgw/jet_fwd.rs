@@ -15,8 +15,9 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
 use super::clean_path::{
     LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD,
-    TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, provision, provision_mapping,
-    provision_target, records_per_message, sha256, start_gateway, tds_config, tds_windows_config,
+    TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, msrpc_bind_over, provision,
+    provision_mapping, provision_target, records_per_message, session_kdc_url, sha256, start_gateway, tds_config,
+    tds_windows_config,
 };
 
 const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
@@ -1733,5 +1734,101 @@ async fn live_tds_injection_takes_kerberos_from_the_client_and_gives_kerberos_to
 
     assert!(login.eq_ignore_ascii_case(&live.username), "{login}");
     assert_eq!(scheme, "KERBEROS");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
+#[tokio::test]
+async fn msrpc_injection_calls_the_target_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    let target = MsrpcTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &target.address.to_string(),
+        "msrpc",
+        Route::Tcp,
+    )
+    .await?;
+
+    let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+    credentials.package = ironmsrpc_tokio::connector::AuthPackage::Ntlm;
+    let rpc = msrpc_bind_over(
+        stream.into_inner(),
+        &credentials,
+        "host/gateway",
+        MsrpcTarget::INTERFACE,
+    )
+    .await?;
+    let caller = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+    )
+    .await??;
+
+    assert!(
+        String::from_utf8(caller)?.to_lowercase().ends_with(TARGET_USERNAME),
+        "the target must see the target credential"
+    );
+    Ok(())
+}
+
+// oracle: reference Windows endpoint mapper, compared live
+#[tokio::test(flavor = "multi_thread")]
+async fn live_msrpc_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let Some(live) = Live::start("MSRPC").await? else {
+        return Ok(());
+    };
+    let http_port = live._gateway.0.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let claims = serde_json::json!({
+        "dst_hst": live.target,
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "msrpc",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": jti,
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (&live.username, &live.password),
+        Some(serde_json::json!({ "krb_kdc": live.kdc })),
+    )
+    .await?;
+    let stream = websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}"
+    ))
+    .await?;
+
+    let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD);
+    credentials.package = ironmsrpc_tokio::connector::AuthPackage::Kerberos;
+    credentials.kdc_url = Some(session_kdc_url(http_port, jti));
+    let rpc = msrpc_bind_over(
+        stream.into_inner(),
+        &credentials,
+        &format!("host/{}", live.host()),
+        ironmsrpc_tokio::epm::EPM,
+    )
+    .await?;
+    // MS-SAMR, which a domain controller registers on TCP.
+    let samr = ironmsrpc_tokio::pdu::SyntaxId::new(
+        ironmsrpc_tokio::pdu::Uuid::new(
+            0x1234_5778,
+            0x1234,
+            0xABCD,
+            [0xEF, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAC],
+        ),
+        1,
+        0,
+    );
+    let port = tokio::time::timeout(TIMEOUT, ironmsrpc_tokio::epm::map_tcp_with(&rpc, samr)).await??;
+
+    assert_ne!(port, 0);
     Ok(())
 }

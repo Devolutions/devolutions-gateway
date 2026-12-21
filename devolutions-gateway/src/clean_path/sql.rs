@@ -17,8 +17,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
+use super::session_kdc::{SessionKdc, host_service_names};
 use super::sspi_acceptor::{ProxyCredentialAcceptor, Step};
-use crate::credential_injection::{CredentialInjectionKdc, SyntheticKdcRegistration, SyntheticKdcRegistry};
+use crate::credential_injection::{CredentialInjectionKdc, SyntheticKdcRegistry};
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
@@ -37,9 +38,8 @@ pub(crate) struct TdsInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
     certificate_sha256: Option<[u8; 32]>,
-    /// The session's synthetic KDC, published while the connection lasts, which gives the client
-    /// tickets for the Gateway as `MSSQLSvc/<host>:<port>`.
-    kdc: Option<(Arc<CredentialInjectionKdc>, SyntheticKdcRegistration)>,
+    /// The session's KDC, which gives the client tickets for the Gateway as `MSSQLSvc/<host>:<port>`.
+    kdc: Option<SessionKdc>,
 }
 
 impl TdsInjection {
@@ -52,25 +52,14 @@ impl TdsInjection {
         target: &TargetAddr,
     ) -> anyhow::Result<Self> {
         let credentials = MappedCredentials::from_entry(entry)?;
-        let kdc = match entry.kdc_expires_at {
-            Some(expires_at) => {
-                let mapping = entry
-                    .mapping
-                    .as_ref()
-                    .context("provisioned entry has no credential mapping")?;
-                let (proxy_username, _) = credentials.proxy_credential();
-                Some(registry.checkout_service_kdc(jti, entry.generation, expires_at, || {
-                    CredentialInjectionKdc::for_services(
-                        jti,
-                        target.host().to_owned(),
-                        sql_service_names(target),
-                        proxy_username,
-                        &mapping.proxy,
-                    )
-                })?)
-            }
-            None => None,
-        };
+        let kdc = SessionKdc::checkout(
+            entry,
+            registry,
+            jti,
+            &credentials,
+            target.host(),
+            sql_service_names(target),
+        )?;
         Ok(Self {
             credentials,
             kdc,
@@ -88,7 +77,7 @@ impl TdsInjection {
     }
 
     fn kdc(&self) -> Option<Arc<CredentialInjectionKdc>> {
-        self.kdc.as_ref().map(|(kdc, _)| Arc::clone(kdc))
+        self.kdc.as_ref().map(SessionKdc::kdc)
     }
 
     /// Pins the target certificate to the token's thumbprint when the provisioned connection options
@@ -136,19 +125,9 @@ impl TdsInjection {
 /// `MSSQLSvc/<host>:<port>` ([MS-TDS] clients use the port of a TCP connection), and `MSSQLSvc/<host>`
 /// for clients that leave the default port out, with the host as given and in lower case.
 fn sql_service_names(target: &TargetAddr) -> Vec<Vec<String>> {
-    let mut hosts = vec![target.host().to_owned()];
-    let lower = target.host().to_ascii_lowercase();
-    if lower != hosts[0] {
-        hosts.push(lower);
-    }
-    let mut names = Vec::new();
-    for host in &hosts {
-        names.push(vec!["MSSQLSvc".to_owned(), format!("{host}:{}", target.port())]);
-    }
-    for host in hosts {
-        names.push(vec!["MSSQLSvc".to_owned(), host]);
-    }
-    names
+    let with_port = host_service_names("MSSQLSvc", &format!("{}:{}", target.host(), target.port()));
+    let without = host_service_names("MSSQLSvc", target.host());
+    with_port.into_iter().chain(without).collect()
 }
 
 /// Runs the MS-TDS session between `client` and the target reached through `target`.
@@ -187,6 +166,8 @@ where
     // need a certificate the client trusts, for no added protection.
     config.acceptor.encryption = ServerEncryption::NotSupported;
     config.client_transport_is_tls = strict;
+    // Errors the Gateway sends, such as a failed login to the target, name the target.
+    config.acceptor.server_name = target_addr.host().to_owned();
 
     let authenticator = ProxyCredentialAuthenticator::new(
         &injection.credentials,

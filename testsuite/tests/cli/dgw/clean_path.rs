@@ -554,17 +554,7 @@ async fn tds_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> a
             None,
         )
         .await?;
-        let kdc_token = super::jet_fwd::unsigned_token(
-            "KDC",
-            &serde_json::json!({
-                "jet_cred_id": jti,
-                "jti": uuid::Uuid::new_v4(),
-                "nbf": 0,
-                "exp": 9999999999u64,
-            }),
-        );
-        let (kdc_proxy_port, kdc_messages) =
-            spawn_counting_kdc_proxy(format!("http://127.0.0.1:{http_port}/jet/KdcProxy/{kdc_token}")).await?;
+        let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
 
         let mut client = Client::connect(http_port).await?;
         client
@@ -1213,6 +1203,15 @@ async fn live_smb_injection_reaches_the_kdc_through_a_kdc_proxy_url() -> anyhow:
     Ok(())
 }
 
+/// The Gateway's KDC proxy URL for the KDC of the credential-injection session `jti`.
+pub(super) fn session_kdc_url(http_port: u16, jti: uuid::Uuid) -> String {
+    let kdc_token = super::jet_fwd::unsigned_token(
+        "KDC",
+        &serde_json::json!({ "jet_cred_id": jti, "jti": uuid::Uuid::new_v4(), "nbf": 0, "exp": 9999999999u64 }),
+    );
+    format!("http://127.0.0.1:{http_port}/jet/KdcProxy/{kdc_token}")
+}
+
 /// An HTTP KDC proxy on loopback that forwards each request body to `upstream` and counts the requests.
 async fn spawn_counting_kdc_proxy(upstream: String) -> anyhow::Result<(u16, Arc<std::sync::atomic::AtomicUsize>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1528,6 +1527,58 @@ async fn msrpc_injection_calls_the_target_as_the_target_credential() -> anyhow::
 }
 
 // oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
+// The client reaches the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn msrpc_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = MsrpcTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&target.address.to_string(), "msrpc", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+    let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD);
+    credentials.package = ironmsrpc_tokio::connector::AuthPackage::Kerberos;
+    credentials.kdc_url = Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy"));
+    let spn = format!("host/{}", target.address.ip());
+    let rpc = msrpc_bind_over(client.into_stream(), &credentials, &spn, MsrpcTarget::INTERFACE).await?;
+    let caller = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+    )
+    .await??;
+
+    assert!(
+        String::from_utf8(caller)?.to_lowercase().ends_with(TARGET_USERNAME),
+        "the target must see the target credential"
+    );
+    let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        kdc_messages >= 2,
+        "{kdc_messages} Kerberos messages went to the Gateway's KDC"
+    );
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
 #[tokio::test]
 async fn msrpc_injection_refuses_an_authentication_other_than_the_proxy_credential() -> anyhow::Result<()> {
     let target = MsrpcTarget::start().await?;
@@ -1583,14 +1634,27 @@ async fn msrpc_session_binding(
         "unexpected response: {response}"
     );
 
-    let config = ironmsrpc_tokio::connector::BindConfig::new(vec![interface])
-        .with_auth_level(ironmsrpc_tokio::pdu::AuthLevel::PKT_PRIVACY);
     let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_USERNAME, password);
     credentials.package = ironmsrpc_tokio::connector::AuthPackage::Ntlm;
-    let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, "host/gateway")?;
+    msrpc_bind_over(client.into_stream(), &credentials, "host/gateway", interface).await
+}
+
+/// Binds `interface` over `stream` with `credentials` for the service `spn`, at packet privacy.
+pub(super) async fn msrpc_bind_over<S>(
+    stream: S,
+    credentials: &ironmsrpc_tokio::connector::Credentials,
+    spn: &str,
+    interface: ironmsrpc_tokio::pdu::SyntaxId,
+) -> anyhow::Result<ironmsrpc_tokio::RpcClient<ironmsrpc_tokio::StreamTransport<S>>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let config = ironmsrpc_tokio::connector::BindConfig::new(vec![interface])
+        .with_auth_level(ironmsrpc_tokio::pdu::AuthLevel::PKT_PRIVACY);
+    let binder = ironmsrpc_tokio::sspi_binder(config, credentials, spn)?;
     let rpc = tokio::time::timeout(
         TIMEOUT,
-        ironmsrpc_tokio::RpcClient::bind(ironmsrpc_tokio::StreamTransport::new(client.into_stream()), binder),
+        ironmsrpc_tokio::RpcClient::bind(ironmsrpc_tokio::StreamTransport::new(stream), binder),
     )
     .await
     .context("MS-RPC bind timed out")??;

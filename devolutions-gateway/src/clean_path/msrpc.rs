@@ -8,13 +8,17 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use ironmsrpc_proxy::{AllowAll, reoriginate_streams};
-use ironmsrpc_server::{ConnectionConfig, SspiAuthenticator, User};
+use ironmsrpc_server::{ConnectionConfig, KerberosService, SspiAuthenticator, User};
 use ironmsrpc_tokio::connector::{AuthPackage, BindConfig, Credentials};
 use ironmsrpc_tokio::pdu::{AuthLevel, SyntaxId};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use uuid::Uuid;
+
 use super::credentials::MappedCredentials;
+use super::session_kdc::SessionKdc;
+use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};
@@ -22,21 +26,45 @@ use crate::token::{ApplicationProtocol, Protocol};
 /// The NetBIOS computer name the Gateway gives in its NTLM challenges.
 const COMPUTER_NAME: &str = "GATEWAY";
 
+/// The service class of the principal MS-RPC clients ask a ticket for.
+const SERVICE: &str = "host";
+
 /// Whether the Gateway injects credentials into MS-RPC for this application protocol.
-pub(super) fn injects(application_protocol: &ApplicationProtocol) -> bool {
+pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
     matches!(application_protocol, ApplicationProtocol::Known(Protocol::Msrpc))
 }
 
 /// The decrypted credentials and target settings of one MS-RPC session.
-pub(super) struct MsrpcInjection {
+pub(crate) struct MsrpcInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
+    /// The session's KDC, which gives the client tickets for the Gateway as `host/<host>`.
+    kdc: Option<SessionKdc>,
+    target_host: String,
 }
 
 impl MsrpcInjection {
-    pub(super) fn from_entry(entry: &ProvisioningEntry) -> anyhow::Result<Self> {
+    /// The injection of the session `jti` to `target`, the token's destination, whose host the
+    /// client names in the service principal it asks a ticket for.
+    pub(crate) fn from_entry(
+        entry: &ProvisioningEntry,
+        registry: &SyntheticKdcRegistry,
+        jti: Uuid,
+        target: &TargetAddr,
+    ) -> anyhow::Result<Self> {
+        let credentials = MappedCredentials::from_entry(entry)?;
+        let kdc = SessionKdc::checkout(
+            entry,
+            registry,
+            jti,
+            &credentials,
+            target.host(),
+            vec![vec![SERVICE.to_owned(), target.host().to_owned()]],
+        )?;
         Ok(Self {
-            credentials: MappedCredentials::from_entry(entry)?,
+            credentials,
+            kdc,
+            target_host: target.host().to_owned(),
             krb_kdc: entry
                 .connection_options
                 .as_ref()
@@ -71,7 +99,7 @@ impl MsrpcInjection {
 }
 
 /// Runs the MS-RPC session between `client` and the target reached through `target`.
-pub(super) async fn relay<C, T>(
+pub(crate) async fn relay<C, T>(
     client: C,
     target: T,
     target_addr: &TargetAddr,
@@ -90,8 +118,13 @@ where
         ironmsrpc_tokio::sspi_binder(config, &credentials, &spn)
     };
 
-    let clients = SspiAuthenticator::new(COMPUTER_NAME, vec![injection.proxy_user()]);
-    drop(injection);
+    let mut clients = SspiAuthenticator::new(COMPUTER_NAME, vec![injection.proxy_user()]);
+    if let Some(kdc) = &injection.kdc {
+        let spn = format!("{SERVICE}/{}", injection.target_host);
+        clients = clients.with_kerberos(KerberosService::with_key(&spn, kdc.acceptor_key()));
+    }
+    // The KDC stays published while the session lasts; the credentials are not needed any more.
+    let MsrpcInjection { kdc: _kdc, .. } = injection;
     // A client must authenticate before its calls reach the target, since the Gateway binds to the
     // target with the target credential at the first call; the WebSocket already protects the calls.
     let inbound = ConnectionConfig::new(Vec::new())

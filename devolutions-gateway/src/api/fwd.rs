@@ -17,6 +17,7 @@ use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
 use crate::DgwState;
+use crate::clean_path::msrpc::{self, MsrpcInjection};
 use crate::clean_path::sql::{self, TdsInjection};
 use crate::config::Conf;
 use crate::credential_injection::SyntheticKdcRegistry;
@@ -154,7 +155,7 @@ async fn handle_fwd(
     source_addr: SocketAddr,
     with_tls: bool,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
-    injection: Option<TdsInjection>,
+    injection: Option<FwdInjection>,
 ) {
     let crate::ws::HandledWebSocket {
         stream, close_handle, ..
@@ -214,7 +215,7 @@ struct Forward<S> {
     #[builder(default)]
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
     #[builder(default)]
-    injection: Option<TdsInjection>,
+    injection: Option<FwdInjection>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -320,22 +321,28 @@ where
     }
 }
 
-/// The credential injection of a forwarding session: MS-TDS when the session's token has a
-/// provisioned credential mapping, none without one.
+/// How the Gateway injects credentials into a forwarding session.
+enum FwdInjection {
+    Tds(TdsInjection),
+    Msrpc(MsrpcInjection),
+}
+
+/// The credential injection of a forwarding session, when the session's token has a provisioned
+/// credential mapping; none without one.
 ///
 /// A session whose credentials were provisioned never connects without injection, so a mapping for
-/// another application protocol is refused.
+/// an application protocol the forwarding routes do not inject is refused.
 fn checkout_injection(
     provisioning: &ProvisioningStore,
     registry: &SyntheticKdcRegistry,
     claims: &AssociationTokenClaims,
     token: &str,
-) -> Result<Option<TdsInjection>, HttpError> {
+) -> Result<Option<FwdInjection>, HttpError> {
     if provisioning.mapping_status(claims.jti) != MappingStatus::Available {
         return Ok(None);
     }
 
-    if !sql::injects(&claims.jet_ap) {
+    if !sql::injects(&claims.jet_ap) && !msrpc::injects(&claims.jet_ap) {
         return Err(HttpError::forbidden().msg("credential injection is not available for this application protocol"));
     }
 
@@ -345,23 +352,32 @@ fn checkout_injection(
     let ConnectionMode::Fwd { targets, .. } = &claims.jet_cm else {
         return Err(HttpError::bad_request().msg("connection mode not supported"));
     };
-    let mut injection =
-        TdsInjection::from_entry(&entry, registry, claims.jti, targets.first()).map_err(HttpError::internal().err())?;
-    injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
+
+    let injection = if sql::injects(&claims.jet_ap) {
+        let mut injection = TdsInjection::from_entry(&entry, registry, claims.jti, targets.first())
+            .map_err(HttpError::internal().err())?;
+        injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
+        FwdInjection::Tds(injection)
+    } else {
+        FwdInjection::Msrpc(
+            MsrpcInjection::from_entry(&entry, registry, claims.jti, targets.first())
+                .map_err(HttpError::internal().err())?,
+        )
+    };
 
     Ok(Some(injection))
 }
 
-/// Logs in to the target with the target credential and relays the client's MS-TDS session, which
-/// logs in to the Gateway with the proxy credential.
+/// Authenticates to the target with the target credential and relays the client's session, which
+/// authenticates to the Gateway with the proxy credential.
 ///
 /// The Gateway terminates MS-TDS, so the TLS of `/jet/fwd/tls` is the login's own TDS 8.0 TLS
-/// toward the target rather than a byte-level wrapper.
+/// toward the target; other protocols run over the route's TLS as without injection.
 async fn relay_with_injection<S>(
     connected: upstream::ConnectedUpstream,
     mode: UpstreamMode,
     client_stream: S,
-    injection: TdsInjection,
+    injection: FwdInjection,
     claims: &AssociationTokenClaims,
     sessions: &SessionMessageSender,
     subscriber_tx: &SubscriberSender,
@@ -369,12 +385,9 @@ async fn relay_with_injection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let upstream::ConnectedUpstream {
-        leg, selected_target, ..
-    } = connected;
-
+    let selected_target = connected.selected_target.clone();
     tracing::Span::current().record("target", selected_target.to_string());
-    info!(mode = ?mode, "WebSocket TDS forwarding with credential injection");
+    info!(mode = ?mode, protocol = %claims.jet_ap, "WebSocket forwarding with credential injection");
 
     let info = SessionInfo::builder()
         .id(claims.jet_aid)
@@ -398,9 +411,21 @@ where
     .await
     .map_err(ForwardError::Internal)?;
 
-    let strict = matches!(mode, UpstreamMode::Tls);
+    let relay = async {
+        match injection {
+            FwdInjection::Tds(injection) => {
+                let strict = matches!(mode, UpstreamMode::Tls);
+                sql::relay(client_stream, connected.leg, &selected_target, injection, strict).await
+            }
+            FwdInjection::Msrpc(injection) => {
+                let PreparedUpstream { session, .. } =
+                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
+                msrpc::relay(client_stream, session, &selected_target, injection).await
+            }
+        }
+    };
     let result = tokio::select! {
-        result = sql::relay(client_stream, leg, &selected_target, injection, strict) => result,
+        result = relay => result,
         () = notify_kill.notified() => Ok(()),
     };
 

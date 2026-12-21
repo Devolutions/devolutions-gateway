@@ -9,7 +9,8 @@ mod audit;
 mod credentials;
 mod ldap;
 mod ldap_injection;
-mod msrpc;
+pub(crate) mod msrpc;
+mod session_kdc;
 mod smb;
 pub(crate) mod sql;
 mod ssh;
@@ -431,7 +432,9 @@ async fn prepare_injection(
         .map_err(HandshakeError::Forbidden)?;
 
     if msrpc::injects(&claims.jet_ap) {
-        let injection = msrpc::MsrpcInjection::from_entry(&entry).map_err(HandshakeError::Internal)?;
+        let injection =
+            msrpc::MsrpcInjection::from_entry(&entry, &ctx.synthetic_kdc_registry, claims.jti, first_target(claims)?)
+                .map_err(HandshakeError::Internal)?;
         return Ok(Injection::Msrpc(injection));
     }
 
@@ -452,13 +455,9 @@ async fn prepare_injection(
     }
 
     if sql::injects(&claims.jet_ap) {
-        let ConnectionMode::Fwd { targets, .. } = &claims.jet_cm else {
-            return Err(HandshakeError::Internal(anyhow::anyhow!(
-                "connection mode not supported"
-            )));
-        };
-        let injection = sql::TdsInjection::from_entry(&entry, &ctx.synthetic_kdc_registry, claims.jti, targets.first())
-            .map_err(HandshakeError::Internal)?;
+        let injection =
+            sql::TdsInjection::from_entry(&entry, &ctx.synthetic_kdc_registry, claims.jti, first_target(claims)?)
+                .map_err(HandshakeError::Internal)?;
         return Ok(Injection::Tds(injection));
     }
 
@@ -469,6 +468,16 @@ async fn prepare_injection(
         injection,
         host_key: Box::new(host_key),
     })
+}
+
+/// The token's first destination, whose host names the session's service.
+fn first_target(claims: &AssociationTokenClaims) -> Result<&TargetAddr, HandshakeError> {
+    match &claims.jet_cm {
+        ConnectionMode::Fwd { targets, .. } => Ok(targets.first()),
+        _ => Err(HandshakeError::Internal(anyhow::anyhow!(
+            "connection mode not supported"
+        ))),
+    }
 }
 
 async fn authorize(

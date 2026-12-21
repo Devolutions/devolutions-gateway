@@ -389,6 +389,11 @@ impl CredentialInjectionKdc {
         self.jti
     }
 
+    /// The key service tickets are encrypted with, which the acceptor decrypts them with.
+    pub(crate) fn acceptor_key(&self) -> &[u8] {
+        self.acceptor_long_term_key.expose_secret()
+    }
+
     /// Session destination host from association `dst_hst` (not Gateway `conf.hostname`).
     ///
     /// Supported clients retain this logical destination when forming their `TERMSRV` SPN, even
