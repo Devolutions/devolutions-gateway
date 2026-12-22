@@ -220,6 +220,14 @@ pub(crate) async fn sign_app_token(
     }
 }
 
+fn deserialize_kdc_addr<'de, D>(deserializer: D) -> Result<TargetAddr, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let address = <String as serde::Deserialize>::deserialize(deserializer)?;
+    TargetAddr::parse(&address, 88).map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 #[serde(tag = "content_type")]
@@ -253,6 +261,7 @@ pub(crate) enum SessionTokenContentType {
         /// E.g.: `tcp://IT-HELP-DC.ad.it-help.ninja:88`
         /// Default scheme is `tcp`.
         /// Default port is `88`.
+        #[serde(deserialize_with = "deserialize_kdc_addr")]
         krb_kdc: TargetAddr,
     },
 }
@@ -525,6 +534,31 @@ mod login_rate_limit {
             *num_attempts = num_attempts.checked_add(1).ok_or(())?;
 
             if *num_attempts > rate_limit { Err(()) } else { Ok(()) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: contract the documentation of `krb_kdc`: the default scheme is `tcp`, the default port 88
+    #[test]
+    fn a_kdc_address_has_the_documented_defaults() {
+        for (address, expected) in [
+            ("dc.example.com", "tcp://dc.example.com:88"),
+            ("tcp://dc.example.com", "tcp://dc.example.com:88"),
+            ("udp://dc.example.com:8888", "udp://dc.example.com:8888"),
+        ] {
+            let request = serde_json::json!({
+                "content_type": "KDC",
+                "krb_realm": "example.com",
+                "krb_kdc": address,
+            });
+            let SessionTokenContentType::Kdc { krb_kdc, .. } = serde_json::from_value(request).expect(address) else {
+                panic!("not a KDC token");
+            };
+            assert_eq!(krb_kdc.as_str(), expected);
         }
     }
 }

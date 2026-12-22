@@ -286,6 +286,9 @@ enum JmuxChannelState {
 
 #[derive(Debug)]
 struct JmuxChannelCtx {
+    /// Tells apart the channels that used the same local ID one after the other.
+    serial: u64,
+
     distant_id: DistantChannelId,
     distant_state: JmuxChannelState,
 
@@ -318,11 +321,42 @@ struct JmuxChannelCtx {
     bytes_rx: Arc<AtomicU64>,
     /// Whether the callback was called and the event emitted.
     audit_emitted: Arc<AtomicBool>,
+
+    /// Reads from the target for as long as the channel exists: a target may never end its side.
+    reader_task: Option<ChildTask<()>>,
+}
+
+impl JmuxChannelCtx {
+    /// Emits the audit event if there is a callback and it was not emitted yet. Streams without a known target
+    /// IP do not emit an event.
+    fn emit_traffic_event(&self, traffic_callback: &Option<TrafficCallback>, outcome: EventOutcome) {
+        if let Some(callback) = traffic_callback
+            && let Some(target_ip) = self.target_ip
+            && !self.audit_emitted.swap(true, Ordering::SeqCst)
+        {
+            let disconnect_at = SystemTime::now();
+            let active_duration = disconnect_at.duration_since(self.connect_at).unwrap_or_default();
+
+            callback(TrafficEvent {
+                outcome,
+                protocol: TransportProtocol::Tcp,
+                target_host: self.target_host.clone(),
+                target_ip,
+                target_port: self.target_port,
+                connect_at: self.connect_at,
+                disconnect_at,
+                active_duration,
+                bytes_tx: self.bytes_tx.load(Ordering::SeqCst),
+                bytes_rx: self.bytes_rx.load(Ordering::SeqCst),
+            });
+        }
+    }
 }
 
 struct JmuxCtx {
     id_allocator: IdAllocator<LocalChannelId>,
     channels: HashMap<LocalChannelId, JmuxChannelCtx>,
+    next_serial: u64,
 }
 
 impl JmuxCtx {
@@ -330,7 +364,14 @@ impl JmuxCtx {
         Self {
             id_allocator: IdAllocator::<LocalChannelId>::new(),
             channels: HashMap::new(),
+            next_serial: 0,
         }
+    }
+
+    fn allocate_serial(&mut self) -> u64 {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        serial
     }
 
     fn allocate_id(&mut self) -> Option<LocalChannelId> {
@@ -352,38 +393,15 @@ impl JmuxCtx {
         self.channels.get_mut(&id)
     }
 
-    fn unregister(&mut self, id: LocalChannelId, traffic_callback: &Option<TrafficCallback>, is_abnormal_error: bool) {
+    /// The channel a task of the channel `serial` reports about, unless it is gone: its tasks run on their own,
+    /// and its ID may already belong to another channel.
+    fn get_reporting_channel_mut(&mut self, id: LocalChannelId, serial: u64) -> Option<&mut JmuxChannelCtx> {
+        self.channels.get_mut(&id).filter(|channel| channel.serial == serial)
+    }
+
+    fn unregister(&mut self, id: LocalChannelId, traffic_callback: &Option<TrafficCallback>) {
         if let Some(channel) = self.channels.remove(&id) {
-            // Emit audit event if we have a callback and haven't already emitted.
-            // Streams without a known target IP do not emit an event.
-            if let Some(callback) = traffic_callback
-                && let Some(target_ip) = channel.target_ip
-                && !channel.audit_emitted.swap(true, Ordering::SeqCst)
-            {
-                let disconnect_at = SystemTime::now();
-                let active_duration = disconnect_at.duration_since(channel.connect_at).unwrap_or_default();
-
-                let outcome = if is_abnormal_error {
-                    EventOutcome::AbnormalTermination
-                } else {
-                    EventOutcome::NormalTermination
-                };
-
-                let event = TrafficEvent {
-                    outcome,
-                    protocol: TransportProtocol::Tcp,
-                    target_host: channel.target_host,
-                    target_ip,
-                    target_port: channel.target_port,
-                    connect_at: channel.connect_at,
-                    disconnect_at,
-                    active_duration,
-                    bytes_tx: channel.bytes_tx.load(Ordering::SeqCst),
-                    bytes_rx: channel.bytes_rx.load(Ordering::SeqCst),
-                };
-
-                callback(event);
-            }
+            channel.emit_traffic_event(traffic_callback, EventOutcome::NormalTermination);
         }
 
         self.id_allocator.free(id);
@@ -399,6 +417,7 @@ type InternalMessageSender = mpsc::Sender<InternalMessage>;
 enum InternalMessage {
     Eof {
         id: LocalChannelId,
+        serial: u64,
     },
     StreamResolved {
         // Boxing reduces enum size from 224 bytes to ~16 bytes
@@ -414,6 +433,7 @@ enum InternalMessage {
     },
     AbnormalTermination {
         id: LocalChannelId,
+        serial: u64,
     },
 }
 
@@ -590,13 +610,15 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             bytes_tx: Arc::clone(&channel.bytes_rx), // Invert rx and tx on "client side".
                             internal_msg_tx: internal_msg_tx.clone(),
                             local_id: channel.local_id,
+                            serial: channel.serial,
                         }
                         .spawn(channel.span.clone())
                         .detach();
 
-                        DataReaderTask {
+                        let reader_task = DataReaderTask {
                             reader,
                             local_id: channel.local_id,
+                            serial: channel.serial,
                             distant_id: channel.distant_id,
                             window_size_updated: Arc::clone(&channel.window_size_updated),
                             window_size: Arc::clone(&channel.window_size),
@@ -605,8 +627,8 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             internal_msg_tx: internal_msg_tx.clone(),
                             bytes_rx: Arc::clone(&channel.bytes_tx), // Invert rx and tx on "client side".
                         }
-                        .spawn(channel.span.clone())
-                        .detach();
+                        .spawn(channel.span.clone());
+                        channel.reader_task = Some(reader_task);
 
                         if !channel.pending_data.is_empty() {
                             channel.span.in_scope(|| {
@@ -627,8 +649,14 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
             }
             Some(internal_msg) = internal_msg_rx.recv() => {
                 match internal_msg {
-                    InternalMessage::Eof { id } => {
-                        let channel = jmux_ctx.get_channel_mut(id).with_context(|| format!("couldn’t find channel with id {id}"))?;
+                    InternalMessage::Eof { id, serial } => {
+                        let Some(channel) = jmux_ctx.get_reporting_channel_mut(id, serial) else {
+                            debug!(channel.id = %id, "Target EOF for a channel that is gone");
+                            continue;
+                        };
+                        if channel.local_state == JmuxChannelState::Closed {
+                            continue;
+                        }
                         let channel_span = channel.span.clone();
                         let local_id = channel.local_id;
                         let distant_id = channel.distant_id;
@@ -649,7 +677,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                                     .context("couldn’t send CLOSE message")?;
                             },
                             JmuxChannelState::Closed => {
-                                jmux_ctx.unregister(local_id, &traffic_callback, false); // Normal termination via EOF
+                                jmux_ctx.unregister(local_id, &traffic_callback); // Normal termination via EOF
                                 msg_to_send_tx
                                     .send(Message::close(distant_id))
                                     .await
@@ -660,27 +688,41 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             },
                         }
                     }
-                    InternalMessage::AbnormalTermination { id } => {
-                        let channel = jmux_ctx.get_channel_mut(id).with_context(|| format!("couldn't find channel with id {id}"))?;
-                        let channel_span = channel.span.clone();
-                        let local_id = channel.local_id;
-                        let distant_id = channel.distant_id;
+                    InternalMessage::AbnormalTermination { id, serial } => {
+                        let Some(channel) = jmux_ctx.get_reporting_channel_mut(id, serial) else {
+                            debug!(channel.id = %id, "Abnormal termination of a channel that is gone");
+                            continue;
+                        };
 
-                        // Signal abnormal termination and close the channel.
-                        jmux_ctx.unregister(local_id, &traffic_callback, true); // Abnormal termination
-                        msg_to_send_tx
-                            .send(Message::close(distant_id))
-                            .await
-                            .context("couldn't send CLOSE message for abnormal termination")?;
-                        channel_span.in_scope(|| {
+                        // Signal abnormal termination and close this side of the channel. The peer may still use the
+                        // ID until it sends its own CLOSE, so that it cannot be given to another channel before.
+                        channel.emit_traffic_event(&traffic_callback, EventOutcome::AbnormalTermination);
+                        channel.reader_task = None;
+                        data_senders.remove(&id);
+                        channel.span.in_scope(|| {
                             debug!("Channel closed due to abnormal termination");
                         });
+
+                        if channel.local_state == JmuxChannelState::Closed {
+                            continue; // The peer was told already.
+                        }
+                        let peer_closed = channel.distant_state == JmuxChannelState::Closed;
+                        channel.local_state = JmuxChannelState::Closed;
+                        msg_to_send_tx
+                            .send(Message::close(channel.distant_id))
+                            .await
+                            .context("couldn't send CLOSE message for abnormal termination")?;
+
+                        if peer_closed {
+                            jmux_ctx.unregister(id, &traffic_callback);
+                        }
                     }
                     InternalMessage::StreamResolved {
                         channel, stream
                     } => {
                         let channel = *channel; // Unbox
                         let local_id = channel.local_id;
+                        let serial = channel.serial;
                         let distant_id = channel.distant_id;
                         let initial_window_size = channel.initial_window_size;
                         let maximum_packet_size = channel.maximum_packet_size;
@@ -715,13 +757,15 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             bytes_tx,
                             internal_msg_tx: internal_msg_tx.clone(),
                             local_id,
+                            serial,
                         }
                         .spawn(channel_span.clone())
                         .detach();
 
-                        DataReaderTask {
+                        let reader_task = DataReaderTask {
                             reader,
                             local_id,
+                            serial,
                             distant_id,
                             window_size_updated,
                             window_size,
@@ -730,8 +774,10 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             internal_msg_tx: internal_msg_tx.clone(),
                             bytes_rx,
                         }
-                        .spawn(channel_span)
-                        .detach();
+                        .spawn(channel_span);
+                        if let Some(channel) = jmux_ctx.get_channel_mut(local_id) {
+                            channel.reader_task = Some(reader_task);
+                        }
                     }
                     InternalMessage::StreamResolutionFailed {
                         id,
@@ -799,6 +845,15 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             continue;
                         }
 
+                        if usize::from(msg.maximum_packet_size) <= DATA_OVERHEAD {
+                            debug!(%peer_id, msg.maximum_packet_size, "Maximum packet size too small to carry data");
+                            msg_to_send_tx
+                                .send(Message::open_failure(peer_id, ReasonCode::GENERAL_FAILURE, "maximum packet size too small"))
+                                .await
+                                .context("couldn’t send OPEN FAILURE message through mpsc channel")?;
+                            continue;
+                        }
+
                         let local_id = match jmux_ctx.allocate_id() {
                             Some(id) => id,
                             None => {
@@ -820,6 +875,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         let window_size = Arc::new(AtomicUsize::new(usize::try_from(msg.initial_window_size).expect("usize-to-u32")));
 
                         let channel = JmuxChannelCtx {
+                            serial: jmux_ctx.allocate_serial(),
                             distant_id: peer_id,
                             distant_state: JmuxChannelState::Streaming,
 
@@ -845,6 +901,8 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             bytes_tx: Arc::new(AtomicU64::new(0)),
                             bytes_rx: Arc::new(AtomicU64::new(0)),
                             audit_emitted: Arc::new(AtomicBool::new(false)),
+
+                            reader_task: None,
                         };
 
                         StreamResolverTask {
@@ -875,7 +933,9 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             continue;
                         }
 
+                        let serial = jmux_ctx.allocate_serial();
                         jmux_ctx.register_channel(JmuxChannelCtx {
+                            serial,
                             distant_id: peer_id,
                             distant_state: JmuxChannelState::Streaming,
 
@@ -901,6 +961,8 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             bytes_tx: Arc::new(AtomicU64::new(0)),
                             bytes_rx: Arc::new(AtomicU64::new(0)),
                             audit_emitted: Arc::new(AtomicBool::new(false)),
+
+                            reader_task: None,
                         })?;
                     }
                     Message::WindowAdjust(msg) => {
@@ -919,6 +981,11 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             warn!(channel.id = %id, "Couldn’t find channel");
                             continue;
                         };
+
+                        if channel.local_state == JmuxChannelState::Closed {
+                            // Sent before the peer learned that the channel failed.
+                            continue;
+                        }
 
                         let payload_size = u32::try_from(msg.transfer_data.len()).expect("packet length is found by decoding a u16 in decoder");
                         channel.remote_window_size = channel.remote_window_size.saturating_sub(payload_size);
@@ -1016,7 +1083,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         }
 
                         if channel.local_state == JmuxChannelState::Closed {
-                            jmux_ctx.unregister(local_id, &traffic_callback, false); // Normal close
+                            jmux_ctx.unregister(local_id, &traffic_callback); // Normal close
                             trace!("Channel closed");
                         }
                     }
@@ -1050,9 +1117,13 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
 
 // ---------------------- //
 
+/// What a DATA message adds to the bytes it carries.
+const DATA_OVERHEAD: usize = Header::SIZE + ChannelData::FIXED_PART_SIZE;
+
 struct DataReaderTask {
     reader: tokio::io::ReadHalf<ErasedTargetStream>,
     local_id: LocalChannelId,
+    serial: u64,
     distant_id: DistantChannelId,
     window_size_updated: Arc<Notify>,
     window_size: Arc<AtomicUsize>,
@@ -1067,6 +1138,7 @@ impl DataReaderTask {
     fn spawn(self, span: Span) -> ChildTask<()> {
         let internal_msg_tx = self.internal_msg_tx.clone();
         let local_id = self.local_id;
+        let serial = self.serial;
         let handle = tokio::spawn(
             async move {
                 if let Err(error) = self.run().await {
@@ -1083,7 +1155,7 @@ impl DataReaderTask {
 
                     if is_abnormal {
                         let _ = internal_msg_tx
-                            .send(InternalMessage::AbnormalTermination { id: local_id })
+                            .send(InternalMessage::AbnormalTermination { id: local_id, serial })
                             .await;
                     }
                 }
@@ -1099,6 +1171,7 @@ impl DataReaderTask {
         let Self {
             reader,
             local_id,
+            serial,
             distant_id,
             window_size_updated,
             window_size,
@@ -1126,7 +1199,7 @@ impl DataReaderTask {
                 }
             };
 
-            let chunk_size = maximum_packet_size - Header::SIZE - ChannelData::FIXED_PART_SIZE;
+            let chunk_size = maximum_packet_size - DATA_OVERHEAD;
 
             while !bytes.is_empty() {
                 let split_at = core::cmp::min(chunk_size, bytes.len());
@@ -1171,7 +1244,9 @@ impl DataReaderTask {
         // Attempt to send the EOF message to the JMUX peer.
         // When the JMUX pipe is closed, it is common for the internal channel receiver to have already been dropped and closed.
         // Therefore, we ignore the "SendError" returned by `send`.
-        let _ = internal_msg_tx.send(InternalMessage::Eof { id: local_id }).await;
+        let _ = internal_msg_tx
+            .send(InternalMessage::Eof { id: local_id, serial })
+            .await;
 
         Ok(())
     }
@@ -1186,6 +1261,7 @@ struct DataWriterTask {
     bytes_tx: Arc<AtomicU64>,
     internal_msg_tx: InternalMessageSender,
     local_id: LocalChannelId,
+    serial: u64,
 }
 
 impl DataWriterTask {
@@ -1196,6 +1272,7 @@ impl DataWriterTask {
             bytes_tx,
             internal_msg_tx,
             local_id,
+            serial,
         } = self;
 
         let handle = tokio::spawn(
@@ -1207,7 +1284,7 @@ impl DataWriterTask {
                         // Check if this is a "real error" that should trigger abnormal termination.
                         if is_really_an_error(&error) {
                             let _ = internal_msg_tx
-                                .send(InternalMessage::AbnormalTermination { id: local_id })
+                                .send(InternalMessage::AbnormalTermination { id: local_id, serial })
                                 .await;
                         }
 
@@ -1400,6 +1477,7 @@ impl StreamResolverTask {
 /// Aborts the running task when dropped, unless it was detached.
 /// Also see https://github.com/tokio-rs/tokio/issues/1830 for some background.
 #[must_use]
+#[derive(Debug)]
 struct ChildTask<T> {
     handle: JoinHandle<T>,
     detached: bool,

@@ -2471,17 +2471,25 @@ fn association_token(target: &str, jet_ap: &str) -> String {
 
 /// [`association_token`] with the given `jti`.
 fn association_token_with_jti(target: &str, jet_ap: &str, jti: uuid::Uuid) -> String {
+    association_token_with(target, jet_ap, serde_json::json!({ "jti": jti }))
+}
+
+/// [`association_token`] with the given claims added, or replacing its own.
+fn association_token_with(target: &str, jet_ap: &str, claims: serde_json::Value) -> String {
     let header = BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT","cty":"ASSOCIATION"}"#);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "dst_hst": target,
         "exp": 9999999999u64,
         "jet_aid": SESSION_ID,
         "jet_ap": jet_ap,
         "jet_cm": "fwd",
         "jet_rec": "none",
-        "jti": jti.to_string(),
+        "jti": uuid::Uuid::new_v4(),
         "nbf": 0,
     });
+    if let (Some(body), serde_json::Value::Object(claims)) = (body.as_object_mut(), claims) {
+        body.extend(claims);
+    }
     let body = BASE64_URL_SAFE_NO_PAD.encode(body.to_string());
     format!("{header}.{body}.ZHVtbXk")
 }
@@ -3217,5 +3225,31 @@ async fn rdp_injection_gives_up_on_a_target_that_does_not_answer() -> anyhow::Re
 
     let error = response.error.context("an error")?;
     assert_eq!(error.wsa_last_error, Some(10060), "{error:?}"); // WSAETIMEDOUT
+    Ok(())
+}
+
+// oracle: spec docs/JET-spec.md, a relay that cannot comply with `jet_rec` must reject the connection
+#[tokio::test]
+async fn rdp_clean_path_refuses_proxy_recording() -> anyhow::Result<()> {
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let destination = target.local_addr()?.to_string();
+    let token = association_token_with(&destination, "rdp", serde_json::json!({ "jet_rec": "proxy" }));
+    let (config, _gateway) = start_gateway().await?;
+    let request = ironrdp_rdcleanpath::RDCleanPathPdu::new_request(
+        rdp_connection_request(RDP_SSL | RDP_HYBRID).to_vec(),
+        destination,
+        token,
+        None,
+    )?;
+
+    let url = format!("ws://127.0.0.1:{}/jet/rdp", config.http_port());
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
+    ws.send(Message::Binary(request.to_der()?.into())).await?;
+    let message = tokio::time::timeout(TIMEOUT, ws.next()).await?.context("an answer")??;
+
+    let response = ironrdp_rdcleanpath::RDCleanPathPdu::from_der(&message.into_data())?;
+    assert_eq!(response.error.context("an error")?.http_status_code, Some(403));
+    let reached = tokio::time::timeout(Duration::from_millis(500), target.accept()).await;
+    assert!(reached.is_err(), "the target must not see a connection");
     Ok(())
 }

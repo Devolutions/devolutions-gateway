@@ -2938,3 +2938,85 @@ async fn ldap_injection_negotiates_post_quantum_tls_with_an_ldaps_target() -> an
     assert_eq!(probed_group(group).await?, Some(X25519_MLKEM768));
     Ok(())
 }
+
+/// Relays one connection to `target`, and returns the address to connect to and the length of each TLS
+/// application data record sent to the target. The TLS handshake may be wrapped in PRELOGIN packets.
+async fn record_probe(
+    target: String,
+) -> anyhow::Result<(std::net::SocketAddr, tokio::sync::mpsc::UnboundedReceiver<usize>)> {
+    const PRELOGIN: u8 = 0x12;
+    const APPLICATION_DATA: u8 = 23;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (records_tx, records_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await?;
+        let target = tokio::net::TcpStream::connect(target).await?;
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut target_read, mut target_write) = target.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut target_read, &mut client_write).await });
+        loop {
+            // Both headers fit: a TDS header has 8 bytes and its length includes it, a TLS one has 5.
+            let mut unit = vec![0u8; 5];
+            client_read.read_exact(&mut unit).await?;
+            let len = if unit[0] == PRELOGIN {
+                usize::from(u16::from_be_bytes([unit[2], unit[3]]))
+            } else {
+                5 + usize::from(u16::from_be_bytes([unit[3], unit[4]]))
+            };
+            unit.resize(len, 0);
+            client_read.read_exact(&mut unit[5..]).await?;
+            if unit[0] == APPLICATION_DATA {
+                let _ = records_tx.send(len - 5);
+            }
+            target_write.write_all(&unit).await?;
+        }
+        #[expect(unreachable_code, reason = "names the type of the task's errors")]
+        anyhow::Ok(())
+    });
+    Ok((address, records_rx))
+}
+
+// The client's own connection is not encrypted, so it may use packets that are larger than a TLS record,
+// while SQL Server reads one packet per record. The Gateway declines MARS, so no packet has its header.
+// oracle: spec "Configure the network packet size server configuration option": 16,383 bytes when encrypted
+#[tokio::test]
+async fn tds_injection_keeps_each_packet_of_a_large_request_in_one_tls_record() -> anyhow::Result<()> {
+    const AES_GCM_OVERHEAD: usize = 8 + 16; // RFC 5288 §3
+    const LARGEST: usize = 16_383;
+
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+
+    for mars in [false, true] {
+        let (probe, mut records) = record_probe(format!("127.0.0.1:{}", target.port)).await?;
+        let stream = injected_fwd(config_handle.http_port(), &probe.to_string(), "tds", Route::Tcp).await?;
+        let mut config = tds_config(PROXY_PASSWORD);
+        config.packet_size = 32_767;
+        config.mars = mars;
+        let mut sql = tokio::time::timeout(
+            TIMEOUT,
+            ironsql_tokio::Client::connect_over(stream.into_inner(), config),
+        )
+        .await
+        .context("TDS login timed out")??;
+        assert!(!sql.is_mars());
+        while records.try_recv().is_ok() {}
+
+        let value = "x".repeat(100_000);
+        let result = tokio::time::timeout(TIMEOUT, sql.execute("UPDATE t SET c = @P1", &[&value])).await??;
+        assert_eq!(result.rows_affected, [TdsTarget::ROWS_AFFECTED]);
+
+        let mut request = Vec::new();
+        while let Ok(record) = records.try_recv() {
+            request.push(record - AES_GCM_OVERHEAD);
+        }
+        let (last, full) = request.split_last().context("no record")?;
+        assert!(
+            200_000 / LARGEST <= full.len() && full.iter().all(|record| *record == LARGEST) && *last <= LARGEST,
+            "MARS {mars}: {request:?}"
+        );
+    }
+    Ok(())
+}

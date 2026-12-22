@@ -29,7 +29,7 @@ use crate::recording::ActiveRecordings;
 use crate::session::{ConnectionModeDetails, DisconnectInterest, DisconnectedInfo, SessionInfo, SessionMessageSender};
 use crate::subscriber::SubscriberSender;
 use crate::target_addr::TargetAddr;
-use crate::token::{AssociationTokenClaims, CurrentJrl, TokenCache, TokenError};
+use crate::token::{AssociationTokenClaims, CurrentJrl, RecordingPolicy, TokenCache, TokenError};
 use crate::upstream::{self, ConnectedUpstream, SECURE_TIMEOUT, UpstreamLeg};
 
 #[derive(Debug, Error)]
@@ -230,6 +230,12 @@ async fn authorize_cleanpath(
             .pipe(CleanPathError::BadRequest)
             .pipe(Err);
     };
+
+    if claims.jet_rec == RecordingPolicy::Proxy {
+        // The Gateway does not record on this route, and the policy forbids going on without it.
+        warn!("Proxy recording is not supported for RDCleanPath");
+        return Err(CleanPathError::Authorization(AuthorizationError::Forbidden));
+    }
 
     let span = tracing::Span::current();
     span.record("session_id", claims.jet_aid.to_string());
@@ -800,6 +806,7 @@ pub async fn handle(
         })
         .time_to_live(auth.claims.jet_ttl)
         .recording_policy(auth.claims.jet_rec)
+        .filtering_policy(auth.claims.jet_flt)
         .build();
 
     info!("RDP-TLS forwarding (RDCleanPath)");

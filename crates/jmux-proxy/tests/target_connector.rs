@@ -165,3 +165,138 @@ async fn resolution_failures_free_id_and_keep_direct_fallback() {
     // The failed channel released ID 0 for reuse.
     assert_eq!(open_success.sender_channel_id, 0);
 }
+
+/// A target that fails: every write does, and possibly every read.
+#[derive(Clone, Copy)]
+struct BrokenTarget {
+    /// Fails reads with `TimedOut`; otherwise they never complete.
+    read_fails: bool,
+}
+
+impl AsyncRead for BrokenTarget {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.read_fails {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+impl AsyncWrite for BrokenTarget {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Runs a proxy whose targets are all `target`, and returns the peer's side and the proxy's task.
+fn proxy_to(target: BrokenTarget) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<(), String>>) {
+    let (proxy_stream, peer_stream) = tokio::io::duplex(8192);
+    let (proxy_reader, proxy_writer) = tokio::io::split(proxy_stream);
+    let proxy = JmuxProxy::new(Box::new(proxy_reader), Box::new(proxy_writer))
+        .with_config(JmuxConfig::permissive())
+        .with_target_connector_override(move |_| async move { Ok(Some(target)) });
+    let task = tokio::spawn(async move { proxy.run().await.map_err(|error| format!("{error:#}")) });
+    (peer_stream, task)
+}
+
+fn open(peer_id: u32, maximum_packet_size: u16) -> Message {
+    Message::open(
+        LocalChannelId::from(peer_id),
+        maximum_packet_size,
+        DestinationUrl::new("tcp", "agent.example", 443),
+    )
+}
+
+// oracle: contract docs/JMUX-spec.md, a channel's failure closes that channel only
+#[tokio::test]
+async fn a_failed_channel_leaves_the_others_usable() {
+    for read_fails in [true, false] {
+        let (mut peer, _task) = proxy_to(BrokenTarget { read_fails });
+
+        for peer_id in 1..=3 {
+            send_message(&mut peer, open(peer_id, 4096)).await;
+            let Message::OpenSuccess(success) = receive_message(&mut peer).await else {
+                panic!("expected OPEN SUCCESS for channel {peer_id}");
+            };
+            if !read_fails {
+                let id = DistantChannelId::from(success.sender_channel_id);
+                send_message(&mut peer, Message::data(id, Bytes::from_static(b"ping"))).await;
+            }
+            let Message::Close(close) = receive_message(&mut peer).await else {
+                panic!("expected CHANNEL CLOSE for channel {peer_id}");
+            };
+            assert_eq!(close.recipient_channel_id, peer_id);
+
+            // Until the peer closes it as well, the ID stays with this channel.
+            send_message(&mut peer, open(peer_id + 100, 4096)).await;
+            let Message::OpenSuccess(other) = receive_message(&mut peer).await else {
+                panic!("expected OPEN SUCCESS beside channel {peer_id}");
+            };
+            assert_ne!(other.sender_channel_id, success.sender_channel_id);
+            if !read_fails {
+                let id = DistantChannelId::from(other.sender_channel_id);
+                send_message(&mut peer, Message::data(id, Bytes::from_static(b"ping"))).await;
+            }
+            assert!(matches!(receive_message(&mut peer).await, Message::Close(_)));
+
+            // Then the next channel gets it.
+            for id in [other.sender_channel_id, success.sender_channel_id] {
+                send_message(&mut peer, Message::close(DistantChannelId::from(id))).await;
+            }
+        }
+    }
+}
+
+// oracle: contract docs/JMUX-spec.md, the channels end with the connection that carries them
+#[tokio::test]
+async fn the_proxy_ends_with_its_peer_whatever_the_targets_do() {
+    let (mut peer, task) = proxy_to(BrokenTarget { read_fails: false });
+    send_message(&mut peer, open(1, 4096)).await;
+    assert!(matches!(receive_message(&mut peer).await, Message::OpenSuccess(_)));
+
+    drop(peer);
+
+    timeout(TEST_TIMEOUT, task)
+        .await
+        .expect("the proxy outlived its peer")
+        .expect("no panic")
+        .expect("a clean end");
+}
+
+// oracle: contract docs/JMUX-spec.md, the packet size bounds a whole message, header included
+#[tokio::test]
+async fn a_packet_size_without_room_for_data_is_refused() {
+    let (mut peer, _task) = proxy_to(BrokenTarget { read_fails: false });
+
+    for size in [0, 7, 8] {
+        send_message(&mut peer, open(1, size)).await;
+        let message = receive_message(&mut peer).await;
+        assert!(matches!(message, Message::OpenFailure(_)), "{size}: {message:?}");
+    }
+
+    send_message(&mut peer, open(1, 9)).await;
+    assert!(matches!(receive_message(&mut peer).await, Message::OpenSuccess(_)));
+}

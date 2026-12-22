@@ -210,7 +210,7 @@ where
                 info!("Upstream forwarding");
 
                 server_stream
-                    .write_buf(&mut leftover_bytes)
+                    .write_all_buf(&mut leftover_bytes)
                     .await
                     .context("failed to write leftover bytes")?;
 

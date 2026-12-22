@@ -1,38 +1,62 @@
-use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
+use std::{fmt, io};
 
 use anyhow::Context as _;
 use tokio::net::{TcpStream, lookup_host};
+use tokio::time::Instant;
 use url::Url;
 
 use crate::target_addr::TargetAddr;
 
+/// How long connecting to a destination may take, name resolution included.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn tcp_connect(dest: &TargetAddr) -> anyhow::Result<(TcpStream, SocketAddr)> {
-    const CONNECTION_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+    let deadline = Instant::now() + CONNECTION_TIMEOUT;
 
-    let fut = async move {
-        let addrs = lookup_host(dest.as_addr())
+    let addrs: Vec<_> = tokio::time::timeout_at(deadline, lookup_host(dest.as_addr()))
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        .context("failed to lookup destination address")?
+        .collect();
+
+    connect_first(dest, addrs, deadline, TcpStream::connect).await
+}
+
+/// Connects to the first of `addrs` that answers before `deadline`. The addresses share the time left
+/// evenly, so that one that never answers leaves some to the others.
+async fn connect_first<F, Fut, S>(
+    dest: &TargetAddr,
+    addrs: Vec<SocketAddr>,
+    deadline: Instant,
+    connect: F,
+) -> anyhow::Result<(S, SocketAddr)>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<S>>,
+{
+    let mut last_err = None;
+    let mut remaining = u32::try_from(addrs.len()).context("too many addresses")?;
+
+    for addr in addrs {
+        let limit = deadline.saturating_duration_since(Instant::now()) / remaining;
+        remaining -= 1;
+
+        let result = tokio::time::timeout(limit, connect(addr))
             .await
-            .context("failed to lookup destination address")?;
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
 
-        let mut last_err = None;
-
-        for addr in addrs {
-            match TcpStream::connect(addr).await {
-                Ok(stream) => return Ok((stream, addr)),
-                Err(error) => {
-                    warn!(%error, resolved = %addr, destination = %dest, "Failed to connect to a resolved address");
-                    last_err = Some(anyhow::Error::new(error).context("TcpStream::connect"))
-                }
+        match result {
+            Ok(stream) => return Ok((stream, addr)),
+            Err(error) => {
+                warn!(%error, resolved = %addr, destination = %dest, "Failed to connect to a resolved address");
+                last_err = Some(anyhow::Error::new(error).context("TcpStream::connect"))
             }
         }
+    }
 
-        Err::<_, anyhow::Error>(last_err.unwrap_or_else(|| anyhow::format_err!("could not resolve to any address")))
-    };
-
-    let result = tokio::time::timeout(CONNECTION_TIMEOUT, fut).await??;
-
-    Ok(result)
+    Err(last_err.unwrap_or_else(|| anyhow::format_err!("could not resolve to any address")))
 }
 
 pub async fn successive_try<'a, F, Fut, In, Out>(
@@ -81,5 +105,39 @@ pub fn wildcard_host_match(wildcard_host: &str, actual_host: &str) -> bool {
             (None, None) => return true,
             _ => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: spec RFC 6724 §2, applications should try the addresses of a host until one works
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let dest = TargetAddr::parse("tcp://host.example.com:22", None).expect("address");
+        let silent: SocketAddr = "[2001:db8::1]:22".parse().expect("address");
+        let live: SocketAddr = "192.0.2.1:22".parse().expect("address");
+        let connect = |addr| async move {
+            if addr == silent {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(())
+        };
+
+        let deadline = Instant::now() + CONNECTION_TIMEOUT;
+        let ((), addr) = connect_first(&dest, vec![silent, live], deadline, connect)
+            .await
+            .expect("connected");
+        assert_eq!(addr, live);
+
+        let started = Instant::now();
+        let error = connect_first(&dest, vec![silent, silent], started + CONNECTION_TIMEOUT, connect)
+            .await
+            .expect_err("no answer");
+        let error = error.downcast_ref::<io::Error>().expect("a socket error");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() <= CONNECTION_TIMEOUT + Duration::from_millis(10));
     }
 }
