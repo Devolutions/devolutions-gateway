@@ -2960,3 +2960,34 @@ async fn tls_to_a_target_without_post_quantum_groups_still_works() -> anyhow::Re
     }
     Ok(())
 }
+
+// oracle: contract docs/CONTRACT.clean-path.md §Route
+#[tokio::test]
+async fn text_and_empty_messages_carry_nothing() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut received = Vec::new();
+        socket.read_to_end(&mut received).await?;
+        anyhow::Ok(received)
+    });
+    let (config, _gateway) = start_gateway().await?;
+    let mut client = Client::connect(config.http_port()).await?;
+
+    client.ws.send(Message::Text("text".into())).await?;
+    client.write(b"").await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "none" });
+    client.send_request(&request, b"").await?;
+    let response = client.read_response().await?;
+    anyhow::ensure!(response["error"].is_null(), "{response}");
+    client.write(b"one").await?;
+    client.ws.send(Message::Text("text".into())).await?;
+    client.write(b"").await?;
+    client.write(b"two").await?;
+    client.close().await?;
+
+    let received = tokio::time::timeout(TIMEOUT, server).await???;
+    assert_eq!(received, b"onetwo");
+    Ok(())
+}

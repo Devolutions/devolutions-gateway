@@ -47,12 +47,16 @@ where
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
         let mut this = self.project();
 
-        let mut data = if let Some(data) = this.read_buf.take() {
-            data
-        } else {
+        let mut data = loop {
+            if let Some(data) = this.read_buf.take() {
+                break data;
+            }
+
             match ready!(this.inner.as_mut().poll_next(cx)) {
                 Some(Ok(m)) => match m {
-                    WsReadMsg::Payload(data) => data,
+                    // Reading nothing would mean the end of the stream.
+                    WsReadMsg::Payload(data) if data.is_empty() => {}
+                    WsReadMsg::Payload(data) => break data,
                     WsReadMsg::Close => return Poll::Ready(Ok(())),
                 },
                 Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),

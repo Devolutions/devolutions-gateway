@@ -25,7 +25,7 @@ pub async fn handler(
 
             let crate::ws::HandledWebSocket {
                 stream, close_handle, ..
-            } = crate::ws::handle(
+            } = crate::ws::handle_binary(
                 ws,
                 crate::ws::KeepAliveShutdownSignal(state.shutdown_signal.clone()),
                 Duration::from_secs(conf.debug.ws_keep_alive_interval),

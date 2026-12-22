@@ -137,7 +137,11 @@ where
         };
 
         // Ensure we close the transports cleanly at the end (ignore errors at this point)
-        let _ = tokio::join!(transport_a.shutdown(), transport_b.shutdown());
+        // A peer that stopped reading never lets its transport flush: it must not keep the session listed.
+        let shutdown = async { tokio::join!(transport_a.shutdown(), transport_b.shutdown()) };
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown).await.is_err() {
+            debug!("A peer did not let its transport close in time");
+        }
 
         crate::session::remove_session_in_progress(&self.sessions, &self.subscriber_tx, session_id).await?;
 
@@ -161,6 +165,9 @@ where
         }
     }
 }
+
+/// How long the transports get to close cleanly.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The largest plaintext a TLS record carries (RFC 8446 §5.1, RFC 5246 §6.2.1).
 const TLS_MAX_RECORD_PLAINTEXT: usize = 16 * 1024;
@@ -345,4 +352,97 @@ fn is_really_an_error(original_error: &io::Error) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+    use std::time::Duration;
+
+    use tokio::io::ReadBuf;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::session::{ConnectionModeDetails, SessionManagerTask};
+    use crate::token::{RecordingPolicy, SessionTtl};
+
+    const MOCK_CONFIG: &str = r#"{
+        "ProvisionerPublicKeyData": {
+            "Value": "mMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4vuqLOkl1pWobt6su1XO9VskgCAwevEGs6kkNjJQBwkGnPKYLmNF1E/af1yCocfVn/OnPf9e4x+lXVyZ6LMDJxFxu+axdgOq3Ld392J1iAEbfvwlyRFnEXFOJNyylqg3bY6LvnWHL/XZczVdMD9xYfq2sO9bg3xjRW4s7r9EEYOFjqVT3VFznH9iWJVtcSEKukmS/3uKoO6lGhacvu0HgjXXdgq0R8zvR4XRJ9Fcnf0f9Ypoc+i6L80NVjrRCeVOH+Ld/2fA9bocpfLarcVqG3RjS+qgOtpyCc0jWVFF4zaGQ7LUDFkEIYILkICeMMn2ll29hmZNzsJzZJ9s6NocgQIDAQAB"
+        },
+        "Listeners": [{ "InternalUrl": "http://127.0.0.1:0", "ExternalUrl": "http://127.0.0.1:0" }]
+    }"#;
+
+    /// A peer that keeps its connection open and stopped reading, so nothing can be flushed to it.
+    struct StalledPeer;
+
+    impl AsyncRead for StalledPeer {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StalledPeer {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_killed_session_ends_when_a_peer_does_not_read() {
+        let (recordings, _recordings_rx) = crate::recording::recording_message_channel();
+        let manager = SessionManagerTask::init(recordings);
+        let sessions = manager.handle();
+        let (_shutdown, shutdown_signal) = devolutions_gateway_task::ShutdownHandle::new();
+        tokio::spawn(devolutions_gateway_task::Task::run(manager, shutdown_signal));
+        let (subscriber_tx, _subscriber_rx) = crate::subscriber::subscriber_channel();
+        let id = Uuid::new_v4();
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let conf = crate::config::ConfHandle::mock(MOCK_CONFIG)
+            .expect("configuration")
+            .get_conf();
+
+        let relay = tokio::spawn(
+            Proxy::builder()
+                .conf(conf)
+                .session_info(
+                    SessionInfo::builder()
+                        .id(id)
+                        .application_protocol(ApplicationProtocol::unknown())
+                        .details(ConnectionModeDetails::Rdv)
+                        .time_to_live(SessionTtl::Unlimited)
+                        .recording_policy(RecordingPolicy::None)
+                        .build(),
+                )
+                .transport_a(StalledPeer)
+                .address_a(address)
+                .transport_b(tokio::io::empty())
+                .address_b(address)
+                .sessions(sessions.clone())
+                .subscriber_tx(subscriber_tx)
+                .disconnect_interest(None)
+                .build()
+                .forward(),
+        );
+        while sessions.get_session_info(id).await.expect("running").is_none() {
+            tokio::task::yield_now().await;
+        }
+        let _ = sessions.kill_session(id).await.expect("running");
+
+        tokio::time::timeout(Duration::from_secs(60), relay)
+            .await
+            .expect("the relay ends")
+            .expect("no panic")
+            .expect("a kill is not an error");
+        assert!(sessions.get_session_info(id).await.expect("running").is_none());
+    }
 }

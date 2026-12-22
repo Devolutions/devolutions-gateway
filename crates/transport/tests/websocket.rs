@@ -1,7 +1,13 @@
 #![allow(clippy::unwrap_used, reason = "test code can panic on errors")]
 
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
 use anyhow::Context as _;
-use futures_util::FutureExt;
+use futures_sink::Sink;
+use futures_util::{FutureExt, SinkExt as _};
 use proptest::prelude::*;
 use test_utils::{
     find_unused_ports, large_payload, payload, read_assert_payload, write_payload, ws_accept, ws_connect,
@@ -65,4 +71,85 @@ fn round_trip_large_payload() {
             tokio::try_join!(server_fut, client_fut).unwrap();
         });
     })
+}
+
+/// A sink that is full until it is drained, and that, like tokio-tungstenite, remembers only the last
+/// waker it was polled with.
+#[derive(Clone, Default)]
+struct FullSink(Arc<Mutex<FullSinkState>>);
+
+#[derive(Default)]
+struct FullSinkState {
+    drained: bool,
+    waker: Option<Waker>,
+}
+
+impl Sink<u8> for FullSink {
+    type Error = std::io::Error;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let mut state = self.0.lock().unwrap();
+        if state.drained {
+            return Poll::Ready(Ok(()));
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn start_send(self: Pin<&mut Self>, _: u8) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+// The keep-alive task and the relay write to the same WebSocket.
+// oracle: mutant passing the caller's waker to the shared sink
+#[tokio::test]
+async fn every_handle_that_waits_to_write_is_woken() {
+    let sink = FullSink::default();
+    let shared = transport::Shared::new(sink.clone());
+    let writers =
+        [shared.shared(), shared.shared(), shared].map(|mut handle| tokio::spawn(async move { handle.send(1).await }));
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+
+    let waker = {
+        let mut state = sink.0.lock().unwrap();
+        state.drained = true;
+        state.waker.take().unwrap()
+    };
+    waker.wake();
+
+    for writer in writers {
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("every writer is woken")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_empty_message_is_not_the_end_of_the_stream() {
+    use tokio::io::AsyncReadExt as _;
+
+    let messages = ["", "one", "", "", "two"].map(|message| {
+        Ok::<_, std::io::Error>(transport::WsReadMsg::Payload(bytes::Bytes::from_static(
+            message.as_bytes(),
+        )))
+    });
+    let mut stream = transport::WsStream::new(futures_util::stream::iter(messages));
+
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.unwrap();
+
+    assert_eq!(received, b"onetwo");
 }

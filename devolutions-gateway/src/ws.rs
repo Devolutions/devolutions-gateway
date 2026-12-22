@@ -41,6 +41,23 @@ pub fn handle(
     }
 }
 
+/// Like [`handle`], but drops the text messages instead of reading their bytes.
+pub fn handle_binary(
+    ws: WebSocket,
+    shutdown_signal: impl transport::KeepAliveShutdown,
+    keep_alive_interval: time::Duration,
+) -> HandledWebSocket<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
+    let (ws, close_handle) = with_sentinel(ws, shutdown_signal, keep_alive_interval);
+    let received_close = ReceivedClose::default();
+    let ws = ws.filter(|item| future::ready(!matches!(item, Ok(ws::Message::Text(_)))));
+
+    HandledWebSocket {
+        stream: websocket_compat(ws, received_close.clone()),
+        close_handle,
+        received_close,
+    }
+}
+
 /// The close code a client sent when it closed the WebSocket.
 #[derive(Clone, Default)]
 pub struct ReceivedClose(Arc<OnceLock<u16>>);
@@ -145,7 +162,11 @@ fn with_sentinel(
 }
 
 fn websocket_compat(
-    ws: transport::Shared<WebSocket>,
+    ws: impl futures::Stream<Item = Result<ws::Message, axum::Error>>
+    + futures::Sink<ws::Message, Error = axum::Error>
+    + Unpin
+    + Send
+    + 'static,
     received_close: ReceivedClose,
 ) -> impl AsyncRead + AsyncWrite + Unpin + Send + 'static {
     let ws_compat = ws

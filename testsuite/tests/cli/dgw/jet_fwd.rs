@@ -2872,3 +2872,35 @@ async fn ldap_injection_negotiates_post_quantum_tls_with_an_ldaps_target() -> an
     assert_eq!(probed_group(group).await?, Some(X25519_MLKEM768));
     Ok(())
 }
+
+// oracle: contract docs/CONTRACT.clean-path.md §Credential injection
+#[tokio::test]
+async fn jet_fwd_refuses_a_reusable_association_token_while_its_session_is_open() -> anyhow::Result<()> {
+    let target = echo_target().await?;
+    let (config_handle, _process, key) = start_validating_gateway().await?;
+    let url = fwd_tcp_url(config_handle.http_port(), &key, target, Some(60))?;
+    echo_once(&url).await?;
+
+    // The Gateway records the disconnection once it has seen the session end.
+    let mut second = Err(anyhow::anyhow!("not tried"));
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        second = websocket(&url).await;
+        if second.is_ok() {
+            break;
+        }
+    }
+    let mut second = second.context("the same token on a new WebSocket")?.into_inner();
+    second.write_all(b"ping").await?;
+    let mut echoed = [0u8; 4];
+    tokio::time::timeout(TIMEOUT, second.read_exact(&mut echoed)).await??;
+
+    assert!(
+        echo_once(&url).await.is_err(),
+        "a third WebSocket was accepted while the second is open"
+    );
+    second.write_all(b"pong").await?;
+    tokio::time::timeout(TIMEOUT, second.read_exact(&mut echoed)).await??;
+    assert_eq!(&echoed, b"pong");
+    Ok(())
+}

@@ -129,6 +129,8 @@ pub struct DisconnectedInfo {
     pub date: OffsetDateTime,
     pub interest: DisconnectInterest,
     pub count: u8,
+    /// Whether a connection of this session is still open.
+    pub is_running: bool,
 }
 
 enum SessionManagerMessage {
@@ -309,11 +311,19 @@ impl Ord for WithTtlInfo {
     }
 }
 
+struct SessionConnections {
+    open: usize,
+    /// May include connections that are closed already: which one closes is not reported.
+    notify_kill: Vec<Arc<Notify>>,
+}
+
 pub struct SessionManagerTask {
     tx: SessionMessageSender,
     rx: SessionMessageReceiver,
     all_running: RunningSessions,
-    all_notify_kill: HashMap<Uuid, Arc<Notify>>,
+    /// One [`Notify`] per connection: RDP clients open several with one token, and a reconnection may be
+    /// authorized twice before it is registered.
+    all_notify_kill: HashMap<Uuid, SessionConnections>,
     recording_manager_handle: RecordingMessageSender,
     disconnect_interest: HashMap<Uuid, DisconnectInterest>,
     disconnected_info: HashMap<Uuid, DisconnectedInfo>,
@@ -355,7 +365,15 @@ impl SessionManagerTask {
         let id = info.id;
 
         self.all_running.insert(id, info);
-        self.all_notify_kill.insert(id, notify_kill);
+
+        let connections = self.all_notify_kill.entry(id).or_insert_with(|| SessionConnections {
+            open: 0,
+            notify_kill: Vec::new(),
+        });
+        connections.open += 1;
+        // The other owner is the connection, which drops it when it ends.
+        connections.notify_kill.retain(|notify| Arc::strong_count(notify) > 1);
+        connections.notify_kill.push(notify_kill);
 
         if let Some(interest) = disconnect_interest {
             self.disconnect_interest.insert(id, interest);
@@ -367,6 +385,13 @@ impl SessionManagerTask {
     }
 
     fn handle_remove(&mut self, id: Uuid) -> Option<SessionInfo> {
+        if let Some(connections) = self.all_notify_kill.get_mut(&id) {
+            connections.open -= 1;
+            if connections.open > 0 {
+                return None;
+            }
+        }
+
         let removed_session = self.all_running.remove(&id);
 
         let _ = self.all_notify_kill.remove(&id);
@@ -384,10 +409,12 @@ impl SessionManagerTask {
         }
 
         match self.all_notify_kill.get(&id) {
-            Some(notify_kill) => {
-                // Each session waits once on its own Notify: the permit reaches a session that is
+            Some(connections) => {
+                // Each connection waits once on its own Notify: the permit reaches a connection that is
                 // registered but does not wait yet.
-                notify_kill.notify_one();
+                for notify_kill in &connections.notify_kill {
+                    notify_kill.notify_one();
+                }
                 KillResult::Success
             }
             None => KillResult::NotFound,
@@ -395,7 +422,9 @@ impl SessionManagerTask {
     }
 
     fn handle_get_disconnected_info(&mut self, id: Uuid) -> Option<DisconnectedInfo> {
-        self.disconnected_info.get(&id).copied()
+        let mut info = self.disconnected_info.get(&id).copied()?;
+        info.is_running = self.all_notify_kill.contains_key(&id);
+        Some(info)
     }
 
     /// Try to insert disconnected info. Nothing will happen in the info are already inserted.
@@ -418,6 +447,7 @@ impl SessionManagerTask {
                 date: OffsetDateTime::now_utc(),
                 interest,
                 count: if was_killed { 0 } else { 1 },
+                is_running: false,
             });
     }
 }
@@ -488,9 +518,10 @@ async fn session_manager_task(
                                 session_id: info.id,
                             });
 
-                            // Reset the Sleep instance if the new deadline is sooner or it is already elapsed.
-                            if auto_kill_sleep.is_elapsed() || deadline < auto_kill_sleep.deadline() {
-                                auto_kill_sleep.as_mut().reset(deadline);
+                            // The earliest deadline may be in the past, when this message is handled before
+                            // the timer that has just elapsed.
+                            if let Some(next) = with_ttl.peek() {
+                                auto_kill_sleep.as_mut().reset(next.deadline);
                             }
 
                             debug!(session.id = %info.id, minutes = minutes.get(), "Limited TTL session registered");
@@ -548,7 +579,11 @@ async fn session_manager_task(
 
     debug!("Task is stopping; kill all running sessions");
 
-    for notify_kill in manager.all_notify_kill.values() {
+    for notify_kill in manager
+        .all_notify_kill
+        .values()
+        .flat_map(|connections| &connections.notify_kill)
+    {
         notify_kill.notify_one();
     }
 
@@ -645,7 +680,29 @@ impl Task for EnsureRecordingPolicyTask {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroU64;
+
+    use devolutions_gateway_task::ShutdownHandle;
+
     use super::*;
+
+    fn session(id: Uuid, minutes: u64) -> SessionInfo {
+        SessionInfo::builder()
+            .id(id)
+            .application_protocol(ApplicationProtocol::unknown())
+            .details(ConnectionModeDetails::Rdv)
+            .time_to_live(SessionTtl::Limited {
+                minutes: NonZeroU64::new(minutes).expect("not zero"),
+            })
+            .recording_policy(RecordingPolicy::None)
+            .build()
+    }
+
+    async fn assert_killed(notify_kill: &Notify) {
+        tokio::time::timeout(Duration::from_secs(5), notify_kill.notified())
+            .await
+            .expect("the kill is not lost");
+    }
 
     #[tokio::test]
     async fn a_kill_reaches_a_session_that_does_not_wait_for_it_yet() {
@@ -653,12 +710,78 @@ mod tests {
         let mut manager = SessionManagerTask::init(recordings);
         let id = Uuid::new_v4();
         let notify_kill = Arc::new(Notify::new());
-        manager.all_notify_kill.insert(id, Arc::clone(&notify_kill));
+        manager.handle_new(session(id, 1), Arc::clone(&notify_kill), None);
 
         assert!(matches!(manager.handle_kill(id), KillResult::Success));
 
-        tokio::time::timeout(Duration::from_secs(5), notify_kill.notified())
-            .await
-            .expect("the kill is not lost");
+        assert_killed(&notify_kill).await;
+    }
+
+    #[tokio::test]
+    async fn every_connection_of_a_session_can_be_killed_until_the_last_one_closes() {
+        let (recordings, _recordings_rx) = crate::recording::recording_message_channel();
+        let mut manager = SessionManagerTask::init(recordings);
+        let id = Uuid::new_v4();
+        let interest = Some(DisconnectInterest {
+            window: Duration::from_secs(60),
+        });
+        let first = Arc::new(Notify::new());
+        let second = Arc::new(Notify::new());
+        manager.handle_new(session(id, 1), Arc::clone(&first), interest);
+        manager.handle_new(session(id, 1), Arc::clone(&second), interest);
+
+        drop(second);
+        assert!(manager.handle_remove(id).is_none(), "a connection is still open");
+        assert!(manager.handle_get_info(id).is_some());
+        assert!(manager.handle_get_disconnected_info(id).is_none());
+
+        assert!(matches!(manager.handle_kill(id), KillResult::Success));
+        assert_killed(&first).await;
+        assert!(manager.handle_get_disconnected_info(id).expect("killed").is_running);
+
+        assert!(manager.handle_remove(id).is_some());
+        assert!(manager.handle_get_info(id).is_none());
+        assert!(!manager.handle_get_disconnected_info(id).expect("closed").is_running);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_session_does_not_delay_the_end_of_an_expired_one() {
+        // The manager picks the timer or the message at random when both are ready.
+        for _ in 0..32 {
+            let (recordings, _recordings_rx) = crate::recording::recording_message_channel();
+            let task = SessionManagerTask::init(recordings);
+            let sessions = task.handle();
+            let (_shutdown, shutdown_signal) = ShutdownHandle::new();
+            let task = tokio::spawn(task.run(shutdown_signal));
+            // Another session starts at the very moment the first one expires. Which task runs first then
+            // depends on the order of the timers, so there is one on each side of the manager's.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            let start_at_deadline = || {
+                let sessions = sessions.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(deadline).await;
+                    sessions
+                        .new_session(session(Uuid::new_v4(), 60), Arc::new(Notify::new()), None)
+                        .await
+                })
+            };
+
+            let before = start_at_deadline();
+            tokio::task::yield_now().await;
+            let expired = Arc::new(Notify::new());
+            sessions
+                .new_session(session(Uuid::new_v4(), 1), Arc::clone(&expired), None)
+                .await
+                .expect("running");
+            // Answered once the manager has armed its timer.
+            sessions.get_running_session_count().await.expect("running");
+            let after = start_at_deadline();
+
+            tokio::time::sleep_until(deadline).await;
+            assert_killed(&expired).await;
+            before.await.expect("no panic").expect("running");
+            after.await.expect("no panic").expect("running");
+            task.abort();
+        }
     }
 }

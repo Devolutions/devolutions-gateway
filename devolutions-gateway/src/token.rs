@@ -1167,11 +1167,18 @@ fn validate_token_impl(
 
                     match (disconnected_info, jet_reuse) {
                         (Some(info), ReconnectionPolicy::Allowed { window_in_seconds }) => {
-                            // When a reconnection policy is set, the token can be reused under three conditions:
+                            // When a reconnection policy is set, the token can be reused under these conditions:
+                            // - The associated session is closed (RDP opens several connections at once).
                             // - The associated session was not killed.
                             // - The reconnection window since last disconnection is not exceeded.
                             // - The number of connections during the reconnection window does not
                             //   exceed 10 (hardcoded value).
+
+                            if info.is_running && !matches!(jet_ap, ApplicationProtocol::Known(Protocol::Rdp)) {
+                                return Err(TokenError::UnexpectedReplay {
+                                    reason: "session is still running",
+                                });
+                            }
 
                             if info.was_killed {
                                 return Err(TokenError::UnexpectedReplay {

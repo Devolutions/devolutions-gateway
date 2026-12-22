@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use axum::http::StatusCode;
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +27,10 @@ use crate::upstream::route_target_from_target_addr;
 /// The retry loop performs at most `KDC_MAX_RETRIES` retries after the initial attempt,
 /// so `KDC_MAX_RETRIES + 1` attempts in total.
 const KDC_MAX_RETRIES: usize = 3;
+
+/// How long one attempt waits for a reply over UDP. All the attempts and the pauses between them fit in
+/// the 15 seconds an HTTP request gets.
+const KDC_UDP_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Sends Kerberos messages to a KDC, consulting the agent-tunnel routing pipeline.
 ///
@@ -218,8 +223,8 @@ impl KdcConnector {
             let destination_addr = resolve_udp_destination(kdc_addr).await?;
             let bind_addr = udp_bind_addr_for(destination_addr);
 
-            // We assume that ticket length is not bigger than 2048 bytes.
-            let mut buf = [0; 2048];
+            // The largest datagram: a ticket with a large PAC does not fit in a few kilobytes.
+            let mut buf = vec![0; usize::from(u16::MAX)];
 
             let udp_socket = UdpSocket::bind(bind_addr).await.map_err(|e| {
                 DirectSendError::Permanent(HttpError::internal().with_msg("unable to bind UDP socket").build(e))
@@ -235,22 +240,34 @@ impl KdcConnector {
 
             trace!(%local_addr, %destination_addr, "Bound UDP listener, forwarding KDC message");
 
+            // Only datagrams from the KDC count as its reply.
+            udp_socket
+                .connect(destination_addr)
+                .await
+                .map_err(|e| classify_io(e, unable_to_reach_kdc_server_err))?;
+
             // First 4 bytes contains message length. We don't need it for UDP.
             udp_socket
-                .send_to(udp_payload, destination_addr)
+                .send(udp_payload)
                 .await
                 .map_err(|e| classify_io(e, unable_to_reach_kdc_server_err))?;
 
             trace!("Reading KDC reply...");
 
-            let n = udp_socket.recv(&mut buf).await.map_err(|e| {
-                classify_io(
-                    e,
-                    HttpError::bad_gateway()
-                        .with_msg("unable to read reply from the KDC server")
-                        .err(),
-                )
-            })?;
+            let n = tokio::time::timeout(KDC_UDP_REPLY_TIMEOUT, udp_socket.recv(&mut buf))
+                .await
+                .map_err(|_| {
+                    // Either datagram may be lost: send the request again.
+                    DirectSendError::Transient(HttpError::bad_gateway().msg("the KDC server did not reply over UDP"))
+                })?
+                .map_err(|e| {
+                    classify_io(
+                        e,
+                        HttpError::bad_gateway()
+                            .with_msg("unable to read reply from the KDC server")
+                            .err(),
+                    )
+                })?;
 
             let mut reply_buf = Vec::new();
             reply_buf.extend_from_slice(&u32::try_from(n).expect("n not too big").to_be_bytes());
@@ -274,7 +291,15 @@ impl KdcConnector {
             scheme if crate::target_connection_options::is_supported_krb_kdc_scheme(scheme) => {
                 let target_addr = TargetAddr::parse(request.url.as_str(), Some(88))?;
 
-                self.send(&target_addr, &request.data)
+                // For UDP, sspi-rs leaves out the length prefix that `send` expects.
+                let data = if scheme == "udp" {
+                    let len = u32::try_from(request.data.len()).context("KDC request too long")?;
+                    [&len.to_be_bytes()[..], &request.data].concat()
+                } else {
+                    request.data.clone()
+                };
+
+                self.send(&target_addr, &data)
                     .await
                     .map_err(|err| anyhow::anyhow!("failed to send KDC message: {err}"))
             }
@@ -491,6 +516,41 @@ mod tests {
             groups.contains(&rustls::NamedGroup::X25519),
             "classical proxies still work"
         );
+    }
+
+    // oracle: spec RFC 4120 §7.2.1, no length prefix over UDP
+    #[tokio::test]
+    async fn credssp_requests_reach_a_udp_kdc_whole_and_again_when_lost() {
+        let kdc = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("udp://{}", kdc.local_addr().expect("local addr"));
+        // Larger than a few kilobytes, as with a large PAC.
+        let reply = vec![7u8; 5000];
+        let answer = reply.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            // The first request gets no reply.
+            kdc.recv_from(&mut buf).await.expect("first request");
+            let (n, client) = kdc.recv_from(&mut buf).await.expect("second request");
+            kdc.send_to(&answer, client).await.expect("reply");
+            buf[..n].to_vec()
+        });
+        let request = NetworkRequest {
+            protocol: ironrdp_connector::sspi::network_client::NetworkProtocol::Udp,
+            url: url.parse().expect("URL"),
+            data: b"AS-REQ".to_vec(),
+        };
+
+        let received = tokio::time::timeout(
+            Duration::from_secs(15),
+            KdcConnector::new(Uuid::new_v4(), None, None).send_network_request(&request),
+        )
+        .await
+        .expect("no hang")
+        .expect("reply");
+
+        assert_eq!(task.await.expect("no panic"), b"AS-REQ");
+        assert_eq!(received[..4], 5000u32.to_be_bytes());
+        assert_eq!(received[4..], reply);
     }
 
     /// A KDC proxy that answers one request with `status` and `reply`, and hands back the request it read.
