@@ -32,6 +32,9 @@ const KDC_MAX_RETRIES: usize = 3;
 /// the 15 seconds an HTTP request gets.
 const KDC_UDP_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long a whole exchange may take, retries included: what an HTTP request to the Gateway gets.
+const KDC_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Sends Kerberos messages to a KDC, consulting the agent-tunnel routing pipeline.
 ///
 /// All three fields are always passed to [`agent_tunnel::routing::try_route`]; the
@@ -74,6 +77,12 @@ impl KdcConnector {
 
     /// Send a Kerberos message to `kdc_addr` and return the reply bytes.
     pub async fn send(&self, kdc_addr: &TargetAddr, message: &[u8]) -> Result<Vec<u8>, HttpError> {
+        tokio::time::timeout(KDC_EXCHANGE_TIMEOUT, self.exchange(kdc_addr, message))
+            .await
+            .unwrap_or_else(|_| Err(HttpError::bad_gateway().msg("the KDC server did not reply in time")))
+    }
+
+    async fn exchange(&self, kdc_addr: &TargetAddr, message: &[u8]) -> Result<Vec<u8>, HttpError> {
         let kdc_target = kdc_addr.as_addr();
         let route_target = route_target_from_target_addr(kdc_addr);
         let is_udp = kdc_addr.scheme().eq_ignore_ascii_case("udp");
@@ -504,13 +513,15 @@ mod tests {
             start.client_hello().named_groups().map(<[_]>::to_vec)
         });
 
-        let url = format!("https://localhost:{}/KdcProxy", addr.port())
-            .parse()
-            .expect("URL");
+        let url = format!("https://{addr}/KdcProxy").parse().expect("URL");
         // The proxy hangs up after the ClientHello.
-        assert!(post_to_kdc_proxy(&url, b"message").await.is_err());
+        let error = post_to_kdc_proxy(&url, b"message").await.expect_err("no answer");
 
-        let groups = task.await.expect("no panic").expect("supported_groups");
+        let groups = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap_or_else(|_| panic!("no ClientHello: {error:#}"))
+            .expect("no panic")
+            .expect("supported_groups");
         assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
         assert!(
             groups.contains(&rustls::NamedGroup::X25519),
@@ -786,10 +797,12 @@ mod tests {
         (addr, accepted)
     }
 
+    /// Goes below the limit on the whole exchange: a paused clock jumps to it while the sockets, which are real,
+    /// still have an answer on its way.
     async fn send_to_fake_kdc(addr: SocketAddr) -> (Result<Vec<u8>, HttpError>, KdcConnector) {
         let target = TargetAddr::parse(&format!("tcp://{addr}"), Some(88)).expect("valid target addr");
         let connector = KdcConnector::new(Uuid::new_v4(), None, None);
-        let result = connector.send(&target, b"\x00\x00\x00\x04test").await;
+        let result = connector.exchange(&target, b"\x00\x00\x00\x04test").await;
         (result, connector)
     }
 
@@ -859,5 +872,21 @@ mod tests {
             1,
             "a permanent failure must not be retried",
         );
+    }
+
+    // oracle: reference KDC_EXCHANGE_TIMEOUT
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_tcp_kdc_is_given_up() {
+        // Connections complete in the backlog, and nothing answers them.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = format!("tcp://{}", listener.local_addr().expect("local addr"));
+        let kdc = TargetAddr::parse(&address, Some(88)).expect("address");
+        let connector = KdcConnector::new(Uuid::new_v4(), None, None);
+
+        let result = tokio::time::timeout(Duration::from_secs(300), connector.send(&kdc, &[0, 0, 0, 1, 0]))
+            .await
+            .expect("no hang");
+
+        assert!(result.is_err());
     }
 }

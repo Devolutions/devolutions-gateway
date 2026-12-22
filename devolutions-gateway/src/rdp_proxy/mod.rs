@@ -18,6 +18,11 @@ use crate::credential_injection::CredentialInjection;
 use crate::kdc_connector::KdcConnector;
 use crate::session::{DisconnectInterest, SessionInfo, SessionMessageSender};
 use crate::subscriber::SubscriberSender;
+use crate::upstream::SECURE_TIMEOUT;
+
+/// How long the client may take over each part of a login. Some clients ask their user to accept the
+/// certificate at that point.
+const LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// RDP proxy for credential-injection sessions.
 ///
@@ -90,7 +95,7 @@ where
 
     // -- Retrieve the Gateway TLS public key that must be used for client-proxy CredSSP later on -- //
 
-    let gateway_cert_chain_handle = tokio::spawn(crate::tls::get_cert_chain_for_acceptor_cached(
+    let gateway_cert_chain_handle = tokio::spawn(crate::tls::get_cert_chain_for_acceptor(
         gateway_hostname.clone(),
         tls_conf.acceptor.clone(),
     ));
@@ -101,21 +106,35 @@ where
         ironrdp_tokio::MovableTokioFramed::new_with_leftover(client_stream, client_stream_leftover_bytes);
     let mut server_framed = ironrdp_tokio::MovableTokioFramed::new(server_stream);
 
-    let handshake_result =
-        dual_handshake_until_tls_upgrade(&mut client_framed, &mut server_framed, session.target_credential()).await?;
+    let handshake_result = tokio::time::timeout(
+        LOGIN_TIMEOUT,
+        dual_handshake_until_tls_upgrade(&mut client_framed, &mut server_framed, session.target_credential()),
+    )
+    .await
+    .context("the connection request took too long")??;
 
     let client_stream = client_framed.into_inner_no_leftover();
     let server_stream = server_framed.into_inner_no_leftover();
 
     // -- Perform the TLS upgrading for both the client and the server, effectively acting as a man-in-the-middle -- //
 
-    let client_tls_upgrade_fut = tls_conf.acceptor.accept(client_stream);
-    let server_tls_upgrade_fut = crate::tls::dangerous_connect(session.server_dns_name().to_owned(), server_stream);
+    let client_tls_upgrade_fut = async {
+        tokio::time::timeout(LOGIN_TIMEOUT, tls_conf.acceptor.accept(client_stream))
+            .await
+            .context("TLS upgrade with client took too long")?
+            .context("TLS upgrade with client failed")
+    };
+    let server_tls_upgrade_fut = async {
+        tokio::time::timeout(
+            SECURE_TIMEOUT,
+            crate::tls::dangerous_connect(session.server_dns_name().to_owned(), server_stream),
+        )
+        .await
+        .context("TLS upgrade with server took too long")?
+        .context("TLS upgrade with server failed")
+    };
 
-    let (client_stream, server_stream) = tokio::join!(client_tls_upgrade_fut, server_tls_upgrade_fut);
-
-    let client_stream = client_stream.context("TLS upgrade with client failed")?;
-    let server_stream = server_stream.context("TLS upgrade with server failed")?;
+    let (client_stream, server_stream) = tokio::try_join!(client_tls_upgrade_fut, server_tls_upgrade_fut)?;
 
     let server_public_key =
         crate::tls::extract_stream_peer_public_key(&server_stream).context("extract target server TLS public key")?;
@@ -212,7 +231,10 @@ where
         .await
         .context("send connection request to server")?;
 
-    let (_, received_frame) = server_framed.read_pdu().await.context("read PDU from server")?;
+    let (_, received_frame) = tokio::time::timeout(SECURE_TIMEOUT, server_framed.read_pdu())
+        .await
+        .context("the server did not answer the connection request")?
+        .context("read PDU from server")?;
     let received_connection_confirm: x224::X224<nego::ConnectionConfirm> =
         ironrdp_core::decode(&received_frame).context("decode PDU from server")?;
     trace!(message = ?received_connection_confirm, "Received Connection Confirm PDU from server");

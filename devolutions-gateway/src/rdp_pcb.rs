@@ -70,6 +70,10 @@ fn decode_pcb(buf: &[u8]) -> Result<Option<(PreconnectionBlob, usize)>, io::Erro
     }
 }
 
+/// The largest preconnection PDU read. Its payload is at most 65535 UTF-16 code units, and a token is far
+/// smaller.
+const MAX_PCB_LEN: usize = 65536;
+
 /// Returns the decoded preconnection PDU and leftover bytes
 pub async fn read_pcb(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<(PreconnectionBlob, BytesMut)> {
     let mut buf = BytesMut::with_capacity(1024);
@@ -88,5 +92,34 @@ pub async fn read_pcb(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Re
             let leftover_bytes = buf.split_off(read_len);
             return Ok((pdu, leftover_bytes));
         }
+
+        // The peer is not authenticated yet, and the PDU declares its own length.
+        if MAX_PCB_LEN < buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "preconnection PDU too large",
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: spec [MS-RDPEPS] 2.2.1.2, the peer declares cbSize itself and is not authenticated yet
+    #[tokio::test]
+    async fn a_huge_preconnection_pdu_is_refused_early() {
+        const SENT: u64 = 4 * 1024 * 1024;
+        // cbSize, Flags and Version 2.
+        let start: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 2, 0, 0, 0];
+        let mut reader = start.chain(tokio::io::repeat(0).take(SENT));
+
+        let error = read_pcb(tokio::io::join(&mut reader, tokio::io::sink()))
+            .await
+            .expect_err("refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(SENT / 2 < reader.get_ref().1.limit(), "read too much");
     }
 }

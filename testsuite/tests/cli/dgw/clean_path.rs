@@ -2992,31 +2992,202 @@ async fn text_and_empty_messages_carry_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sends an RDCleanPath request for an RDP session with credential injection to `port`, and returns
-/// the Gateway's answer.
+// [MS-RDPBCGR] 2.2.1.1.1, the protocols of an RDP Negotiation Request.
+const RDP_SSL: u8 = 1;
+const RDP_HYBRID: u8 = 2;
+const RDP_HYBRID_EX: u8 = 8;
+
+/// An X.224 Connection Request for `protocols` ([MS-RDPBCGR] 4.1.1).
+fn rdp_connection_request(protocols: u8) -> [u8; 19] {
+    [3, 0, 0, 19, 14, 0xE0, 0, 0, 0, 0, 0, 1, 0, 8, 0, protocols, 0, 0, 0]
+}
+
+/// An X.224 Connection Confirm with the RDP Negotiation structure `kind`: 2 to select the protocol `value`,
+/// 3 to refuse with the code `value` ([MS-RDPBCGR] 2.2.1.2).
+fn rdp_connection_confirm(kind: u8, value: u8) -> [u8; 19] {
+    [3, 0, 0, 19, 14, 0xD0, 0, 0, 0, 0, 0, kind, 0, 8, 0, value, 0, 0, 0]
+}
+
+/// A client of `/jet/rdp` whose session has credential injection.
+struct InjectedRdpClient {
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    _gateway: Child,
+    _config: DgwConfigHandle,
+}
+
+impl InjectedRdpClient {
+    /// Sends the RDCleanPath request for the target on `port`.
+    async fn connect(port: u16, protocols: u8) -> anyhow::Result<Self> {
+        let (config, gateway) = start_gateway().await?;
+        let destination = format!("127.0.0.1:{port}");
+        let token = association_token(&destination, "rdp");
+        provision_target(config.http_port(), &token, ("user", TARGET_PASSWORD), None).await?;
+        let request = ironrdp_rdcleanpath::RDCleanPathPdu::new_request(
+            rdp_connection_request(protocols).to_vec(),
+            destination,
+            token,
+            None,
+        )?;
+
+        let url = format!("ws://127.0.0.1:{}/jet/rdp", config.http_port());
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
+        ws.send(Message::Binary(request.to_der()?.into())).await?;
+        Ok(Self {
+            ws,
+            _gateway: gateway,
+            _config: config,
+        })
+    }
+
+    async fn response(&mut self) -> anyhow::Result<ironrdp_rdcleanpath::RDCleanPathPdu> {
+        // Longer than the time the Gateway gives the target.
+        while let Some(message) = tokio::time::timeout(Duration::from_secs(25), self.ws.next()).await? {
+            match message? {
+                Message::Binary(response) => return Ok(ironrdp_rdcleanpath::RDCleanPathPdu::from_der(&response)?),
+                Message::Close(frame) => anyhow::bail!("closed without an answer: {frame:?}"),
+                _ => {}
+            }
+        }
+        anyhow::bail!("closed without an answer")
+    }
+}
+
+/// The Gateway's answer to an RDP session with credential injection to `port`.
 async fn injected_rdp_response(port: u16) -> anyhow::Result<ironrdp_rdcleanpath::RDCleanPathPdu> {
-    // [MS-RDPBCGR] 4.1.1, Client X.224 Connection Request, for PROTOCOL_SSL | PROTOCOL_HYBRID.
-    const CONNECTION_REQUEST: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
+    InjectedRdpClient::connect(port, RDP_SSL | RDP_HYBRID)
+        .await?
+        .response()
+        .await
+}
 
+/// Waits until the peer closes `stream`, for at most `limit`.
+async fn closed_within(limit: Duration, mut stream: impl tokio::io::AsyncRead + Unpin) -> anyhow::Result<()> {
+    let mut discarded = Vec::new();
+    // A reset closes the connection just as well.
+    let _ = tokio::time::timeout(limit, stream.read_to_end(&mut discarded))
+        .await
+        .context("the connection stayed open")?;
+    Ok(())
+}
+
+/// A Preconnection PDU of version 2 carrying `payload` ([MS-RDPEPS] 2.2.1.2).
+fn preconnection_pdu(payload: &str) -> anyhow::Result<Vec<u8>> {
+    let payload: Vec<u16> = payload.encode_utf16().chain([0]).collect();
+    let mut pdu = Vec::new();
+    pdu.extend_from_slice(&u32::try_from(18 + 2 * payload.len())?.to_le_bytes());
+    pdu.extend_from_slice(&[0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]); // Flags, Version, Id
+    pdu.extend_from_slice(&u16::try_from(payload.len())?.to_le_bytes());
+    pdu.extend(payload.into_iter().flat_map(u16::to_le_bytes));
+    Ok(pdu)
+}
+
+// The client reads an early user authorization result only if HYBRID_EX was selected, which the Gateway
+// sends when the client offered it.
+// oracle: spec [MS-RDPBCGR] 5.4.5.2.2
+#[tokio::test]
+async fn rdp_injection_selects_the_protocol_it_speaks_with_the_client() -> anyhow::Result<()> {
+    let target = TlsTarget::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        socket.read_exact(&mut [0; 19]).await?;
+        socket.write_all(&rdp_connection_confirm(2, RDP_HYBRID)).await?;
+        let tls = target.acceptor.accept(socket).await?;
+        closed_within(TIMEOUT, tls).await
+    });
+
+    let mut client = InjectedRdpClient::connect(port, RDP_SSL | RDP_HYBRID | RDP_HYBRID_EX).await?;
+    let response = client.response().await?;
+
+    let confirm = response.x224_connection_pdu.context("an X.224 confirm")?;
+    assert_eq!(confirm.as_bytes(), rdp_connection_confirm(2, RDP_HYBRID_EX));
+
+    // The target never answers the login: only the client leaving can end it this soon.
+    drop(client.ws);
+    tokio::time::timeout(TIMEOUT * 2, server).await??.context("target")?;
+    Ok(())
+}
+
+// oracle: reference ironrdp-rdcleanpath 0.3.1 src/lib.rs, new_negotiation_error
+#[tokio::test]
+async fn rdp_injection_reports_why_the_target_refuses() -> anyhow::Result<()> {
+    // [MS-RDPBCGR] 2.2.1.2.2, SSL_NOT_ALLOWED_BY_SERVER.
+    let refusal = rdp_connection_confirm(3, 2);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        socket.read_exact(&mut [0; 19]).await?;
+        socket.write_all(&refusal).await?;
+        anyhow::Ok(())
+    });
+
+    let response = injected_rdp_response(port).await?;
+
+    assert!(response.error.is_some());
+    let answer = response.x224_connection_pdu.context("the target's answer")?;
+    assert_eq!(answer.as_bytes(), refusal);
+    within(server).await
+}
+
+// oracle: reference devolutions-gateway/src/upstream.rs, SECURE_TIMEOUT
+#[tokio::test]
+async fn rdp_injection_over_tcp_gives_up_on_a_target_that_does_not_answer() -> anyhow::Result<()> {
     let (config, _gateway) = start_gateway().await?;
-    let destination = format!("127.0.0.1:{port}");
-    let token = association_token(&destination, "rdp");
+    // Connections complete in the backlog, and nothing answers them.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let token = association_token(&listener.local_addr()?.to_string(), "rdp");
     provision_target(config.http_port(), &token, ("user", TARGET_PASSWORD), None).await?;
-    let request =
-        ironrdp_rdcleanpath::RDCleanPathPdu::new_request(CONNECTION_REQUEST.to_vec(), destination, token, None)?;
 
+    let mut client = TcpStream::connect(("127.0.0.1", config.tcp_port())).await?;
+    client.write_all(&preconnection_pdu(&token)?).await?;
+    client.write_all(&rdp_connection_request(RDP_SSL | RDP_HYBRID)).await?;
+
+    closed_within(Duration::from_secs(25), client).await
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+#[tokio::test]
+async fn the_tcp_listener_refuses_provisioned_credentials_it_cannot_inject() -> anyhow::Result<()> {
+    let (config, _gateway) = start_gateway().await?;
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let token = association_token(&target.local_addr()?.to_string(), "ssh");
+    provision(config.http_port(), &token, None).await?;
+
+    let mut client = TcpStream::connect(("127.0.0.1", config.tcp_port())).await?;
+    client.write_all(&preconnection_pdu(&token)?).await?;
+
+    closed_within(TIMEOUT, client).await?;
+    let reached = tokio::time::timeout(Duration::from_millis(500), target.accept()).await;
+    assert!(reached.is_err(), "the target must not see a connection");
+    Ok(())
+}
+
+// oracle: reference devolutions-gateway/src/listener.rs, FIRST_BYTES_TIMEOUT; rd_clean_path.rs, REQUEST_TIMEOUT
+#[tokio::test]
+async fn unauthenticated_clients_that_send_nothing_are_closed() -> anyhow::Result<()> {
+    let (config, _gateway) = start_gateway().await?;
+    let limit = Duration::from_secs(20);
+
+    let tcp = TcpStream::connect(("127.0.0.1", config.tcp_port())).await?;
     let url = format!("ws://127.0.0.1:{}/jet/rdp", config.http_port());
     let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
-    ws.send(Message::Binary(request.to_der()?.into())).await?;
-    // Longer than the time the Gateway gives the target.
-    while let Some(message) = tokio::time::timeout(Duration::from_secs(25), ws.next()).await? {
-        match message? {
-            Message::Binary(response) => return Ok(ironrdp_rdcleanpath::RDCleanPathPdu::from_der(&response)?),
-            Message::Close(frame) => anyhow::bail!("closed without an answer: {frame:?}"),
-            _ => {}
-        }
-    }
-    anyhow::bail!("closed without an answer")
+    let ws_closed = async {
+        tokio::time::timeout(limit, async {
+            while let Some(Ok(message)) = ws.next().await {
+                if message.is_close() {
+                    break;
+                }
+            }
+        })
+        .await
+        .context("the WebSocket stayed open")
+    };
+
+    let (tcp, ws) = tokio::join!(closed_within(limit, tcp), ws_closed);
+    tcp?;
+    ws
 }
 
 // oracle: reference devolutions-gateway/src/rd_clean_path.rs, the answers without injection

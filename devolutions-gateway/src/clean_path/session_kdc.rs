@@ -53,14 +53,3 @@ impl SessionKdc {
         self.kdc.acceptor_key().to_vec()
     }
 }
-
-/// `<service>/<host>` for `host` as given and in lower case: a client puts the host it was given in
-/// the service principal name, and Active Directory compares names regardless of case.
-pub(crate) fn host_service_names(service: &str, host: &str) -> Vec<Vec<String>> {
-    let mut names = vec![vec![service.to_owned(), host.to_owned()]];
-    let lower = host.to_ascii_lowercase();
-    if lower != host {
-        names.push(vec![service.to_owned(), lower]);
-    }
-    names
-}

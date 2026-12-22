@@ -140,6 +140,9 @@ async fn run_tcp_listener(listener: TcpListener, state: DgwState) -> anyhow::Res
     }
 }
 
+/// How long a client of the TCP listener has to send its first bytes.
+const FIRST_BYTES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[instrument("tcp", skip_all, fields(client = %peer_addr))]
 async fn handle_tcp_peer(stream: TcpStream, state: DgwState, peer_addr: SocketAddr) -> anyhow::Result<()> {
     if let Err(e) = stream.set_nodelay(true) {
@@ -147,9 +150,9 @@ async fn handle_tcp_peer(stream: TcpStream, state: DgwState, peer_addr: SocketAd
     }
 
     let mut peeked = [0; 4];
-    let n_read = stream
-        .peek(&mut peeked)
+    let n_read = tokio::time::timeout(FIRST_BYTES_TIMEOUT, stream.peek(&mut peeked))
         .await
+        .context("no data received in time")?
         .context("couldn't peek four first bytes")?;
 
     // Check if first four bytes contains some protocol magic bytes

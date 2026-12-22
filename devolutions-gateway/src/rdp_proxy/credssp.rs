@@ -17,7 +17,7 @@ use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use typed_builder::TypedBuilder;
 
-use super::send_pdu;
+use super::{LOGIN_TIMEOUT, send_pdu};
 use crate::config::Conf;
 use crate::credential::AppCredential;
 use crate::credential_injection::{CredentialInjection, CredentialInjectionKdc, CredentialInjectionKdcInterception};
@@ -114,12 +114,26 @@ impl CredsspSession {
             &kdc_connector,
         );
 
-        let (client_credssp_res, server_credssp_res) = tokio::join!(client_credssp_fut, server_credssp_fut);
-        client_credssp_res.context("CredSSP with client")?;
-        server_credssp_res.context("CredSSP with server")?;
-        drop(credential_injection);
+        // A client that fails or leaves ends the login with the target. The reverse does not hold: the
+        // client gets the end of its own exchange first.
+        let client_leg = async { client_credssp_fut.await.context("CredSSP with client") };
+        let server_leg = async { anyhow::Ok(server_credssp_fut.await.context("CredSSP with server")) };
 
-        intercept_connect_confirm(&mut client_framed, &mut server_framed, server_security_protocol).await?;
+        // UNTESTED: a login that stalls ends after LOGIN_TIMEOUT. The session is only listed, and so can
+        // only be killed, once it forwards: every wait before that must stay inside this limit.
+        let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+        let ((), server_credssp_res) =
+            tokio::time::timeout_at(deadline, async { tokio::try_join!(client_leg, server_leg) })
+                .await
+                .context("the RDP login took too long")??;
+        server_credssp_res?;
+        tokio::time::timeout_at(
+            deadline,
+            intercept_connect_confirm(&mut client_framed, &mut server_framed, server_security_protocol),
+        )
+        .await
+        .context("no RDP connection settings received in time")??;
+        drop(credential_injection);
 
         let (mut client_stream, client_leftover) = client_framed.into_inner();
         let (mut server_stream, server_leftover) = server_framed.into_inner();

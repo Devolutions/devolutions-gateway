@@ -117,13 +117,16 @@ where
                 }
 
                 let is_rdp = claims.jet_ap == token::ApplicationProtocol::Known(token::Protocol::Rdp);
-                let mapping_status = if is_rdp {
-                    provisioning.mapping_status(claims.jti)
-                } else {
-                    MappingStatus::Absent
-                };
-                let inject = match mapping_status {
-                    MappingStatus::Available => true,
+                let inject = match provisioning.mapping_status(claims.jti) {
+                    MappingStatus::Available => {
+                        // Without the credentials, the target would see an anonymous connection.
+                        anyhow::ensure!(
+                            is_rdp,
+                            "credential injection is not supported for {} on this listener",
+                            claims.jet_ap
+                        );
+                        true
+                    }
                     MappingStatus::Absent => false,
                 };
 

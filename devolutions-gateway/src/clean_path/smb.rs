@@ -16,9 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
-use super::session_kdc::{SessionKdc, host_service_names};
+use super::session_kdc::SessionKdc;
 use super::sspi_acceptor::{ProxyCredentialAcceptor, Step};
-use crate::credential_injection::SyntheticKdcRegistry;
+use crate::credential_injection::{SyntheticKdcRegistry, host_service_names};
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
 use crate::token::{ApplicationProtocol, Protocol};

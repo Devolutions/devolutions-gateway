@@ -46,7 +46,7 @@ pub(crate) struct CredentialInjectionKdc {
     jti: Uuid,
     target_hostname: String,
     /// The service principals (name components, without the realm) the KDC issues tickets for and
-    /// the acceptor accepts them for: `TERMSRV/<dst_hst>` for RDP.
+    /// the acceptor accepts them for: `TERMSRV/<dst_hst>` for RDP, also in lower case.
     services: Vec<Vec<String>>,
     realm: String,
     acceptor_principal_name: String,
@@ -335,6 +335,17 @@ impl fmt::Debug for CredentialInjectionKdc {
     }
 }
 
+/// `<service>/<host>` for `host` as given and in lower case: a client puts the host it was given in
+/// the service principal name, and Active Directory compares names regardless of case.
+pub(crate) fn host_service_names(service: &str, host: &str) -> Vec<Vec<String>> {
+    let mut names = vec![vec![service.to_owned(), host.to_owned()]];
+    let lower = host.to_ascii_lowercase();
+    if lower != host {
+        names.push(vec![service.to_owned(), lower]);
+    }
+    names
+}
+
 impl CredentialInjectionKdc {
     fn new(
         jti: Uuid,
@@ -342,7 +353,7 @@ impl CredentialInjectionKdc {
         proxy_username: &str,
         proxy_credential: &AppCredential,
     ) -> anyhow::Result<Self> {
-        let services = vec![vec!["TERMSRV".to_owned(), target_hostname.clone()]];
+        let services = host_service_names("TERMSRV", &target_hostname);
         Self::for_services(jti, target_hostname, services, proxy_username, proxy_credential)
     }
 
@@ -1312,5 +1323,25 @@ mod tests {
             .intercept_network_request(&network_request("http://cred.invalid/not-a-uuid"))
             .expect_err("malformed path");
         assert!(format!("{err:#}").contains("malformed in-process KDC URL"));
+    }
+
+    // The acceptor compares service names exactly, and clients may ask for the lower-case name.
+    // oracle: reference devolutions-gateway/src/credential_injection.rs, host_service_names
+    #[test]
+    fn rdp_accepts_tickets_for_the_lower_case_host_name() {
+        let entry = dummy_entry(Uuid::new_v4(), "target");
+        let mapping = entry.mapping.expect("mapping");
+        let kdc = CredentialInjectionKdc::new(
+            Uuid::new_v4(),
+            "Target.Example".to_owned(),
+            app_credential_username(&mapping.proxy),
+            &mapping.proxy,
+        )
+        .expect("valid KDC");
+
+        for host in ["Target.Example", "target.example"] {
+            let service = vec!["TERMSRV".to_owned(), host.to_owned()];
+            assert!(kdc.services.contains(&service), "{host}");
+        }
     }
 }

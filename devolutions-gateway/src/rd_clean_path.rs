@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use ironrdp_pdu::nego;
-use ironrdp_rdcleanpath::RDCleanPathPdu;
 use ironrdp_rdcleanpath::der::asn1::OctetString;
+use ironrdp_rdcleanpath::{DetectionResult, RDCleanPathPdu};
 use tap::prelude::*;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -14,6 +14,12 @@ use tracing::field;
 
 /// MS-RDPEPS upper bound for transmitting the complete Preconnection Blob after TCP connect.
 const PCB_TRANSMIT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a client has to send its request, which it does before it is authenticated.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The largest request read from a client.
+const MAX_REQUEST_LEN: usize = 65536;
 
 use crate::config::Conf;
 use crate::credential_injection::{CredentialInjection, SyntheticKdcRegistry};
@@ -79,14 +85,22 @@ async fn read_cleanpath_pdu(mut stream: impl AsyncRead + Unpin + Send) -> io::Re
 
     // TODO: check if there is code to be reused from ironrdp code base for that
     loop {
-        if let ironrdp_rdcleanpath::DetectionResult::Detected { total_length, .. } = RDCleanPathPdu::detect(&buf) {
-            match buf.len().cmp(&total_length) {
+        match RDCleanPathPdu::detect(&buf) {
+            DetectionResult::Detected { total_length, .. } => match buf.len().cmp(&total_length) {
                 std::cmp::Ordering::Less => {}
                 std::cmp::Ordering::Equal => break,
                 std::cmp::Ordering::Greater => {
                     return Err(io::Error::other("no leftover is expected when reading cleanpath PDU"));
                 }
+            },
+            DetectionResult::NotEnoughBytes => {}
+            DetectionResult::Failed => {
+                return Err(io::Error::new(ErrorKind::InvalidData, "not an RDCleanPathPdu"));
             }
+        }
+
+        if MAX_REQUEST_LEN < buf.len() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "RDCleanPathPdu too large"));
         }
 
         let n = stream.read_buf(&mut buf).await?;
@@ -157,6 +171,12 @@ enum CleanPathError {
         source: io::Error,
         target_server: TargetAddr,
         server_addr: SocketAddr,
+    },
+    #[error("the target refused the connection request with code {code}")]
+    Negotiation {
+        code: nego::FailureCode,
+        /// The target's answer, which the client reads the reason from.
+        x224_rsp: Vec<u8>,
     },
     #[error("authorization error")]
     Authorization(#[from] AuthorizationError),
@@ -397,18 +417,24 @@ async fn connect_rdp_server(
 
         trace!("Receiving X224 response");
 
-        Some(
-            tokio::time::timeout(SECURE_TIMEOUT, read_x224_response(&mut server_stream))
-                .await
-                .map_err(|_| {
-                    CleanPathError::Io(io::Error::new(
-                        ErrorKind::TimedOut,
-                        "the target did not answer the X.224 connection request",
-                    ))
-                })?
-                .with_context(|| format!("read X224 response from {selected_target}"))
-                .map_err(CleanPathError::BadRequest)?,
-        )
+        let x224_rsp = tokio::time::timeout(SECURE_TIMEOUT, read_x224_response(&mut server_stream))
+            .await
+            .map_err(|_| {
+                CleanPathError::Io(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "the target did not answer the X.224 connection request",
+                ))
+            })?
+            .with_context(|| format!("read X224 response from {selected_target}"))
+            .map_err(CleanPathError::BadRequest)?;
+
+        // A target that refuses closes the connection: the TLS handshake would only hide the reason.
+        if let Ok(ironrdp_pdu::x224::X224(nego::ConnectionConfirm::Failure { code })) = ironrdp_core::decode(&x224_rsp)
+        {
+            return Err(CleanPathError::Negotiation { code, x224_rsp });
+        }
+
+        Some(x224_rsp)
     };
 
     trace!("Establishing TLS connection with server");
@@ -500,7 +526,7 @@ async fn connect_rdp_server_for_injection(
     } = connect_rdp_server(claims, cleanpath_pdu, agent_tunnel_handle).await?;
     let x224_rsp = x224_rsp.context("RDCleanPath credential injection requires X.224")?;
 
-    let gateway_cert_chain_handle = tokio::spawn(crate::tls::get_cert_chain_for_acceptor_cached(
+    let gateway_cert_chain_handle = tokio::spawn(crate::tls::get_cert_chain_for_acceptor(
         gateway_hostname,
         tls_conf.acceptor.clone(),
     ));
@@ -508,14 +534,14 @@ async fn connect_rdp_server_for_injection(
     let x224_confirm: ironrdp_pdu::x224::X224<nego::ConnectionConfirm> = ironrdp_core::decode(&x224_rsp)
         .context("decode X224 connection confirm")
         .map_err(CleanPathError::BadRequest)?;
-    let server_security_protocol = match &x224_confirm.0 {
-        nego::ConnectionConfirm::Response { protocol, .. } => {
+    let (flags, server_security_protocol) = match &x224_confirm.0 {
+        nego::ConnectionConfirm::Response { flags, protocol } => {
             if !protocol.intersects(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX) {
                 return Err(CleanPathError::BadRequest(anyhow::anyhow!(
                     "server selected security protocol {protocol}, which is not supported for credential injection"
                 )));
             }
-            *protocol
+            (*flags, *protocol)
         }
         nego::ConnectionConfirm::Failure { code } => {
             return Err(CleanPathError::BadRequest(anyhow::anyhow!(
@@ -523,6 +549,14 @@ async fn connect_rdp_server_for_injection(
             )));
         }
     };
+
+    // The client's CredSSP exchange is with the Gateway, in the protocol the Gateway selects: only with
+    // HYBRID_EX does the client read an early user authorization result.
+    let x224_rsp = ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(nego::ConnectionConfirm::Response {
+        flags,
+        protocol: client_security_protocol,
+    }))
+    .context("encode X224 connection confirm")?;
 
     let server_public_key =
         crate::tls::extract_stream_peer_public_key(&tls_stream).context("extract target server TLS public key")?;
@@ -660,8 +694,9 @@ pub async fn handle(
 
     trace!("Reading RDCleanPath");
 
-    let cleanpath_pdu = read_cleanpath_pdu(&mut client_stream)
+    let cleanpath_pdu = tokio::time::timeout(REQUEST_TIMEOUT, read_cleanpath_pdu(&mut client_stream))
         .await
+        .context("no cleanpath PDU received in time")?
         .context("couldn't read cleanpath PDU")?;
 
     let auth = match authorize_cleanpath(
@@ -794,6 +829,9 @@ impl From<&CleanPathError> for RDCleanPathPdu {
             CleanPathError::Internal(_) => Self::new_http_error(500),
             CleanPathError::TlsHandshake { source, .. } => io_to_rdcleanpath_err(source),
             CleanPathError::Io(e) => io_to_rdcleanpath_err(e),
+            CleanPathError::Negotiation { x224_rsp, .. } => {
+                Self::new_negotiation_error(x224_rsp.clone()).unwrap_or_else(|_| Self::new_http_error(502))
+            }
             CleanPathError::Authorization(AuthorizationError::Forbidden) => Self::new_http_error(403),
             CleanPathError::Authorization(AuthorizationError::Unauthorized) => Self::new_http_error(401),
             CleanPathError::Authorization(AuthorizationError::BadToken(_)) => Self::new_http_error(401), // NOTE: this could be refined
@@ -1045,5 +1083,22 @@ mod tests {
         assert!(rsp.x224_connection_pdu.is_none());
         assert_eq!(rsp.server_cert_chain.as_ref().map(|c| c.len()).unwrap_or(0), 2);
         assert!(rsp.error.is_none());
+    }
+
+    // The peer is not authenticated when this is read.
+    // oracle: reference MAX_REQUEST_LEN
+    #[rstest::rstest]
+    #[case::not_a_request(&[0xFF])]
+    // A SEQUENCE of 256 MiB starting with the version, [0] INTEGER 3390.
+    #[case::huge(&[0x30, 0x84, 0x10, 0, 0, 0, 0xA0, 4, 2, 2, 0x0D, 0x3E])]
+    #[tokio::test]
+    async fn a_request_that_cannot_end_is_refused_early(#[case] start: &'static [u8]) {
+        const SENT: u64 = 4 * 1024 * 1024;
+        let mut stream = start.chain(tokio::io::repeat(0xFF).take(SENT));
+
+        let error = read_cleanpath_pdu(&mut stream).await.expect_err("refused");
+
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+        assert!(SENT / 2 < stream.get_ref().1.limit(), "read too much");
     }
 }

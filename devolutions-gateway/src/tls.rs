@@ -217,91 +217,31 @@ pub fn install_default_crypto_provider() {
     }
 }
 
-/// Retrieves the TLS server public key from the given acceptor, with per-acceptor caching.
+/// Retrieves the certificate chain `acceptor` presents, through a TLS handshake in memory.
 ///
-/// This function extracts the public key from the server certificate presented by the provided
-/// `TlsAcceptor` via an internal loopback TLS handshake. Results are cached per unique acceptor
-/// configuration to avoid redundant handshakes.
-///
-/// # Caching Strategy
-///
-/// - Each unique `TlsAcceptor` configuration (identified by its underlying `ServerConfig` pointer address)
-///   maintains a separate cache entry.
-/// - Cache entries expire after `LIFETIME_SECS` seconds to handle certificate rotation.
-/// - This ensures that different acceptors (e.g., with different certificates) maintain independent caches.
-///
-/// # Arguments
+/// The chain is not cached: the certificate may change at any time, by a renewal in the system store or a
+/// new configuration, and CredSSP fails unless it is bound to the certificate the client was just given.
 ///
 /// * `hostname` - The hostname to use for the internal TLS connection (typically the gateway's hostname).
-/// * `acceptor` - The TLS acceptor whose server certificate public key will be extracted.
-///
-/// # Returns
-///
-/// The DER-encoded public key bytes from the server certificate's SubjectPublicKeyInfo.
-pub async fn get_cert_chain_for_acceptor_cached(
+pub async fn get_cert_chain_for_acceptor(
     hostname: String,
     acceptor: tokio_rustls::TlsAcceptor,
 ) -> anyhow::Result<Vec<pki_types::CertificateDer<'static>>> {
-    const LIFETIME_SECS: i64 = 300;
+    let (client_side, server_side) = tokio::io::duplex(4096);
 
-    // Cache is keyed by the address of the acceptor's underlying ServerConfig Arc.
-    // This ensures each unique acceptor configuration has its own cache entry.
-    static CACHE: LazyLock<tokio::sync::Mutex<HashMap<usize, Cache>>> =
-        LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+    let connect_fut = dangerous_connect(hostname, client_side);
+    let accept_fut = acceptor.accept(server_side);
 
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let (connect_res, _) = tokio::join!(connect_fut, accept_fut);
 
-    // Derive a unique cache key from the acceptor's config pointer address.
-    let cache_key = Arc::as_ptr(acceptor.config()).addr();
+    let tls_stream = connect_res.context("connect")?;
 
-    let mut cache_map = CACHE.lock().await;
+    let cert_chain = tls_stream
+        .get_peer_certificates()
+        .context("extract Devolutions Gateway TLS certificate chain")?
+        .to_vec();
 
-    // Check if we have a valid cached entry for this acceptor.
-    if let Some(cache_entry) = cache_map.get(&cache_key)
-        && now < cache_entry.update_timestamp + LIFETIME_SECS
-    {
-        return Ok(cache_entry.cert_chain.clone());
-    }
-
-    // Cache miss or expired; retrieve the public key via TLS handshake.
-    let cert_chain = retrieve_gateway_cert_chain(hostname, acceptor).await?;
-
-    // Update the cache for this acceptor.
-    cache_map.insert(
-        cache_key,
-        Cache {
-            cert_chain: cert_chain.clone(),
-            update_timestamp: now,
-        },
-    );
-
-    return Ok(cert_chain);
-
-    struct Cache {
-        cert_chain: Vec<pki_types::CertificateDer<'static>>,
-        update_timestamp: i64,
-    }
-
-    async fn retrieve_gateway_cert_chain(
-        hostname: String,
-        acceptor: tokio_rustls::TlsAcceptor,
-    ) -> anyhow::Result<Vec<pki_types::CertificateDer<'static>>> {
-        let (client_side, server_side) = tokio::io::duplex(4096);
-
-        let connect_fut = dangerous_connect(hostname, client_side);
-        let accept_fut = acceptor.accept(server_side);
-
-        let (connect_res, _) = tokio::join!(connect_fut, accept_fut);
-
-        let tls_stream = connect_res.context("connect")?;
-
-        let cert_chain = tls_stream
-            .get_peer_certificates()
-            .context("extract Devolutions Gateway TLS certificate chain")?
-            .to_vec();
-
-        Ok(cert_chain)
-    }
+    Ok(cert_chain)
 }
 
 pub(crate) trait GetPeerCerts {
@@ -1260,6 +1200,48 @@ mod key_exchange_tests {
                 group.map(|group| group.name()),
                 Some(rustls::NamedGroup::X25519MLKEM768)
             );
+        }
+    }
+
+    // oracle: spec [MS-CSSP] 3.1.5, the exchange is bound to the certificate of its TLS connection
+    #[tokio::test]
+    async fn the_certificate_chain_follows_a_renewal() {
+        #[derive(Debug)]
+        struct Renewed {
+            keys: [Arc<rustls::sign::CertifiedKey>; 2],
+            current: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl rustls::server::ResolvesServerCert for Renewed {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                let current = self.current.load(std::sync::atomic::Ordering::Relaxed);
+                Some(Arc::clone(&self.keys[current]))
+            }
+        }
+
+        install_default_crypto_provider();
+        let certified = || {
+            let (chain, key) = crate::config::generate_self_signed_certificate("localhost").expect("certificate");
+            let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).expect("key");
+            Arc::new(rustls::sign::CertifiedKey::new(chain, key))
+        };
+        let keys = [certified(), certified()];
+        let expected = keys.each_ref().map(|key| key.cert.clone());
+        let current = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Renewed {
+                keys,
+                current: Arc::clone(&current),
+            }));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+        for (i, expected) in expected.iter().enumerate() {
+            current.store(i, std::sync::atomic::Ordering::Relaxed);
+            let chain = get_cert_chain_for_acceptor("localhost".to_owned(), acceptor.clone())
+                .await
+                .expect("chain");
+            assert!(chain == *expected, "certificate {i}");
         }
     }
 }
