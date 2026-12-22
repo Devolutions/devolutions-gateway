@@ -26,8 +26,7 @@ use win_api_wrappers::raw::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, GRANT_ACCESS, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use win_api_wrappers::raw::Win32::Security::{
-    self, ACE_FLAGS, DACL_SECURITY_INFORMATION, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
-    TOKEN_IMPERSONATE, TOKEN_QUERY, TokenImpersonation,
+    self, ACE_FLAGS, DACL_SECURITY_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use win_api_wrappers::raw::Win32::Storage::FileSystem::{
     DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfo,
@@ -242,15 +241,9 @@ fn set_dacl(path: &Utf8Path, entries: &[AllowEntry], kind: InheritableAclKind) -
 /// Makes `owner` the owner of `path` with the restore privilege, or returns `false` when the process token doesn't
 /// hold it.
 fn set_owner(path: &Utf8Path, owner: &Sid) -> anyhow::Result<bool> {
-    let mut token = Process::current_process()
+    let token = Process::current_process()
         .token(TOKEN_DUPLICATE | TOKEN_QUERY)?
-        .duplicate(
-            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_IMPERSONATE,
-            None,
-            SecurityImpersonation,
-            TokenImpersonation,
-        )?;
-    token.enable_privilege(SE_RESTORE_NAME)?;
+        .duplicate_with_privileges(&[SE_RESTORE_NAME])?;
     let _impersonation = token.impersonate()?;
     let set = set_named_security_info(
         &U16CString::from_str(path.as_str())?,

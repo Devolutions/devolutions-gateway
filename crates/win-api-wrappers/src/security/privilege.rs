@@ -202,7 +202,7 @@ struct HeldPrivilege {
 
 /// Keeps privileges enabled on the current process token while the guard lives.
 ///
-/// Privileges are state of the process token, shared by every thread of the process, so all code that enables a privilege on the process token goes through this guard.
+/// Privileges are state of the process token, shared by every thread of the process, so this guard is the only way other crates get to enable a privilege on the process token through this crate.
 /// Guards are counted per privilege across the process: the first guard enables a privilege, and the last one to drop puts back the state the first one found.
 /// A privilege that was already enabled, such as SeTcbPrivilege in a service running as LocalSystem, therefore stays enabled, and a guard dropped on one thread never disables a privilege that a guard on another thread still holds.
 /// Asking for a privilege the token does not hold is not an error, as with `AdjustTokenPrivileges`: the call that needs it fails instead.
@@ -284,8 +284,8 @@ impl Drop for SharedPrivileges {
 
         if !to_disable.is_empty() {
             // The lock is still held, so no other guard can observe or change the privileges in between.
-            // UNTESTED: this may run on a thread that impersonates a user who cannot open the process token,
-            // so it restores through the token opened at acquisition; never reopen the process token here.
+            // This may run on a thread that impersonates a user who cannot open the process token,
+            // so it restores through the token opened at acquisition.
             let result = match held.token.as_mut() {
                 Some(token) => token
                     .adjust_privileges(&TokenPrivilegesAdjustment::Disable(to_disable))
@@ -478,6 +478,38 @@ mod tests {
         assert_eq!(privilege_state(name), Some(true));
 
         drop(guard);
+        assert_eq!(privilege_state(name), Some(false));
+    }
+
+    // oracle: spec https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-impersonateanonymoustoken
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn guard_dropped_while_impersonating_restores_the_privilege() {
+        use windows::Win32::System::Threading::GetCurrentThread;
+
+        let name = SE_SHUTDOWN_NAME;
+        assert_eq!(
+            privilege_state(name),
+            Some(false),
+            "the test needs SeShutdownPrivilege held and disabled in the process token"
+        );
+
+        let guard = SharedPrivileges::acquire(&[name]).unwrap();
+        assert_eq!(privilege_state(name), Some(true));
+
+        // SAFETY: FFI call with no outstanding precondition.
+        let thread = unsafe { GetCurrentThread() };
+        // SAFETY: The pseudo handle of the current thread is always valid.
+        unsafe { Security::ImpersonateAnonymousToken(thread) }.unwrap();
+        let can_open_process_token = process_token().is_ok();
+        drop(guard);
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe { Security::RevertToSelf() }.unwrap();
+
+        assert!(
+            !can_open_process_token,
+            "the test needs an identity that cannot open the process token"
+        );
         assert_eq!(privilege_state(name), Some(false));
     }
 }

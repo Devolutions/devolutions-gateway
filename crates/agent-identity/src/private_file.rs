@@ -1400,24 +1400,17 @@ mod windows_tests {
     /// enabled, which let an elevated test give a directory SYSTEM as its owner, read the directories below it while
     /// their inheritance is applied again, and take it back.
     fn with_restore_privilege<T>(operation: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-        use ::windows::Win32::Security::{
-            SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
-            TokenImpersonation,
-        };
+        use ::windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
         use win_api_wrappers::process::Process;
         use win_api_wrappers::security::privilege;
 
-        let mut token = Process::current_process()
+        let token = Process::current_process()
             .token(TOKEN_DUPLICATE | TOKEN_QUERY)?
-            .duplicate(
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_IMPERSONATE,
-                None,
-                SecurityImpersonation,
-                TokenImpersonation,
-            )?;
-        token.enable_privilege(privilege::SE_BACKUP_NAME)?;
-        token.enable_privilege(privilege::SE_RESTORE_NAME)?;
-        token.enable_privilege(privilege::SE_TAKE_OWNERSHIP_NAME)?;
+            .duplicate_with_privileges(&[
+                privilege::SE_BACKUP_NAME,
+                privilege::SE_RESTORE_NAME,
+                privilege::SE_TAKE_OWNERSHIP_NAME,
+            ])?;
         let _impersonation = token.impersonate()?;
         operation()
     }
