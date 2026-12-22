@@ -24,7 +24,7 @@ use crate::session::{ConnectionModeDetails, DisconnectInterest, DisconnectedInfo
 use crate::subscriber::SubscriberSender;
 use crate::target_addr::TargetAddr;
 use crate::token::{AssociationTokenClaims, CurrentJrl, TokenCache, TokenError};
-use crate::upstream::{self, ConnectedUpstream, UpstreamLeg};
+use crate::upstream::{self, ConnectedUpstream, SECURE_TIMEOUT, UpstreamLeg};
 
 #[derive(Debug, Error)]
 enum AuthorizationError {
@@ -398,8 +398,14 @@ async fn connect_rdp_server(
         trace!("Receiving X224 response");
 
         Some(
-            read_x224_response(&mut server_stream)
+            tokio::time::timeout(SECURE_TIMEOUT, read_x224_response(&mut server_stream))
                 .await
+                .map_err(|_| {
+                    CleanPathError::Io(io::Error::new(
+                        ErrorKind::TimedOut,
+                        "the target did not answer the X.224 connection request",
+                    ))
+                })?
                 .with_context(|| format!("read X224 response from {selected_target}"))
                 .map_err(CleanPathError::BadRequest)?,
         )
@@ -410,19 +416,141 @@ async fn connect_rdp_server(
     // Carry the resolved peer address in the error (and thus the top-level error log): the error
     // otherwise only has the target hostname, but the actual IP tells a wrong/split-horizon DNS
     // resolution apart from a target-side issue during the TLS handshake.
-    let tls_stream = crate::tls::dangerous_connect(selected_target.host().to_owned(), server_stream)
-        .await
-        .map_err(|source| CleanPathError::TlsHandshake {
-            source,
-            target_server: selected_target.clone(),
-            server_addr,
-        })?;
+    let tls_stream = tokio::time::timeout(
+        SECURE_TIMEOUT,
+        crate::tls::dangerous_connect(selected_target.host().to_owned(), server_stream),
+    )
+    .await
+    .unwrap_or_else(|_| Err(io::Error::new(ErrorKind::TimedOut, "the TLS handshake took too long")))
+    .map_err(|source| CleanPathError::TlsHandshake {
+        source,
+        target_server: selected_target.clone(),
+        server_addr,
+    })?;
 
     Ok(ConnectedRdpServer {
         tls_stream,
         server_addr,
         selected_target,
         x224_rsp,
+    })
+}
+
+/// A target connected for credential injection, with the response the client waits for.
+struct InjectedRdpServer {
+    credential_injection: CredentialInjection,
+    tls_stream: tokio_rustls::client::TlsStream<UpstreamLeg>,
+    server_addr: SocketAddr,
+    destination: TargetAddr,
+    server_public_key: Vec<u8>,
+    gateway_public_key: Vec<u8>,
+    client_security_protocol: nego::SecurityProtocol,
+    server_security_protocol: nego::SecurityProtocol,
+    response: RDCleanPathPdu,
+}
+
+/// Everything credential injection does before it answers the client's RDCleanPath request.
+async fn connect_rdp_server_for_injection(
+    conf: &Conf,
+    cleanpath_pdu: RDCleanPathPdu,
+    claims: &AssociationTokenClaims,
+    provisioning: &ProvisioningStore,
+    synthetic_kdc_registry: &SyntheticKdcRegistry,
+    agent_tunnel_handle: Option<&Arc<agent_tunnel::AgentTunnelHandle>>,
+) -> Result<InjectedRdpServer, CleanPathError> {
+    let tls_conf = conf.credssp_tls.get().context("CredSSP TLS configuration")?;
+    let gateway_hostname = conf.hostname.clone();
+
+    let x224_req = cleanpath_pdu
+        .x224_connection_pdu
+        .as_ref()
+        .context("request is missing X224 connection request PDU")
+        .map_err(CleanPathError::BadRequest)?;
+    let received_connection_request: ironrdp_pdu::x224::X224<nego::ConnectionRequest> =
+        ironrdp_core::decode(x224_req.as_bytes())
+            .context("decode X224 connection request PDU from client")
+            .map_err(CleanPathError::BadRequest)?;
+
+    let received_connection_request_protocol = received_connection_request.0.protocol;
+    let client_security_protocol = if received_connection_request_protocol.contains(nego::SecurityProtocol::HYBRID_EX) {
+        nego::SecurityProtocol::HYBRID_EX
+    } else if received_connection_request_protocol.contains(nego::SecurityProtocol::HYBRID) {
+        nego::SecurityProtocol::HYBRID
+    } else {
+        return Err(CleanPathError::BadRequest(anyhow::anyhow!(
+            "client does not support CredSSP (received {received_connection_request_protocol})"
+        )));
+    };
+
+    let token = cleanpath_pdu
+        .proxy_auth
+        .clone()
+        .context("missing token in RDCleanPath PDU")
+        .map_err(CleanPathError::BadRequest)?;
+
+    let credential_injection =
+        CredentialInjection::checkout(provisioning, synthetic_kdc_registry, claims.jti, &token, true)
+            .context("checkout credential-injection material before connecting upstream")?;
+
+    let ConnectedRdpServer {
+        tls_stream,
+        server_addr,
+        selected_target: destination,
+        x224_rsp,
+    } = connect_rdp_server(claims, cleanpath_pdu, agent_tunnel_handle).await?;
+    let x224_rsp = x224_rsp.context("RDCleanPath credential injection requires X.224")?;
+
+    let gateway_cert_chain_handle = tokio::spawn(crate::tls::get_cert_chain_for_acceptor_cached(
+        gateway_hostname,
+        tls_conf.acceptor.clone(),
+    ));
+
+    let x224_confirm: ironrdp_pdu::x224::X224<nego::ConnectionConfirm> = ironrdp_core::decode(&x224_rsp)
+        .context("decode X224 connection confirm")
+        .map_err(CleanPathError::BadRequest)?;
+    let server_security_protocol = match &x224_confirm.0 {
+        nego::ConnectionConfirm::Response { protocol, .. } => {
+            if !protocol.intersects(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX) {
+                return Err(CleanPathError::BadRequest(anyhow::anyhow!(
+                    "server selected security protocol {protocol}, which is not supported for credential injection"
+                )));
+            }
+            *protocol
+        }
+        nego::ConnectionConfirm::Failure { code } => {
+            return Err(CleanPathError::BadRequest(anyhow::anyhow!(
+                "RDP session initiation failed with code {code}"
+            )));
+        }
+    };
+
+    let server_public_key =
+        crate::tls::extract_stream_peer_public_key(&tls_stream).context("extract target server TLS public key")?;
+
+    let gateway_cert_chain = gateway_cert_chain_handle
+        .await
+        .context("Gateway certificate chain task")??;
+    let gateway_public_key = crate::tls::extract_public_key(gateway_cert_chain.first().context("no leaf")?)
+        .context("extract Gateway public key")?;
+
+    // Client CredSSP runs against the Gateway certificate chain.
+    let response = RDCleanPathPdu::new_response(
+        server_addr.to_string(),
+        x224_rsp,
+        gateway_cert_chain.iter().map(|cert| cert.to_vec()),
+    )
+    .context("couldn't build RDCleanPath response")?;
+
+    Ok(InjectedRdpServer {
+        credential_injection,
+        tls_stream,
+        server_addr,
+        destination,
+        server_public_key,
+        gateway_public_key,
+        client_security_protocol,
+        server_security_protocol,
+        response,
     })
 }
 
@@ -440,88 +568,37 @@ async fn handle_with_credential_injection(
     synthetic_kdc_registry: &SyntheticKdcRegistry,
     agent_tunnel_handle: Option<Arc<agent_tunnel::AgentTunnelHandle>>,
 ) -> anyhow::Result<()> {
-    let tls_conf = conf.credssp_tls.get().context("CredSSP TLS configuration")?;
-    let gateway_hostname = conf.hostname.clone();
+    let connected = connect_rdp_server_for_injection(
+        &conf,
+        cleanpath_pdu,
+        &claims,
+        provisioning,
+        synthetic_kdc_registry,
+        agent_tunnel_handle.as_ref(),
+    )
+    .await;
 
-    let x224_req = cleanpath_pdu
-        .x224_connection_pdu
-        .as_ref()
-        .context("request is missing X224 connection request PDU")?;
-    let received_connection_request: ironrdp_pdu::x224::X224<nego::ConnectionRequest> =
-        ironrdp_core::decode(x224_req.as_bytes()).context("decode X224 connection request PDU from client")?;
-
-    let received_connection_request_protocol = received_connection_request.0.protocol;
-    let client_security_protocol = if received_connection_request_protocol.contains(nego::SecurityProtocol::HYBRID_EX) {
-        nego::SecurityProtocol::HYBRID_EX
-    } else if received_connection_request
-        .0
-        .protocol
-        .contains(nego::SecurityProtocol::HYBRID)
-    {
-        nego::SecurityProtocol::HYBRID
-    } else {
-        anyhow::bail!(
-            "client does not support CredSSP (received {})",
-            received_connection_request.0.protocol
-        )
-    };
-
-    let token = cleanpath_pdu
-        .proxy_auth
-        .clone()
-        .context("missing token in RDCleanPath PDU")?;
-
-    let credential_injection =
-        CredentialInjection::checkout(provisioning, synthetic_kdc_registry, claims.jti, &token, true)
-            .context("checkout credential-injection material before connecting upstream")?;
-
-    let ConnectedRdpServer {
+    let InjectedRdpServer {
+        credential_injection,
         tls_stream: server_stream,
         server_addr,
-        selected_target: destination,
-        x224_rsp,
-    } = connect_rdp_server(&claims, cleanpath_pdu, agent_tunnel_handle.as_ref())
-        .await
-        .context("RDCleanPath connection failed")?;
-    let x224_rsp = x224_rsp.context("RDCleanPath credential injection requires X.224")?;
-
-    let gateway_cert_chain_handle = tokio::spawn(crate::tls::get_cert_chain_for_acceptor_cached(
-        gateway_hostname,
-        tls_conf.acceptor.clone(),
-    ));
-
-    let x224_confirm: ironrdp_pdu::x224::X224<nego::ConnectionConfirm> =
-        ironrdp_core::decode(&x224_rsp).context("decode X224 connection confirm")?;
-    let server_security_protocol = match &x224_confirm.0 {
-        nego::ConnectionConfirm::Response { protocol, .. } => {
-            if !protocol.intersects(nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX) {
-                anyhow::bail!(
-                    "server selected security protocol {protocol}, which is not supported for credential injection"
-                );
-            }
-            *protocol
-        }
-        nego::ConnectionConfirm::Failure { code } => {
-            anyhow::bail!("RDP session initiation failed with code {code}");
+        destination,
+        server_public_key,
+        gateway_public_key,
+        client_security_protocol,
+        server_security_protocol,
+        response,
+    } = match connected {
+        Ok(connected) => connected,
+        Err(error) => {
+            // Without it, the client only sees the WebSocket close.
+            send_clean_path_response(&mut client_stream, &RDCleanPathPdu::from(&error)).await?;
+            return Err(anyhow::Error::new(error).context("RDCleanPath connection failed"));
         }
     };
 
-    let server_public_key =
-        crate::tls::extract_stream_peer_public_key(&server_stream).context("extract target server TLS public key")?;
-
-    let gateway_cert_chain = gateway_cert_chain_handle.await??;
-    let gateway_public_key = crate::tls::extract_public_key(gateway_cert_chain.first().context("no leaf")?)
-        .context("extract Gateway public key")?;
-
-    // Client CredSSP runs against the Gateway certificate chain.
     trace!("Sending RDCleanPath response");
-    let rd_clean_path_rsp = RDCleanPathPdu::new_response(
-        server_addr.to_string(),
-        x224_rsp,
-        gateway_cert_chain.iter().map(|cert| cert.to_vec()),
-    )
-    .context("couldn't build RDCleanPath response")?;
-    send_clean_path_response(&mut client_stream, &rd_clean_path_rsp).await?;
+    send_clean_path_response(&mut client_stream, &response).await?;
     debug!("RDCleanPath response sent, starting CredSSP MITM");
 
     let info = SessionInfo::builder()

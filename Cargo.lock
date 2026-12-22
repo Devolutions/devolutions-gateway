@@ -9083,6 +9083,7 @@ dependencies = [
  "ironmsrpc-core",
  "ironmsrpc-server",
  "ironmsrpc-tokio",
+ "ironrdp-rdcleanpath",
  "ironsmb-async",
  "ironsmb-server",
  "ironsmb-tokio",

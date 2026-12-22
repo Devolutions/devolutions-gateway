@@ -83,7 +83,7 @@ pub(crate) fn is_kdc_proxy_scheme(scheme: &str) -> bool {
 /// URL syntax is authoritative. Values that `TargetAddr` would accept but `Url` would split
 /// differently (e.g. `tcp://dc.example/path:88`) are rejected here.
 fn parse_krb_kdc(raw: &str) -> Result<Url, InvalidKdcAddr> {
-    let url = Url::parse(raw).map_err(|_| InvalidKdcAddr::NotAUrl(raw.to_owned()))?;
+    let mut url = Url::parse(raw).map_err(|_| InvalidKdcAddr::NotAUrl(raw.to_owned()))?;
 
     let kdc_proxy = is_kdc_proxy_scheme(url.scheme());
     if !kdc_proxy && !is_supported_krb_kdc_scheme(url.scheme()) {
@@ -119,6 +119,9 @@ fn parse_krb_kdc(raw: &str) -> Result<Url, InvalidKdcAddr> {
     if url.query().is_some() || url.fragment().is_some() {
         return Err(InvalidKdcAddr::UnexpectedComponents(raw.to_owned()));
     }
+
+    // Consumers read the URL as `scheme://host:port`, where a slash would end up in the port.
+    url.set_path("");
 
     Ok(url)
 }
@@ -192,6 +195,18 @@ mod tests {
                 options.krb_kdc().expect("KDC address should be present").as_str(),
                 krb_kdc
             );
+        }
+    }
+
+    // `TargetAddr`, which the KDC connector parses the URL with, takes no path.
+    #[test]
+    fn drops_the_trailing_slash_of_a_kdc_address() {
+        for krb_kdc in ["tcp://dc.example.com:88/", "udp://[::1]:88/"] {
+            let options = parse_options(krb_kdc).expect("an empty path");
+            let url = options.krb_kdc().expect("krb_kdc").as_str();
+            assert_eq!(url, krb_kdc.trim_end_matches('/'));
+            let address = crate::target_addr::TargetAddr::parse(url, Some(88)).expect("address");
+            assert_eq!(address.port(), 88);
         }
     }
 

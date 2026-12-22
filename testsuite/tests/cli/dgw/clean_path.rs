@@ -2991,3 +2991,60 @@ async fn text_and_empty_messages_carry_nothing() -> anyhow::Result<()> {
     assert_eq!(received, b"onetwo");
     Ok(())
 }
+
+/// Sends an RDCleanPath request for an RDP session with credential injection to `port`, and returns
+/// the Gateway's answer.
+async fn injected_rdp_response(port: u16) -> anyhow::Result<ironrdp_rdcleanpath::RDCleanPathPdu> {
+    // [MS-RDPBCGR] 4.1.1, Client X.224 Connection Request, for PROTOCOL_SSL | PROTOCOL_HYBRID.
+    const CONNECTION_REQUEST: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
+
+    let (config, _gateway) = start_gateway().await?;
+    let destination = format!("127.0.0.1:{port}");
+    let token = association_token(&destination, "rdp");
+    provision_target(config.http_port(), &token, ("user", TARGET_PASSWORD), None).await?;
+    let request =
+        ironrdp_rdcleanpath::RDCleanPathPdu::new_request(CONNECTION_REQUEST.to_vec(), destination, token, None)?;
+
+    let url = format!("ws://127.0.0.1:{}/jet/rdp", config.http_port());
+    let (mut ws, _) = tokio_tungstenite::connect_async(url).await?;
+    ws.send(Message::Binary(request.to_der()?.into())).await?;
+    // Longer than the time the Gateway gives the target.
+    while let Some(message) = tokio::time::timeout(Duration::from_secs(25), ws.next()).await? {
+        match message? {
+            Message::Binary(response) => return Ok(ironrdp_rdcleanpath::RDCleanPathPdu::from_der(&response)?),
+            Message::Close(frame) => anyhow::bail!("closed without an answer: {frame:?}"),
+            _ => {}
+        }
+    }
+    anyhow::bail!("closed without an answer")
+}
+
+// oracle: reference devolutions-gateway/src/rd_clean_path.rs, the answers without injection
+#[tokio::test]
+async fn rdp_injection_reports_why_the_target_cannot_be_reached() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+
+    let response = injected_rdp_response(port).await?;
+
+    let error = response.error.context("an error")?;
+    assert!(
+        error.wsa_last_error.is_some() || error.http_status_code.is_some(),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+// oracle: reference devolutions-gateway/src/upstream.rs, SECURE_TIMEOUT
+#[tokio::test]
+async fn rdp_injection_gives_up_on_a_target_that_does_not_answer() -> anyhow::Result<()> {
+    // Connections complete in the backlog, and nothing answers them.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+
+    let response = injected_rdp_response(listener.local_addr()?.port()).await?;
+
+    let error = response.error.context("an error")?;
+    assert_eq!(error.wsa_last_error, Some(10060), "{error:?}"); // WSAETIMEDOUT
+    Ok(())
+}

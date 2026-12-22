@@ -130,6 +130,15 @@ impl LdapInjection {
         sasl
     }
 
+    fn proxy_config(&self, target_addr: &TargetAddr) -> ProxyConfig {
+        let mut config = ProxyConfig::new(self.upstream_config(target_addr));
+        config.client_sasl = Some(self.client_sasl(target_addr));
+        // A client whose connection closes cannot open another with a single-use association token:
+        // an idle session lasts as long as its WebSocket, or until the target ends it.
+        config.max_idle_time = None;
+        config
+    }
+
     fn authenticate(&self, request: &BindRequest) -> Result<(), LdapResult> {
         let Authentication::Simple(password) = &request.authentication else {
             return Err(LdapResult::new(
@@ -161,12 +170,29 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut config = ProxyConfig::new(injection.upstream_config(target_addr));
-    config.client_sasl = Some(injection.client_sasl(target_addr));
+    let config = injection.proxy_config(target_addr);
     let authenticator = |request: &BindRequest| injection.authenticate(request);
     let forward_all = |_: ironldap_tokio::connector::Direction, _: &ironldap_tokio::pdu::LdapMessage| Verdict::Forward;
 
     terminate_streams(client, target, &config, authenticator, forward_all)
         .await
         .context("LDAP relay")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_idle_client_keeps_its_connection() {
+        let injection = LdapInjection {
+            credentials: MappedCredentials::for_test("proxy", "secret"),
+            krb_kdc: None,
+            ldaps: false,
+            kdc: None,
+        };
+        let target = TargetAddr::parse("tcp://dc.example.com:389", None).expect("address");
+
+        assert_eq!(injection.proxy_config(&target).max_idle_time, None);
+    }
 }

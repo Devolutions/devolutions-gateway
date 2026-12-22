@@ -45,6 +45,7 @@ futures-util = "0.3"
 agent-tunnel-libsql.path = "../crates/agent-tunnel-libsql"
 gateway-db.path = "../crates/gateway-db"
 hex = "0.4"
+ironrdp-rdcleanpath = "0.3"
 ironssh-connector = { path = "../../ironssh/crates/ironssh-connector" }
 ironssh-tokio = { path = "../../ironssh/crates/ironssh-tokio" }
 ironsql-server = { path = "../../ironsql/crates/ironsql-server" }

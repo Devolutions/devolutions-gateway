@@ -213,7 +213,17 @@ async fn upstream_stream(stream: Box<dyn TargetIo>, https: bool, host: String) -
         return Ok(UpstreamStream::plain(stream));
     }
 
-    let tls = crate::tls::dangerous_connect(host, stream).await?;
+    let tls = tokio::time::timeout(
+        crate::upstream::SECURE_TIMEOUT,
+        crate::tls::dangerous_connect(host, stream),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the TLS handshake with the target took too long",
+        )
+    })??;
     let certificate = tls
         .get_ref()
         .1
@@ -226,6 +236,21 @@ async fn upstream_stream(stream: Box<dyn TargetIo>, https: bool, host: String) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_that_does_not_answer_the_tls_handshake_is_given_up() {
+        crate::tls::install_default_crypto_provider();
+        let (stream, _silent) = tokio::io::duplex(64 * 1024);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            upstream_stream(Box::new(stream), true, "localhost".to_owned()),
+        )
+        .await
+        .expect("no hang");
+
+        assert_eq!(result.err().map(|error| error.kind()), Some(io::ErrorKind::TimedOut));
+    }
 
     #[tokio::test]
     async fn an_idle_client_keeps_its_connection() {
