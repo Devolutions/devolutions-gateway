@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(privilege_state(name), Some(false));
     }
 
-    // oracle: spec https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-impersonateanonymoustoken
+    // oracle: mutant the last drop opens the process token again to restore the privilege
     #[test]
     #[cfg_attr(miri, ignore)]
     fn guard_dropped_while_impersonating_restores_the_privilege() {

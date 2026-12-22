@@ -302,7 +302,7 @@ mod tests {
         assert_elevated_in_session_of(&tagged, &user_token);
     }
 
-    // oracle: spec https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_linked_token
+    // oracle: spec TOKEN_LINKED_TOKEN §Remarks
     #[test]
     #[ignore = "requires LocalSystem and a UAC administrator logged on to an active session"]
     fn local_system_elevates_a_split_token_administrator() {
