@@ -29,8 +29,8 @@
     <PackageReference Include="CompareNETObjects" Version="4.82.0" />
     {{/useCompareNetObjects}}
     {{^useGenericHost}}
-    <PackageReference Include="JsonSubTypes" Version="2.0.1" />
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="JsonSubTypes" Version="2.2.0" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     {{/useGenericHost}}
       {{#useRestSharp}}
     <PackageReference Include="RestSharp" Version="112.0.0" />
@@ -50,7 +50,7 @@
       {{/useGenericHost}}
       {{^useGenericHost}}
       {{#supportsRetry}}
-    <PackageReference Include="Polly" Version="{{^netStandard}}8.1.0{{/netStandard}}{{#netStandard}}8.1.0{{/netStandard}}" />
+    <PackageReference Include="Polly" Version="{{^netStandard}}8.9.1{{/netStandard}}{{#netStandard}}8.9.1{{/netStandard}}" />
       {{/supportsRetry}}
       {{/useGenericHost}}
     {{#validatable}}
