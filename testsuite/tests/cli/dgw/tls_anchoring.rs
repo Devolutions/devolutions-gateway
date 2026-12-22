@@ -290,3 +290,59 @@ mod token {
         format!("{HEADER}.{body}.{SIGNATURE}")
     }
 }
+
+// oracle: reference rustls 0.23 src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+//
+// UNTESTED: a certificate from the Windows store. It goes through the same server configuration
+// builder, which sets the groups; the store only signs.
+#[tokio::test]
+async fn https_listener_prefers_hybrid_key_exchange() -> anyhow::Result<()> {
+    let config_handle = DgwConfig::builder().build().init()?;
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let dir = config_handle.config_dir();
+    std::fs::write(dir.join("cert.pem"), certified.cert.pem())?;
+    std::fs::write(dir.join("key.pem"), certified.signing_key.serialize_pem())?;
+    let config_path = dir.join("gateway.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&config_path)?)?;
+    let https_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        listener.local_addr()?.port()
+    };
+    let url = format!("https://127.0.0.1:{https_port}");
+    config["Listeners"]
+        .as_array_mut()
+        .context("listeners")?
+        .push(serde_json::json!({ "InternalUrl": url, "ExternalUrl": url }));
+    config["TlsCertificateFile"] = "cert.pem".into();
+    config["TlsPrivateKeyFile"] = "key.pem".into();
+    config["TlsVerifyStrict"] = false.into();
+    std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
+
+    let mut process = dgw_tokio_cmd()
+        .env("DGATEWAY_CONFIG_PATH", dir)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    wait_for_tcp_port(&mut process, https_port).await?;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certified.cert.der().clone())?;
+    let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", https_port)).await?;
+    let tls = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_rustls::TlsConnector::from(Arc::new(client)).connect("localhost".try_into()?, socket),
+    )
+    .await??;
+
+    let group = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|group| group.name());
+    assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+    Ok(())
+}

@@ -2892,3 +2892,71 @@ async fn a_target_that_never_answers_the_tls_handshake_is_reported() -> anyhow::
     assert_eq!(response["error"]["code"], 502);
     Ok(())
 }
+
+/// The group the Gateway negotiates in the `tls` security mode with a target that supports `groups`,
+/// once a byte went through the relay both ways.
+async fn negotiated_group(
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> anyhow::Result<Option<rustls::NamedGroup>> {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: groups,
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key)?;
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut tls = acceptor.accept(socket).await?;
+        let byte = tls.read_u8().await?;
+        tls.write_u8(byte).await?;
+        tls.flush().await?;
+        anyhow::Ok(
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+        )
+    });
+
+    let (config, _gateway) = start_gateway().await?;
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "tls" });
+    client.send_request(&request, b"").await?;
+    let response = client.read_response().await?;
+    anyhow::ensure!(response["error"].is_null(), "{response}");
+    client.write(b"x").await?;
+    assert_eq!(client.read_exact(1).await?, b"x");
+    tokio::time::timeout(TIMEOUT, server).await??
+}
+
+// oracle: reference rustls 0.23 src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+#[tokio::test]
+async fn tls_to_the_target_is_post_quantum_when_the_target_supports_it() -> anyhow::Result<()> {
+    let group = negotiated_group(rustls::crypto::aws_lc_rs::default_provider().kx_groups).await?;
+
+    assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+    Ok(())
+}
+
+// oracle: mutant offering only the hybrid group
+#[tokio::test]
+async fn tls_to_a_target_without_post_quantum_groups_still_works() -> anyhow::Result<()> {
+    use rustls::crypto::aws_lc_rs::kx_group;
+
+    for (group, name) in [
+        (kx_group::X25519, rustls::NamedGroup::X25519),
+        (kx_group::SECP256R1, rustls::NamedGroup::secp256r1),
+    ] {
+        assert_eq!(negotiated_group(vec![group]).await?, Some(name));
+    }
+    Ok(())
+}

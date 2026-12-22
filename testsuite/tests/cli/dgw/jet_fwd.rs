@@ -2708,3 +2708,167 @@ async fn jet_fwd_tls_sends_each_tds_packet_in_a_record_whatever_the_messages() -
     assert_eq!(target.records().await?, records_per_message(&lengths));
     Ok(())
 }
+
+/// Relays one connection to `target`, and returns the address to connect to and the key exchange
+/// group the target selects in its ServerHello (`None` for TLS 1.2, which has none there).
+async fn key_exchange_probe(
+    target: String,
+) -> anyhow::Result<(std::net::SocketAddr, tokio::sync::oneshot::Receiver<Option<u16>>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (group_tx, group_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await?;
+        let target = tokio::net::TcpStream::connect(target).await?;
+        let (mut client_read, mut client_write) = client.into_split();
+        let (mut target_read, mut target_write) = target.into_split();
+        tokio::spawn(async move {
+            // Small writes: a hybrid ClientHello is larger than a TCP segment and arrives in parts.
+            let mut chunk = [0u8; 500];
+            while let Ok(n @ 1..) = client_read.read(&mut chunk).await {
+                target_write.write_all(&chunk[..n]).await?;
+            }
+            target_write.shutdown().await
+        });
+
+        let mut head = [0u8; 5];
+        target_read.read_exact(&mut head).await?;
+        anyhow::ensure!(head[0] == 0x16, "the target starts with a TLS handshake record");
+        let mut record = vec![0u8; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        target_read.read_exact(&mut record).await?;
+        let _ = group_tx.send(server_hello_group(&record).context("malformed ServerHello")?);
+        client_write.write_all(&head).await?;
+        client_write.write_all(&record).await?;
+        tokio::io::copy(&mut target_read, &mut client_write).await?;
+        anyhow::Ok(())
+    });
+    Ok((address, group_rx))
+}
+
+/// The group of the `key_share` extension of a ServerHello (RFC 8446 §4.1.3), or `None` without one.
+/// The outer `None` stands for a malformed message.
+fn server_hello_group(message: &[u8]) -> Option<Option<u16>> {
+    fn u16_at(bytes: &[u8]) -> Option<(u16, &[u8])> {
+        let (value, rest) = bytes.split_first_chunk()?;
+        Some((u16::from_be_bytes(*value), rest))
+    }
+
+    let message = message.strip_prefix(&[2])?; // server_hello
+    let session_id_len = usize::from(*message.get(3 + 2 + 32)?);
+    let extensions = message.get(3 + 2 + 32 + 1 + session_id_len + 2 + 1..)?;
+    let Some((_, mut extensions)) = u16_at(extensions) else {
+        return Some(None);
+    };
+    while let Some((kind, rest)) = u16_at(extensions) {
+        let (len, rest) = u16_at(rest)?;
+        let (body, rest) = rest.split_at_checked(usize::from(len))?;
+        if kind == 51 {
+            return Some(Some(u16_at(body)?.0));
+        }
+        // The first handshake record may hold other messages after the ServerHello.
+        extensions = rest;
+    }
+    Some(None)
+}
+
+const X25519_MLKEM768: u16 = 0x11ec;
+
+async fn probed_group(group: tokio::sync::oneshot::Receiver<Option<u16>>) -> anyhow::Result<Option<u16>> {
+    Ok(tokio::time::timeout(TIMEOUT, group)
+        .await
+        .context("no TLS handshake with the target")??)
+}
+
+// oracle: reference rustls 0.23 src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+#[tokio::test]
+async fn tds_injection_negotiates_post_quantum_tls_with_a_strict_target() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let certificate: &'static [u8] = Vec::leak(target.certificate.clone());
+    let (probe, group) = key_exchange_probe(format!("127.0.0.1:{}", target.port)).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &probe.to_string(),
+        "tds",
+        Route::Tls { certificate },
+    )
+    .await?;
+
+    let mut config = ironsql_async::Config::new();
+    config.set_server(&format!("127.0.0.1,{}", probe.port()))?;
+    config.credentials = ironsql_async::Credentials::SqlServer {
+        username: PROXY_USERNAME.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+    };
+    config.encryption = ironsql_async::EncryptionMode::Strict;
+    let options = ironsql_async::ConnectOptions {
+        transport_is_tls: true,
+        ..ironsql_async::ConnectOptions::default()
+    };
+    tokio::time::timeout(TIMEOUT, ironsql_async::Client::connect(stream, config, options)).await??;
+
+    assert_eq!(probed_group(group).await?, Some(X25519_MLKEM768));
+    Ok(())
+}
+
+// oracle: reference rustls 0.23 src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+#[tokio::test]
+async fn winrm_injection_negotiates_post_quantum_tls_with_an_https_target() -> anyhow::Result<()> {
+    let (target, certificate) = WinRmTarget::start_https().await?;
+    let certificate: &'static [u8] = Vec::leak(certificate);
+    let (probe, group) = key_exchange_probe(target.address.to_string()).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &probe.to_string(),
+        "winrm-https",
+        Route::Tls { certificate },
+    )
+    .await?;
+
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    let mut client = tokio::time::timeout(
+        TIMEOUT,
+        ironwmi_tokio::WinRmConnector::http("gateway", credentials).connect_over(
+            ironwmi_tokio::UpstreamStream::plain(stream.into_inner()),
+            WinRmTarget::NAMESPACE,
+        ),
+    )
+    .await??;
+    tokio::time::timeout(TIMEOUT, client.query(WinRmTarget::QUERY)).await??;
+
+    assert_eq!(probed_group(group).await?, Some(X25519_MLKEM768));
+    Ok(())
+}
+
+// oracle: reference rustls 0.23 src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+#[tokio::test]
+async fn ldap_injection_negotiates_post_quantum_tls_with_an_ldaps_target() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let certificate: &'static [u8] = Vec::leak(target.certificate.clone());
+    let (probe, group) = key_exchange_probe(format!("127.0.0.1:{}", target.ldaps_port)).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &probe.to_string(),
+        "ldaps",
+        Route::Tls { certificate },
+    )
+    .await?;
+
+    let mut config = ironldap_tokio::ClientConfig::new("gateway").with_auth(ironldap_tokio::Auth::Simple {
+        name: PROXY_USERNAME.to_owned(),
+        password: PROXY_PASSWORD.to_owned(),
+    });
+    config.allow_cleartext_password = true;
+    // Only the handshake matters here: the target may refuse the account.
+    let _ = tokio::time::timeout(
+        TIMEOUT,
+        ironldap_tokio::Client::connect_with_stream(stream.into_inner(), &config),
+    )
+    .await?;
+
+    assert_eq!(probed_group(group).await?, Some(X25519_MLKEM768));
+    Ok(())
+}

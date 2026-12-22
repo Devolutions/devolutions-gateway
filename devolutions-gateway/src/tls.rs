@@ -1221,3 +1221,45 @@ pub mod thumbprint {
         }
     }
 }
+
+#[cfg(test)]
+mod key_exchange_tests {
+    use super::*;
+
+    // The two TLS legs of RDP credential injection. A certificate of the Windows store goes through
+    // the same `build_server_config`.
+    // oracle: reference rustls 0.23 src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+    #[tokio::test]
+    async fn rdp_legs_prefer_hybrid_key_exchange() {
+        install_default_crypto_provider();
+        let (certificates, private_key) =
+            crate::config::generate_self_signed_certificate("localhost").expect("certificate");
+        let config = build_server_config(
+            CertificateSource::External {
+                certificates,
+                private_key,
+            },
+            false,
+        )
+        .expect("server configuration");
+        // Smaller than the ClientHello, which therefore arrives in parts.
+        let (client, server) = tokio::io::duplex(512);
+
+        let (client, server) = tokio::join!(
+            dangerous_connect("localhost".to_owned(), client),
+            tokio_rustls::TlsAcceptor::from(Arc::new(config)).accept(server),
+        );
+
+        let client = client.expect("client handshake");
+        let server = server.expect("server handshake");
+        for group in [
+            client.get_ref().1.negotiated_key_exchange_group(),
+            server.get_ref().1.negotiated_key_exchange_group(),
+        ] {
+            assert_eq!(
+                group.map(|group| group.name()),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+        }
+    }
+}

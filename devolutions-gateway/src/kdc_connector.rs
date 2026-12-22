@@ -463,6 +463,36 @@ mod tests {
 
     use super::*;
 
+    // oracle: reference rustls 0.23 src/crypto/aws_lc_rs/mod.rs, DEFAULT_KX_GROUPS
+    #[tokio::test]
+    async fn https_kdc_proxies_are_offered_hybrid_key_exchange_first() {
+        use tokio_rustls::rustls;
+
+        crate::tls::install_default_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), socket)
+                .await
+                .expect("ClientHello");
+            start.client_hello().named_groups().map(<[_]>::to_vec)
+        });
+
+        let url = format!("https://localhost:{}/KdcProxy", addr.port())
+            .parse()
+            .expect("URL");
+        // The proxy hangs up after the ClientHello.
+        assert!(post_to_kdc_proxy(&url, b"message").await.is_err());
+
+        let groups = task.await.expect("no panic").expect("supported_groups");
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+        assert!(
+            groups.contains(&rustls::NamedGroup::X25519),
+            "classical proxies still work"
+        );
+    }
+
     /// A KDC proxy that answers one request with `status` and `reply`, and hands back the request it read.
     async fn spawn_fake_kdc_proxy(
         status: &'static str,

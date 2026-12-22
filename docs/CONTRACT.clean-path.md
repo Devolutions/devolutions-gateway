@@ -102,6 +102,9 @@ For a token whose `jet_ap` is `tds` (or its alias `mssql`), message boundaries c
 A TDS packet or SMP frame longer than 16384 bytes does not fit a record and is cut the same way, with a warning in the Gateway's log: a client of SQL Server negotiates a packet size of at most 16368 bytes with MARS, and 16384 without.
 A client stream that is not made of TDS packets ends the session.
 
+The Gateway offers the hybrid post-quantum group X25519MLKEM768 first on every TLS connection it opens or accepts, and classical groups after it, so a peer without it still connects.
+TLS 1.3 only carries that group: a TDS 7.x target selects TLS 1.2 inside PRELOGIN, and CredSSP with WinRM runs TLS 1.2, so neither is post-quantum. TDS 8.0 is.
+
 <a id="security-ldap-starttls"></a>
 ### `ldap-starttls`
 
