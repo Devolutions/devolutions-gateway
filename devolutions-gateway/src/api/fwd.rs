@@ -458,12 +458,18 @@ where
         match injection {
             FwdInjection::Tds(injection) => {
                 let strict = matches!(mode, UpstreamMode::Tls);
-                sql::relay(client_stream, connected.leg, &selected_target, injection, strict).await
+                sql::relay(client_stream, connected.leg, &selected_target, injection, strict)
+                    .await
+                    .map_err(ForwardError::Internal)
             }
             FwdInjection::Msrpc(injection) => {
                 let PreparedUpstream { session, .. } =
-                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
-                msrpc::relay(client_stream, session, &selected_target, injection).await
+                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone())
+                        .await
+                        .map_err(ForwardError::BadGateway)?;
+                msrpc::relay(client_stream, session, &selected_target, injection)
+                    .await
+                    .map_err(ForwardError::Internal)
             }
             FwdInjection::Ldap(mut injection) => {
                 // The Gateway's bind to the target runs LDAPS or StartTLS itself, as `jet_ap` says,
@@ -471,18 +477,28 @@ where
                 if matches!(mode, UpstreamMode::Tls) {
                     injection.require_ldaps();
                 }
-                ldap_injection::relay(client_stream, connected.leg, &selected_target, injection).await
+                ldap_injection::relay(client_stream, connected.leg, &selected_target, injection)
+                    .await
+                    .map_err(ForwardError::Internal)
             }
             FwdInjection::Ssh(injection) => {
-                let host_key = ssh::gateway_host_key().await?;
+                let host_key = ssh::gateway_host_key().await.map_err(ForwardError::Internal)?;
                 let PreparedUpstream { session, .. } =
-                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
-                ssh::relay(client_stream, session, injection, host_key).await
+                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone())
+                        .await
+                        .map_err(ForwardError::BadGateway)?;
+                ssh::relay(client_stream, session, injection, host_key)
+                    .await
+                    .map_err(ForwardError::Internal)
             }
             FwdInjection::Smb(injection) => {
                 let PreparedUpstream { session, .. } =
-                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone()).await?;
-                smb::relay(client_stream, session, &selected_target, injection).await
+                    upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone())
+                        .await
+                        .map_err(ForwardError::BadGateway)?;
+                smb::relay(client_stream, session, &selected_target, injection)
+                    .await
+                    .map_err(ForwardError::Internal)
             }
             FwdInjection::WinRm(mut injection) => {
                 // The Gateway terminates HTTP, so the TLS toward the target is its own.
@@ -501,7 +517,9 @@ where
                         Ok(connected.leg)
                     }
                 };
-                winrm::relay(client_stream, connected.leg, reconnect, &selected_target, injection).await
+                winrm::relay(client_stream, connected.leg, reconnect, &selected_target, injection)
+                    .await
+                    .map_err(ForwardError::Internal)
             }
         }
     };
@@ -510,11 +528,11 @@ where
         () = notify_kill.notified() => Ok(()),
     };
 
-    crate::session::remove_session_in_progress(sessions, subscriber_tx, claims.jet_aid)
-        .await
-        .map_err(ForwardError::Internal)?;
-
-    result.map_err(ForwardError::Internal)
+    // The relay's own outcome comes first: a failure to remove the session must not hide it.
+    // UNTESTED: removal fails only when the session manager is gone, which no test can bring about.
+    let removed = crate::session::remove_session_in_progress(sessions, subscriber_tx, claims.jet_aid).await;
+    result?;
+    removed.map_err(ForwardError::Internal)
 }
 
 fn validate_forward_request(claims: &AssociationTokenClaims) -> Result<(), ForwardError> {

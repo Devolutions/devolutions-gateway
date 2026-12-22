@@ -288,9 +288,11 @@ async fn run_session(
         () = notify_kill.notified() => Ok(()),
     };
 
-    crate::session::remove_session_in_progress(&ctx.sessions, &ctx.subscriber_tx, session_id).await?;
-
-    result
+    // The relay's own outcome comes first: a failure to remove the session must not hide it.
+    // UNTESTED: removal fails only when the session manager is gone, which no test can bring about.
+    let removed = crate::session::remove_session_in_progress(&ctx.sessions, &ctx.subscriber_tx, session_id).await;
+    result?;
+    removed
 }
 
 /// How the Gateway takes part in the application protocol's authentication.

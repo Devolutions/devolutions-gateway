@@ -153,34 +153,34 @@ fn load_or_generate_host_key(path: &Utf8Path) -> anyhow::Result<UserKey> {
     let key = picky::ssh::SshPrivateKey::generate_ed25519(None, None).context("generate SSH host key")?;
     let pem = key.to_string().context("encode SSH host key")?;
 
-    match create_private_file(path) {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            file.write_all(pem.as_bytes())
-                .with_context(|| format!("write SSH host key {path}"))?;
-            info!(%path, "Generated the SSH host key");
-            UserKey::from_picky(key).context("load generated SSH host key")
-        }
+    if write_private_file_if_absent(path, pem.as_bytes()).with_context(|| format!("write SSH host key {path}"))? {
+        info!(%path, "Generated the SSH host key");
+        UserKey::from_picky(key).context("load generated SSH host key")
+    } else {
         // Another process generated it first: use theirs, so every session presents one key.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let pem = std::fs::read_to_string(path).with_context(|| format!("read SSH host key {path}"))?;
-            UserKey::from_openssh(&pem, None).with_context(|| format!("parse SSH host key {path}"))
-        }
-        Err(error) => Err(anyhow::Error::new(error).context(format!("create SSH host key {path}"))),
+        let pem = std::fs::read_to_string(path).with_context(|| format!("read SSH host key {path}"))?;
+        UserKey::from_openssh(&pem, None).with_context(|| format!("parse SSH host key {path}"))
     }
 }
 
-fn create_private_file(path: &Utf8Path) -> io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+/// Creates the file at `path`, readable by its owner only on Unix, unless it exists. Returns
+/// whether it created it.
+///
+/// The file appears with all of `contents` or not at all: a reader never sees part of a key, and
+/// a crash or a full disk leaves none behind.
+fn write_private_file_if_absent(path: &Utf8Path, contents: &[u8]) -> io::Result<bool> {
+    use std::io::Write as _;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    let directory = path.parent().filter(|directory| !directory.as_str().is_empty());
+    let mut file = tempfile::NamedTempFile::new_in(directory.unwrap_or_else(|| Utf8Path::new(".")))?;
+    file.write_all(contents)?;
+    file.as_file().sync_all()?;
+
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error),
     }
-
-    options.open(path)
 }
 
 /// Runs the SSH session between `client` and the target reached through `target`.
@@ -284,6 +284,38 @@ impl ProxyFilter for InjectionFilter {
         match exit {
             ChannelExit::Status(status) => info!(channel = channel.0, status, "SSH command exited"),
             ChannelExit::Signal { signal, .. } => info!(channel = channel.0, signal, "SSH command killed by a signal"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_first_sessions_all_load_one_complete_host_key() {
+        const SESSIONS: usize = 8;
+
+        for _ in 0..20 {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let path = Utf8Path::from_path(directory.path())
+                .expect("UTF-8 path")
+                .join(HOST_KEY_FILE_NAME);
+            let barrier = std::sync::Barrier::new(SESSIONS);
+
+            std::thread::scope(|scope| {
+                let sessions: Vec<_> = (0..SESSIONS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            load_or_generate_host_key(&path).map(drop)
+                        })
+                    })
+                    .collect();
+                for session in sessions {
+                    session.join().expect("no panic").expect("a complete host key");
+                }
+            });
         }
     }
 }

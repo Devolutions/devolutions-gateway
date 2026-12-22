@@ -2501,3 +2501,69 @@ async fn ldap_injection_runs_tls_to_the_target_on_jet_fwd_tls_for_jet_ap_ldap() 
     );
     Ok(())
 }
+
+/// The code of the close frame the Gateway sends on its WebSocket at `path_and_query`, without sending anything.
+///
+/// Reads the frames itself: tungstenite reports 1014 (bad gateway) as 1002.
+async fn close_code(http_port: u16, path_and_query: &str) -> anyhow::Result<u16> {
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", http_port)).await?;
+    socket
+        .write_all(
+            format!(
+                "GET {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+
+    let read_close = async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await?);
+        }
+        anyhow::ensure!(head.starts_with(b"HTTP/1.1 101 "), "{}", String::from_utf8_lossy(&head));
+
+        loop {
+            // RFC 6455 section 5.2: a server sends unmasked frames, here short ones.
+            let opcode = socket.read_u8().await? & 0x0f;
+            let len = socket.read_u8().await?;
+            anyhow::ensure!(len < 126, "a frame longer than a control frame");
+            let mut payload = vec![0; usize::from(len)];
+            socket.read_exact(&mut payload).await?;
+            if opcode == 0x8 {
+                let code = payload.first_chunk().context("a close frame without a code")?;
+                return Ok(u16::from_be_bytes(*code));
+            }
+        }
+    };
+    tokio::time::timeout(TIMEOUT, read_close)
+        .await
+        .context("no close frame")?
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §Credential injection
+#[tokio::test]
+async fn jet_fwd_closes_with_bad_gateway_when_tls_to_an_injected_target_fails() -> anyhow::Result<()> {
+    // A target that speaks no TLS: the Gateway's handshake on /jet/fwd/tls fails.
+    let target = echo_target().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let (path, token) = provisioned_fwd_token(
+        config_handle.http_port(),
+        &target.to_string(),
+        "smb",
+        Route::Tls {
+            certificate: b"not the target",
+        },
+    )
+    .await?;
+
+    let code = close_code(
+        config_handle.http_port(),
+        &format!("/jet/fwd/{path}/{SESSION_ID}?token={token}"),
+    )
+    .await?;
+
+    assert_eq!(code, 1014, "bad gateway, as on the route without injection");
+    Ok(())
+}

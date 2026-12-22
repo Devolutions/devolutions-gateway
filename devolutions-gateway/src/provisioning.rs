@@ -68,6 +68,15 @@ struct ConnectionOptionsEntry {
     expires_at: time::OffsetDateTime,
 }
 
+/// The connection options the first checkout of a credential mapping saw, kept for the
+/// reconnects of that same provisioning generation until the token acceptance deadline.
+#[derive(Debug, Clone)]
+struct CheckedOutOptions {
+    generation: u64,
+    connection_options: TargetConnectionOptions,
+    expires_at: time::OffsetDateTime,
+}
+
 /// Two independent token-keyed stores that together provision a session.
 ///
 /// The credentials store is the encryption boundary: cleartext mappings are encrypted on the way
@@ -81,6 +90,7 @@ struct ConnectionOptionsEntry {
 pub struct ProvisioningStore {
     credentials: Arc<Mutex<HashMap<Uuid, CredentialsEntry>>>,
     connection_options: Arc<Mutex<HashMap<Uuid, ConnectionOptionsEntry>>>,
+    checked_out_options: Arc<Mutex<HashMap<Uuid, CheckedOutOptions>>>,
     cleanup_notify: Arc<Notify>,
 }
 
@@ -95,6 +105,7 @@ impl ProvisioningStore {
         Self {
             credentials: Arc::new(Mutex::new(HashMap::new())),
             connection_options: Arc::new(Mutex::new(HashMap::new())),
+            checked_out_options: Arc::new(Mutex::new(HashMap::new())),
             cleanup_notify: Arc::new(Notify::new()),
         }
     }
@@ -234,7 +245,8 @@ impl ProvisioningStore {
     /// Clone injection material for this `jti`.
     ///
     /// The first successful lookup extends retention to the token acceptance deadline so reconnects
-    /// authorized by `jet_reuse` can still inject.
+    /// authorized by `jet_reuse` can still inject, with the connection options that lookup saw
+    /// (pinned certificates and host keys, `krb_kdc`) even once those expire in their own store.
     pub(crate) fn get_mapping(&self, jti: Uuid, token: &str) -> anyhow::Result<ProvisioningEntry> {
         let now = time::OffsetDateTime::now_utc();
 
@@ -275,13 +287,35 @@ impl ProvisioningStore {
             let entries = self.connection_options.lock();
             match entries.get(&jti) {
                 Some(entry) if now < entry.expires_at => Some(entry.connection_options.clone()),
-                Some(_) => {
-                    warn!(%jti, "Provisioned connection options expired before the connection arrived");
-                    None
-                }
+                Some(_) => None,
                 None => None,
             }
         };
+        let connection_options = {
+            let mut checked_out = self.checked_out_options.lock();
+            match (connection_options, required_until) {
+                (Some(options), Some(deadline)) => {
+                    checked_out.insert(
+                        jti,
+                        CheckedOutOptions {
+                            generation,
+                            connection_options: options.clone(),
+                            expires_at: deadline,
+                        },
+                    );
+                    Some(options)
+                }
+                (options, _) => options.or_else(|| {
+                    checked_out
+                        .get(&jti)
+                        .filter(|entry| entry.generation == generation && now < entry.expires_at)
+                        .map(|entry| entry.connection_options.clone())
+                }),
+            }
+        };
+        if connection_options.is_none() && self.connection_options.lock().contains_key(&jti) {
+            warn!(%jti, "Provisioned connection options expired before the connection arrived");
+        }
 
         Ok(ProvisioningEntry {
             token,
@@ -305,6 +339,9 @@ impl ProvisioningStore {
     fn remove_expired(&self, now: time::OffsetDateTime) {
         self.credentials.lock().retain(|_, entry| now < entry.expires_at);
         self.connection_options.lock().retain(|_, entry| now < entry.expires_at);
+        self.checked_out_options
+            .lock()
+            .retain(|_, entry| now < entry.expires_at);
     }
 
     fn next_expiry(&self) -> Option<time::OffsetDateTime> {
@@ -315,7 +352,17 @@ impl ProvisioningStore {
             .values()
             .map(|entry| entry.expires_at)
             .min();
-        credentials_expiry.into_iter().chain(options_expiry).min()
+        let checked_out_expiry = self
+            .checked_out_options
+            .lock()
+            .values()
+            .map(|entry| entry.expires_at)
+            .min();
+        credentials_expiry
+            .into_iter()
+            .chain(options_expiry)
+            .chain(checked_out_expiry)
+            .min()
     }
 }
 
@@ -615,6 +662,48 @@ mod tests {
 
         store.get_mapping(jti, &token).expect("checkout");
         assert_eq!(store.connection_options_expires_at(jti), Some(options_expires_at));
+    }
+
+    #[test]
+    fn checkout_keeps_the_connection_options_it_saw_for_reconnects() {
+        let store = ProvisioningStore::new();
+        let jti = Uuid::new_v4();
+        let token = association_token(jti);
+        store
+            .insert_credentials(token.clone(), Some(mapping()), time::Duration::minutes(5))
+            .expect("insert");
+        store.insert_connection_options(jti, options(), time::Duration::minutes(5));
+        let first = store.get_mapping(jti, &token).expect("checkout");
+
+        // The options expire in their own store before the reconnect.
+        store.insert_connection_options(jti, options(), time::Duration::seconds(-1));
+        let reconnect = store.get_mapping(jti, &token).expect("reconnect");
+
+        assert!(first.connection_options.is_some());
+        assert_eq!(
+            format!("{:?}", reconnect.connection_options),
+            format!("{:?}", first.connection_options)
+        );
+    }
+
+    #[test]
+    fn a_new_provisioning_does_not_reuse_the_options_of_the_previous_one() {
+        let store = ProvisioningStore::new();
+        let jti = Uuid::new_v4();
+        let token = association_token(jti);
+        store
+            .insert_credentials(token.clone(), Some(mapping()), time::Duration::minutes(5))
+            .expect("insert");
+        store.insert_connection_options(jti, options(), time::Duration::minutes(5));
+        store.get_mapping(jti, &token).expect("checkout");
+
+        store
+            .insert_credentials(token.clone(), Some(mapping()), time::Duration::minutes(5))
+            .expect("re-provision");
+        store.insert_connection_options(jti, options(), time::Duration::seconds(-1));
+        let entry = store.get_mapping(jti, &token).expect("checkout");
+
+        assert!(entry.connection_options.is_none());
     }
 
     #[test]
