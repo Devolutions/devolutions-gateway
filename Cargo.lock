@@ -4586,6 +4586,7 @@ dependencies = [
  "ironsmb-pdu",
  "rustls",
  "rustls-native-certs 0.8.4",
+ "socket2 0.6.5",
  "tokio 1.52.3",
  "tokio-rustls",
  "tracing",
