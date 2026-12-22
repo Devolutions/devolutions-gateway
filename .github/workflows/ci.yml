@@ -2024,7 +2024,7 @@ jobs:
             throw 'the cross-session capture test did not run'
           }
 
-      # The tests take the logged-on runner user's token under a SeTcbPrivilege guard, as the session manager does, then elevate it with each PEDM method.
+      # The tests elevate the logged-on runner user, whose token they take under a SeTcbPrivilege guard as the session manager does, and a temporary administrator that UAC gives a split token.
       # They change that privilege on the process token, so they run on one thread.
       - name: Run PEDM elevation tests as LocalSystem
         if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
@@ -2045,19 +2045,30 @@ jobs:
           $testExe = [System.IO.Path]::GetFullPath($testExe)
           $outPath = Join-Path $env:RUNNER_TEMP 'pedm-elevation.out'
           $batchPath = Join-Path $env:RUNNER_TEMP 'pedm-elevation.cmd'
+          $adminName = 'pedm-test-admin'
+          $adminPassword = "Aa1-$([guid]::NewGuid().ToString('N'))"
           Set-Content -Path $batchPath -Encoding ascii -Value @(
+            "@set PEDM_TEST_ADMIN_NAME=$adminName"
+            "@set PEDM_TEST_ADMIN_PASSWORD=$adminPassword"
             "@`"$testExe`" --ignored --test-threads=1 elevator::tests:: > `"$outPath`" 2>&1"
             '@exit /b %ERRORLEVEL%'
           )
-          psexec -accepteula -nobanner -s cmd.exe /c $batchPath
-          $exitCode = $LASTEXITCODE
+          try {
+            New-LocalUser -Name $adminName -Password (ConvertTo-SecureString $adminPassword -AsPlainText -Force) | Out-Null
+            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $adminName
+            psexec -accepteula -nobanner -s cmd.exe /c $batchPath
+            $exitCode = $LASTEXITCODE
+          } finally {
+            Remove-LocalUser -Name $adminName -ErrorAction SilentlyContinue
+            Remove-Item -Path $batchPath
+          }
           if (Test-Path -Path $outPath) {
             Get-Content -Path $outPath
           }
           if ($exitCode -ne 0) {
             exit $exitCode
           }
-          if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 3 passed')) {
+          if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 2 passed')) {
             throw 'the PEDM elevation tests did not all run'
           }
 

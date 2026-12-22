@@ -120,6 +120,8 @@ impl Elevator for VirtualAccountElevator {
     /// consent.exe!CuipCreateAutomaticAdminAccount
     fn elevate_token(&self, token: &Token) -> anyhow::Result<Token> {
         // Creating the virtual account and setting a token's session ID need SeTcbPrivilege enabled on the process token.
+        // UNTESTED: the guard must cover both steps, or they fail once another component has turned the privilege off.
+        // No test runs virtual account elevation; when changing this, elevate with the VirtualAccount method as LocalSystem while SeTcbPrivilege is disabled.
         let _tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("enable SeTcbPrivilege")?;
 
         let sid = token.sid_and_attributes()?.sid;

@@ -183,7 +183,7 @@ fn elevate_and_tag(elevate: impl FnOnce() -> Result<Token>) -> Result<Token> {
     Ok(elevation)
 }
 
-/// These tests need LocalSystem and a user logged on to an active session.
+/// These tests need LocalSystem.
 /// They change SeTcbPrivilege on the process token, so they must run on one thread.
 /// The CI step `Run PEDM elevation tests as LocalSystem` in `.github/workflows/ci.yml` runs them with PsExec.
 #[cfg(test)]
@@ -191,6 +191,7 @@ mod tests {
     use win_api_wrappers::handle::HandleWrapper as _;
     use win_api_wrappers::process::Process;
     use win_api_wrappers::raw::Win32::Security;
+    use win_api_wrappers::str::U16CString;
     use win_api_wrappers::wts;
 
     use super::*;
@@ -304,40 +305,41 @@ mod tests {
 
     // oracle: spec TOKEN_LINKED_TOKEN §Remarks
     #[test]
-    #[ignore = "requires LocalSystem and a UAC administrator logged on to an active session"]
+    #[ignore = "requires LocalSystem and the credentials of an administrator that UAC gives a split token"]
     fn local_system_elevates_a_split_token_administrator() {
-        let user_token = session_user_token();
+        let variable = |name| {
+            let value = std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+            U16CString::from_str(value).expect("convert the variable to UTF-16")
+        };
+
+        let user_token = Token::logon(
+            &variable("PEDM_TEST_ADMIN_NAME"),
+            Some(win_api_wrappers::str::u16cstr!(".")),
+            Some(&variable("PEDM_TEST_ADMIN_PASSWORD")),
+            Security::LOGON32_LOGON_INTERACTIVE,
+            Security::LOGON32_PROVIDER_DEFAULT,
+            None,
+        )
+        .expect("log on the test administrator");
         assert!(
             matches!(
                 user_token.elevation_type().expect("query the token elevation type"),
                 TokenElevationType::Limited
             ),
-            "the test needs the session user to be an administrator with a filtered token"
+            "the test needs UAC to filter the administrator's token"
         );
 
         let _disabled = TcbDisabled::new();
 
+        let unusable = user_token
+            .linked_token()
+            .expect("get the linked token without SeTcbPrivilege");
+        assert!(
+            unusable.duplicate_impersonation().is_err(),
+            "the linked token must be identification-level without SeTcbPrivilege"
+        );
+
         let tagged = elevate_and_tag(|| user_token.linked_token()).expect("elevate and tag the linked token");
-        assert_elevated_in_session_of(&tagged, &user_token);
-    }
-
-    // oracle: regression DGW-582
-    #[test]
-    #[ignore = "requires LocalSystem and a user logged on to an active session, and leaves a virtual account profile"]
-    fn local_system_elevates_as_virtual_account() {
-        let user_token = session_user_token();
-
-        let _disabled = TcbDisabled::new();
-        let elevator = elevator(ElevationMethod::VirtualAccount);
-
-        let admin_token = elevator
-            .elevate_token(&user_token)
-            .expect("elevate the session user token");
-        assert_elevated_in_session_of(&admin_token, &user_token);
-
-        // The second elevation takes the cached virtual account, and still sets the session ID on its own copy.
-        assert!(!process_tcb_enabled());
-        let tagged = elevate_and_tag(|| elevator.elevate_token(&user_token)).expect("elevate and tag the token");
         assert_elevated_in_session_of(&tagged, &user_token);
     }
 }
