@@ -313,6 +313,9 @@ impl Ord for WithTtlInfo {
 
 struct SessionConnections {
     open: usize,
+    /// Whether a connection opened since the last close that renewed the reuse window: a close renews it and
+    /// counts as a disconnection once per such connection at most.
+    renews_window: bool,
     /// May include connections that are closed already: which one closes is not reported.
     notify_kill: Vec<Arc<Notify>>,
 }
@@ -368,6 +371,7 @@ impl SessionManagerTask {
 
         let connections = self.all_notify_kill.entry(id).or_insert_with(|| SessionConnections {
             open: 0,
+            renews_window: false,
             notify_kill: Vec::new(),
         });
         connections.open += 1;
@@ -377,6 +381,7 @@ impl SessionManagerTask {
 
         if let Some(interest) = disconnect_interest {
             self.disconnect_interest.insert(id, interest);
+            connections.renews_window = true;
         }
     }
 
@@ -387,7 +392,15 @@ impl SessionManagerTask {
     fn handle_remove(&mut self, id: Uuid) -> Option<SessionInfo> {
         if let Some(connections) = self.all_notify_kill.get_mut(&id) {
             connections.open -= 1;
-            if connections.open > 0 {
+            let still_open = connections.open > 0;
+
+            if std::mem::take(&mut connections.renews_window)
+                && let Some(interest) = self.disconnect_interest.get(&id).copied()
+            {
+                self.update_disconnected_info(id, interest, false);
+            }
+
+            if still_open {
                 return None;
             }
         }
@@ -396,9 +409,7 @@ impl SessionManagerTask {
 
         let _ = self.all_notify_kill.remove(&id);
 
-        if let Some(interest) = self.disconnect_interest.remove(&id) {
-            self.update_disconnected_info(id, interest, false);
-        }
+        let _ = self.disconnect_interest.remove(&id);
 
         removed_session
     }
@@ -733,7 +744,9 @@ mod tests {
         drop(second);
         assert!(manager.handle_remove(id).is_none(), "a connection is still open");
         assert!(manager.handle_get_info(id).is_some());
-        assert!(manager.handle_get_disconnected_info(id).is_none());
+        let disconnected = manager.handle_get_disconnected_info(id).expect("one closed");
+        assert!(disconnected.is_running);
+        assert_eq!(disconnected.count, 1);
 
         assert!(matches!(manager.handle_kill(id), KillResult::Success));
         assert_killed(&first).await;
