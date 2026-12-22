@@ -32,6 +32,8 @@ pub struct Proxy<A, B> {
     /// stream the Gateway runs: each message up to the TLS record size then leaves in a record of its own.
     /// Some servers require that, such as SQL Server, which reads one TDS packet per TLS record and ends the
     /// session on a record that holds part of a packet or two packets.
+    ///
+    /// For [`Protocol::Tds`] the records follow the packets themselves rather than the reads.
     #[builder(default)]
     one_record_per_client_message: bool,
 }
@@ -100,6 +102,10 @@ where
         let mut transport_b = self.transport_b;
 
         let session_id = self.session_info.id;
+        let is_tds = matches!(
+            self.session_info.application_protocol,
+            ApplicationProtocol::Known(Protocol::Tds)
+        );
         let notify_kill = Arc::new(Notify::new());
 
         crate::session::add_session_in_progress(
@@ -115,7 +121,9 @@ where
 
         let one_record_per_client_message = self.one_record_per_client_message;
         let forward_fut = async {
-            if one_record_per_client_message {
+            if one_record_per_client_message && is_tds {
+                copy_bidirectional_one_write_per_tds_packet(&mut transport_a, &mut transport_b).await
+            } else if one_record_per_client_message {
                 copy_bidirectional_one_write_per_read(&mut transport_a, &mut transport_b).await
             } else {
                 tokio::io::copy_bidirectional(&mut transport_a, &mut transport_b)
@@ -192,6 +200,115 @@ where
     };
 
     tokio::try_join!(a_to_b, b_to_a).map(|_| ())
+}
+
+/// Copies both ways, writing each TDS packet from `a` to `b` whole and flushing it before the next, however `a`
+/// splits or joins them. With MARS, the unit is the SMP frame that holds the packet.
+///
+/// A packet longer than a TLS record cannot reach the target in one record: it goes in several, with a warning.
+async fn copy_bidirectional_one_write_per_tds_packet<A, B>(a: &mut A, b: &mut B) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut a_read, mut a_write) = tokio::io::split(a);
+    let (mut b_read, mut b_write) = tokio::io::split(b);
+
+    let a_to_b = async {
+        copy_tds_packets(&mut a_read, &mut b_write).await?;
+        b_write.shutdown().await
+    };
+
+    let b_to_a = async {
+        tokio::io::copy(&mut b_read, &mut a_write).await?;
+        a_write.shutdown().await
+    };
+
+    tokio::try_join!(a_to_b, b_to_a).map(|_| ())
+}
+
+async fn copy_tds_packets(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    /// The header of a TDS packet (MS-TDS §2.2.3.1), and the part of an SMP header (MC-SMP §2.2.1) up to its length.
+    const HEADER_LEN: usize = 8;
+
+    let mut buf = vec![0u8; TLS_MAX_RECORD_PLAINTEXT];
+    let mut warned = false;
+    loop {
+        let read = read_up_to(reader, &mut buf[..HEADER_LEN]).await?;
+        if read < HEADER_LEN {
+            // The client ended: the target decides what to do with a partial packet.
+            writer.write_all(&buf[..read]).await?;
+            return writer.flush().await;
+        }
+
+        let packet_len = tds_packet_len(buf[..HEADER_LEN].try_into().expect("HEADER_LEN bytes"))?;
+        if packet_len > TLS_MAX_RECORD_PLAINTEXT && !warned {
+            warned = true;
+            warn!(
+                packet_len,
+                max = TLS_MAX_RECORD_PLAINTEXT,
+                "The client sent a TDS packet too long for one TLS record; SQL Server ends such a session: \
+                 the client must ask for a smaller packet size"
+            );
+        }
+
+        let mut filled = HEADER_LEN;
+        let mut remaining = packet_len - HEADER_LEN;
+        loop {
+            let wanted = remaining.min(buf.len() - filled);
+            let read = read_up_to(reader, &mut buf[filled..filled + wanted]).await?;
+            writer.write_all(&buf[..filled + read]).await?;
+            writer.flush().await?;
+            if read < wanted {
+                return Ok(());
+            }
+            remaining -= read;
+            if remaining == 0 {
+                break;
+            }
+            filled = 0;
+        }
+    }
+}
+
+/// The length of the TDS packet, or of the SMP frame, that starts with `header`, header included.
+fn tds_packet_len(header: [u8; 8]) -> io::Result<usize> {
+    /// The first byte of an SMP frame, which is no TDS packet type.
+    const SMP_ID: u8 = 0x53;
+    const SMP_HEADER_LEN: usize = 16;
+
+    let [first, _, len_hi, len_lo, smp_len @ ..] = header;
+    let (len, min) = if first == SMP_ID {
+        let len = u32::from_le_bytes(smp_len);
+        (usize::try_from(len).unwrap_or(usize::MAX), SMP_HEADER_LEN)
+    } else {
+        (usize::from(u16::from_be_bytes([len_hi, len_lo])), header.len())
+    };
+
+    if len < min {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the client sent something else than a TDS packet",
+        ));
+    }
+    Ok(len)
+}
+
+/// Fills `buf`, or as much of it as `reader` has before its end, and returns the length read.
+async fn read_up_to(reader: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> io::Result<usize> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]).await? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
 }
 
 /// Walks source chain and check for status codes like ECONNRESET or ECONNABORTED that we don’t consider to be actual errors

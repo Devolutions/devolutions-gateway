@@ -98,6 +98,9 @@ The Gateway does not verify the target certificate chain against any trust store
 When the token carries `cert_thumb256`, a handshake whose leaf certificate has another SHA-256 thumbprint fails with `http` 502.
 The relay carries the application protocol's plaintext; the Gateway encrypts it to the target.
 Each binary message the client sends after the one holding the request PDU reaches the target in TLS records of its own, sent before the next message is read: a message of at most 16384 bytes is one record, and a longer one is cut into records of 16384 bytes and a last shorter one. Some targets need that, such as SQL Server, which reads one TDS packet per TLS record and ends the session on a record that holds part of a packet or two packets; a client sends one such packet per message.
+For a token whose `jet_ap` is `tds` (or its alias `mssql`), message boundaries carry no meaning here either: the Gateway reads the TDS packets, or the SMP frames that hold them with MARS, and sends each in one record of its own.
+A TDS packet or SMP frame longer than 16384 bytes does not fit a record and is cut the same way, with a warning in the Gateway's log: a client of SQL Server negotiates a packet size of at most 16368 bytes with MARS, and 16384 without.
+A client stream that is not made of TDS packets ends the session.
 
 <a id="security-ldap-starttls"></a>
 ### `ldap-starttls`

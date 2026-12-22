@@ -177,7 +177,7 @@ async fn jet_fwd_tls_sends_each_message_in_records_of_its_own() -> anyhow::Resul
         "dst_hst": format!("127.0.0.1:{}", target.port),
         "exp": 9999999999u64,
         "jet_aid": SESSION_ID,
-        "jet_ap": "mssql",
+        "jet_ap": "ldaps",
         "jet_cm": "fwd",
         "jet_rec": "none",
         "jti": uuid::Uuid::new_v4().to_string(),
@@ -2648,5 +2648,63 @@ async fn winrm_injection_names_the_target_port_in_its_requests() -> anyhow::Resu
 
     let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
     assert!(head.contains(&format!("\r\nhost: {target}\r\n")), "{head}");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §security-tls
+#[tokio::test]
+async fn jet_fwd_tls_sends_each_tds_packet_in_a_record_whatever_the_messages() -> anyhow::Result<()> {
+    let tds = |len: u16| {
+        let mut packet = vec![0u8; usize::from(len)];
+        packet[0] = 0x03; // RPC
+        packet[2..4].copy_from_slice(&len.to_be_bytes());
+        packet
+    };
+    let smp = |payload: Vec<u8>| -> anyhow::Result<Vec<u8>> {
+        let mut frame = vec![0x53, 0x08, 0, 0];
+        frame.extend_from_slice(&u32::try_from(16 + payload.len())?.to_le_bytes());
+        frame.extend_from_slice(&[0; 8]);
+        frame.extend_from_slice(&payload);
+        Ok(frame)
+    };
+    let packets = [
+        tds(100),
+        tds(12_000),
+        tds(16_384),
+        smp(tds(16_368))?,
+        tds(9),
+        tds(30_000),
+        tds(8),
+    ];
+    let lengths: Vec<usize> = packets.iter().map(Vec::len).collect();
+    let stream = packets.concat();
+    let target = RecordTarget::start(stream.len())?;
+    let (config, _gateway) = start_gateway().await?;
+
+    let claims = serde_json::json!({
+        "dst_hst": format!("127.0.0.1:{}", target.port),
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": "tds",
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+        "cert_thumb256": hex::encode(sha256(&target.certificate)),
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    let url = format!(
+        "ws://127.0.0.1:{}/jet/fwd/tls/{SESSION_ID}?token={token}",
+        config.http_port()
+    );
+    let (mut ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+        .await
+        .context("WebSocket connection timed out")??;
+    // The first message ends inside a header, and others hold parts of several packets.
+    for message in std::iter::once(&stream[..3]).chain(stream[3..].chunks(5_000)) {
+        ws.send(Message::Binary(message.to_vec().into())).await?;
+    }
+
+    assert_eq!(target.records().await?, records_per_message(&lengths));
     Ok(())
 }
