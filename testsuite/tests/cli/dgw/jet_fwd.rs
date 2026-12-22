@@ -2458,6 +2458,72 @@ async fn jet_fwd_accepts_an_association_token_again_within_its_jet_reuse_window(
     Ok(())
 }
 
+/// Opens the forwarding WebSocket at `url` until the Gateway accepts it: it accepts the token again once it has
+/// seen an earlier connection end.
+async fn reconnect(url: &str) -> anyhow::Result<tokio::io::DuplexStream> {
+    let mut result = Err(anyhow::anyhow!("not tried"));
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        result = websocket(url).await;
+        if result.is_ok() {
+            break;
+        }
+    }
+    Ok(result.context("the same token on a new WebSocket")?.into_inner())
+}
+
+// A client may reconnect before the Gateway notices that the connection it lost is over.
+// oracle: mutant refusing the token while a connection is open; mutant keeping one connection per session
+#[tokio::test]
+async fn jet_fwd_accepts_a_jet_reuse_token_beside_an_open_connection_and_a_kill_closes_both() -> anyhow::Result<()> {
+    let target = echo_target().await?;
+    let (config_handle, _process, key) = start_validating_gateway().await?;
+    let http_port = config_handle.http_port();
+    let url = fwd_tcp_url(http_port, &key, target, Some(60))?;
+    echo_once(&url).await?;
+    let mut older = reconnect(&url).await?;
+
+    let mut newer = websocket(&url)
+        .await
+        .context("a new WebSocket beside an open one")?
+        .into_inner();
+
+    for stream in [&mut older, &mut newer] {
+        let mut echoed = [0u8; 4];
+        stream.write_all(b"ping").await?;
+        tokio::time::timeout(TIMEOUT, stream.read_exact(&mut echoed)).await??;
+        assert_eq!(&echoed, b"ping");
+    }
+
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let claims = serde_json::json!({
+        "exp": now + 3600,
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": now - 1,
+        "scope": "gateway.session.terminate",
+    });
+    let token =
+        picky::jose::jwt::CheckedJwtSig::new_with_cty(picky::jose::jws::JwsAlg::RS256, "SCOPE", claims).encode(&key)?;
+    reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{http_port}/jet/session/{SESSION_ID}/terminate"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    for (stream, name) in [(&mut older, "older"), (&mut newer, "newer")] {
+        let mut rest = Vec::new();
+        // How the connection ends does not matter, only that it does.
+        let _ = tokio::time::timeout(TIMEOUT, stream.read_to_end(&mut rest))
+            .await
+            .with_context(|| format!("the {name} connection outlived the kill"))?;
+    }
+    assert!(websocket(&url).await.is_err(), "a killed session cannot be resumed");
+    Ok(())
+}
+
 // oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
 #[tokio::test]
 async fn ldap_injection_runs_tls_to_the_target_on_jet_fwd_tls_for_jet_ap_ldap() -> anyhow::Result<()> {
@@ -2870,37 +2936,5 @@ async fn ldap_injection_negotiates_post_quantum_tls_with_an_ldaps_target() -> an
     .await?;
 
     assert_eq!(probed_group(group).await?, Some(X25519_MLKEM768));
-    Ok(())
-}
-
-// oracle: contract docs/CONTRACT.clean-path.md §Credential injection
-#[tokio::test]
-async fn jet_fwd_refuses_a_reusable_association_token_while_its_session_is_open() -> anyhow::Result<()> {
-    let target = echo_target().await?;
-    let (config_handle, _process, key) = start_validating_gateway().await?;
-    let url = fwd_tcp_url(config_handle.http_port(), &key, target, Some(60))?;
-    echo_once(&url).await?;
-
-    // The Gateway records the disconnection once it has seen the session end.
-    let mut second = Err(anyhow::anyhow!("not tried"));
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        second = websocket(&url).await;
-        if second.is_ok() {
-            break;
-        }
-    }
-    let mut second = second.context("the same token on a new WebSocket")?.into_inner();
-    second.write_all(b"ping").await?;
-    let mut echoed = [0u8; 4];
-    tokio::time::timeout(TIMEOUT, second.read_exact(&mut echoed)).await??;
-
-    assert!(
-        echo_once(&url).await.is_err(),
-        "a third WebSocket was accepted while the second is open"
-    );
-    second.write_all(b"pong").await?;
-    tokio::time::timeout(TIMEOUT, second.read_exact(&mut echoed)).await??;
-    assert_eq!(&echoed, b"pong");
     Ok(())
 }
