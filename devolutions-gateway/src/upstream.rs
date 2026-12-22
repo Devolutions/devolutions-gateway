@@ -346,6 +346,9 @@ pub async fn connect_upstream(
     Err(accumulated.unwrap_or_else(|| anyhow!("no target candidates available")))
 }
 
+/// How long a connected target may take to complete the TLS handshake, with what comes before it.
+pub(crate) const SECURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Optionally wrap a [`ConnectedUpstream`] in a client TLS session.
 ///
 /// When `mode` is [`UpstreamMode::Tls`] the TLS handshake uses the gateway's
@@ -367,9 +370,13 @@ pub async fn prepare_upstream(
         UpstreamMode::Tls => {
             trace!(target = %selected_target, "Establishing TLS connection with upstream");
 
-            let tls_stream = crate::tls::safe_connect(selected_target.host().to_owned(), leg, cert_thumb256)
-                .await
-                .context("TLS connect")?;
+            let tls_stream = tokio::time::timeout(
+                SECURE_TIMEOUT,
+                crate::tls::safe_connect(selected_target.host().to_owned(), leg, cert_thumb256),
+            )
+            .await
+            .context("TLS connect timed out")?
+            .context("TLS connect")?;
 
             UpstreamSession::Tls(Box::new(tls_stream))
         }

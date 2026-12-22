@@ -65,7 +65,18 @@ impl ProxyCredentialAcceptor {
 
     /// Runs one round of the exchange with the client's `token`: an NTLM message, or a SPNEGO
     /// token whose mechanism is NTLM.
+    ///
+    /// A malformed token is an error, even one the token parsers panic on.
     pub(super) fn step(&mut self, token: &[u8]) -> anyhow::Result<Step> {
+        // picky-krb unwraps while it parses the ASN.1 of a SPNEGO token.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_inner(token))).unwrap_or_else(|_| {
+            // The context may be half updated: start again if the client does.
+            self.context = None;
+            Err(anyhow::anyhow!("malformed authentication token"))
+        })
+    }
+
+    fn step_inner(&mut self, token: &[u8]) -> anyhow::Result<Step> {
         if self.context.is_none() {
             self.context = Some(self.new_context(token)?);
         }
@@ -258,4 +269,16 @@ fn accept<S: sspi::Sspi>(
         };
     }
     Ok((status, core::mem::take(&mut output[0].buffer)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_spnego_token_is_an_error_rather_than_a_panic() {
+        let mut acceptor = ProxyCredentialAcceptor::new("proxy", "secret", None).expect("acceptor");
+
+        assert!(acceptor.step(&[0x60, 0x03, 0x02, 0x01, 0x00]).is_err());
+    }
 }

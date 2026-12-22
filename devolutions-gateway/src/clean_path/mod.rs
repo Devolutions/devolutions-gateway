@@ -21,8 +21,10 @@ pub(crate) mod winrm;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use anyhow::Context as _;
+use futures::FutureExt as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 use tokio_rustls::client::TlsStream;
@@ -42,6 +44,9 @@ use crate::token::{
     AccessTokenClaims, AssociationTokenClaims, ConnectionMode, CurrentJrl, RecordingPolicy, TokenCache,
 };
 use crate::upstream::{self, ConnectedUpstream, UpstreamLeg};
+
+/// How long an unauthenticated client may take to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shared Gateway state a clean path session needs.
 pub struct CleanPathContext {
@@ -283,8 +288,10 @@ async fn run_session(
     )
     .await?;
 
+    // A panic on the client's input must still end the session below.
+    let relay = std::panic::AssertUnwindSafe(relay).catch_unwind();
     let result = tokio::select! {
-        result = relay => result,
+        result = relay => result.unwrap_or_else(|_| Err(anyhow::anyhow!("the relay panicked"))),
         () = notify_kill.notified() => Ok(()),
     };
 
@@ -333,10 +340,13 @@ async fn prepare(
     client_addr: SocketAddr,
     traffic: &mut Option<audit::TrafficItem>,
 ) -> Result<Prepared, HandshakeError> {
-    let request = pdu::read_request(client_stream).await.map_err(|error| match error {
-        pdu::ReadRequestError::Io(error) => HandshakeError::Internal(error.into()),
-        error => HandshakeError::BadRequest(error.into()),
-    })?;
+    let request = tokio::time::timeout(REQUEST_TIMEOUT, pdu::read_request(client_stream))
+        .await
+        .map_err(|_| HandshakeError::BadRequest(anyhow::anyhow!("no request within {REQUEST_TIMEOUT:?}")))?
+        .map_err(|error| match error {
+            pdu::ReadRequestError::Io(error) => HandshakeError::Internal(error.into()),
+            error => HandshakeError::BadRequest(error.into()),
+        })?;
 
     let claims = authorize(ctx, &request.token, client_addr).await?;
 
@@ -374,8 +384,12 @@ async fn prepare(
     span.record("target", selected_target.to_string());
     debug!(%selected_target, security = ?request.security, "Connected to target");
 
-    let (session, server_cert_chain, tds_prelogin_response) =
-        secure(&request, leg, &selected_target, claims.cert_thumb256.as_ref()).await?;
+    let (session, server_cert_chain, tds_prelogin_response) = tokio::time::timeout(
+        upstream::SECURE_TIMEOUT,
+        secure(&request, leg, &selected_target, claims.cert_thumb256.as_ref()),
+    )
+    .await
+    .map_err(|_| HandshakeError::Refused(anyhow::anyhow!("no answer within {:?}", upstream::SECURE_TIMEOUT)))??;
 
     let ssh_host_key = injection.as_ref().and_then(Injection::ssh_host_key);
 

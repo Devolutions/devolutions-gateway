@@ -117,6 +117,9 @@ impl WinRmInjection {
         let (domain, username) = username.split_once('\\').unwrap_or(("", username));
         let mut config = ServerConfig::with_user(username, password);
         config.computer_name = COMPUTER_NAME.to_owned();
+        // A client whose connection closes cannot open another with a single-use association token:
+        // an idle session lasts as long as its WebSocket, as for the other protocols.
+        config.idle_timeout = None;
         config.domain = domain.to_owned();
         if let Some(kdc) = &self.kdc {
             // The acceptor decrypts tickets with the service key alone: the client address only
@@ -157,7 +160,7 @@ where
 {
     let host = target_addr.host().to_owned();
     let https = injection.https;
-    let connector = WinRmConnector::http(&host, injection.target_credentials());
+    let connector = WinRmConnector::http(target_addr.as_addr(), injection.target_credentials());
     let handler = ProxyHandler::new(injection.server_config().await?, connector, AllowAll);
     // The KDC stays published while the session lasts; the credentials are not needed any more.
     let WinRmInjection { kdc: _kdc, .. } = injection;
@@ -218,4 +221,22 @@ async fn upstream_stream(stream: Box<dyn TargetIo>, https: bool, host: String) -
         .and_then(|chain| chain.first())
         .map(|certificate| certificate.to_vec());
     Ok(UpstreamStream::tls(tls, certificate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_idle_client_keeps_its_connection() {
+        let injection = WinRmInjection {
+            credentials: MappedCredentials::for_test("proxy", "secret"),
+            krb_kdc: None,
+            https: false,
+            kdc: None,
+        };
+
+        let config = injection.server_config().await.expect("server configuration");
+        assert_eq!(config.idle_timeout, None);
+    }
 }

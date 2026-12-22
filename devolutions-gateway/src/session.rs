@@ -385,7 +385,9 @@ impl SessionManagerTask {
 
         match self.all_notify_kill.get(&id) {
             Some(notify_kill) => {
-                notify_kill.notify_waiters();
+                // Each session waits once on its own Notify: the permit reaches a session that is
+                // registered but does not wait yet.
+                notify_kill.notify_one();
                 KillResult::Success
             }
             None => KillResult::NotFound,
@@ -547,7 +549,7 @@ async fn session_manager_task(
     debug!("Task is stopping; kill all running sessions");
 
     for notify_kill in manager.all_notify_kill.values() {
-        notify_kill.notify_waiters();
+        notify_kill.notify_one();
     }
 
     debug!("Task is stopping; wait for leftover messages");
@@ -638,5 +640,25 @@ impl Task for EnsureRecordingPolicyTask {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_kill_reaches_a_session_that_does_not_wait_for_it_yet() {
+        let (recordings, _recordings_rx) = crate::recording::recording_message_channel();
+        let mut manager = SessionManagerTask::init(recordings);
+        let id = Uuid::new_v4();
+        let notify_kill = Arc::new(Notify::new());
+        manager.all_notify_kill.insert(id, Arc::clone(&notify_kill));
+
+        assert!(matches!(manager.handle_kill(id), KillResult::Success));
+
+        tokio::time::timeout(Duration::from_secs(5), notify_kill.notified())
+            .await
+            .expect("the kill is not lost");
     }
 }

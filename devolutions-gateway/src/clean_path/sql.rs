@@ -232,7 +232,8 @@ impl Authenticator for ProxyCredentialAuthenticator<'_> {
             }
             LoginCredentials::Sspi(token) => match self.windows.step(token) {
                 Ok(Step::Continue(token)) => LoginDecision::SspiContinue(token),
-                Ok(Step::Done { .. }) => LoginDecision::Accept,
+                // The token proves the Gateway's identity to a client that asked for mutual authentication.
+                Ok(Step::Done { token, .. }) => LoginDecision::AcceptWithToken(token),
                 Err(error) => {
                     debug!(error = format!("{error:#}"), "Refused a TDS Windows login");
                     self.login_failed()
@@ -243,5 +244,73 @@ impl Authenticator for ProxyCredentialAuthenticator<'_> {
                 self.login_failed()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ironrdp_connector::sspi::{self, Sspi as _, SspiImpl as _};
+    use ironsql_proxy::pdu::login7::Login7;
+
+    use super::*;
+
+    #[test]
+    fn the_last_spnego_token_goes_to_the_client() {
+        let credentials = MappedCredentials::for_test("proxy", "secret");
+        let mut authenticator =
+            ProxyCredentialAuthenticator::new(&credentials, None, "gateway".to_owned()).expect("authenticator");
+
+        let mut client = sspi::Negotiate::new_client(sspi::NegotiateConfig::new(
+            Box::new(sspi::ntlm::NtlmConfig::new("CLIENT".to_owned())),
+            Some("ntlm,!kerberos".to_owned()),
+            "CLIENT".to_owned(),
+        ))
+        .expect("client");
+        let identity = sspi::Credentials::AuthIdentity(sspi::AuthIdentity {
+            username: sspi::Username::new("proxy", None).expect("username"),
+            password: "secret".to_owned().into(),
+        });
+        let mut handle = client
+            .acquire_credentials_handle()
+            .with_credential_use(sspi::CredentialUse::Outbound)
+            .with_auth_data(&identity)
+            .execute(&mut client)
+            .expect("client credentials")
+            .credentials_handle;
+
+        let mut from_gateway = Vec::new();
+        for _ in 0..4 {
+            let mut input = [sspi::SecurityBuffer::new(from_gateway, sspi::BufferType::Token)];
+            let mut output = [sspi::SecurityBuffer::new(Vec::new(), sspi::BufferType::Token)];
+            let mut builder = client
+                .initialize_security_context()
+                .with_credentials_handle(&mut handle)
+                .with_context_requirements(
+                    sspi::ClientRequestFlags::ALLOCATE_MEMORY | sspi::ClientRequestFlags::MUTUAL_AUTH,
+                )
+                .with_target_data_representation(sspi::DataRepresentation::Native)
+                .with_target_name("MSSQLSvc/gateway")
+                .with_input(&mut input)
+                .with_output(&mut output);
+            client
+                .initialize_security_context_impl(&mut builder)
+                .expect("client step")
+                .resolve_to_result()
+                .expect("client step");
+
+            let request = LoginRequest {
+                login: Box::new(Login7::default()),
+                credentials: LoginCredentials::Sspi(output[0].buffer.clone()),
+            };
+            match authenticator.authenticate(&request) {
+                LoginDecision::SspiContinue(token) => from_gateway = token,
+                LoginDecision::AcceptWithToken(token) => {
+                    assert!(!token.is_empty(), "SPNEGO ends with the acceptor's token");
+                    return;
+                }
+                _ => panic!("the login ended without the acceptor's token"),
+            }
+        }
+        panic!("the login did not end");
     }
 }

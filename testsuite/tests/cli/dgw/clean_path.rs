@@ -2852,3 +2852,43 @@ async fn tds_tls_echo_once(mut socket: TcpStream, config: Arc<rustls::ServerConf
     socket.write_all(&out).await?;
     Ok(())
 }
+
+// oracle: contract docs/CONTRACT.clean-path.md §response
+#[tokio::test]
+async fn a_client_that_sends_no_request_is_answered_instead_of_held() -> anyhow::Result<()> {
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    // The read below has a deadline of its own, shorter than the Gateway's.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let response = client
+        .read_response()
+        .await
+        .context("the Gateway holds the connection")?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 400);
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §response
+#[tokio::test]
+async fn a_target_that_never_answers_the_tls_handshake_is_reported() -> anyhow::Result<()> {
+    // Its backlog accepts the connection, and nothing answers.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (config, _gateway) = start_gateway().await?;
+
+    let mut client = Client::connect(config.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(listener.local_addr()?.port()), "security": "tls" });
+    client.send_request(&request, b"").await?;
+    // The read below has a deadline of its own, shorter than the Gateway's.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let response = client
+        .read_response()
+        .await
+        .context("the Gateway waits for the target")?;
+
+    assert_eq!(response["error"]["kind"], "http");
+    assert_eq!(response["error"]["code"], 502);
+    Ok(())
+}

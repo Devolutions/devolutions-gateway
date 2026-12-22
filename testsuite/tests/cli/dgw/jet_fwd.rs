@@ -2567,3 +2567,86 @@ async fn jet_fwd_closes_with_bad_gateway_when_tls_to_an_injected_target_fails() 
     assert_eq!(code, 1014, "bad gateway, as on the route without injection");
     Ok(())
 }
+
+// oracle: mutant whose relay task panics on a client token, which leaves its session listed
+#[tokio::test]
+async fn a_malformed_authentication_token_ends_its_session() -> anyhow::Result<()> {
+    let target = echo_target().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let mut stream = injected_fwd(http_port, &target.to_string(), "winrm-http", Route::Tcp)
+        .await?
+        .into_inner();
+
+    // An application tag with an INTEGER where SPNEGO has its mechanism.
+    let token = BASE64_STANDARD.encode([0x60, 0x03, 0x02, 0x01, 0x00]);
+    stream
+        .write_all(
+            format!(
+                "POST /wsman HTTP/1.1\r\nHost: gateway\r\nAuthorization: Negotiate {token}\r\nContent-Length: 0\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut answer = [0; 1024];
+    let _ = tokio::time::timeout(TIMEOUT, stream.read(&mut answer)).await;
+    drop(stream);
+
+    let scope = serde_json::json!({
+        "type": "scope",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+        "exp": 9999999999u64,
+        "scope": "gateway.sessions.read",
+    });
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let sessions: Vec<serde_json::Value> = client
+            .get(format!("http://127.0.0.1:{http_port}/jet/sessions"))
+            .bearer_auth(unsigned_token("SCOPE", &scope))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "still listed: {sessions:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_names_the_target_port_in_its_requests() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target = listener.local_addr()?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(config_handle.http_port(), &target.to_string(), "winrm-http", Route::Tcp).await?;
+
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    let client = tokio::spawn(async move {
+        let mut client = ironwmi_tokio::WinRmConnector::http("gateway", credentials)
+            .connect_over(
+                ironwmi_tokio::UpstreamStream::plain(stream.into_inner()),
+                WinRmTarget::NAMESPACE,
+            )
+            .await?;
+        client.query(WinRmTarget::QUERY).await
+    });
+
+    let (mut connection, _) = tokio::time::timeout(TIMEOUT, listener.accept()).await??;
+    let mut head = Vec::new();
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = tokio::time::timeout(TIMEOUT, connection.read_buf(&mut head)).await??;
+        anyhow::ensure!(read != 0, "the Gateway closed the connection before a whole request");
+    }
+    client.abort();
+
+    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    assert!(head.contains(&format!("\r\nhost: {target}\r\n")), "{head}");
+    Ok(())
+}

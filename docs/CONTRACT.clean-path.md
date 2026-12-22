@@ -69,6 +69,9 @@ An error response has `version` and `error`, and no other member.
 | `wsa` | a Windows Sockets error number for a failed connection to the target, such as 10061 for a refused connection; a failure with no socket error, such as an agent tunnel refusing the target, is `http` 502 instead |
 | `tls-alert` | the TLS alert number the target sent during the handshake |
 
+The client has 10 seconds to send its request; after that the response is the `http` 400 of a malformed one.
+A connected target has 15 seconds to complete the security mode; after that the response is the `http` 502 of a refused one.
+
 After an error response the Gateway closes the WebSocket.
 After a success response the relay starts.
 

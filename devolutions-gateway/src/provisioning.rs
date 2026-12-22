@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -91,6 +92,7 @@ pub struct ProvisioningStore {
     credentials: Arc<Mutex<HashMap<Uuid, CredentialsEntry>>>,
     connection_options: Arc<Mutex<HashMap<Uuid, ConnectionOptionsEntry>>>,
     checked_out_options: Arc<Mutex<HashMap<Uuid, CheckedOutOptions>>>,
+    next_generation: Arc<AtomicU64>,
     cleanup_notify: Arc<Notify>,
 }
 
@@ -106,6 +108,7 @@ impl ProvisioningStore {
             credentials: Arc::new(Mutex::new(HashMap::new())),
             connection_options: Arc::new(Mutex::new(HashMap::new())),
             checked_out_options: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: Arc::new(AtomicU64::new(1)),
             cleanup_notify: Arc::new(Notify::new()),
         }
     }
@@ -147,9 +150,9 @@ impl ProvisioningStore {
             .map_err(InsertError::CredentialEncryption)?;
 
         let mut credentials = self.credentials.lock();
-        let generation = credentials
-            .get(&jti)
-            .map_or(1, |entry| entry.generation.wrapping_add(1));
+        // Never reused, even once the entry it replaces is gone: the session KDC and the options of
+        // a checkout are kept by generation, and outlive the entry.
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let replaced = credentials
             .insert(
                 jti,
@@ -684,6 +687,33 @@ mod tests {
             format!("{:?}", reconnect.connection_options),
             format!("{:?}", first.connection_options)
         );
+    }
+
+    #[test]
+    fn a_provisioning_after_an_expired_one_does_not_repeat_a_generation() {
+        let store = ProvisioningStore::new();
+        let jti = Uuid::new_v4();
+        let token = association_token(jti);
+        store
+            .insert_credentials(token.clone(), Some(mapping()), time::Duration::minutes(5))
+            .expect("insert");
+        store.insert_connection_options(jti, options(), time::Duration::milliseconds(200));
+        let first = store.get_mapping(jti, &token).expect("checkout");
+        assert!(first.connection_options.is_some());
+
+        // Replaced, and the replacement expires unused.
+        store
+            .insert_credentials(token.clone(), Some(mapping()), time::Duration::milliseconds(1))
+            .expect("replace");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        store.remove_expired(time::OffsetDateTime::now_utc());
+
+        store
+            .insert_credentials(token.clone(), Some(mapping()), time::Duration::minutes(5))
+            .expect("provision again");
+        let again = store.get_mapping(jti, &token).expect("checkout");
+        assert_ne!(again.generation, first.generation);
+        assert!(again.connection_options.is_none(), "options of the first provisioning");
     }
 
     #[test]

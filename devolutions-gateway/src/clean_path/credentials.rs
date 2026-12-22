@@ -34,6 +34,16 @@ impl MappedCredentials {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn for_test(proxy_username: &str, proxy_password: &str) -> Self {
+        Self {
+            proxy_username: proxy_username.to_owned(),
+            proxy_password: SecretString::from(proxy_password.to_owned()),
+            target_username: "target".to_owned(),
+            target_password: SecretString::from("target".to_owned()),
+        }
+    }
+
     /// The proxy credential, for a protocol whose own authentication checks it (NTLM).
     pub(super) fn proxy_credential(&self) -> (&str, &str) {
         (&self.proxy_username, self.proxy_password.expose_secret())

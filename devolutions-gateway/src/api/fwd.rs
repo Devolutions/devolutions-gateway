@@ -9,6 +9,7 @@ use axum::extract::{self, ConnectInfo, State, WebSocketUpgrade};
 use axum::response::Response;
 use bytes::Bytes;
 use devolutions_gateway_task::ShutdownSignal;
+use futures::FutureExt as _;
 use tap::Pipe as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
@@ -523,8 +524,10 @@ where
             }
         }
     };
+    // A panic on the client's input must still end the session below.
+    let relay = std::panic::AssertUnwindSafe(relay).catch_unwind();
     let result = tokio::select! {
-        result = relay => result,
+        result = relay => result.unwrap_or_else(|_| Err(ForwardError::Internal(anyhow::anyhow!("the relay panicked")))),
         () = notify_kill.notified() => Ok(()),
     };
 
