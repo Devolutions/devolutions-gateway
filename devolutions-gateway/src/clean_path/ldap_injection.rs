@@ -125,7 +125,7 @@ impl LdapInjection {
         let mut sasl = ClientSasl::new(COMPUTER_NAME, domain, vec![NtlmUser::new(account, password)]);
         if let Some(kdc) = &self.kdc {
             let spn = format!("{SERVICE}/{}", target_addr.host());
-            sasl = sasl.with_kerberos(KerberosService::new(spn, kdc.acceptor_key()));
+            sasl = sasl.with_kerberos(KerberosService::new(spn, kdc.realm(), kdc.acceptor_key()), [username]);
         }
         sasl
     }
@@ -194,5 +194,41 @@ mod tests {
         let target = TargetAddr::parse("tcp://dc.example.com:389", None).expect("address");
 
         assert_eq!(injection.proxy_config(&target).max_idle_time, None);
+    }
+
+    // The client may wait for its KDC on the thread of its task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kerberos_client_of_another_realm_is_not_the_proxy_account() {
+        use super::super::session_kdc::testing::{NAMESAKE, PASSWORD, PROXY_PRINCIPAL, is_reached, serve, session_kdc};
+
+        for (principal, is_accepted) in [(PROXY_PRINCIPAL, true), (NAMESAKE, false)] {
+            let kdc = session_kdc(SERVICE, "target.example");
+            let kdc_url = serve(kdc.kdc_of(principal)).await;
+            let injection = LdapInjection {
+                credentials: MappedCredentials::for_test(PROXY_PRINCIPAL, PASSWORD),
+                krb_kdc: None,
+                ldaps: false,
+                kdc: Some(kdc),
+            };
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let (target, gateway_target) = tokio::io::duplex(64 * 1024);
+            let address = TargetAddr::parse("tcp://target.example:389", None).expect("address");
+            tokio::spawn(async move { relay(gateway, gateway_target, &address, injection).await });
+
+            let credentials = Credentials {
+                package: SspiPackage::Kerberos,
+                kdc_url: Some(kdc_url),
+                ..Credentials::new(principal.to_owned(), PASSWORD.to_owned())
+            };
+            let config = ClientConfig::new("target.example").with_auth(Auth::Sasl(credentials));
+            let login = tokio::spawn(async move {
+                ironldap_tokio::Client::connect_with_stream(client, &config)
+                    .await
+                    .map(drop)
+            });
+
+            assert_eq!(is_reached(target).await, is_accepted, "{principal}");
+            login.await.expect("no panic").expect_err("no target to bind to");
+        }
     }
 }

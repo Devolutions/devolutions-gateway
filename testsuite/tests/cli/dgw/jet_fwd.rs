@@ -1028,7 +1028,7 @@ impl ironwmi_winrm::KdcSender for KdcProxyPost {
     async fn send(&mut self, request: &sspi::NetworkRequest) -> ironwmi_winrm::Result<Vec<u8>> {
         Self::post(request)
             .await
-            .map_err(|e| ironwmi_winrm::Error::Http(e.to_string()))
+            .map_err(|e| ironwmi_winrm::Error::Http(e.to_string().into()))
     }
 }
 

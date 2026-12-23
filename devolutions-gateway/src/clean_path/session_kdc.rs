@@ -53,6 +53,12 @@ impl SessionKdc {
         self.kdc.acceptor_key().to_vec()
     }
 
+    /// The realm of the session's service and of the proxy account, for an acceptor that compares the
+    /// client with the proxy account itself.
+    pub(crate) fn realm(&self) -> &str {
+        self.kdc.realm()
+    }
+
     /// Whether `principal` (`user@REALM`, the client of a verified ticket) is the proxy account.
     pub(crate) fn is_proxy_principal(&self, principal: &str) -> bool {
         self.kdc.is_proxy_principal(principal)

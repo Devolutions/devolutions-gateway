@@ -415,6 +415,10 @@ impl CredentialInjectionKdc {
         self.acceptor_long_term_key.expose_secret()
     }
 
+    pub(crate) fn realm(&self) -> &str {
+        &self.realm
+    }
+
     /// Whether `principal` (`user@REALM`, the client of a verified ticket) is the proxy account.
     ///
     /// The realm counts: the same name in another one is someone else.

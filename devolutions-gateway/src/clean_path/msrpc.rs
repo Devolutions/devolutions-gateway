@@ -121,7 +121,7 @@ where
     let mut clients = SspiAuthenticator::new(COMPUTER_NAME, vec![injection.proxy_user()]);
     if let Some(kdc) = &injection.kdc {
         let spn = format!("{SERVICE}/{}", injection.target_host);
-        clients = clients.with_kerberos(KerberosService::with_key(&spn, kdc.acceptor_key()));
+        clients = clients.with_kerberos(KerberosService::with_key(&spn, kdc.acceptor_key()).with_realm(kdc.realm()));
     }
     // The KDC stays published while the session lasts; the credentials are not needed any more.
     let MsrpcInjection { kdc: _kdc, .. } = injection;
@@ -134,4 +134,45 @@ where
     reoriginate_streams(client, target, binder_for, inbound, &mut AllowAll)
         .await
         .context("MS-RPC relay")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The client may wait for its KDC on the thread of its task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kerberos_client_of_another_realm_is_not_the_proxy_account() {
+        use super::super::session_kdc::testing::{NAMESAKE, PASSWORD, PROXY_PRINCIPAL, is_reached, serve, session_kdc};
+
+        for (principal, is_accepted) in [(PROXY_PRINCIPAL, true), (NAMESAKE, false)] {
+            let kdc = session_kdc(SERVICE, "target.example");
+            let kdc_url = serve(kdc.kdc_of(principal)).await;
+            let injection = MsrpcInjection {
+                credentials: MappedCredentials::for_test(PROXY_PRINCIPAL, PASSWORD),
+                krb_kdc: None,
+                kdc: Some(kdc),
+                target_host: "target.example".to_owned(),
+            };
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let (target, gateway_target) = tokio::io::duplex(64 * 1024);
+            let address = TargetAddr::parse("tcp://target.example:135", None).expect("address");
+            tokio::spawn(async move { relay(gateway, gateway_target, &address, injection).await });
+
+            let mut credentials = Credentials::new(principal, PASSWORD);
+            credentials.package = AuthPackage::Kerberos;
+            credentials.kdc_url = Some(kdc_url);
+            let login = tokio::spawn(async move {
+                let interface = SyntaxId::new(ironmsrpc_tokio::pdu::Uuid::new(1, 2, 3, [4; 8]), 1, 0);
+                let config = BindConfig::new(vec![interface]).with_auth_level(AuthLevel::PKT_PRIVACY);
+                let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, "host/target.example")?;
+                let transport = ironmsrpc_tokio::StreamTransport::new(client);
+                let client = ironmsrpc_tokio::RpcClient::bind(transport, binder).await?;
+                anyhow::Ok(client.call(&interface, 0, None, b"").await?)
+            });
+
+            assert_eq!(is_reached(target).await, is_accepted, "{principal}");
+            login.await.expect("no panic").expect_err("no target to call");
+        }
+    }
 }

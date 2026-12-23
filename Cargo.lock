@@ -4572,6 +4572,7 @@ dependencies = [
  "ironsmb-core",
  "ironsmb-crypto",
  "ironsmb-pdu",
+ "picky-krb",
  "secrecy",
  "sspi",
  "tokio 1.52.3",
@@ -4861,6 +4862,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "ironmsrpc-connector",
+ "ironwmi-pdu",
  "ironwmi-wmio",
  "ironwmi-wsman",
  "picky",
