@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use base64::prelude::*;
 use futures_util::{SinkExt as _, StreamExt as _};
+use rstest::rstest;
 use testsuite::cli::{dgw_tokio_cmd, wait_for_tcp_port};
 use testsuite::dgw_config::{DgwConfig, DgwConfigHandle};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1140,10 +1141,13 @@ async fn live_ldap_injection_binds_to_the_target() -> anyhow::Result<()> {
 
 // oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
 // The client may reach the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[rstest]
+#[case::ascii("proxy-user@PROXY.TEST")]
+#[case::accented("élise@PROXY.TEST")]
 #[tokio::test(flavor = "multi_thread")]
-async fn ldap_injection_accepts_sasl_binds_with_ntlm_and_kerberos_as_the_proxy_account() -> anyhow::Result<()> {
-    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
-
+async fn ldap_injection_accepts_sasl_binds_with_ntlm_and_kerberos_as_the_proxy_account(
+    #[case] proxy_principal: &str,
+) -> anyhow::Result<()> {
     let target = LdapTarget::start().await?;
     let (config_handle, _process) = start_gateway().await?;
     let http_port = config_handle.http_port();
@@ -1152,7 +1156,7 @@ async fn ldap_injection_accepts_sasl_binds_with_ntlm_and_kerberos_as_the_proxy_a
     provision_mapping(
         http_port,
         &token,
-        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (proxy_principal, PROXY_PASSWORD),
         (LdapTarget::LOGON_NAME, TARGET_PASSWORD),
         None,
     )
@@ -1174,7 +1178,7 @@ async fn ldap_injection_accepts_sasl_binds_with_ntlm_and_kerberos_as_the_proxy_a
         let credentials = ironldap_tokio::connector::Credentials {
             package,
             kdc_url: Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy")),
-            ..ironldap_tokio::connector::Credentials::new(PROXY_PRINCIPAL.to_owned(), PROXY_PASSWORD.to_owned())
+            ..ironldap_tokio::connector::Credentials::new(proxy_principal.to_owned(), PROXY_PASSWORD.to_owned())
         };
         let config = ironldap_tokio::ClientConfig::new("127.0.0.1").with_auth(ironldap_tokio::Auth::Sasl(credentials));
         let ldap = tokio::time::timeout(

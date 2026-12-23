@@ -20,7 +20,7 @@ use devolutions_gateway_task::{ShutdownSignal, Task};
 use ironrdp_connector::sspi;
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use parking_lot::Mutex;
-use picky_asn1::restricted_string::IA5String;
+use picky_asn1::restricted_string::Utf8String;
 use picky_krb::constants::types::{NT_ENTERPRISE, NT_PRINCIPAL};
 use picky_krb::data_types::KerberosStringAsn1;
 use picky_krb::messages::{AsReq, KdcProxyMessage};
@@ -567,7 +567,7 @@ impl CredentialInjectionKdc {
         if client.name_type.0.0 != [NT_ENTERPRISE] || !self.is_proxy_principal(&name.to_string()) {
             return Ok(());
         }
-        *name = KerberosStringAsn1::from(IA5String::from_string(self.client_name.clone())?);
+        *name = KerberosStringAsn1::from(Utf8String::from_string(self.client_name.clone())?);
         client.name_type.0.0 = vec![NT_PRINCIPAL];
 
         let request = picky_asn1_der::to_vec(&request)?;

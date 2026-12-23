@@ -5133,7 +5133,7 @@ dependencies = [
 [[package]]
 name = "kdc"
 version = "0.2.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=41fbee09ce8a88570df841f871dc5a15a4f3abb6#41fbee09ce8a88570df841f871dc5a15a4f3abb6"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=1149163b141343ef0b3cfe6d2124741435d93618#1149163b141343ef0b3cfe6d2124741435d93618"
 dependencies = [
  "argon2",
  "picky-asn1",
@@ -6647,8 +6647,8 @@ dependencies = [
 
 [[package]]
 name = "picky-asn1"
-version = "0.10.2"
-source = "git+https://github.com/Devolutions/picky-rs?rev=cf9abbbac015ddbf300c44558977aab2dce120b2#cf9abbbac015ddbf300c44558977aab2dce120b2"
+version = "0.10.3"
+source = "git+https://github.com/Devolutions/picky-rs.git?rev=77ab005f988cc576bc72c7efdcefe678e3567ab6#77ab005f988cc576bc72c7efdcefe678e3567ab6"
 dependencies = [
  "oid",
  "serde",
@@ -6660,8 +6660,7 @@ dependencies = [
 [[package]]
 name = "picky-asn1-der"
 version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b55ef3db66d1c7f6b0c544fb1a3dcf31d39e72e6c1c8c7e8fe212cf03f1b9254"
+source = "git+https://github.com/Devolutions/picky-rs.git?rev=77ab005f988cc576bc72c7efdcefe678e3567ab6#77ab005f988cc576bc72c7efdcefe678e3567ab6"
 dependencies = [
  "picky-asn1",
  "serde",
@@ -8794,7 +8793,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 [[package]]
 name = "sspi"
 version = "0.24.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee#e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=1149163b141343ef0b3cfe6d2124741435d93618#1149163b141343ef0b3cfe6d2124741435d93618"
 dependencies = [
  "async-dnssd",
  "async-recursion",
@@ -11109,7 +11108,7 @@ dependencies = [
 [[package]]
 name = "winscard"
 version = "0.5.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee#e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=1149163b141343ef0b3cfe6d2124741435d93618#1149163b141343ef0b3cfe6d2124741435d93618"
 dependencies = [
  "bitflags 2.13.1",
  "crypto-bigint 0.7.12",
@@ -11430,8 +11429,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "picky-asn1-der"
-version = "0.5.8"
-source = "git+https://github.com/Devolutions/picky-rs?rev=cf9abbbac015ddbf300c44558977aab2dce120b2#cf9abbbac015ddbf300c44558977aab2dce120b2"

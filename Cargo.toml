@@ -34,12 +34,12 @@ lto = true
 [patch.crates-io]
 tracing-appender = { git = "https://github.com/CBenoit/tracing.git", rev = "42097daf92e683cf18da7639ddccb056721a796c" }
 # RFC 5958 [1] IMPLICIT publicKey tag for Ed25519 PKCS#8 v2 under AWS-LC (picky-asn1-x509 0.16 builds on these revisions).
-picky-asn1 = { git = "https://github.com/Devolutions/picky-rs", rev = "cf9abbbac015ddbf300c44558977aab2dce120b2" }
-picky-asn1-der = { git = "https://github.com/Devolutions/picky-rs", rev = "cf9abbbac015ddbf300c44558977aab2dce120b2" }
+picky-asn1 = { git = "https://github.com/Devolutions/picky-rs.git", rev = "77ab005f988cc576bc72c7efdcefe678e3567ab6" }
+picky-asn1-der = { git = "https://github.com/Devolutions/picky-rs.git", rev = "77ab005f988cc576bc72c7efdcefe678e3567ab6" }
 # Service tickets for the SPNs of every credential-injection protocol, not only TERMSRV.
-kdc = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "41fbee09ce8a88570df841f871dc5a15a4f3abb6" }
+kdc = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "1149163b141343ef0b3cfe6d2124741435d93618" }
 # Kerberos clients inside CredSSP authorized by the WinRM acceptor itself, which the ironmeta crates build on.
-sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee" }
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "1149163b141343ef0b3cfe6d2124741435d93618" }
 
 [workspace.lints.rust]
 # Declare the custom cfgs.
