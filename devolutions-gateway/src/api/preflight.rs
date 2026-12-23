@@ -213,9 +213,7 @@ pub(super) async fn post_preflight(
     if tracing::enabled!(tracing::Level::DEBUG) {
         let mut redacted_operations = operations.clone();
         for operation in &mut redacted_operations {
-            for value in operation.params.values_mut() {
-                redact_sensitive_fields(value);
-            }
+            redact_sensitive_entries(&mut operation.params);
         }
         debug!(operations = ?redacted_operations, "Preflight operations");
     }
@@ -468,19 +466,13 @@ fn from_params<T: de::DeserializeOwned>(params: serde_json::Map<String, serde_js
 
 /// Redacts sensitive fields in JSON values.
 ///
-/// This function recursively traverses a JSON value and replaces any field
-/// with a key name of "password" with the string "***REDACTED***".
+/// This function recursively traverses a JSON value and replaces any field with a key name of "password"
+/// or "token" (a token authorizes whoever holds it) with the string "***REDACTED***", as well as what
+/// follows the host in "krb_kdc", since the path of a KDC proxy may hold a token.
 fn redact_sensitive_fields(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
-            for (key, val) in map.iter_mut() {
-                if key.eq_ignore_ascii_case("password") {
-                    *val = serde_json::Value::String("***REDACTED***".to_owned());
-                } else {
-                    // Recursively redact nested objects and arrays.
-                    redact_sensitive_fields(val);
-                }
-            }
+            redact_sensitive_entries(map);
         }
         serde_json::Value::Array(arr) => {
             for item in arr {
@@ -489,6 +481,32 @@ fn redact_sensitive_fields(value: &mut serde_json::Value) {
         }
         _ => {
             // Nothing to redact in primitives (String, Number, Bool, Null).
+        }
+    }
+}
+
+/// [`redact_sensitive_fields`] for the entries of an object.
+fn redact_sensitive_entries(map: &mut serde_json::Map<String, serde_json::Value>) {
+    const REDACTED: &str = "***REDACTED***";
+
+    for (key, val) in map.iter_mut() {
+        if key.eq_ignore_ascii_case("password") || key.eq_ignore_ascii_case("token") {
+            *val = serde_json::Value::String(REDACTED.to_owned());
+        } else if key.eq_ignore_ascii_case("krb_kdc") {
+            let shown = val.as_str().and_then(|raw| url::Url::parse(raw).ok()).and_then(|url| {
+                let host = url.host_str()?;
+                let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+                let rest = if matches!(url.path(), "" | "/") {
+                    ""
+                } else {
+                    "/***REDACTED***"
+                };
+                Some(format!("{}://{host}{port}{rest}", url.scheme()))
+            });
+            *val = serde_json::Value::String(shown.unwrap_or_else(|| REDACTED.to_owned()));
+        } else {
+            // Recursively redact nested objects and arrays.
+            redact_sensitive_fields(val);
         }
     }
 }
@@ -531,6 +549,22 @@ mod tests {
             {"username": "user1", "password": "***REDACTED***"},
             {"username": "user2", "password": "***REDACTED***"}
         ])
+    )]
+    #[case::token(
+        serde_json::json!({"token": "header.claims.signature", "time_to_live": 300}),
+        serde_json::json!({"token": "***REDACTED***", "time_to_live": 300})
+    )]
+    #[case::kdc_proxy(
+        serde_json::json!({"connection_options": {"krb_kdc": "https://gateway.example:7171/jet/KdcProxy/token"}}),
+        serde_json::json!({"connection_options": {"krb_kdc": "https://gateway.example:7171/***REDACTED***"}})
+    )]
+    #[case::kdc(
+        serde_json::json!({"connection_options": {"krb_kdc": "tcp://dc.example:88"}}),
+        serde_json::json!({"connection_options": {"krb_kdc": "tcp://dc.example:88"}})
+    )]
+    #[case::malformed_kdc(
+        serde_json::json!({"krb_kdc": "user:secret"}),
+        serde_json::json!({"krb_kdc": "***REDACTED***"})
     )]
     fn test_redact_sensitive_fields(#[case] mut input: serde_json::Value, #[case] expected: serde_json::Value) {
         redact_sensitive_fields(&mut input);

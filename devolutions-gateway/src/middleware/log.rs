@@ -23,12 +23,10 @@ pub async fn log_middleware(request: Request<Body>, next: Next) -> Result<Respon
         uri_path
     };
 
-    let span = if uri_path.len() > 512 {
-        // Truncate long URI to keep log readable and prevent fast growing log file
-        info_span!("request", %method, path = %&uri_path[..512])
-    } else {
-        info_span!("request", %method, path = %uri_path)
-    };
+    // Truncate long URI to keep log readable and prevent fast growing log file. A path may hold UTF-8, so
+    // the cut falls on a character boundary.
+    let uri_path = &uri_path[..uri_path.floor_char_boundary(512)];
+    let span = info_span!("request", %method, path = %uri_path);
 
     async move {
         let start_time = Instant::now();

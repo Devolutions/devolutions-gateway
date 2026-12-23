@@ -2295,6 +2295,43 @@ async fn winrm_injection_queries_an_https_target_through_jet_fwd_tls() -> anyhow
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+#[tokio::test]
+async fn winrm_injection_refuses_an_https_target_whose_certificate_is_not_the_token_s() -> anyhow::Result<()> {
+    let (target, _certificate) = WinRmTarget::start_https().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let stream = injected_fwd(
+        config_handle.http_port(),
+        &target.address.to_string(),
+        "winrm-https",
+        Route::Tls {
+            certificate: b"another certificate",
+        },
+    )
+    .await?;
+
+    let mut credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+    credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    let answer = tokio::time::timeout(TIMEOUT, async {
+        ironwmi_tokio::WinRmConnector::http("gateway", credentials)
+            .connect_over(
+                ironwmi_tokio::UpstreamStream::plain(stream.into_inner()),
+                WinRmTarget::NAMESPACE,
+            )
+            .await?
+            .query(WinRmTarget::QUERY)
+            .await
+    })
+    .await
+    .context("the query must fail rather than wait")?;
+
+    assert!(
+        answer.is_err(),
+        "the Gateway must not send the target credential to a target with another certificate"
+    );
+    Ok(())
+}
+
 // oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
 #[tokio::test]
 async fn ldap_injection_binds_to_an_ldaps_target_through_jet_fwd_tls() -> anyhow::Result<()> {

@@ -122,10 +122,7 @@ pub async fn handle(
             if let Some(traffic) = traffic {
                 traffic.finish(&ctx.traffic_audit_handle, audit::Outcome::from_handshake_error(&error));
             }
-            pdu::write_pdu(&mut client_stream, &error.response())
-                .await
-                .context("send clean path error response")?;
-            return Err(anyhow::Error::new(error).context("clean path handshake failed"));
+            return Err(refuse(&mut client_stream, error).await);
         }
     };
 
@@ -267,6 +264,27 @@ pub async fn handle(
     traffic.finish(&ctx.traffic_audit_handle, outcome);
 
     result
+}
+
+/// Tells the client why the handshake failed, and returns the failure to report.
+///
+/// A client that left cannot be told, which must not hide the failure itself.
+async fn refuse(client_stream: impl AsyncWrite + Unpin, error: HandshakeError) -> anyhow::Error {
+    if let Err(write_error) = pdu::write_pdu(client_stream, &error.response()).await {
+        debug!(
+            error = format!("{write_error:#}"),
+            "Failed to send the clean path error response"
+        );
+    }
+    anyhow::Error::new(error).context("clean path handshake failed")
+}
+
+/// The digest `thumbprint` stands for.
+pub(crate) fn certificate_digest(thumbprint: &Sha256Thumbprint) -> [u8; 32] {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(thumbprint.as_str(), &mut digest)
+        .expect("INVARIANT: a Sha256Thumbprint is 64 hexadecimal digits");
+    digest
 }
 
 /// Registers the session for its lifetime, so it is listed and can be killed, and runs `relay`.
@@ -455,7 +473,7 @@ async fn prepare_injection(
     }
 
     if winrm::injects(&claims.jet_ap) {
-        let injection = winrm::WinRmInjection::from_entry(
+        let mut injection = winrm::WinRmInjection::from_entry(
             &entry,
             &claims.jet_ap,
             &ctx.synthetic_kdc_registry,
@@ -463,6 +481,7 @@ async fn prepare_injection(
             first_target(claims)?,
         )
         .map_err(HandshakeError::Internal)?;
+        injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
         return Ok(Injection::WinRm(injection));
     }
 
@@ -486,9 +505,10 @@ async fn prepare_injection(
     }
 
     if sql::injects(&claims.jet_ap) {
-        let injection =
+        let mut injection =
             sql::TdsInjection::from_entry(&entry, &ctx.synthetic_kdc_registry, claims.jti, first_target(claims)?)
                 .map_err(HandshakeError::Internal)?;
+        injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
         return Ok(Injection::Tds(injection));
     }
 
@@ -753,5 +773,25 @@ impl AsyncWrite for TargetSession {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
         dispatch!(self, stream => stream.poll_shutdown(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // oracle: mutant returning the failure to answer instead of the failure of the handshake
+    #[tokio::test]
+    async fn a_client_that_left_does_not_hide_why_its_handshake_failed() {
+        let (stream, client) = tokio::io::duplex(1024);
+        drop(client);
+
+        let error = refuse(
+            stream,
+            HandshakeError::Connect(anyhow::anyhow!("no route to the target")),
+        )
+        .await;
+
+        assert!(format!("{error:#}").contains("no route to the target"), "{error:#}");
     }
 }

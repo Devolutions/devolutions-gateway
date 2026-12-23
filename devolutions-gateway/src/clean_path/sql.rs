@@ -87,11 +87,7 @@ impl TdsInjection {
         thumbprint: Option<&crate::tls::thumbprint::Sha256Thumbprint>,
     ) {
         if self.certificate_sha256.is_none() {
-            self.certificate_sha256 = thumbprint.and_then(|thumbprint| {
-                let mut sha256 = [0; 32];
-                hex::decode_to_slice(thumbprint.as_str(), &mut sha256).ok()?;
-                Some(sha256)
-            });
+            self.certificate_sha256 = thumbprint.map(super::certificate_digest);
         }
     }
 

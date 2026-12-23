@@ -145,6 +145,7 @@ When the provisioning store holds a credential mapping for the token's `jti`, an
 The response then has `credential_injection` `true` and no `server_cert_chain`.
 When the provisioning store holds a mapping for a `jet_ap` for which the Gateway does not inject credentials, the handshake fails with `http` 403 rather than connect without injection.
 The provisioned connection option `krb_kdc`, which the sections below use as the KDC for Kerberos, is either a KDC (`tcp://host:port` or `udp://host:port`) or a KDC proxy URL ([MS-KKDCP], `http://` or `https://`, such as `https://dc.example.com/KdcProxy`), to which the Gateway posts its Kerberos messages.
+A KDC proxy that answers with a redirect fails the login: the messages go to the provisioned URL only.
 
 <a id="session-kdc"></a>
 Where a section below says that the client may use Kerberos, it does so as the proxy account with tickets from a KDC of the session's own, as for RDP credential injection.
@@ -191,14 +192,14 @@ The client logs in with the proxy credential, either with SQL Server authenticat
 The session's KDC issues tickets for `MSSQLSvc/<host>:<port>` and `MSSQLSvc/<host>`, with the destination's host as given and in lower case.
 Any other login fails with error 18456, and the Gateway closes the connection.
 On an accepted login the Gateway logs in to the target over the connection it opened before the response, encrypting the whole connection.
-When the provisioned connection option `tls_certificate_sha256` is present (the SHA-256 of the target certificate's DER, as 64 hexadecimal digits), the target must present exactly that certificate and the login fails otherwise; without it, the Gateway does not verify the target certificate.
+When the provisioned connection option `tls_certificate_sha256` is present (the SHA-256 of the target certificate's DER, as 64 hexadecimal digits), the target must present exactly that certificate and the login fails otherwise; without it, the token's `cert_thumb256` pins the certificate the same way, and without either the Gateway does not verify the target certificate.
 It uses Windows authentication when the target credential's username names a domain (`DOMAIN\user` or `user@realm`), Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present and NTLM otherwise, and SQL Server authentication otherwise.
 The client's database, language, application name and packet size apply to that login.
 When that login fails, the client gets error 18456, with the target's message when the target sent one, and the Gateway closes the connection.
 
 Requests and responses then go through as on a direct connection.
 
-On the [forwarding routes](#fwd-injection), on `/jet/fwd/tcp` the Gateway's login to the target negotiates encryption in PRELOGIN; on `/jet/fwd/tls` it is a TDS 8.0 strict connection, TLS first, pinned to `tls_certificate_sha256` or else to the token's `cert_thumb256`.
+On the [forwarding routes](#fwd-injection), on `/jet/fwd/tcp` the Gateway's login to the target negotiates encryption in PRELOGIN; on `/jet/fwd/tls` it is a TDS 8.0 strict connection, TLS first.
 
 <a id="ldap-injection"></a>
 ### LDAP
@@ -217,7 +218,7 @@ The target login depends on the target credential's username:
 - Any other username (`DOMAIN\user`, `user@realm` or `user`) binds with SASL `GSS-SPNEGO`: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise; over LDAPS for `ldaps`, and over plain LDAP with a sealing security layer for `ldap`.
 - On `/jet/fwd/tls` the Gateway's bind uses LDAPS whatever `jet_ap` says, since that route promises TLS to the target.
 
-The Gateway does not verify the target certificate.
+The Gateway does not verify the target certificate, even with `tls_certificate_sha256` or `cert_thumb256`.
 Requests and responses then go through as on a direct connection.
 On the [forwarding routes](#fwd-injection) the client speaks plain LDAP inside the WebSocket on both routes, and the target login uses TLS as `jet_ap` says.
 
@@ -246,7 +247,8 @@ The client may also use CredSSP ([MS-CSSP]), in TLS with a certificate the Gatew
 Any other authentication gets HTTP 401, as from a WinRM server.
 
 The Gateway forwards each request on its own connection to the target, authenticated with the target credential: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise.
-For `winrm-http` it uses HTTP with message encryption; for `winrm-https` it runs TLS with the target, without verifying the target certificate, and binds the authentication to that certificate.
+For `winrm-http` it uses HTTP with message encryption; for `winrm-https` it runs TLS with the target and binds the authentication to the target certificate, which must be the one that the provisioned connection option `tls_certificate_sha256`, or else the token's `cert_thumb256`, names; without either, the Gateway does not verify it.
+With another certificate the Gateway sends nothing more to the target, and the client's request fails.
 The first connection is the one the Gateway opened before the response.
 When the target closes it, as WinRM does with idle connections, the Gateway opens another to the same target, counted in the same traffic event.
 On the [forwarding routes](#fwd-injection) the client speaks WinRM over HTTP inside the WebSocket on both routes; on `/jet/fwd/tls` the Gateway runs TLS with the target as for `winrm-https`.

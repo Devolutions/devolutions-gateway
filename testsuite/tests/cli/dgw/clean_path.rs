@@ -811,6 +811,42 @@ async fn tds_injection_refuses_a_target_whose_certificate_is_not_the_pinned_one(
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §tds-injection
+#[tokio::test]
+async fn tds_injection_refuses_a_target_whose_certificate_is_not_the_token_s() -> anyhow::Result<()> {
+    let target = TdsTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "tds");
+    let mut parts = token.split('.').map(str::to_owned).collect::<Vec<_>>();
+    let mut claims: serde_json::Value = serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(&parts[1])?)?;
+    claims["cert_thumb256"] = hex::encode(sha256(b"another certificate")).into();
+    parts[1] = BASE64_URL_SAFE_NO_PAD.encode(claims.to_string());
+    let token = parts.join(".");
+    provision_target(http_port, &token, (TARGET_USERNAME, TARGET_PASSWORD), None).await?;
+
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    client.read_response().await?;
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        ironsql_tokio::Client::connect_over(client.into_stream(), tds_config(PROXY_PASSWORD)),
+    )
+    .await
+    .context("TDS login timed out")?;
+
+    assert!(
+        result.is_err(),
+        "the Gateway must not log in to a target with another certificate"
+    );
+    Ok(())
+}
+
 /// Logs in through the Gateway to `target`, with its certificate pinned to `thumbprint`.
 async fn tds_login_with_pin(
     target: &TdsTarget,

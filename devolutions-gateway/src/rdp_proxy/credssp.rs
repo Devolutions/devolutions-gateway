@@ -310,6 +310,9 @@ where
             break;
         };
 
+        // The hint of the early user authorization result knows its length before any byte.
+        let fixed_length = next_pdu_hint.find_size(&[]).is_ok_and(|size| size.is_some());
+        let next_pdu_hint = if fixed_length { next_pdu_hint } else { &TsRequestHint };
         let pdu = framed.read_by_hint(next_pdu_hint).await.context("read frame by hint")?;
 
         if let Some(next_request) = sequence.decode_server_message(&pdu)? {
@@ -320,6 +323,28 @@ where
     }
 
     Ok(())
+}
+
+/// Finds the length of a TSRequest ([MS-CSSP] 2.2.1).
+///
+/// The hints of the CredSSP sequences wait for more bytes when these cannot start a TSRequest, so a peer
+/// that sends anything else would have the Gateway keep all of it until the login times out.
+///
+/// [MS-CSSP]: https://learn.microsoft.com/openspecs/windows_protocols/ms-cssp/
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TsRequestHint;
+
+impl ironrdp_pdu::PduHint for TsRequestHint {
+    fn find_size(&self, bytes: &[u8]) -> ironrdp_core::DecodeResult<Option<(bool, usize)>> {
+        /// The SEQUENCE tag, and the longest form of the length sspi-rs reads: three bytes.
+        const MAX_HEADER_LEN: usize = 4;
+
+        match sspi::credssp::TsRequest::read_length(bytes) {
+            Ok(length) => Ok(Some((true, length))),
+            Err(_) if bytes.len() < MAX_HEADER_LEN => Ok(None),
+            Err(error) => Err(ironrdp_core::other_err!("TsRequestHint", source: error)),
+        }
+    }
 }
 
 async fn resolve_server_generator(
@@ -476,12 +501,13 @@ where
         )?;
 
         loop {
-            let Some(next_pdu_hint) = sequence.next_pdu_hint()? else {
+            // The client sends TSRequests only.
+            if sequence.next_pdu_hint()?.is_none() {
                 break;
-            };
+            }
 
             let pdu = framed
-                .read_by_hint(next_pdu_hint)
+                .read_by_hint(&TsRequestHint)
                 .await
                 .map_err(|e| ironrdp_connector::custom_err!("read frame by hint", e))?;
 
@@ -562,6 +588,80 @@ mod tests {
         CredentialInjection::from_provisioned(jti, entry, true)
             .expect("prepared")
             .register_if_kerberos(&SyntheticKdcRegistry::new(), 1)
+    }
+
+    /// A peer that sends 1 MiB of something else than CredSSP, then waits.
+    fn talkative_peer() -> tokio::io::DuplexStream {
+        let (stream, mut peer) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = peer.write_all(&vec![0x41; 1024 * 1024]).await;
+            std::future::pending::<()>().await;
+        });
+        stream
+    }
+
+    // oracle: spec MS-CSSP §2.2.1, a TSRequest is a DER SEQUENCE
+    #[tokio::test]
+    async fn a_client_that_does_not_speak_credssp_is_refused_at_once() {
+        let mut framed = ironrdp_tokio::TokioFramed::new(talkative_peer());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            perform_credssp_as_server(
+                &mut framed,
+                "127.0.0.1:50000".parse().expect("address"),
+                vec![0; 32],
+                nego::SecurityProtocol::HYBRID,
+                &kerberos_injection(),
+                &KdcConnector::new(Uuid::new_v4(), None, None),
+            ),
+        )
+        .await
+        .expect("no wait for the end of a message that never started");
+
+        assert!(result.is_err());
+    }
+
+    // oracle: spec MS-CSSP §2.2.1, a TSRequest is a DER SEQUENCE
+    #[tokio::test]
+    async fn a_target_that_does_not_speak_credssp_is_refused_at_once() {
+        let jti = Uuid::new_v4();
+        let store = ProvisioningStore::new();
+        let credential = || CleartextAppCredential::UsernamePassword {
+            username: "user".to_owned(),
+            password: SecretString::from("pwd"),
+        };
+        store
+            .insert_credentials(
+                association_token(jti),
+                Some(CleartextAppCredentialMapping {
+                    proxy: credential(),
+                    target: credential(),
+                }),
+                time::Duration::minutes(5),
+            )
+            .expect("credentials");
+        let injection = CredentialInjection::from_provisioned(jti, store.take(jti).expect("entry"), false)
+            .expect("prepared")
+            .register_if_kerberos(&SyntheticKdcRegistry::new(), 1);
+        let mut framed = ironrdp_tokio::TokioFramed::new(talkative_peer());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            perform_credssp_as_client(
+                &mut framed,
+                "target.example".to_owned(),
+                vec![0; 32],
+                nego::SecurityProtocol::HYBRID,
+                &injection,
+                false,
+                &KdcConnector::new(jti, None, None),
+            ),
+        )
+        .await
+        .expect("no wait for the end of a message that never started");
+
+        assert!(result.is_err());
     }
 
     #[test]

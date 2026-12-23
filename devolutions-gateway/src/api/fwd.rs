@@ -392,10 +392,10 @@ fn checkout_injection(
                 .map_err(HttpError::internal().err())?,
         )
     } else if winrm::injects(&claims.jet_ap) {
-        FwdInjection::WinRm(
-            WinRmInjection::from_entry(&entry, &claims.jet_ap, registry, claims.jti, targets.first())
-                .map_err(HttpError::internal().err())?,
-        )
+        let mut injection = WinRmInjection::from_entry(&entry, &claims.jet_ap, registry, claims.jti, targets.first())
+            .map_err(HttpError::internal().err())?;
+        injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
+        FwdInjection::WinRm(injection)
     } else {
         FwdInjection::Msrpc(
             MsrpcInjection::from_entry(&entry, registry, claims.jti, targets.first())

@@ -323,6 +323,9 @@ impl KdcConnector {
     }
 }
 
+/// The largest reply taken from a KDC proxy: the largest one taken from a KDC, and room for its envelope.
+const MAX_KDC_PROXY_REPLY_LEN: usize = 128 * 1024;
+
 /// Posts a `KDC-PROXY-MESSAGE` to a KDC proxy ([MS-KKDCP] 2.2.1) and returns the one it answers.
 ///
 /// [MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/
@@ -332,26 +335,41 @@ async fn post_to_kdc_proxy(url: &url::Url, message: &[u8]) -> anyhow::Result<Vec
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            // A redirect would send the Kerberos message to a server nobody provisioned, in the clear
+            // when it leads to `http`.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("parameters known to be valid only")
     });
 
-    let response = CLIENT
+    // The errors leave the URL out: the path of a KDC proxy may hold a token, as `/jet/KdcProxy/<token>` does.
+    let mut response = CLIENT
         .post(url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/kerberos")
         .body(message.to_vec())
         .send()
         .await
-        .map_err(|error| anyhow::anyhow!("failed to send KDC message to the KDC proxy: {error}"))?;
+        .map_err(|error| anyhow::Error::new(error.without_url()))
+        .context("failed to send KDC message to the KDC proxy")?;
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("the KDC proxy answered HTTP {status}");
     }
-    let reply = response
-        .bytes()
+
+    let mut reply = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| anyhow::anyhow!("failed to read the KDC proxy's reply: {error}"))?;
-    Ok(reply.to_vec())
+        .map_err(|error| anyhow::Error::new(error.without_url()))
+        .context("failed to read the KDC proxy's reply")?
+    {
+        anyhow::ensure!(
+            reply.len() + chunk.len() <= MAX_KDC_PROXY_REPLY_LEN,
+            "the KDC proxy's reply is larger than {MAX_KDC_PROXY_REPLY_LEN} bytes"
+        );
+        reply.extend_from_slice(&chunk);
+    }
+    Ok(reply)
 }
 
 /// A classified direct-KDC failure.
@@ -643,6 +661,76 @@ mod tests {
             .expect_err("an error status");
 
         assert!(error.to_string().contains("HTTP 400"), "{error:#}");
+    }
+
+    // oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+    #[tokio::test]
+    async fn an_endless_kdc_proxy_reply_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sent);
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.expect("read");
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.expect("write head");
+            let chunk = vec![0u8; 64 * 1024];
+            // No more than 64 MiB, so that a client that takes everything ends too.
+            while counter.load(Ordering::Relaxed) < 64 << 20 && socket.write_all(&chunk).await.is_ok() {
+                counter.fetch_add(chunk.len(), Ordering::Relaxed);
+            }
+        });
+
+        let error = KdcConnector::new(Uuid::new_v4(), None, None)
+            .send_network_request(&kdc_proxy_request(addr))
+            .await
+            .expect_err("a reply no KDC gives");
+
+        assert!(format!("{error:#}").contains("larger than"), "{error:#}");
+        assert!(sent.load(Ordering::Relaxed) < 64 << 20);
+    }
+
+    // oracle: contract docs/CONTRACT.clean-path.md §credential-injection
+    #[tokio::test]
+    async fn a_kdc_proxy_cannot_redirect_the_kerberos_message() {
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let location = format!("http://{}/KdcProxy", elsewhere.local_addr().expect("local addr"));
+        let status: &'static str =
+            Box::leak(format!("307 Temporary Redirect\r\nLocation: {location}").into_boxed_str());
+        let (addr, _server) = spawn_fake_kdc_proxy(status, b"").await;
+
+        let connector = KdcConnector::new(Uuid::new_v4(), None, None);
+        let request = kdc_proxy_request(addr);
+
+        let error = tokio::select! {
+            result = connector.send_network_request(&request) => {
+                result.expect_err("a redirect is no reply")
+            }
+            _ = elsewhere.accept() => panic!("the message went to a server that was not provisioned"),
+        };
+
+        assert!(error.to_string().contains("HTTP 307"), "{error:#}");
+    }
+
+    // oracle: the path of a KDC proxy such as `/jet/KdcProxy/<token>` authorizes whoever holds it
+    #[tokio::test]
+    async fn an_unreachable_kdc_proxy_is_reported_without_its_path() {
+        // Bound, then closed: nothing listens there.
+        let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind")
+            .local_addr()
+            .expect("local addr");
+        let mut request = kdc_proxy_request(addr);
+        request.url.set_path("/jet/KdcProxy/secret-token");
+
+        let error = KdcConnector::new(Uuid::new_v4(), None, None)
+            .send_network_request(&request)
+            .await
+            .expect_err("nothing listens");
+
+        assert!(!format!("{error:#} {error:?}").contains("secret-token"), "{error:?}");
     }
 
     // oracle: mutant dropping the agent check posts to the KDC proxy outside the tunnel

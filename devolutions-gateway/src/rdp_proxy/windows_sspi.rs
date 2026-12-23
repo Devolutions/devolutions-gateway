@@ -203,7 +203,10 @@ async fn read_ts_request<S>(
 where
     S: ironrdp_tokio::FramedRead,
 {
-    let pdu = framed.read_by_hint(&TsRequestHint).await.context("read TSRequest")?;
+    let pdu = framed
+        .read_by_hint(&super::credssp::TsRequestHint)
+        .await
+        .context("read TSRequest")?;
     let request = TsRequest::from_buffer(pdu.as_ref()).context("decode TSRequest")?;
     request.check_error().context("server rejected CredSSP")?;
 
@@ -270,19 +273,6 @@ fn increment_le(buffer: &mut [u8]) {
         *byte = value;
         if !overflow {
             break;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct TsRequestHint;
-
-impl ironrdp_pdu::PduHint for TsRequestHint {
-    fn find_size(&self, bytes: &[u8]) -> ironrdp_core::DecodeResult<Option<(bool, usize)>> {
-        match TsRequest::read_length(bytes) {
-            Ok(length) => Ok(Some((true, length))),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-            Err(error) => Err(ironrdp_core::other_err!("TsRequestHint", source: error)),
         }
     }
 }

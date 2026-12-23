@@ -25,6 +25,7 @@ use super::sspi_acceptor::InProcessKdc;
 use crate::credential_injection::{SyntheticKdcRegistry, host_service_names};
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
+use crate::tls::thumbprint::{self, Sha256Thumbprint};
 use crate::token::{ApplicationProtocol, Protocol};
 
 /// The NetBIOS computer name the Gateway gives in its NTLM challenges.
@@ -59,6 +60,8 @@ pub(crate) struct WinRmInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
     https: bool,
+    /// The only certificate accepted from the target over HTTPS, when pinned.
+    certificate_sha256: Option<[u8; 32]>,
     /// The session's KDC, which gives the client tickets for the Gateway as `HTTP/<host>`.
     kdc: Option<SessionKdc>,
 }
@@ -91,6 +94,11 @@ impl WinRmInjection {
                 .and_then(|options| options.krb_kdc())
                 .map(|url| url.as_str().to_owned()),
             https: matches!(application_protocol, ApplicationProtocol::Known(Protocol::WinrmHttps)),
+            certificate_sha256: entry
+                .connection_options
+                .as_ref()
+                .and_then(|options| options.tls_certificate_sha256())
+                .copied(),
         })
     }
 
@@ -135,6 +143,14 @@ impl WinRmInjection {
         Ok(config)
     }
 
+    /// Pins the target certificate to the token's thumbprint when the provisioned connection options
+    /// pin none.
+    pub(crate) fn pin_certificate_if_unpinned(&mut self, thumbprint: Option<&Sha256Thumbprint>) {
+        if self.certificate_sha256.is_none() {
+            self.certificate_sha256 = thumbprint.map(super::certificate_digest);
+        }
+    }
+
     /// Runs the TLS handshake with the target, as for `winrm-https`, even for `winrm-http`.
     pub(crate) fn connect_with_tls(&mut self) {
         self.https = true;
@@ -160,6 +176,7 @@ where
 {
     let host = target_addr.host().to_owned();
     let https = injection.https;
+    let certificate_sha256 = injection.certificate_sha256;
     let connector = WinRmConnector::http(target_addr.as_addr(), injection.target_credentials());
     let handler = ProxyHandler::new(injection.server_config().await?, connector, AllowAll);
     // The KDC stays published while the session lasts; the credentials are not needed any more.
@@ -176,7 +193,7 @@ where
                 Some(stream) => stream,
                 None => Box::new(reconnect().await?),
             };
-            upstream_stream(stream, https, host).await
+            upstream_stream(stream, https, host, certificate_sha256).await
         }
     };
 
@@ -206,9 +223,14 @@ async fn credssp_service() -> anyhow::Result<CredSspService> {
 }
 
 /// A connection to the target as the proxy uses it: over HTTPS the Gateway runs the TLS
-/// handshake, without verifying the target certificate as for RDP credential injection, and the
-/// authentication is bound to that certificate.
-async fn upstream_stream(stream: Box<dyn TargetIo>, https: bool, host: String) -> io::Result<UpstreamStream> {
+/// handshake, accepting only the pinned certificate when there is one and any certificate otherwise, as
+/// for RDP credential injection, and the authentication is bound to that certificate.
+async fn upstream_stream(
+    stream: Box<dyn TargetIo>,
+    https: bool,
+    host: String,
+    certificate_sha256: Option<[u8; 32]>,
+) -> io::Result<UpstreamStream> {
     if !https {
         return Ok(UpstreamStream::plain(stream));
     }
@@ -230,6 +252,17 @@ async fn upstream_stream(stream: Box<dyn TargetIo>, https: bool, host: String) -
         .peer_certificates()
         .and_then(|chain| chain.first())
         .map(|certificate| certificate.to_vec());
+    if let Some(expected) = certificate_sha256 {
+        let actual = certificate
+            .as_deref()
+            .map(|certificate| super::certificate_digest(&thumbprint::compute_sha256_thumbprint(certificate)));
+        if actual != Some(expected) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the target does not present the pinned certificate",
+            ));
+        }
+    }
     Ok(UpstreamStream::tls(tls, certificate))
 }
 
@@ -244,7 +277,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            upstream_stream(Box::new(stream), true, "localhost".to_owned()),
+            upstream_stream(Box::new(stream), true, "localhost".to_owned(), None),
         )
         .await
         .expect("no hang");
@@ -258,6 +291,7 @@ mod tests {
             credentials: MappedCredentials::for_test("proxy", "secret"),
             krb_kdc: None,
             https: false,
+            certificate_sha256: None,
             kdc: None,
         };
 

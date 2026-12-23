@@ -111,6 +111,31 @@ async fn send_provision_credentials_request(http_port: u16, test_password: &str)
     Ok(())
 }
 
+// oracle: reference `str` slicing, which panics inside a character: `é` takes bytes 511 and 512 of the path
+#[tokio::test]
+async fn a_long_path_that_is_not_ascii_gets_an_answer() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let config_handle = DgwConfig::builder().build().init().context("init config")?;
+    let (_process, _logs) = start_gateway_with_logs(&config_handle).await?;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", config_handle.http_port())).await?;
+
+    let request = format!(
+        "GET /{}é HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n",
+        "a".repeat(510)
+    );
+    stream.write_all(request.as_bytes()).await?;
+    let mut response = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .context("no answer")??;
+
+    let response = String::from_utf8_lossy(&response);
+    // The path names no route; which refusal that gets does not matter here.
+    assert!(response.starts_with("HTTP/1.1 4"), "unexpected answer: {response}");
+    Ok(())
+}
+
 /// Test that passwords in provision-credentials requests are redacted in logs.
 ///
 /// This test:
@@ -162,6 +187,12 @@ async fn provision_credentials_passwords_not_logged() -> anyhow::Result<()> {
         !stdout_output.contains(TEST_PASSWORD),
         "password '{}' found in logs (should be redacted)",
         TEST_PASSWORD
+    );
+
+    // The association token authorizes whoever reads it in the log.
+    assert!(
+        !stdout_output.contains("invalid-signature"),
+        "the association token must be redacted in the logs"
     );
 
     // 5) Verify redaction marker appears.
