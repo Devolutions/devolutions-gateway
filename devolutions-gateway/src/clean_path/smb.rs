@@ -126,16 +126,19 @@ pub(crate) async fn relay<C, T>(
     injection: SmbInjection,
 ) -> anyhow::Result<()>
 where
-    C: AsyncRead + AsyncWrite + Send + 'static,
-    T: AsyncRead + AsyncWrite + Send + 'static,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    end_with_client(client, |client| serve(client, target, target_addr, injection)).await
+    end_with_client(client, target, |client, target| {
+        serve(client, target, target_addr, injection)
+    })
+    .await
 }
 
 async fn serve<C, T>(client: C, target: T, target_addr: &TargetAddr, injection: SmbInjection) -> anyhow::Result<()>
 where
-    C: AsyncRead + AsyncWrite + Send + 'static,
-    T: AsyncRead + AsyncWrite + Send + 'static,
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let outbound = Client::connect_stream(target, target_addr.host(), ClientConfig::default())
         .await

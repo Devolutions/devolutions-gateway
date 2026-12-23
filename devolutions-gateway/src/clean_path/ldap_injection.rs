@@ -203,7 +203,7 @@ where
     let authenticator = |request: &BindRequest| injection.authenticate(request);
     let forward_all = |_: ironldap_tokio::connector::Direction, _: &ironldap_tokio::pdu::LdapMessage| Verdict::Forward;
 
-    end_with_client(client, |client| async {
+    end_with_client(client, target, |client, target| async {
         terminate_streams(client, target, &config, authenticator, forward_all)
             .await
             .context("LDAP relay")

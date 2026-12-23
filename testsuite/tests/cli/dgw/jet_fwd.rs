@@ -128,9 +128,10 @@ pub(super) fn unsigned_token(cty: &str, claims: &serde_json::Value) -> String {
     )
 }
 
-/// Opens the WebSocket at `url` and returns it as a byte stream, one binary message per write.
+/// Opens the WebSocket at `url` and returns it as a byte stream, one binary message per write, sent at once as
+/// browsers do.
 pub(super) async fn websocket(url: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
-    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async_with_config(url, None, true))
         .await
         .context("WebSocket connection timed out")??;
 
@@ -153,7 +154,9 @@ pub(super) async fn websocket(url: &str) -> anyhow::Result<Compat<tokio::io::Dup
         let from_gateway = async {
             while let Some(message) = ws_rx.next().await {
                 match message? {
-                    Message::Binary(data) => writer.write_all(&data).await?,
+                    // It reads on once the test dropped its end: a connection closed with unread data is reset, and
+                    // the Gateway loses what the test sent last.
+                    Message::Binary(data) => drop(writer.write_all(&data).await),
                     Message::Close(_) => break,
                     _ => {}
                 }

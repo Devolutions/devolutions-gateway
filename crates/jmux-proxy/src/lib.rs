@@ -29,7 +29,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::codec::FramedRead;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument as _, Span};
 
 use self::codec::JmuxCodec;
@@ -343,8 +343,8 @@ struct JmuxChannelCtx {
     /// Whether the callback was called and the event emitted.
     audit_emitted: Arc<AtomicBool>,
 
-    /// Reads from the target for as long as the channel exists: a target may never end its side.
-    reader_task: Option<ChildTask<()>>,
+    /// Reads for the peer for as long as the channel exists: a target may never end its side.
+    reading: Option<DropGuard>,
 }
 
 impl JmuxChannelCtx {
@@ -625,6 +625,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
 
                         let stream = Box::new(stream) as ErasedTargetStream;
                         let (reader, writer) = tokio::io::split(stream);
+                        let writer_done = CancellationToken::new();
 
                         DataWriterTask {
                             writer,
@@ -635,11 +636,15 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             local_id: channel.local_id,
                             serial: channel.serial,
                             lifetime: writer_lifetime.clone(),
+                            done: writer_done.clone().drop_guard(),
                         }
                         .spawn(channel.span.clone())
                         .detach();
 
-                        let reader_task = DataReaderTask {
+                        let channel_over = CancellationToken::new();
+                        channel.reading = Some(channel_over.clone().drop_guard());
+
+                        DataReaderTask {
                             reader,
                             local_id: channel.local_id,
                             serial: channel.serial,
@@ -650,9 +655,12 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             msg_to_send_tx: msg_to_send_tx.clone(),
                             internal_msg_tx: internal_msg_tx.clone(),
                             bytes_rx: Arc::clone(&channel.bytes_tx), // Invert rx and tx on "client side".
+                            channel_over,
+                            writer_done,
+                            lifetime: writer_lifetime.clone(),
                         }
-                        .spawn(channel.span.clone());
-                        channel.reader_task = Some(reader_task);
+                        .spawn(channel.span.clone())
+                        .detach();
                     }
                 }
             }
@@ -706,7 +714,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         // Signal abnormal termination and close this side of the channel. The peer may still use the
                         // ID until it sends its own CLOSE, so that it cannot be given to another channel before.
                         channel.emit_traffic_event(&traffic_callback, EventOutcome::AbnormalTermination);
-                        channel.reader_task = None;
+                        channel.reading = None;
                         data_senders.remove(&id);
                         channel.span.in_scope(|| {
                             debug!("Channel closed due to abnormal termination");
@@ -758,6 +766,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         });
 
                         let (reader, writer) = tokio::io::split(stream);
+                        let writer_done = CancellationToken::new();
 
                         DataWriterTask {
                             writer,
@@ -768,11 +777,17 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             local_id,
                             serial,
                             lifetime: writer_lifetime.clone(),
+                            done: writer_done.clone().drop_guard(),
                         }
                         .spawn(channel_span.clone())
                         .detach();
 
-                        let reader_task = DataReaderTask {
+                        let channel_over = CancellationToken::new();
+                        if let Some(channel) = jmux_ctx.get_channel_mut(local_id) {
+                            channel.reading = Some(channel_over.clone().drop_guard());
+                        }
+
+                        DataReaderTask {
                             reader,
                             local_id,
                             serial,
@@ -783,11 +798,12 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             msg_to_send_tx: msg_to_send_tx.clone(),
                             internal_msg_tx: internal_msg_tx.clone(),
                             bytes_rx,
+                            channel_over,
+                            writer_done,
+                            lifetime: writer_lifetime.clone(),
                         }
-                        .spawn(channel_span);
-                        if let Some(channel) = jmux_ctx.get_channel_mut(local_id) {
-                            channel.reader_task = Some(reader_task);
-                        }
+                        .spawn(channel_span)
+                        .detach();
                     }
                     InternalMessage::StreamResolutionFailed {
                         id,
@@ -913,7 +929,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             bytes_rx: Arc::new(AtomicU64::new(0)),
                             audit_emitted: Arc::new(AtomicBool::new(false)),
 
-                            reader_task: None,
+                            reading: None,
                         };
 
                         StreamResolverTask {
@@ -974,7 +990,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             bytes_rx: Arc::new(AtomicU64::new(0)),
                             audit_emitted: Arc::new(AtomicBool::new(false)),
 
-                            reader_task: None,
+                            reading: None,
                         })?;
                     }
                     Message::WindowAdjust(msg) => {
@@ -1077,7 +1093,8 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         // This will also shutdown the associated TCP stream.
                         data_senders.remove(&local_id);
 
-                        if channel.local_state == JmuxChannelState::Eof {
+                        // Also when the target did not end its side: the peer takes nothing more from it.
+                        if channel.local_state != JmuxChannelState::Closed {
                             channel.local_state = JmuxChannelState::Closed;
                             msg_to_send_tx
                                 .send(Message::close(distant_id))
@@ -1085,10 +1102,8 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                                 .context("couldn’t send CLOSE message")?;
                         }
 
-                        if channel.local_state == JmuxChannelState::Closed {
-                            jmux_ctx.unregister(local_id, &traffic_callback); // Normal close
-                            trace!("Channel closed");
-                        }
+                        jmux_ctx.unregister(local_id, &traffic_callback); // Normal close
+                        trace!("Channel closed");
                     }
                 }
             }
@@ -1117,6 +1132,11 @@ struct DataReaderTask {
     internal_msg_tx: InternalMessageSender,
     /// Tracks bytes read from the stream.
     bytes_rx: Arc<AtomicU64>,
+    /// Nothing more is sent to the peer for this channel.
+    channel_over: CancellationToken,
+    /// Nothing more is written to the target.
+    writer_done: CancellationToken,
+    lifetime: WriterLifetime,
 }
 
 impl DataReaderTask {
@@ -1164,6 +1184,9 @@ impl DataReaderTask {
             msg_to_send_tx,
             internal_msg_tx,
             bytes_rx,
+            channel_over,
+            writer_done,
+            lifetime,
         } = self;
 
         let codec = tokio_util::codec::BytesCodec::new();
@@ -1172,56 +1195,74 @@ impl DataReaderTask {
 
         trace!("Started forwarding");
 
-        while let Some(bytes) = bytes_stream.next().await {
-            let mut bytes = match bytes {
-                Ok(bytes) => bytes,
-                Err(error) if is_really_an_error(&error) => {
-                    return Err(anyhow::Error::new(error).context("couldn’t read next bytes from stream"));
-                }
-                Err(error) => {
-                    debug!(%error, "Couldn’t read next bytes from stream (not really an error)");
-                    break;
-                }
-            };
+        let forward = async {
+            while let Some(bytes) = bytes_stream.next().await {
+                let mut bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(error) if is_really_an_error(&error) => {
+                        return Err(anyhow::Error::new(error).context("couldn’t read next bytes from stream"));
+                    }
+                    Err(error) => {
+                        debug!(%error, "Couldn’t read next bytes from stream (not really an error)");
+                        break;
+                    }
+                };
 
-            let chunk_size = maximum_packet_size - DATA_OVERHEAD;
+                let chunk_size = maximum_packet_size - DATA_OVERHEAD;
 
-            while !bytes.is_empty() {
-                let split_at = core::cmp::min(chunk_size, bytes.len());
-                let mut chunk = bytes.split_to(split_at);
+                while !bytes.is_empty() {
+                    let split_at = core::cmp::min(chunk_size, bytes.len());
+                    let mut chunk = bytes.split_to(split_at);
 
-                loop {
-                    let window_size_now = window_size.load(Ordering::SeqCst);
+                    loop {
+                        let window_size_now = window_size.load(Ordering::SeqCst);
 
-                    if window_size_now < chunk.len() {
-                        debug!(
-                            window_size_now,
-                            chunk_length = chunk.len(),
-                            "Window size insufficient to send full chunk; truncate and wait"
-                        );
+                        if window_size_now < chunk.len() {
+                            debug!(
+                                window_size_now,
+                                chunk_length = chunk.len(),
+                                "Window size insufficient to send full chunk; truncate and wait"
+                            );
 
-                        if window_size_now > 0 {
-                            let to_send_now = chunk.split_to(window_size_now);
-                            bytes_rx.fetch_add(to_send_now.len() as u64, Ordering::SeqCst);
-                            window_size.fetch_sub(to_send_now.len(), Ordering::SeqCst);
+                            if window_size_now > 0 {
+                                let to_send_now = chunk.split_to(window_size_now);
+                                bytes_rx.fetch_add(to_send_now.len() as u64, Ordering::SeqCst);
+                                window_size.fetch_sub(to_send_now.len(), Ordering::SeqCst);
+                                msg_to_send_tx
+                                    .send(Message::data(distant_id, to_send_now.freeze()))
+                                    .await
+                                    .context("couldn't send DATA message")?;
+                            }
+
+                            window_size_updated.notified().await;
+                        } else {
+                            bytes_rx.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+                            window_size.fetch_sub(chunk.len(), Ordering::SeqCst);
                             msg_to_send_tx
-                                .send(Message::data(distant_id, to_send_now.freeze()))
+                                .send(Message::data(distant_id, chunk.freeze()))
                                 .await
                                 .context("couldn't send DATA message")?;
+                            break;
                         }
-
-                        window_size_updated.notified().await;
-                    } else {
-                        bytes_rx.fetch_add(chunk.len() as u64, Ordering::SeqCst);
-                        window_size.fetch_sub(chunk.len(), Ordering::SeqCst);
-                        msg_to_send_tx
-                            .send(Message::data(distant_id, chunk.freeze()))
-                            .await
-                            .context("couldn't send DATA message")?;
-                        break;
                     }
                 }
             }
+
+            anyhow::Ok(())
+        };
+
+        let ended = tokio::select! {
+            biased;
+            () = channel_over.cancelled() => Ok(false),
+            result = forward => result.map(|()| true),
+        };
+
+        if !matches!(ended, Ok(true)) {
+            // The sender task ends once nobody can send any more.
+            drop((msg_to_send_tx, internal_msg_tx));
+            trace!("The channel is over; reading what the target still sends");
+            let _ = lifetime.run(discard(bytes_stream.into_inner(), writer_done)).await;
+            return ended.map(drop);
         }
 
         trace!("Finished forwarding (EOF)");
@@ -1238,6 +1279,26 @@ impl DataReaderTask {
 }
 
 // ---------------------- //
+
+/// How long a target may take to close its connection once it got everything.
+const TARGET_CLOSE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+
+/// Reads until the target closes, for nobody.
+///
+/// A connection that is closed before everything it received is read is reset, and a target that is behind would
+/// lose the end of what it was sent.
+async fn discard(mut reader: impl AsyncRead + Unpin, writer_done: CancellationToken) -> io::Result<()> {
+    let mut nobody = tokio::io::sink();
+    let ended = tokio::io::copy(&mut reader, &mut nobody);
+    let too_late = async {
+        writer_done.cancelled().await;
+        tokio::time::sleep(TARGET_CLOSE_TIMEOUT).await;
+    };
+    tokio::select! {
+        result = ended => result.map(drop),
+        () = too_late => Ok(()),
+    }
+}
 
 /// How long the tasks that write to the targets live. They outlive their channel, to write what is left.
 #[derive(Clone)]
@@ -1288,6 +1349,8 @@ struct DataWriterTask {
     local_id: LocalChannelId,
     serial: u64,
     lifetime: WriterLifetime,
+    /// Dropped once nothing more is written to the target.
+    done: DropGuard,
 }
 
 impl DataWriterTask {
@@ -1301,6 +1364,7 @@ impl DataWriterTask {
             local_id,
             serial,
             lifetime,
+            done,
         } = self;
 
         let handle = tokio::spawn(
@@ -1324,6 +1388,7 @@ impl DataWriterTask {
                 }
 
                 let _ = lifetime.run(writer.shutdown()).await;
+                drop(done);
             }
             .instrument(span),
         );
@@ -1454,11 +1519,12 @@ impl StreamResolverTask {
         for socket_addr in socket_addrs {
             match TcpStream::connect(socket_addr).await {
                 Ok(stream) => {
-                    // Nagle's algorithm is deliberately left enabled here. Disabling it
-                    // costs about 25% of bulk throughput when `DataWriterTask` writes ~4 kiB
-                    // chunks, because each write can leave an undersized tail instead of
-                    // coalescing it with the next chunk. It gathers chunks only when this
-                    // socket is slower than the tunnel.
+                    // Nagle's algorithm would hold back each small part of a message until the target acknowledged
+                    // the one before, which targets put off for 40 ms or more. Bulk transfers do without it: the
+                    // receive queue gathers what the target does not take at once into larger writes.
+                    if let Err(error) = stream.set_nodelay(true) {
+                        debug!(%error, "Couldn’t set TCP_NODELAY");
+                    }
                     channel.target_ip = Some(socket_addr.ip());
                     return Ok(Box::new(stream));
                 }

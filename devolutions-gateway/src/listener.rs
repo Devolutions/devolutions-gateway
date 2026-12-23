@@ -145,9 +145,7 @@ const FIRST_BYTES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 #[instrument("tcp", skip_all, fields(client = %peer_addr))]
 async fn handle_tcp_peer(stream: TcpStream, state: DgwState, peer_addr: SocketAddr) -> anyhow::Result<()> {
-    if let Err(e) = stream.set_nodelay(true) {
-        error!("set_nodelay on TcpStream failed: {}", e);
-    }
+    crate::utils::send_without_delay(&stream);
 
     let mut peeked = [0; 4];
     let n_read = tokio::time::timeout(FIRST_BYTES_TIMEOUT, stream.peek(&mut peeked))
@@ -186,6 +184,7 @@ async fn run_http_listener(listener: TcpListener, state: DgwState) -> anyhow::Re
         match listener.accept().await {
             Ok((stream, peer_addr)) => {
                 let state = state.clone();
+                crate::utils::send_without_delay(&stream);
 
                 let fut = tokio::time::timeout(HTTP_CONNECTION_MAX_DURATION, async move {
                     if let Err(e) = handle_http_peer(stream, state, peer_addr).await {
@@ -214,6 +213,7 @@ async fn run_https_listener(listener: TcpListener, state: DgwState) -> anyhow::R
             Ok((stream, peer_addr)) => {
                 let tls_acceptor = tls_conf.acceptor.clone();
                 let state = state.clone();
+                crate::utils::send_without_delay(&stream);
 
                 let fut = tokio::time::timeout(HTTP_CONNECTION_MAX_DURATION, async move {
                     if let Err(e) = handle_https_peer(stream, tls_acceptor, state, peer_addr).await {

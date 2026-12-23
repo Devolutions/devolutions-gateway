@@ -21,7 +21,21 @@ pub async fn tcp_connect(dest: &TargetAddr) -> anyhow::Result<(TcpStream, Socket
         .context("failed to lookup destination address")?
         .collect();
 
-    connect_first(dest, addrs, deadline, TcpStream::connect).await
+    let (stream, addr) = connect_first(dest, addrs, deadline, TcpStream::connect).await?;
+    send_without_delay(&stream);
+
+    Ok((stream, addr))
+}
+
+/// Disables Nagle's algorithm on a relayed connection.
+///
+/// Many programs write a message in several parts, such as its length then its body, and relays pass them on as
+/// they come. Each small part would wait until the peer acknowledged the one before, which peers put off for 40 ms
+/// or more.
+pub(crate) fn send_without_delay(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        debug!(%error, "Couldn’t set TCP_NODELAY");
+    }
 }
 
 /// Connects to the first of `addrs` that answers before `deadline`. The addresses share the time left

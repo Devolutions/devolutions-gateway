@@ -19,6 +19,7 @@ pub mod cli;
 pub mod config;
 pub mod credential;
 pub mod credential_injection;
+pub(crate) mod ending;
 pub mod extract;
 pub mod generic_client;
 pub mod http;

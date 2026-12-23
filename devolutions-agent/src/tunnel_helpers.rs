@@ -86,7 +86,14 @@ pub(crate) async fn connect_to_target(candidates: &[SocketAddr]) -> anyhow::Resu
 
     for candidate in candidates {
         match TcpStream::connect(candidate).await {
-            Ok(stream) => return Ok((stream, *candidate)),
+            Ok(stream) => {
+                // The Gateway relays small messages as they come: none must wait until the target acknowledged
+                // the one before, which targets put off for 40 ms or more.
+                if let Err(error) = stream.set_nodelay(true) {
+                    debug!(%error, "Couldn’t set TCP_NODELAY");
+                }
+                return Ok((stream, *candidate));
+            }
             Err(error) => last_error = Some((candidate, error)),
         }
     }

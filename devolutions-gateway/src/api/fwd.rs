@@ -696,7 +696,7 @@ async fn fwd_http(
             None
         };
 
-        let (server_ws, server_ws_response) = connect_async_tls_with_config(request, None, false, tls_connector)
+        let (server_ws, server_ws_response) = connect_async_tls_with_config(request, None, true, tls_connector)
             .await
             .map_err(
                 HttpError::bad_gateway()

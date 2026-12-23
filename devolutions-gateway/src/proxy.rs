@@ -1,7 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::future::Either;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 use typed_builder::TypedBuilder;
 
 use crate::config::Conf;
+use crate::ending::{self, CopyError, Watched, while_moving};
 use crate::interceptor::pcap::PcapInspector;
 use crate::interceptor::{Dissector, DummyDissector, Interceptor, WaykDissector};
 use crate::session::{DisconnectInterest, SessionInfo, SessionMessageSender};
@@ -98,14 +99,16 @@ where
     }
 
     pub async fn forward(self) -> anyhow::Result<()> {
-        let mut transport_a = self.transport_a;
-        let mut transport_b = self.transport_b;
+        let moves = Arc::new(Notify::new());
+        let mut transport_a = Watched::new(self.transport_a, &moves);
+        let mut transport_b = Watched::new(self.transport_b, &moves);
 
         let session_id = self.session_info.id;
-        let is_tds = matches!(
-            self.session_info.application_protocol,
-            ApplicationProtocol::Known(Protocol::Tds)
-        );
+        let client_writes = match self.session_info.application_protocol {
+            _ if !self.one_record_per_client_message => ClientWrites::AsTheyCome,
+            ApplicationProtocol::Known(Protocol::Tds) => ClientWrites::OnePerTdsPacket,
+            _ => ClientWrites::OnePerRead,
+        };
         let notify_kill = Arc::new(Notify::new());
 
         crate::session::add_session_in_progress(
@@ -117,33 +120,31 @@ where
         )
         .await?;
 
-        let kill_notified = notify_kill.notified();
+        let relay_fut = relay(&mut transport_a, &mut transport_b, client_writes, &moves);
+        let res = match futures::future::select(pin!(relay_fut), pin!(notify_kill.notified())).await {
+            Either::Left((res, _)) => Some(res),
+            Either::Right(_) => None,
+        };
 
-        let one_record_per_client_message = self.one_record_per_client_message;
-        let forward_fut = async {
-            if one_record_per_client_message && is_tds {
-                copy_bidirectional_one_write_per_tds_packet(&mut transport_a, &mut transport_b).await
-            } else if one_record_per_client_message {
-                copy_bidirectional_one_write_per_read(&mut transport_a, &mut transport_b).await
-            } else {
-                tokio::io::copy_bidirectional(&mut transport_a, &mut transport_b)
-                    .await
-                    .map(|_| ())
+        let res = if let Some(res) = res {
+            crate::session::remove_session_in_progress(&self.sessions, &self.subscriber_tx, session_id).await?;
+
+            // Whoever is behind still gets what the other side sent.
+            let close = async { tokio::join!(ending::close(&mut transport_a), ending::close(&mut transport_b)) };
+            if while_moving(&moves, close).await.is_none() {
+                debug!("A peer did not close its connection in time");
             }
+            res
+        } else {
+            // Ensure we close the transports cleanly at the end (ignore errors at this point)
+            // A peer that stopped reading never lets its transport flush: it must not keep the session listed.
+            let shutdown = async { tokio::join!(transport_a.shutdown(), transport_b.shutdown()) };
+            if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown).await.is_err() {
+                debug!("A peer did not let its transport close in time");
+            }
+            crate::session::remove_session_in_progress(&self.sessions, &self.subscriber_tx, session_id).await?;
+            Ok(())
         };
-        let res = match futures::future::select(pin!(forward_fut), pin!(kill_notified)).await {
-            Either::Left((res, _)) => res,
-            Either::Right(_) => Ok(()),
-        };
-
-        // Ensure we close the transports cleanly at the end (ignore errors at this point)
-        // A peer that stopped reading never lets its transport flush: it must not keep the session listed.
-        let shutdown = async { tokio::join!(transport_a.shutdown(), transport_b.shutdown()) };
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown).await.is_err() {
-            debug!("A peer did not let its transport close in time");
-        }
-
-        crate::session::remove_session_in_progress(&self.sessions, &self.subscriber_tx, session_id).await?;
 
         match res {
             Ok(()) => {
@@ -166,54 +167,33 @@ where
     }
 }
 
-/// How long the transports get to close cleanly.
+/// How long the transports of a killed session get to close cleanly.
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The largest plaintext a TLS record carries (RFC 8446 §5.1, RFC 5246 §6.2.1).
 const TLS_MAX_RECORD_PLAINTEXT: usize = 16 * 1024;
 
-/// Copies both ways like [`tokio::io::copy_bidirectional`], except that each read from `a`, of at most one
-/// TLS record of plaintext, is written to `b` whole and flushed before the next read.
-///
-/// A TLS stream with an empty send buffer takes such a write whole and seals it into one record, and the flush
-/// empties the buffer again; `copy_bidirectional` instead splits reads larger than its buffer, joins reads
-/// while a write is pending, and flushes only when the reader has nothing more.
-async fn copy_bidirectional_one_write_per_read<A, B>(a: &mut A, b: &mut B) -> io::Result<()>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    use tokio::io::AsyncReadExt as _;
-
-    let (mut a_read, mut a_write) = tokio::io::split(a);
-    let (mut b_read, mut b_write) = tokio::io::split(b);
-
-    let a_to_b = async {
-        let mut buf = vec![0u8; TLS_MAX_RECORD_PLAINTEXT];
-        loop {
-            let n = a_read.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            b_write.write_all(&buf[..n]).await?;
-            b_write.flush().await?;
-        }
-        b_write.shutdown().await
-    };
-
-    let b_to_a = async {
-        tokio::io::copy(&mut b_read, &mut a_write).await?;
-        a_write.shutdown().await
-    };
-
-    tokio::try_join!(a_to_b, b_to_a).map(|_| ())
+/// How what the client sends is written to the target.
+#[derive(Clone, Copy)]
+enum ClientWrites {
+    AsTheyCome,
+    /// Each read, of at most one TLS record of plaintext, whole and flushed before the next one.
+    ///
+    /// A TLS stream with an empty send buffer takes such a write whole and seals it into one record, and the
+    /// flush empties the buffer again; [`ending::copy`] flushes only when the reader has nothing more.
+    OnePerRead,
+    /// Each TDS packet whole and flushed before the next one, however the client splits or joins them. With
+    /// MARS, the unit is the SMP frame that holds the packet.
+    ///
+    /// A packet longer than a TLS record cannot reach the target in one record: it goes in several, with a
+    /// warning.
+    OnePerTdsPacket,
 }
 
-/// Copies both ways, writing each TDS packet from `a` to `b` whole and flushing it before the next, however `a`
-/// splits or joins them. With MARS, the unit is the SMP frame that holds the packet.
+/// Copies both ways between the client `a` and the target `b` until both ended, or one failed.
 ///
-/// A packet longer than a TLS record cannot reach the target in one record: it goes in several, with a warning.
-async fn copy_bidirectional_one_write_per_tds_packet<A, B>(a: &mut A, b: &mut B) -> io::Result<()>
+/// A side that takes nothing more may still have sent something, which the other side gets.
+async fn relay<A, B>(a: &mut A, b: &mut B, client_writes: ClientWrites, moves: &Notify) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -221,37 +201,111 @@ where
     let (mut a_read, mut a_write) = tokio::io::split(a);
     let (mut b_read, mut b_write) = tokio::io::split(b);
 
+    let failure = OnceLock::new();
+    let (half_gone, gone) = (Notify::new(), Notify::new());
+    let fail = |error| match error {
+        CopyError::Source(error) => {
+            let _ = failure.set(error);
+            gone.notify_one();
+        }
+        CopyError::Destination(error) => {
+            let _ = failure.set(error);
+            half_gone.notify_one();
+        }
+    };
+
     let a_to_b = async {
-        copy_tds_packets(&mut a_read, &mut b_write).await?;
-        b_write.shutdown().await
+        let copied = match client_writes {
+            ClientWrites::AsTheyCome => ending::copy(&mut a_read, &mut b_write).await,
+            ClientWrites::OnePerRead => copy_reads(&mut a_read, &mut b_write).await,
+            ClientWrites::OnePerTdsPacket => copy_tds_packets(&mut a_read, &mut b_write).await,
+        };
+        match copied {
+            Ok(()) => {
+                if let Err(error) = b_write.shutdown().await {
+                    fail(CopyError::Destination(error));
+                }
+            }
+            Err(error) => {
+                fail(error);
+                ending::discard(&mut a_read).await;
+            }
+        }
     };
-
     let b_to_a = async {
-        tokio::io::copy(&mut b_read, &mut a_write).await?;
-        a_write.shutdown().await
+        match ending::copy(&mut b_read, &mut a_write).await {
+            Ok(()) => {
+                if let Err(error) = a_write.shutdown().await {
+                    fail(CopyError::Destination(error));
+                }
+            }
+            Err(error) => {
+                fail(error);
+                ending::discard(&mut b_read).await;
+            }
+        }
     };
 
-    tokio::try_join!(a_to_b, b_to_a).map(|_| ())
+    {
+        let mut end = pin!(async {
+            tokio::select! {
+                biased;
+                () = gone.notified() => {}
+                _ = async { tokio::join!(a_to_b, b_to_a) } => {}
+            }
+        });
+        let half = tokio::select! {
+            () = &mut end => false,
+            () = half_gone.notified() => true,
+        };
+        if half {
+            while_moving(moves, end).await;
+        }
+    }
+
+    failure.into_inner().map_or(Ok(()), Err)
+}
+
+/// Writes each read whole and flushes it before the next one.
+async fn copy_reads(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> Result<(), CopyError> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = vec![0u8; TLS_MAX_RECORD_PLAINTEXT];
+    loop {
+        match reader.read(&mut buf).await.map_err(CopyError::Source)? {
+            0 => return Ok(()),
+            n => write_whole(writer, &buf[..n]).await?,
+        }
+    }
+}
+
+async fn write_whole(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<(), CopyError> {
+    writer.write_all(data).await.map_err(CopyError::Destination)?;
+    writer.flush().await.map_err(CopyError::Destination)
 }
 
 async fn copy_tds_packets(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
-) -> io::Result<()> {
+) -> Result<(), CopyError> {
     /// The header of a TDS packet (MS-TDS §2.2.3.1), and the part of an SMP header (MC-SMP §2.2.1) up to its length.
     const HEADER_LEN: usize = 8;
 
     let mut buf = vec![0u8; TLS_MAX_RECORD_PLAINTEXT];
     let mut warned = false;
     loop {
-        let read = read_up_to(reader, &mut buf[..HEADER_LEN]).await?;
+        let read = read_up_to(reader, &mut buf[..HEADER_LEN])
+            .await
+            .map_err(CopyError::Source)?;
         if read < HEADER_LEN {
             // The client ended: the target decides what to do with a partial packet.
-            writer.write_all(&buf[..read]).await?;
-            return writer.flush().await;
+            return write_whole(writer, &buf[..read]).await;
         }
 
-        let packet_len = tds_packet_len(buf[..HEADER_LEN].try_into().expect("HEADER_LEN bytes"))?;
+        let packet_len = tds_packet_len(buf[..HEADER_LEN].try_into().expect("HEADER_LEN bytes")).map_err(CopyError::Source)?;
         if packet_len > TLS_MAX_RECORD_PLAINTEXT && !warned {
             warned = true;
             warn!(
@@ -266,9 +320,10 @@ async fn copy_tds_packets(
         let mut remaining = packet_len - HEADER_LEN;
         loop {
             let wanted = remaining.min(buf.len() - filled);
-            let read = read_up_to(reader, &mut buf[filled..filled + wanted]).await?;
-            writer.write_all(&buf[..filled + read]).await?;
-            writer.flush().await?;
+            let read = read_up_to(reader, &mut buf[filled..filled + wanted])
+                .await
+                .map_err(CopyError::Source)?;
+            write_whole(writer, &buf[..filled + read]).await?;
             if read < wanted {
                 return Ok(());
             }

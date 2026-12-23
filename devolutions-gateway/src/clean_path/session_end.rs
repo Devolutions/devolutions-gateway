@@ -5,122 +5,129 @@
 //! a session is guarded here, and fails once the session is over, whichever task holds it.
 
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 
-/// How long the connections have for their last messages, such as an LDAP unbind, after a relay that ended by
-/// itself.
-const GRACE: Duration = Duration::from_secs(5);
+use crate::ending::{self, CopyError, Watched, while_moving};
 
 /// Ends the connections it guards when dropped.
-pub(crate) struct SessionEnd(DropGuard);
+pub(crate) struct SessionEnd {
+    end: DropGuard,
+    /// Notified whenever a connection of the session moves.
+    moves: Arc<Notify>,
+}
 
 impl SessionEnd {
     pub(crate) fn new() -> Self {
-        Self(CancellationToken::new().drop_guard())
+        Self {
+            end: CancellationToken::new().drop_guard(),
+            moves: Arc::default(),
+        }
     }
 
     /// Guards the connections of one session.
     pub(crate) fn guard(&self) -> ConnectionGuard {
-        ConnectionGuard(self.0.token().clone())
+        ConnectionGuard {
+            token: self.end.token().clone(),
+            moves: Arc::clone(&self.moves),
+        }
     }
 
-    /// Ends the connections after [`GRACE`].
+    /// Ends the connections once nothing moves any more: after a relay that ended by itself, the last messages,
+    /// such as an LDAP unbind, are still on their way.
     pub(crate) fn after_grace(self) {
         tokio::spawn(async move {
-            tokio::time::sleep(GRACE).await;
-            drop(self);
+            let Self { end, moves } = self;
+            while_moving(&moves, std::future::pending::<()>()).await;
+            drop(end);
         });
     }
 }
 
-/// How long a client may take to read the last answers once the relay is over.
-const LAST_ANSWERS_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Runs `relay` with the stream it takes for `client`, and gives it up [`GRACE`] after the client left.
+/// Runs `relay` with the streams it takes for `client` and `target`, and gives it up some time after the client
+/// left, once nothing moves.
 ///
 /// For a relay that does not read its client while it logs in to the target, and so would wait for a silent
 /// target on behalf of nobody.
-pub(super) async fn end_with_client<C, F>(
+pub(super) async fn end_with_client<C, T, F>(
     client: C,
-    relay: impl FnOnce(tokio::io::DuplexStream) -> F,
+    target: T,
+    relay: impl FnOnce(tokio::io::DuplexStream, Watched<T>) -> F,
 ) -> anyhow::Result<()>
 where
-    C: AsyncRead + AsyncWrite,
+    C: AsyncRead + AsyncWrite + Unpin,
     F: Future<Output = anyhow::Result<()>>,
 {
+    let moves = Arc::new(Notify::new());
     let (relay_stream, stream) = tokio::io::duplex(256 * 1024);
-    let (mut client_reader, mut client_writer) = tokio::io::split(client);
+    let (mut client_reader, mut client_writer) = tokio::io::split(Watched::new(client, &moves));
     let (mut reader, mut writer) = tokio::io::split(stream);
+    let client_left = Notify::new();
 
     let requests = async {
-        let _ = tokio::io::copy(&mut client_reader, &mut writer).await;
+        let copied = ending::copy(&mut client_reader, &mut writer).await;
+        if !matches!(copied, Err(CopyError::Destination(_))) {
+            client_left.notify_one();
+        }
         let _ = writer.shutdown().await;
+        // What the client still sends is for nobody, but its connection would be reset if it was not read.
+        ending::discard(&mut client_reader).await;
     };
     let answers = async {
-        let written = tokio::io::copy(&mut reader, &mut client_writer).await;
-        let _ = client_writer.shutdown().await;
-        written.is_ok()
-    };
-    // Boxed: the relays are large.
-    let mut relay = Box::pin(relay(relay_stream));
-    tokio::pin!(answers);
-
-    let mut answers_ended = false;
-    let client_left = async {
-        tokio::select! {
-            () = requests => {}
-            () = async {
-                let written = answers.as_mut().await;
-                answers_ended = true;
-                if written {
-                    // The relay closed its side: it is about to end.
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+        if let Err(CopyError::Destination(_)) = ending::copy(&mut reader, &mut client_writer).await {
+            client_left.notify_one();
         }
+        let _ = client_writer.shutdown().await;
     };
-    let gone = async {
-        client_left.await;
-        tokio::time::sleep(GRACE).await;
-    };
+    let mut pumps = pin!(async { tokio::join!(requests, answers) });
 
+    // Boxed: the relays are large.
+    let mut relay = Box::pin(relay(relay_stream, Watched::new(target, &moves)));
     let result = tokio::select! {
         result = relay.as_mut() => result,
-        () = gone => {
+        () = async {
+            pumps.as_mut().await;
+            std::future::pending().await
+        } => unreachable!("never ends"),
+        () = async {
+            client_left.notified().await;
+            while_moving(&moves, std::future::pending::<()>()).await;
+        } => {
             debug!("The client left before the relay was done");
             return Ok(());
         }
     };
     drop(relay);
 
-    if !answers_ended {
-        let _ = tokio::time::timeout(LAST_ANSWERS_TIMEOUT, answers).await;
-    }
+    while_moving(&moves, pumps).await;
     result
 }
 
 #[derive(Clone)]
-pub(crate) struct ConnectionGuard(CancellationToken);
+pub(crate) struct ConnectionGuard {
+    token: CancellationToken,
+    moves: Arc<Notify>,
+}
 
 impl ConnectionGuard {
     pub(crate) fn guard<S>(&self, inner: S) -> Guarded<S> {
         Guarded {
-            inner,
-            token: self.0.clone(),
-            read_end: Box::pin(self.0.clone().cancelled_owned()),
-            write_end: Box::pin(self.0.clone().cancelled_owned()),
+            inner: Watched::new(inner, &self.moves),
+            token: self.token.clone(),
+            read_end: Box::pin(self.token.clone().cancelled_owned()),
+            write_end: Box::pin(self.token.clone().cancelled_owned()),
         }
     }
 }
 
 /// A connection that fails once its session is over.
 pub(crate) struct Guarded<S> {
-    inner: S,
+    inner: Watched<S>,
     token: CancellationToken,
     /// One for each direction: they may wait in different tasks, and each future wakes one.
     read_end: Pin<Box<WaitForCancellationFutureOwned>>,
@@ -178,9 +185,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Guarded<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tokio::io::AsyncReadExt as _;
 
     use super::*;
+    use crate::ending::PATIENCE;
 
     // oracle: mutant that wakes one direction only
     #[tokio::test]
@@ -209,17 +219,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_relay_does_not_outlive_its_client() {
         let (client, peer) = tokio::io::duplex(16);
-        let relay = tokio::spawn(end_with_client(client, |stream| async move {
+        let relay = tokio::spawn(end_with_client(client, tokio::io::empty(), |stream, _| async move {
             // Waits for the target, without reading its client.
             let _stream = stream;
             std::future::pending().await
         }));
-        tokio::time::sleep(GRACE * 100).await;
+        tokio::time::sleep(PATIENCE * 100).await;
         assert!(!relay.is_finished(), "the client is still there");
 
         drop(peer);
 
-        tokio::time::timeout(GRACE * 2, relay)
+        tokio::time::timeout(PATIENCE * 2, relay)
             .await
             .expect("the relay ends with its client")
             .expect("no panic")
@@ -231,11 +241,11 @@ mod tests {
         let (client, mut peer) = tokio::io::duplex(16);
         let answer = vec![7; 100_000];
         let sent = answer.clone();
-        let relay = tokio::spawn(end_with_client(client, |mut stream| async move {
+        let relay = tokio::spawn(end_with_client(client, tokio::io::empty(), |mut stream, _| async move {
             stream.write_all(&sent).await?;
             Ok(())
         }));
-        tokio::time::sleep(GRACE * 2).await;
+        tokio::time::sleep(PATIENCE / 2).await;
 
         let mut received = Vec::new();
         peer.read_to_end(&mut received).await.expect("read to the end");
@@ -255,7 +265,51 @@ mod tests {
         stream.write_all(b"unbind").await.expect("within the grace period");
         let mut last = [0; 6];
         peer.read_exact(&mut last).await.expect("the last message");
-        tokio::time::sleep(GRACE * 2).await;
+        tokio::time::sleep(PATIENCE * 2).await;
         stream.write_all(b"late").await.expect_err("the session is over");
+    }
+
+    /// Reads everything from `peer`, with a pause before each read, and returns how much there was.
+    async fn read_slowly(mut peer: tokio::io::DuplexStream) -> usize {
+        let mut received = 0;
+        let mut buf = [0; 16];
+        loop {
+            tokio::time::sleep(PATIENCE / 2).await;
+            match peer.read(&mut buf).await.expect("read") {
+                0 => return received,
+                n => received += n,
+            }
+        }
+    }
+
+    // oracle: mutant that ends the connections a fixed time after the relay
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_gets_what_a_relay_that_ended_left() {
+        let end = SessionEnd::new();
+        let (stream, peer) = tokio::io::duplex(16);
+        let mut stream = end.guard().guard(stream);
+        end.after_grace();
+
+        let writing = tokio::spawn(async move { stream.write_all(&[7; 100]).await });
+
+        assert_eq!(read_slowly(peer).await, 100);
+        writing.await.expect("no panic").expect("written in time");
+    }
+
+    // oracle: mutant that gives the relay up a fixed time after the client left
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_target_gets_what_a_client_sent_before_it_left() {
+        let (client, mut client_peer) = tokio::io::duplex(1024);
+        let (target, target_peer) = tokio::io::duplex(16);
+        let relay = tokio::spawn(end_with_client(client, target, |mut client, mut target| async move {
+            tokio::io::copy(&mut client, &mut target).await?;
+            Ok(())
+        }));
+
+        client_peer.write_all(&[7; 100]).await.expect("send");
+        drop(client_peer);
+
+        assert_eq!(read_slowly(target_peer).await, 100);
+        relay.await.expect("no panic").expect("no failure");
     }
 }

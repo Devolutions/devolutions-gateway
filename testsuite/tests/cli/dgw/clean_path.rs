@@ -1659,6 +1659,109 @@ async fn smb_injection_covers_rpc_authentication_inside_a_named_pipe() -> anyhow
     Ok(())
 }
 
+/// More exchanges than a new connection acknowledges at once, and less time than they take when each waits for
+/// a delayed acknowledgement (40 ms on Linux).
+const EXCHANGES: u32 = 100;
+const EXCHANGES_LIMIT: Duration = Duration::from_secs(2);
+
+/// Waits long enough for the Gateway to relay the first part of a message alone.
+///
+/// Not a sleep, which takes some 15 ms on Windows, however short.
+async fn between_parts() {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(1) {
+        tokio::task::yield_now().await;
+    }
+}
+
+// SMB clients write a frame in two parts: the second must not wait until the target acknowledges the first.
+// oracle: mutant leaving Nagle's algorithm on for the connection to the target
+#[tokio::test]
+async fn smb_injection_does_not_hold_small_messages_back() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision(config_handle.http_port(), &token, None).await?;
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    let rpc = bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, None).await?;
+
+    let start = std::time::Instant::now();
+    for _ in 0..EXCHANGES {
+        rpc_caller(&rpc).await?;
+    }
+
+    let took = start.elapsed();
+    assert!(took < EXCHANGES_LIMIT, "{EXCHANGES} calls took {took:?}");
+    Ok(())
+}
+
+/// A target that sends each message of 8 bytes back in two parts; returns its port.
+async fn spawn_two_part_echo() -> anyhow::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        socket.set_nodelay(true)?;
+        let mut message = [0; 8];
+        while socket.read_exact(&mut message).await.is_ok() {
+            let (head, body) = message.split_at(4);
+            socket.write_all(head).await?;
+            between_parts().await;
+            socket.write_all(body).await?;
+        }
+        anyhow::Ok(())
+    });
+    Ok(port)
+}
+
+// oracle: mutant leaving Nagle's algorithm on for the connection to the target
+#[tokio::test]
+async fn a_jmux_channel_does_not_hold_small_messages_back() -> anyhow::Result<()> {
+    use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let port = spawn_two_part_echo().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let mux = super::last_bytes::jmux(config_handle.http_port()).await?;
+    let mut channel = tokio::time::timeout(TIMEOUT, mux.open(&format!("tcp://127.0.0.1:{port}"))).await??;
+
+    let start = std::time::Instant::now();
+    for _ in 0..EXCHANGES {
+        channel.write_all(b"head").await?;
+        between_parts().await;
+        channel.write_all(b"body").await?;
+        let mut answer = [0; 8];
+        channel.read_exact(&mut answer).await?;
+        assert_eq!(&answer, b"headbody");
+    }
+
+    let took = start.elapsed();
+    assert!(took < EXCHANGES_LIMIT, "{EXCHANGES} exchanges took {took:?}");
+    Ok(())
+}
+
+// oracle: mutant leaving Nagle's algorithm on for either connection
+#[tokio::test]
+async fn the_relay_does_not_hold_small_messages_back() -> anyhow::Result<()> {
+    let port = spawn_two_part_echo().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let mut client = Client::connect(config_handle.http_port()).await?;
+    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "none" });
+    client.send_request(&request, b"").await?;
+    client.read_response().await?;
+
+    let start = std::time::Instant::now();
+    for _ in 0..EXCHANGES {
+        client.write(b"head").await?;
+        between_parts().await;
+        client.write(b"body").await?;
+        assert_eq!(client.read_exact(8).await?, b"headbody");
+    }
+
+    let took = start.elapsed();
+    assert!(took < EXCHANGES_LIMIT, "{EXCHANGES} exchanges took {took:?}");
+    Ok(())
+}
+
 // oracle: contract docs/CONTRACT.clean-path.md §smb-injection
 #[tokio::test]
 async fn smb_injection_refuses_rpc_inside_a_named_pipe_with_another_credential() -> anyhow::Result<()> {
@@ -2615,7 +2718,8 @@ pub(super) fn sha256(data: &[u8]) -> Vec<u8> {
     sha2::Sha256::digest(data).to_vec()
 }
 
-/// An SSH server accepting the target credential, whose sessions answer `echo X` with `X`.
+/// An SSH server accepting the target credential, whose sessions answer `echo X` with `X`, and
+/// `print N and leave` with N bytes before the server ends the connection.
 pub(super) struct SshTarget {
     pub(super) port: u16,
     host_key: ironssh_tokio::UserKey,
@@ -2666,9 +2770,17 @@ async fn serve_ssh(mut socket: TcpStream, config: ironssh_connector::ServerConfi
     let mut buf = vec![0u8; 64 * 1024];
     let mut echoes = std::collections::HashSet::new();
     let mut forwarded = std::collections::HashSet::new();
+    let mut leaves = false;
     loop {
         while let Some(event) = server.poll_event() {
             match event {
+                ServerEvent::Exec { channel, command } if command.starts_with("print ") => {
+                    let len = command.split(' ').nth(1).context("no length")?.parse()?;
+                    server.send_data(channel, &vec![b'x'; len])?;
+                    server.exit_status(channel, 0)?;
+                    server.close(channel)?;
+                    leaves = true;
+                }
                 ServerEvent::Exec { channel, command } => {
                     let argument = command.strip_prefix("echo ").unwrap_or_default();
                     server.send_data(channel, format!("{argument}\n").as_bytes())?;
@@ -2698,6 +2810,11 @@ async fn serve_ssh(mut socket: TcpStream, config: ironssh_connector::ServerConfi
         let output = server.take_output();
         if !output.is_empty() {
             socket.write_all(&output).await?;
+        }
+        if leaves {
+            socket.shutdown().await?;
+            while socket.read(&mut buf).await? > 0 {}
+            return Ok(());
         }
         let n = socket.read(&mut buf).await?;
         if n == 0 {
@@ -2873,7 +2990,7 @@ struct Client {
 impl Client {
     async fn connect(port: u16) -> anyhow::Result<Self> {
         let url = format!("ws://127.0.0.1:{port}/jet/cleanpath");
-        let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
+        let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async_with_config(url, None, true))
             .await
             .context("connect timed out")??;
         Ok(Self { ws, buf: Vec::new() })

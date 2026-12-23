@@ -281,7 +281,8 @@ async fn the_proxy_ends_with_its_peer_whatever_the_targets_do() {
 
     drop(peer);
 
-    timeout(TEST_TIMEOUT, task)
+    // A target gets some time to close too.
+    timeout(TEST_TIMEOUT * 2, task)
         .await
         .expect("the proxy outlived its peer")
         .expect("no panic")
