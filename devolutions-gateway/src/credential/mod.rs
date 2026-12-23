@@ -65,7 +65,7 @@ pub enum CleartextAppCredential {
 }
 
 impl CleartextAppCredential {
-    fn encrypt(self) -> anyhow::Result<AppCredential> {
+    pub(crate) fn encrypt(self) -> anyhow::Result<AppCredential> {
         match self {
             CleartextAppCredential::UsernamePassword { username, password } => {
                 let encrypted = MASTER_KEY.lock().encrypt(password.expose_secret())?;

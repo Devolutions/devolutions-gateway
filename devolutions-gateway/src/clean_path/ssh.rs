@@ -210,16 +210,6 @@ where
         .context("SSH relay")
 }
 
-/// Whether `principal` (`user@REALM`, from a verified ticket) is the proxy account.
-fn is_proxy_principal(credentials: &MappedCredentials, principal: &str) -> bool {
-    let (proxy_username, _) = credentials.proxy_credential();
-    let account = |name: &str| {
-        let name = name.rsplit_once('\\').map_or(name, |(_, user)| user);
-        name.split_once('@').map_or(name, |(user, _)| user).to_ascii_lowercase()
-    };
-    account(principal) == account(proxy_username)
-}
-
 struct InjectionFilter {
     injection: SshInjection,
     /// The target connection, until a login spends it.
@@ -232,8 +222,11 @@ impl ProxyFilter for InjectionFilter {
 
         let proven = match attempt {
             AuthAttempt::Password(password) => injection.credentials.is_proxy_credential(user, password),
-            // The session's KDC issues tickets for the proxy account only: check the name all the same.
-            AuthAttempt::GssapiWithMic { principal } => is_proxy_principal(&injection.credentials, principal),
+            // A ticket proves who the client is, not that it is the proxy account.
+            AuthAttempt::GssapiWithMic { principal } => injection
+                .kdc
+                .as_ref()
+                .is_some_and(|kdc| kdc.is_proxy_principal(principal)),
             attempt => {
                 debug!(
                     method = attempt.method(),
@@ -316,6 +309,46 @@ mod tests {
                     session.join().expect("no panic").expect("a complete host key");
                 }
             });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kerberos_client_of_another_realm_is_not_the_proxy_account() {
+        use super::super::session_kdc::testing::{NAMESAKE, PASSWORD, PROXY_PRINCIPAL, is_reached, serve, session_kdc};
+
+        for (principal, is_accepted) in [(PROXY_PRINCIPAL, true), (NAMESAKE, false)] {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let path = Utf8Path::from_path(directory.path()).expect("UTF-8 path").join("key");
+            let kdc = session_kdc(SERVICE, "target.example");
+            let kdc_url = serve(kdc.kdc_of(principal)).await;
+            let injection = SshInjection {
+                credentials: MappedCredentials::for_test(PROXY_PRINCIPAL, PASSWORD),
+                host_key_policy: HostKeyPolicy::AcceptAny,
+                kdc: Some(kdc),
+                target_host: "target.example".to_owned(),
+                krb_kdc: None,
+            };
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let (target, gateway_target) = tokio::io::duplex(64 * 1024);
+            let host_key = load_or_generate_host_key(&path).expect("host key");
+            tokio::spawn(relay(gateway, gateway_target, injection, host_key));
+
+            let mut config = Config::new(Credentials::password("proxy-user", ""), HostKeyPolicy::AcceptAny);
+            config.auth_methods = vec![AuthMethodKind::GssapiWithMic];
+            config.kerberos = Some(KerberosSettings {
+                principal: principal.to_owned(),
+                password: Zeroizing::new(PASSWORD.to_owned()),
+                service_host: "target.example".to_owned(),
+                kdc_url: Some(kdc_url),
+                client_computer_name: "client".to_owned(),
+                kdc_proxy_ca_certificate: None,
+                kdc_proxy_exclude_system_roots: false,
+            });
+            let login = tokio::spawn(ironssh_tokio::Client::connect_stream(client, config));
+
+            assert_eq!(is_reached(target).await, is_accepted, "{principal}");
+            let error = login.await.expect("no panic").expect_err("no target to log in to");
+            assert!(error.to_string().contains("authentication failed"), "{error}");
         }
     }
 }

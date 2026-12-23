@@ -95,20 +95,8 @@ impl ProxyCredentialAcceptor {
                 accept(negotiate, handle, token, &network)?
             }
         };
-        if status.0 == sspi::SecurityStatus::Ok
-            && let Some(Context::Kerberos(kerberos)) = &mut self.context
-        {
-            // The session's KDC knows only the proxy account, and its acceptor: check the name all
-            // the same.
-            use sspi::Sspi as _;
-            let names = kerberos.0.query_context_names().context("query the client name")?;
-            anyhow::ensure!(
-                names
-                    .username
-                    .account_name()
-                    .eq_ignore_ascii_case(self.identity.username.account_name()),
-                "the Kerberos client is not the proxy account"
-            );
+        if status.0 == sspi::SecurityStatus::Ok {
+            self.check_kerberos_client()?;
         }
         match status {
             (sspi::SecurityStatus::ContinueNeeded, token) => Ok(Step::Continue(token)),
@@ -118,6 +106,25 @@ impl ProxyCredentialAcceptor {
             }),
             (status, _) => anyhow::bail!("authentication ended with {status:?}"),
         }
+    }
+
+    /// Refuses a Kerberos client other than the proxy account: a ticket proves who the client is, and
+    /// SPNEGO compares it with the identities of the acceptor only when it exchanges a `mechListMIC`.
+    fn check_kerberos_client(&self) -> anyhow::Result<()> {
+        let client = match self.context.as_ref().expect("established") {
+            Context::Ntlm(_) => return Ok(()),
+            Context::Kerberos(kerberos) => kerberos.0.client_principal(),
+            Context::Negotiate(negotiate) => match negotiate.0.negotiated_protocol() {
+                sspi::NegotiatedProtocol::Kerberos(_) => negotiate.0.client_principal(),
+                _ => return Ok(()),
+            },
+        };
+        let client = client.context("a Kerberos client without a name")?.to_string();
+        anyhow::ensure!(
+            self.kdc.as_ref().is_some_and(|kdc| kdc.is_proxy_principal(&client)),
+            "the Kerberos client {client} is not the proxy account"
+        );
+        Ok(())
     }
 
     fn session_key(&mut self) -> anyhow::Result<Vec<u8>> {
@@ -280,5 +287,93 @@ mod tests {
         let mut acceptor = ProxyCredentialAcceptor::new("proxy", "secret", None).expect("acceptor");
 
         assert!(acceptor.step(&[0x60, 0x03, 0x02, 0x01, 0x00]).is_err());
+    }
+
+    /// Whether a client with a ticket of `principal` is accepted, with or without SPNEGO around it.
+    fn accepts(session: &super::super::session_kdc::SessionKdc, principal: &str, with_spnego: bool) -> bool {
+        use super::super::session_kdc::testing::{PASSWORD, PROXY_PRINCIPAL};
+
+        let kdc = session.kdc_of(principal);
+        let config = sspi::KerberosConfig::new(
+            sspi::KdcResolution::KdcUrl(Some(kdc.url_for_test())),
+            "client".to_owned(),
+        );
+        let identity = sspi::Credentials::AuthIdentity(sspi::AuthIdentity {
+            username: sspi::Username::parse(principal).expect("username"),
+            password: PASSWORD.to_owned().into(),
+        });
+        let network = InProcessKdc(Some(kdc));
+        let mut acceptor =
+            ProxyCredentialAcceptor::new(PROXY_PRINCIPAL, PASSWORD, Some(session.kdc())).expect("acceptor");
+        if with_spnego {
+            let client = sspi::Negotiate::new_client(sspi::NegotiateConfig::new(
+                Box::new(config),
+                Some("kerberos,!ntlm".to_owned()),
+                "client".to_owned(),
+            ));
+            log_in(client.expect("client"), &identity, &network, &mut acceptor)
+        } else {
+            let client = sspi::Kerberos::new_client_from_config(config).expect("client");
+            log_in(client, &identity, &network, &mut acceptor)
+        }
+    }
+
+    fn log_in<S: sspi::Sspi + sspi::SspiImpl<AuthenticationData = sspi::Credentials>>(
+        mut client: S,
+        identity: &sspi::Credentials,
+        network: &InProcessKdc,
+        acceptor: &mut ProxyCredentialAcceptor,
+    ) -> bool {
+        let mut handle = client
+            .acquire_credentials_handle()
+            .with_credential_use(sspi::CredentialUse::Outbound)
+            .with_auth_data(identity)
+            .execute(&mut client)
+            .expect("client credentials")
+            .credentials_handle;
+        let mut from_gateway = Vec::new();
+        for _ in 0..6 {
+            let mut input = [sspi::SecurityBuffer::new(from_gateway, sspi::BufferType::Token)];
+            let mut output = [sspi::SecurityBuffer::new(Vec::new(), sspi::BufferType::Token)];
+            let mut builder = client
+                .initialize_security_context()
+                .with_credentials_handle(&mut handle)
+                .with_context_requirements(
+                    sspi::ClientRequestFlags::ALLOCATE_MEMORY | sspi::ClientRequestFlags::MUTUAL_AUTH,
+                )
+                .with_target_data_representation(sspi::DataRepresentation::Native)
+                .with_target_name("cifs/target.example")
+                .with_input(&mut input)
+                .with_output(&mut output);
+            client
+                .initialize_security_context_impl(&mut builder)
+                .expect("client step")
+                .resolve_with_client(network)
+                .expect("client step");
+            match acceptor.step(&output[0].buffer) {
+                Ok(Step::Continue(token)) => from_gateway = token,
+                Ok(Step::Done { .. }) => return true,
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("is not the proxy account"),
+                        "refused for another reason: {error:#}"
+                    );
+                    return false;
+                }
+            }
+        }
+        panic!("the login did not end");
+    }
+
+    #[test]
+    fn a_kerberos_client_of_another_realm_is_not_the_proxy_account() {
+        use super::super::session_kdc::testing::{NAMESAKE, PROXY_PRINCIPAL, session_kdc};
+
+        for with_spnego in [false, true] {
+            let session = session_kdc("cifs", "target.example");
+
+            assert!(accepts(&session, PROXY_PRINCIPAL, with_spnego), "SPNEGO: {with_spnego}");
+            assert!(!accepts(&session, NAMESAKE, with_spnego), "SPNEGO: {with_spnego}");
+        }
     }
 }

@@ -2129,6 +2129,8 @@ dependencies = [
  "parking_lot",
  "pcap-file",
  "picky",
+ "picky-asn1",
+ "picky-asn1-der",
  "picky-krb",
  "pin-project-lite 0.2.17",
  "proptest",

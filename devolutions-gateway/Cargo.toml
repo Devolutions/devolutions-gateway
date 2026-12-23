@@ -62,6 +62,8 @@ ironwmi-proxy = { path = "../../ironwmi/crates/ironwmi-proxy" }
 ironwmi-server = { path = "../../ironwmi/crates/ironwmi-server" }
 ironwmi-tokio = { path = "../../ironwmi/crates/ironwmi-tokio", features = ["winrm"] }
 ceviche = "0.8"
+picky-asn1 = "0.10"
+picky-asn1-der = "0.5"
 picky-krb = "0.13"
 kdc = "0.2"
 

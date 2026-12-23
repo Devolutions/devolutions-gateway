@@ -151,6 +151,7 @@ A KDC proxy that answers with a redirect fails the login: the messages go to the
 Where a section below says that the client may use Kerberos, it does so as the proxy account with tickets from a KDC of the session's own, as for RDP credential injection.
 The client reaches that KDC through `/jet/KdcProxy` with a KDC token whose `jet_cred_id` is the association token's `jti`.
 Its realm is the part of the proxy username after `@`, so the proxy username is then a user principal name, and it issues tickets for the proxy account and for the service principals the section names, built from the host of the token's destination.
+A ticket of a client of another realm is refused, even when its user name is that of the proxy account.
 Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
 
 <a id="fwd-injection"></a>

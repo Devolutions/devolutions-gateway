@@ -52,4 +52,90 @@ impl SessionKdc {
     pub(crate) fn acceptor_key(&self) -> Vec<u8> {
         self.kdc.acceptor_key().to_vec()
     }
+
+    /// Whether `principal` (`user@REALM`, the client of a verified ticket) is the proxy account.
+    pub(crate) fn is_proxy_principal(&self, principal: &str) -> bool {
+        self.kdc.is_proxy_principal(principal)
+    }
+}
+
+/// Clients with a ticket for the session's service, of the session's realm and of another one.
+#[cfg(test)]
+pub(super) mod testing {
+    use picky_krb::messages::KdcProxyMessage;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+    use crate::credential_injection::{CredentialInjectionKdcInterception, CredentialInjectionKdcRequest};
+
+    pub(in super::super) const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+    /// The same name in another realm.
+    pub(in super::super) const NAMESAKE: &str = "proxy-user@OTHER.TEST";
+    pub(in super::super) const PASSWORD: &str = "proxy-secret";
+
+    /// The KDC of a session for `service/host`, of which `PROXY_PRINCIPAL` is the proxy account.
+    pub(in super::super) fn session_kdc(service: &str, host: &str) -> SessionKdc {
+        let jti = Uuid::new_v4();
+        let services = vec![vec![service.to_owned(), host.to_owned()]];
+        let expires_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
+        let (kdc, registration) = SyntheticKdcRegistry::new()
+            .checkout_service_kdc(jti, 1, expires_at, || {
+                Ok(CredentialInjectionKdc::for_test(
+                    jti,
+                    services,
+                    PROXY_PRINCIPAL,
+                    PASSWORD,
+                ))
+            })
+            .expect("KDC");
+        SessionKdc {
+            kdc,
+            _registration: registration,
+        }
+    }
+
+    impl SessionKdc {
+        /// The KDC that gives `principal` tickets for the session's service: the session's own, or
+        /// that of another realm which the service trusts.
+        pub(in super::super) fn kdc_of(&self, principal: &str) -> Arc<CredentialInjectionKdc> {
+            if principal == PROXY_PRINCIPAL {
+                self.kdc()
+            } else {
+                Arc::new(self.kdc.trusted_realm(principal, PASSWORD))
+            }
+        }
+    }
+
+    /// Serves `kdc` over TCP until the runtime of the test ends; returns its URL.
+    pub(in super::super) async fn serve(kdc: Arc<CredentialInjectionKdc>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let length = stream.read_u32().await.expect("length");
+                let mut message = length.to_be_bytes().to_vec();
+                message.resize(4 + usize::try_from(length).expect("length"), 0);
+                stream.read_exact(&mut message[4..]).await.expect("request");
+                let request = KdcProxyMessage::from_raw_kerb_message(&message).expect("request");
+                let reply = kdc
+                    .handle_kdc_proxy_request(CredentialInjectionKdcRequest::from_token(request))
+                    .expect("reply");
+                let CredentialInjectionKdcInterception::Intercepted(reply) = reply else {
+                    panic!("a request for another KDC");
+                };
+                let reply = KdcProxyMessage::from_raw(&reply).expect("reply");
+                stream.write_all(&reply.kerb_message.0.0).await.expect("send the reply");
+            }
+        });
+        format!("tcp://{address}")
+    }
+
+    /// Whether anything comes from the Gateway to the `target` before it leaves: the Gateway speaks
+    /// to the target only for a client that it accepted.
+    pub(in super::super) async fn is_reached(mut target: tokio::io::DuplexStream) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(10), target.read_u8())
+            .await
+            .expect("the Gateway reaches the target or leaves")
+            .is_ok()
+    }
 }

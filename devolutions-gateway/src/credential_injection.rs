@@ -20,7 +20,10 @@ use devolutions_gateway_task::{ShutdownSignal, Task};
 use ironrdp_connector::sspi;
 use ironrdp_connector::sspi::generator::NetworkRequest;
 use parking_lot::Mutex;
-use picky_krb::messages::KdcProxyMessage;
+use picky_asn1::restricted_string::IA5String;
+use picky_krb::constants::types::{NT_ENTERPRISE, NT_PRINCIPAL};
+use picky_krb::data_types::KerberosStringAsn1;
+use picky_krb::messages::{AsReq, KdcProxyMessage};
 use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -49,6 +52,8 @@ pub(crate) struct CredentialInjectionKdc {
     /// the acceptor accepts them for: `TERMSRV/<dst_hst>` for RDP, also in lower case.
     services: Vec<Vec<String>>,
     realm: String,
+    /// The proxy account's name in `realm`, the only client the KDC knows besides the acceptor.
+    client_name: String,
     acceptor_principal_name: String,
     acceptor_password: SecretString,
     acceptor_long_term_key: SecretBox<Vec<u8>>,
@@ -369,6 +374,10 @@ impl CredentialInjectionKdc {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!services.is_empty(), "a synthetic KDC needs at least one service");
         let realm = realm_from_proxy_username(proxy_username, jti);
+        let client_name = proxy_username
+            .split_once('@')
+            .map_or(proxy_username, |(name, _)| name)
+            .to_owned();
         let acceptor_principal_name = "jet".to_owned();
         let acceptor_password = SecretString::from(hex::encode(random_32_bytes()));
         let acceptor_long_term_key = SecretBox::new(Box::new(random_32_bytes()));
@@ -388,6 +397,7 @@ impl CredentialInjectionKdc {
             target_hostname,
             services,
             realm,
+            client_name,
             acceptor_principal_name,
             acceptor_password,
             acceptor_long_term_key,
@@ -403,6 +413,13 @@ impl CredentialInjectionKdc {
     /// The key service tickets are encrypted with, which the acceptor decrypts them with.
     pub(crate) fn acceptor_key(&self) -> &[u8] {
         self.acceptor_long_term_key.expose_secret()
+    }
+
+    /// Whether `principal` (`user@REALM`, the client of a verified ticket) is the proxy account.
+    ///
+    /// The realm counts: the same name in another one is someone else.
+    pub(crate) fn is_proxy_principal(&self, principal: &str) -> bool {
+        format!("{}@{}", self.client_name, self.realm).eq_ignore_ascii_case(principal)
     }
 
     /// Session destination host from association `dst_hst` (not Gateway `conf.hostname`).
@@ -506,7 +523,9 @@ impl CredentialInjectionKdc {
         kdc_proxy_message_realm(kdc_proxy_message).unwrap_or_else(|| self.realm.clone())
     }
 
-    fn handle_message(&self, kdc_proxy_message: KdcProxyMessage) -> anyhow::Result<Vec<u8>> {
+    fn handle_message(&self, mut kdc_proxy_message: KdcProxyMessage) -> anyhow::Result<Vec<u8>> {
+        self.canonicalize_client(&mut kdc_proxy_message)
+            .context("canonicalize the client name")?;
         let names = self
             .services
             .iter()
@@ -517,6 +536,68 @@ impl CredentialInjectionKdc {
             .context("handle credential-injection KDC message")?;
 
         reply.to_vec().context("encode credential-injection KDC reply")
+    }
+
+    /// Replaces the enterprise name `user@REALM` that an AS-REQ gives for the client with `user`, its
+    /// name in this realm, as Active Directory does ([RFC 6806] §5, §6).
+    ///
+    /// The `kdc` crate copies the name of the request into the tickets. An acceptor that takes the
+    /// realm from the ticket would then see the user `user@REALM` of `REALM`, not the proxy account.
+    ///
+    /// [RFC 6806]: https://www.rfc-editor.org/rfc/rfc6806
+    fn canonicalize_client(&self, message: &mut KdcProxyMessage) -> anyhow::Result<()> {
+        // The message follows its length ([RFC 4120] §7.2.2).
+        let Some((_, request)) = message.kerb_message.0.0.split_first_chunk::<4>() else {
+            return Ok(());
+        };
+        let Ok(mut request) = picky_asn1_der::from_bytes::<AsReq>(request) else {
+            return Ok(());
+        };
+        let Some(client) = &mut request.0.req_body.0.cname.0 else {
+            return Ok(());
+        };
+        let client = &mut client.0;
+        let [name] = client.name_string.0.0.as_mut_slice() else {
+            return Ok(());
+        };
+        if client.name_type.0.0 != [NT_ENTERPRISE] || !self.is_proxy_principal(&name.to_string()) {
+            return Ok(());
+        }
+        *name = KerberosStringAsn1::from(IA5String::from_string(self.client_name.clone())?);
+        client.name_type.0.0 = vec![NT_PRINCIPAL];
+
+        let request = picky_asn1_der::to_vec(&request)?;
+        let mut bytes = u32::try_from(request.len())?.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&request);
+        message.kerb_message.0.0 = bytes;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl CredentialInjectionKdc {
+    /// The KDC of another realm that the acceptor of this one trusts: it gives `username` tickets for
+    /// the same services, with the same key.
+    pub(crate) fn trusted_realm(&self, username: &str, password: &str) -> Self {
+        let mut other = Self::for_test(self.jti, self.services.clone(), username, password);
+        other.acceptor_long_term_key = SecretBox::new(Box::new(self.acceptor_key().to_vec()));
+        other.kdc_config.ticket_decryption_key = Some(self.acceptor_key().to_vec().into());
+        other
+    }
+
+    pub(crate) fn for_test(jti: Uuid, services: Vec<Vec<String>>, username: &str, password: &str) -> Self {
+        let credential = crate::credential::CleartextAppCredential::UsernamePassword {
+            username: username.to_owned(),
+            password: SecretString::from(password.to_owned()),
+        }
+        .encrypt()
+        .expect("encrypt the credential");
+        Self::for_services(jti, "target.example".to_owned(), services, username, &credential).expect("KDC")
+    }
+
+    /// Where the clients of a test in this process reach the KDC.
+    pub(crate) fn url_for_test(&self) -> Url {
+        self.in_process_kdc_url().expect("URL")
     }
 }
 

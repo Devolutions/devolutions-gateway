@@ -298,4 +298,44 @@ mod tests {
         let config = injection.server_config().await.expect("server configuration");
         assert_eq!(config.idle_timeout, None);
     }
+
+    // The client waits for its KDC on the thread of its task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kerberos_client_of_another_realm_is_not_the_proxy_account() {
+        use super::super::session_kdc::testing::{NAMESAKE, PASSWORD, PROXY_PRINCIPAL, is_reached, serve, session_kdc};
+
+        for (principal, is_accepted) in [(PROXY_PRINCIPAL, true), (NAMESAKE, false)] {
+            let kdc = session_kdc("HTTP", "target.example");
+            let mut credentials = Credentials::new(principal, PASSWORD);
+            credentials.package = AuthPackage::Kerberos;
+            credentials.kdc_url = Some(serve(kdc.kdc_of(principal)).await);
+            let injection = WinRmInjection {
+                credentials: MappedCredentials::for_test(PROXY_PRINCIPAL, PASSWORD),
+                krb_kdc: None,
+                https: false,
+                certificate_sha256: None,
+                kdc: Some(kdc),
+            };
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let (target, gateway_target) = tokio::io::duplex(64 * 1024);
+            let address = TargetAddr::parse("tcp://target.example:5985", None).expect("address");
+            let reconnect = || async { Err::<tokio::io::DuplexStream, _>(io::ErrorKind::ConnectionRefused.into()) };
+            tokio::spawn(async move { relay(gateway, gateway_target, reconnect, &address, injection).await });
+
+            let login = tokio::spawn(async move {
+                let connector = WinRmConnector::http("target.example", credentials);
+                let mut session = connector
+                    .connect_over(UpstreamStream::plain(client), "root/cimv2")
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let answer = session.query("SELECT Name FROM Win32_Process").await;
+                answer.map(drop).map_err(|error| error.to_string())
+            });
+
+            let is_reached = is_reached(target).await;
+            let error = login.await.expect("no panic").expect_err("no target to query");
+            assert_eq!(is_reached, is_accepted, "{principal}: {error}");
+            assert_eq!(error.contains("401"), !is_accepted, "{principal}: {error}");
+        }
+    }
 }
