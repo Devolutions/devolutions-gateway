@@ -499,3 +499,118 @@ async fn a_peer_that_exceeds_the_window_loses_nothing() {
     assert!(received == expected, "the target gets every byte, in order");
     let _peer_writer = sender.await.expect("sender");
 }
+
+type PeerReader = tokio::io::ReadHalf<tokio::io::DuplexStream>;
+type PeerWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+/// Opens a channel to a target that does not read yet, and sends it `payload`.
+///
+/// Returns the proxy, the target, and the JMUX peer.
+async fn unread_channel(
+    payload: &'static [u8],
+) -> (
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+    tokio::io::DuplexStream,
+    (PeerReader, PeerWriter),
+) {
+    let (proxy_stream, peer_stream) = tokio::io::duplex(8192);
+    let (proxy_reader, proxy_writer) = tokio::io::split(proxy_stream);
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
+    let (target_tx, mut target_rx) = mpsc::unbounded_channel();
+    let proxy = JmuxProxy::new(Box::new(proxy_reader), Box::new(proxy_writer))
+        .with_config(JmuxConfig::permissive())
+        .with_target_connector_override(move |_| {
+            let (target_stream, target_peer) = tokio::io::duplex(8);
+            target_tx.send(target_peer).expect("hand over the target");
+            async move { Ok(Some(target_stream)) }
+        });
+    let proxy_task = tokio::spawn(proxy.run());
+
+    send_message(
+        &mut peer_writer,
+        Message::open(
+            LocalChannelId::from(7),
+            4096,
+            DestinationUrl::new("tcp", "agent.example", 443),
+        ),
+    )
+    .await;
+    let Message::OpenSuccess(open_success) = receive_message(&mut peer_reader).await else {
+        panic!("expected OPEN SUCCESS");
+    };
+    let local_id = DistantChannelId::from(open_success.sender_channel_id);
+    send_message(&mut peer_writer, Message::data(local_id, Bytes::from_static(payload))).await;
+    // The proxy takes the data, and waits for the target.
+    tokio::time::sleep(NO_EVENT_TIMEOUT).await;
+
+    let target = target_rx.recv().await.expect("the target");
+    (proxy_task, target, (peer_reader, peer_writer))
+}
+
+const PAYLOAD: &[u8] = b"more than the target holds unread";
+
+/// What the target gets until its connection closes.
+async fn read_to_end(mut target: tokio::io::DuplexStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    timeout(TEST_TIMEOUT, target.read_to_end(&mut received))
+        .await
+        .expect("the connection to the target is still open")
+        .expect("read what the target got");
+    received
+}
+
+// oracle: a proxy that is stopped keeps no connection
+#[tokio::test(start_paused = true)]
+async fn stopping_the_proxy_closes_a_target_that_does_not_read() {
+    let (proxy_task, target, _peer) = unread_channel(PAYLOAD).await;
+
+    proxy_task.abort();
+    let _ = proxy_task.await;
+    tokio::time::sleep(NO_EVENT_TIMEOUT).await;
+
+    // Only what the connection held already.
+    assert_eq!(read_to_end(target).await, PAYLOAD[..8]);
+}
+
+// oracle: a tunnel without a peer is over
+#[tokio::test(start_paused = true)]
+async fn a_target_that_does_not_read_does_not_hold_a_closed_tunnel() {
+    let (proxy_task, _target, peer) = unread_channel(PAYLOAD).await;
+
+    drop(peer);
+
+    timeout(Duration::from_secs(60), proxy_task)
+        .await
+        .expect("the proxy still runs")
+        .expect("no panic")
+        .expect("no failure");
+}
+
+// oracle: a slow target gets everything the peer sent before it left
+#[tokio::test(start_paused = true)]
+async fn a_slow_target_gets_what_was_sent_before_the_tunnel_closed() {
+    let (proxy_task, mut target, peer) = unread_channel(PAYLOAD).await;
+
+    drop(peer);
+
+    let mut received = Vec::new();
+    loop {
+        // Longer in total than what a target that takes nothing gets.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut part = [0; 8];
+        match timeout(TEST_TIMEOUT, target.read(&mut part))
+            .await
+            .expect("read")
+            .expect("read")
+        {
+            0 => break,
+            n => received.extend_from_slice(&part[..n]),
+        }
+    }
+    assert_eq!(received, PAYLOAD);
+    timeout(TEST_TIMEOUT, proxy_task)
+        .await
+        .expect("the proxy still runs")
+        .expect("no panic")
+        .expect("no failure");
+}

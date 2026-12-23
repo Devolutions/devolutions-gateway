@@ -29,6 +29,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::codec::FramedRead;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument as _, Span};
 
 use self::codec::JmuxCodec;
@@ -63,6 +64,9 @@ const JMUX_FLUSH_MIN_SPACING: core::time::Duration = core::time::Duration::from_
 // The JMUX channel will require at most `MAXIMUM_PACKET_SIZE_IN_BYTES × JMUX_MESSAGE_CHANNEL_SIZE` bytes to be kept alive.
 const JMUX_MESSAGE_MPSC_CHANNEL_SIZE: usize = 512;
 const INTERNAL_MPSC_CHANNEL_SIZE: usize = 32;
+
+/// How long a target may take nothing of what is left for it once the tunnel is closed.
+const CLOSED_TUNNEL_STALL_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
 
 pub type ApiResponseSender = oneshot::Sender<JmuxApiResponse>;
 pub type ApiResponseReceiver = oneshot::Receiver<JmuxApiResponse>;
@@ -251,6 +255,12 @@ async fn run_proxy_impl(proxy: JmuxProxy, span: Span) -> anyhow::Result<()> {
 
     let api_request_rx = api_request_rx.unwrap_or_else(|| mpsc::channel(1).1);
 
+    let tunnel_closed = CancellationToken::new();
+    let proxy_ended = CancellationToken::new();
+    // Also when this future is dropped, which ends the proxy at once.
+    let _proxy_ended_guard = proxy_ended.clone().drop_guard();
+    let (writer_alive_tx, mut writer_alive_rx) = mpsc::channel(1);
+
     let scheduler_task_handle = JmuxSchedulerTask {
         cfg,
         jmux_stream,
@@ -258,11 +268,22 @@ async fn run_proxy_impl(proxy: JmuxProxy, span: Span) -> anyhow::Result<()> {
         api_request_rx,
         traffic_callback,
         target_connector_override,
+        writer_lifetime: WriterLifetime {
+            tunnel_closed,
+            proxy_ended,
+            _alive: writer_alive_tx,
+        },
         parent_span: span,
     }
     .spawn();
 
-    match tokio::try_join!(scheduler_task_handle.join(), sender_task_handle.join()).context("task join failed")? {
+    let results =
+        tokio::try_join!(scheduler_task_handle.join(), sender_task_handle.join()).context("task join failed")?;
+
+    // What the peer sent before it left still goes to the targets.
+    let _ = writer_alive_rx.recv().await;
+
+    match results {
         (Ok(_), Err(e)) => debug!("Sender task failed: {e:#}"),
         (Err(e), Ok(_)) => debug!("Scheduler task failed: {e:#}"),
         (Err(scheduler_e), Err(sender_e)) => {
@@ -524,6 +545,7 @@ struct JmuxSchedulerTask<T: AsyncRead + Unpin + Send + 'static> {
     api_request_rx: ApiRequestReceiver,
     traffic_callback: Option<TrafficCallback>,
     target_connector_override: Option<TargetConnectorOverride>,
+    writer_lifetime: WriterLifetime,
     parent_span: Span,
 }
 
@@ -546,8 +568,11 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
         mut api_request_rx,
         traffic_callback,
         target_connector_override,
+        writer_lifetime,
         parent_span,
     } = task;
+
+    let _tunnel_closed_guard = writer_lifetime.tunnel_closed.clone().drop_guard();
 
     let mut jmux_ctx = JmuxCtx::new();
     let mut data_senders: HashMap<LocalChannelId, QueueSender> = HashMap::new();
@@ -609,6 +634,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             msg_to_send_tx: msg_to_send_tx.clone(),
                             local_id: channel.local_id,
                             serial: channel.serial,
+                            lifetime: writer_lifetime.clone(),
                         }
                         .spawn(channel.span.clone())
                         .detach();
@@ -741,6 +767,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             msg_to_send_tx: msg_to_send_tx.clone(),
                             local_id,
                             serial,
+                            lifetime: writer_lifetime.clone(),
                         }
                         .spawn(channel_span.clone())
                         .detach();
@@ -1212,6 +1239,45 @@ impl DataReaderTask {
 
 // ---------------------- //
 
+/// How long the tasks that write to the targets live. They outlive their channel, to write what is left.
+#[derive(Clone)]
+struct WriterLifetime {
+    /// The peer sends nothing more: a target that takes nothing is given up after a while.
+    tunnel_closed: CancellationToken,
+    /// The proxy is over, and every connection with it.
+    proxy_ended: CancellationToken,
+    /// Tells the proxy when no writer is left.
+    _alive: mpsc::Sender<()>,
+}
+
+impl WriterLifetime {
+    /// Runs one operation on the stream to a target.
+    async fn run<T>(&self, operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let stalled = async {
+            self.tunnel_closed.cancelled().await;
+            tokio::time::sleep(CLOSED_TUNNEL_STALL_TIMEOUT).await;
+        };
+
+        tokio::select! {
+            biased;
+            () = self.proxy_ended.cancelled() => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the proxy is over")),
+            result = operation => result,
+            () = stalled => Err(io::Error::new(io::ErrorKind::TimedOut, "the target takes nothing")),
+        }
+    }
+
+    /// Like `write_all`, with the limit of [`Self::run`] on each part the target takes.
+    async fn write_all(&self, writer: &mut (impl AsyncWrite + Unpin), mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            match self.run(writer.write(data)).await? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => data = &data[n..],
+            }
+        }
+        Ok(())
+    }
+}
+
 struct DataWriterTask {
     writer: tokio::io::WriteHalf<ErasedTargetStream>,
     data_rx: QueueReceiver,
@@ -1221,6 +1287,7 @@ struct DataWriterTask {
     msg_to_send_tx: MessageSender,
     local_id: LocalChannelId,
     serial: u64,
+    lifetime: WriterLifetime,
 }
 
 impl DataWriterTask {
@@ -1233,12 +1300,13 @@ impl DataWriterTask {
             msg_to_send_tx,
             local_id,
             serial,
+            lifetime,
         } = self;
 
         let handle = tokio::spawn(
             async move {
                 while let Some(data) = data_rx.recv().await {
-                    if let Err(error) = writer.write_all(&data).await {
+                    if let Err(error) = lifetime.write_all(&mut writer, &data).await {
                         warn!(%error, "Writer task failed");
 
                         // Check if this is a "real error" that should trigger abnormal termination.
@@ -1255,7 +1323,7 @@ impl DataWriterTask {
                     data_rx.taken(data.len(), &msg_to_send_tx).await;
                 }
 
-                let _ = writer.shutdown().await;
+                let _ = lifetime.run(writer.shutdown()).await;
             }
             .instrument(span),
         );
