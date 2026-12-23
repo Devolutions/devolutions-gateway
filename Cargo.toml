@@ -39,7 +39,7 @@ picky-asn1-der = { git = "https://github.com/Devolutions/picky-rs", rev = "cf9ab
 # Service tickets for the SPNs of every credential-injection protocol, not only TERMSRV.
 kdc = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "41fbee09ce8a88570df841f871dc5a15a4f3abb6" }
 # Kerberos clients inside CredSSP authorized by the WinRM acceptor itself, which the ironmeta crates build on.
-sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "3fa87f5aac18e1fed8484dd36e85dd1b3d6f9862" }
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "ae7e2f77eea82a72ba2f5f241abf891f2a55ae56" }
 
 [workspace.lints.rust]
 # Declare the custom cfgs.

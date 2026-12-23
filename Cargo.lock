@@ -3982,6 +3982,7 @@ dependencies = [
  "tokio 1.52.3",
  "tokio-rustls",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8797,7 +8798,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 [[package]]
 name = "sspi"
 version = "0.24.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=3fa87f5aac18e1fed8484dd36e85dd1b3d6f9862#3fa87f5aac18e1fed8484dd36e85dd1b3d6f9862"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=ae7e2f77eea82a72ba2f5f241abf891f2a55ae56#ae7e2f77eea82a72ba2f5f241abf891f2a55ae56"
 dependencies = [
  "async-dnssd",
  "async-recursion",
@@ -11113,7 +11114,7 @@ dependencies = [
 [[package]]
 name = "winscard"
 version = "0.5.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=3fa87f5aac18e1fed8484dd36e85dd1b3d6f9862#3fa87f5aac18e1fed8484dd36e85dd1b3d6f9862"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=ae7e2f77eea82a72ba2f5f241abf891f2a55ae56#ae7e2f77eea82a72ba2f5f241abf891f2a55ae56"
 dependencies = [
  "bitflags 2.13.1",
  "crypto-bigint 0.7.12",
