@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use win_api_wrappers::identity::account::AccountWithType;
 use win_api_wrappers::identity::sid::Sid;
 use win_api_wrappers::process::Process;
-use win_api_wrappers::security::privilege;
+use win_api_wrappers::security::privilege::{self, SharedPrivileges};
 use win_api_wrappers::token::Token;
 use win_api_wrappers::utils::WideString;
 use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
@@ -32,14 +32,12 @@ mod elevated_env;
 mod interruptible;
 mod machine_temp;
 mod plan_job;
-mod privileges;
 mod process;
 mod token;
 mod user_env;
 
 use elevated_env::ElevatedEnvironment;
 use plan_job::PlanJob;
-use privileges::SharedPrivileges;
 pub(crate) use process::lock_capture_spawns;
 use process::{ChildEnvironment, OutputCapture, create_process};
 pub(crate) use token::detect_running_as_system;
@@ -2983,12 +2981,11 @@ mod tests {
     fn local_system_runs_an_elevated_chocolatey_plan_in_session_0() {
         use std::time::{Duration, Instant};
 
-        use win_api_wrappers::security::privilege;
+        use win_api_wrappers::security::privilege::{self, SharedPrivileges};
         use win_api_wrappers::token::Token;
         use win_api_wrappers::wts;
         use windows::Win32::Security::TOKEN_QUERY;
 
-        use super::privileges::SharedPrivileges;
         use super::token::{detect_running_as_system, duplicate_as_primary, user_session_token};
 
         assert!(detect_running_as_system(), "this test must run as LocalSystem");
@@ -3831,11 +3828,9 @@ mod tests {
     #[test]
     #[ignore = "requires running as SYSTEM with an active interactive user session"]
     fn temp_script_is_readable_by_user_token_in_system_mode() {
-        use win_api_wrappers::process::Process;
-        use win_api_wrappers::security::privilege::{self, ScopedPrivileges};
+        use win_api_wrappers::security::privilege::{self, SharedPrivileges};
         use win_api_wrappers::token::Token;
         use win_api_wrappers::wts;
-        use windows::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 
         assert!(
             super::token::detect_running_as_system(),
@@ -3858,10 +3853,7 @@ mod tests {
             .expect("no active interactive user session found");
 
         // Grab the session's (non-elevated) user token and impersonate it while reading.
-        let mut process_token = Process::current_process()
-            .token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)
-            .expect("open process token");
-        let _priv_tcb = ScopedPrivileges::enter(&mut process_token, &[privilege::SE_TCB_NAME]).expect("enable SeTcb");
+        let _priv_tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).expect("enable SeTcb");
 
         let user_token = Token::for_session(session_id).expect("query user token for session");
         let _impersonation = user_token.impersonate().expect("impersonate user token");

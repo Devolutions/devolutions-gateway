@@ -1,7 +1,6 @@
 use anyhow::anyhow;
 use tracing::error;
 use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_NO_TOKEN, HANDLE};
-use windows::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows::Win32::System::RemoteDesktop::{
     self, WTS_CHANNEL_OPTION_DYNAMIC, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
     WTS_INFO_CLASS, WTS_SESSION_INFOW, WTSEnumerateSessionsW, WTSFreeMemory, WTSLogoffSession,
@@ -12,8 +11,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT;
 use windows::core::Owned;
 
-use crate::process::Process;
-use crate::security::privilege::{self, ScopedPrivileges};
+use crate::security::privilege::{self, SharedPrivileges};
 use crate::ui::MessageBoxResult;
 use crate::utils::{AnsiString, SafeWindowsString, WideString};
 
@@ -294,8 +292,7 @@ fn query_session_information_string(session_id: u32, info_class: WTS_INFO_CLASS)
 
 /// Returns true if a user is logged in the provided session.
 pub fn session_has_logged_in_user(session_id: u32) -> anyhow::Result<bool> {
-    let mut current_process_token = Process::current_process().token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
-    let mut _priv_tcb = ScopedPrivileges::enter(&mut current_process_token, &[privilege::SE_TCB_NAME])?;
+    let _priv_tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME])?;
     let mut handle = HANDLE::default();
 
     // SAFETY: FFI call with no outstanding precondition.

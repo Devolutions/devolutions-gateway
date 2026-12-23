@@ -1,6 +1,7 @@
 use std::mem;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use anyhow::Context as _;
 use tracing::error;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Security;
@@ -176,66 +177,176 @@ pub fn find_token_with_privilege(privilege: LUID) -> anyhow::Result<Option<Token
     Ok(token)
 }
 
-/// [`ScopedPrivileges`] enables Windows privileges for the lifetime of the object and
-/// disables it when going out of scope.
+/// Privileges that live [`SharedPrivileges`] guards keep enabled on the process token.
+static HELD_PRIVILEGES: Mutex<HeldPrivileges> = Mutex::new(HeldPrivileges {
+    entries: Vec::new(),
+    token: None,
+});
+
+struct HeldPrivileges {
+    /// INVARIANT: one entry per privilege that at least one live guard holds, so `guards` is never 0.
+    entries: Vec<HeldPrivilege>,
+    /// The process token, open while `entries` is not empty.
+    /// The last guard restores the privileges with it, because a thread that impersonates a user may not be allowed to open the process token again.
+    token: Option<Token>,
+}
+
+struct HeldPrivilege {
+    luid: LUID,
+    /// The number of live guards holding the privilege.
+    guards: usize,
+    /// Whether the privilege was disabled before the first guard enabled it.
+    /// The last guard to drop disables it again only in that case.
+    was_disabled: bool,
+}
+
+/// Keeps privileges enabled on the current process token while the guard lives.
 ///
-/// Token is borrowed to ensure that the token is alive throughout the lifetime of the scope.
-pub struct ScopedPrivileges<'a> {
-    token: &'a mut Token,
-    token_privileges: Vec<LUID>,
-    description: String,
+/// Privileges are state of the process token, shared by every thread of the process, so all code that enables a privilege on the process token goes through this guard.
+/// Guards are counted per privilege across the process: the first guard enables a privilege, and the last one to drop puts back the state the first one found.
+/// A privilege that was already enabled, such as SeTcbPrivilege in a service running as LocalSystem, therefore stays enabled, and a guard dropped on one thread never disables a privilege that a guard on another thread still holds.
+/// Asking for a privilege the token does not hold is not an error, as with `AdjustTokenPrivileges`: the call that needs it fails instead.
+#[must_use = "the privileges are restored when the guard drops"]
+pub struct SharedPrivileges {
+    luids: Vec<LUID>,
 }
 
-impl<'a> ScopedPrivileges<'a> {
-    pub fn enter(token: &'a mut Token, privileges: &[&U16CStr]) -> anyhow::Result<ScopedPrivileges<'a>> {
-        let mut token_privileges = Vec::with_capacity(privileges.len());
+impl SharedPrivileges {
+    /// Enables `privileges` on the current process token until the returned guard drops.
+    pub fn acquire(privileges: &[&U16CStr]) -> anyhow::Result<Self> {
+        let mut luids = Vec::with_capacity(privileges.len());
 
-        for privilege in privileges.iter().copied() {
-            let luid = lookup_privilege_value(None, privilege)?;
-            token_privileges.push(luid);
+        for privilege in privileges {
+            let luid = lookup_privilege_value(None, privilege)
+                .with_context(|| format!("look up privilege {}", privilege.to_string_lossy()))?;
+
+            if !luids.contains(&luid) {
+                luids.push(luid);
+            }
         }
 
-        let description = privileges
+        let mut held = lock_held_privileges();
+
+        let first_held: Vec<LUID> = luids
             .iter()
-            .map(|p| p.to_string_lossy())
-            .reduce(|mut acc, value| {
-                acc.push_str(", ");
-                acc.push_str(&value);
-                acc
-            })
-            .unwrap_or_default();
+            .copied()
+            .filter(|luid| !held.entries.iter().any(|entry| entry.luid == *luid))
+            .collect();
 
-        token.adjust_privileges(&TokenPrivilegesAdjustment::Enable(token_privileges.clone()))?;
+        if !first_held.is_empty() {
+            // A token opened here is stored only once the privileges are enabled, so a failure never drops the handle live guards restore through.
+            let mut opened = None;
+            let token = match held.token.as_mut() {
+                Some(token) => token,
+                None => opened.insert(process_token()?),
+            };
 
-        Ok(ScopedPrivileges {
-            token,
-            token_privileges,
-            description,
-        })
-    }
+            let entries = enable_first_held(token, first_held)?;
 
-    pub fn token(&self) -> &Token {
-        self.token
-    }
+            if let Some(token) = opened {
+                held.token = Some(token);
+            }
 
-    pub fn token_mut(&mut self) -> &mut Token {
-        self.token
-    }
+            held.entries.extend(entries);
+        }
 
-    pub fn description(&self) -> &str {
-        &self.description
+        for entry in held.entries.iter_mut().filter(|entry| luids.contains(&entry.luid)) {
+            entry.guards += 1;
+        }
+
+        Ok(Self { luids })
     }
 }
 
-impl Drop for ScopedPrivileges<'_> {
+impl Drop for SharedPrivileges {
     fn drop(&mut self) {
-        if let Err(error) = self
-            .token
-            .adjust_privileges(&TokenPrivilegesAdjustment::Disable(self.token_privileges.clone()))
-        {
-            error!(%error, "Failed to disable ScopedPrivileges({})", self.description);
+        let mut held = lock_held_privileges();
+        let mut to_disable = Vec::new();
+
+        held.entries.retain_mut(|entry| {
+            if !self.luids.contains(&entry.luid) {
+                return true;
+            }
+
+            // HELD_PRIVILEGES invariant: this guard is one of the `guards`, so it is at least 1.
+            entry.guards -= 1;
+
+            if entry.guards == 0 {
+                if entry.was_disabled {
+                    to_disable.push(entry.luid);
+                }
+
+                false
+            } else {
+                true
+            }
+        });
+
+        if !to_disable.is_empty() {
+            // The lock is still held, so no other guard can observe or change the privileges in between.
+            // UNTESTED: this may run on a thread that impersonates a user who cannot open the process token,
+            // so it restores through the token opened at acquisition; never reopen the process token here.
+            let result = match held.token.as_mut() {
+                Some(token) => token
+                    .adjust_privileges(&TokenPrivilegesAdjustment::Disable(to_disable))
+                    .context("disable privileges on the process token"),
+                None => Err(anyhow::anyhow!("the process token is not open")),
+            };
+
+            if let Err(error) = result {
+                error!(
+                    error = format!("{error:#}"),
+                    "Failed to restore process token privileges"
+                );
+            }
+        }
+
+        if held.entries.is_empty() {
+            held.token = None;
         }
     }
+}
+
+/// Enables the privileges in `first_held` that are disabled on `token`, and returns their entries, with no guard counted yet.
+fn enable_first_held(token: &mut Token, first_held: Vec<LUID>) -> anyhow::Result<Vec<HeldPrivilege>> {
+    let current = token.privileges().context("query process token privileges")?;
+
+    let mut to_enable = Vec::new();
+    let mut entries = Vec::with_capacity(first_held.len());
+
+    for luid in first_held {
+        let enabled = current
+            .as_slice()
+            .iter()
+            .any(|privilege| privilege.Luid == luid && privilege.Attributes.0 & Security::SE_PRIVILEGE_ENABLED.0 != 0);
+
+        if !enabled {
+            to_enable.push(luid);
+        }
+
+        entries.push(HeldPrivilege {
+            luid,
+            guards: 0,
+            was_disabled: !enabled,
+        });
+    }
+
+    token
+        .adjust_privileges(&TokenPrivilegesAdjustment::Enable(to_enable))
+        .context("enable privileges on the process token")?;
+
+    Ok(entries)
+}
+
+fn lock_held_privileges() -> MutexGuard<'static, HeldPrivileges> {
+    // Each critical section leaves the list consistent before anything in it can panic.
+    HELD_PRIVILEGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn process_token() -> anyhow::Result<Token> {
+    Process::current_process()
+        .token(Security::TOKEN_ADJUST_PRIVILEGES | Security::TOKEN_QUERY)
+        .context("open the process token")
 }
 
 #[cfg(test)]
@@ -273,34 +384,100 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn scoped_privileges() {
-        let mut token = Process::current_process()
-            .token(Security::TOKEN_ADJUST_PRIVILEGES | Security::TOKEN_QUERY)
-            .unwrap();
-
-        let privileges = ScopedPrivileges::enter(&mut token, &[SE_TIME_ZONE_NAME]).unwrap();
-        assert_eq!(privileges.description(), "SeTimeZonePrivilege");
-
-        let mut found = false;
-
-        // Verify the attribute for the privilege has been adjusted.
-        for privilege in privileges.token().privileges().unwrap().as_slice() {
-            found = privileges.token_privileges.contains(&privilege.Luid);
-
-            if found {
-                assert_eq!(privilege.Attributes.0, 2);
-                break;
-            }
-        }
-
-        assert!(found);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
     fn access_default_admin_privileges() {
         for privilege in DEFAULT_ADMIN_PRIVILEGES.as_slice() {
             println!("{privilege:?}");
         }
+    }
+
+    /// The state of `name` in the process token: `None` when the token does not hold it, otherwise whether it is enabled.
+    fn privilege_state(name: &U16CStr) -> Option<bool> {
+        let luid = lookup_privilege_value(None, name).unwrap();
+        let token = Process::current_process().token(Security::TOKEN_QUERY).unwrap();
+
+        token
+            .privileges()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .find(|held| held.Luid == luid)
+            .map(|held| held.Attributes.0 & Security::SE_PRIVILEGE_ENABLED.0 != 0)
+    }
+
+    // Privileges are process-wide and tests run in parallel, so each test below uses a privilege no other test of this crate adjusts.
+
+    // oracle: regression DGW-582
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn guard_leaves_a_privilege_enabled_before_it_enabled() {
+        // Windows grants SeChangeNotifyPrivilege (bypass traverse checking) to everyone, enabled by default, as LocalSystem holds SeTcbPrivilege.
+        let name = SE_CHANGE_NOTIFY_NAME;
+        assert_eq!(
+            privilege_state(name),
+            Some(true),
+            "the test needs SeChangeNotifyPrivilege held and enabled in the process token"
+        );
+
+        drop(SharedPrivileges::acquire(&[name]).unwrap());
+
+        assert_eq!(privilege_state(name), Some(true));
+    }
+
+    // oracle: regression DGW-532
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn nested_guards_keep_privilege_enabled_until_last_drop() {
+        // The privilege must start held and disabled: the last drop disables it, and that returns the process to the state it started in.
+        let name = SE_INC_WORKING_SET_NAME;
+        assert_eq!(
+            privilege_state(name),
+            Some(false),
+            "the test needs SeIncreaseWorkingSetPrivilege held and disabled in the process token"
+        );
+
+        let first = SharedPrivileges::acquire(&[name]).unwrap();
+        assert_eq!(privilege_state(name), Some(true));
+        let second = SharedPrivileges::acquire(&[name]).unwrap();
+
+        drop(first);
+        assert_eq!(privilege_state(name), Some(true));
+
+        drop(second);
+        assert_eq!(privilege_state(name), Some(false));
+    }
+
+    // oracle: regression DGW-527
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn overlapping_guards_on_two_threads_keep_privilege_enabled_until_last_drop() {
+        use std::sync::mpsc;
+
+        let name = SE_TIME_ZONE_NAME;
+        assert_eq!(
+            privilege_state(name),
+            Some(false),
+            "the test needs SeTimeZonePrivilege held and disabled in the process token"
+        );
+
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        // The other thread acquires first and drops first, while this thread's guard still lives.
+        let other = std::thread::spawn(move || {
+            let guard = SharedPrivileges::acquire(&[name]).unwrap();
+            acquired_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+
+        acquired_rx.recv().unwrap();
+        let guard = SharedPrivileges::acquire(&[name]).unwrap();
+
+        release_tx.send(()).unwrap();
+        other.join().unwrap();
+        assert_eq!(privilege_state(name), Some(true));
+
+        drop(guard);
+        assert_eq!(privilege_state(name), Some(false));
     }
 }

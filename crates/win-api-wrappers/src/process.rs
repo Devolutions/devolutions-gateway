@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{
     E_INVALIDARG, ERROR_INCORRECT_SIZE, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FILETIME, FreeLibrary, HANDLE,
     HMODULE, HWND, LPARAM, MAX_PATH, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
-use windows::Win32::Security::{TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
+use windows::Win32::Security::TOKEN_ACCESS_MASK;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -46,7 +46,7 @@ use windows::core::{BOOL, PCWSTR};
 use crate::Error;
 use crate::handle::{Handle, HandleWrapper};
 use crate::security::attributes::SecurityAttributes;
-use crate::security::privilege::{self, ScopedPrivileges};
+use crate::security::privilege::{self, SharedPrivileges};
 use crate::thread::Thread;
 use crate::token::Token;
 use crate::undoc::{
@@ -898,13 +898,11 @@ pub fn create_process_in_session(
     current_directory: Option<&Path>,
     startup_info: &mut StartupInfo,
 ) -> Result<ProcessInformation> {
-    let mut current_process_token = Process::current_process().token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
-
     // (needs investigation) Setting all of these at once fails and crashes the process.
     // In `wayk-agent` project they are set one by one.
-    let mut _priv_tcb = ScopedPrivileges::enter(&mut current_process_token, &[privilege::SE_TCB_NAME])?;
-    let mut _priv_primary = ScopedPrivileges::enter(_priv_tcb.token_mut(), &[privilege::SE_ASSIGNPRIMARYTOKEN_NAME])?;
-    let _priv_quota = ScopedPrivileges::enter(_priv_primary.token_mut(), &[privilege::SE_INCREASE_QUOTA_NAME])?;
+    let _priv_tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME])?;
+    let _priv_primary = SharedPrivileges::acquire(&[privilege::SE_ASSIGNPRIMARYTOKEN_NAME])?;
+    let _priv_quota = SharedPrivileges::acquire(&[privilege::SE_INCREASE_QUOTA_NAME])?;
 
     let mut session_token = Token::for_session(session_id)?;
 

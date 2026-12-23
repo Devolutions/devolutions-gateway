@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use devolutions_pedm_shared::policy::{ElevationMethod, ElevationRequest, ElevationResult};
 use local_admin_elevator::LocalAdminElevator;
 use virtual_account_elevator::VirtualAccountElevator;
@@ -15,6 +15,7 @@ use win_api_wrappers::Error;
 use win_api_wrappers::process::{ProcessInformation, StartupInfo};
 use win_api_wrappers::raw::Win32::Foundation::{ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_INVALID_PARAMETER, LUID};
 use win_api_wrappers::raw::Win32::System::Threading::PROCESS_CREATION_FLAGS;
+use win_api_wrappers::security::privilege::{self, SharedPrivileges};
 use win_api_wrappers::token::{Token, TokenElevationType, TokenSecurityAttribute, TokenSecurityAttributeValues};
 use win_api_wrappers::undoc::{TOKEN_SECURITY_ATTRIBUTE_FLAG, TOKEN_SECURITY_ATTRIBUTE_OPERATION};
 use win_api_wrappers::utils::{CommandLine, environment_block};
@@ -140,18 +141,7 @@ pub(crate) fn try_start_elevated(
         current_directory,
     )?;
 
-    let mut elevation = elevate_token(policy, client_token)?.duplicate_impersonation()?;
-
-    let attribute = TokenSecurityAttribute {
-        name: win_api_wrappers::str::u16cstr!("PEDM_TAGGED").to_owned(),
-        flags: TOKEN_SECURITY_ATTRIBUTE_FLAG(0),
-        values: TokenSecurityAttributeValues::Uint64(vec![0x1337, 1337]),
-    };
-
-    elevation.apply_security_attribute(
-        TOKEN_SECURITY_ATTRIBUTE_OPERATION::TOKEN_SECURITY_ATTRIBUTE_OPERATION_ADD,
-        &attribute,
-    )?;
+    let elevation = elevate_and_tag(|| elevate_token(policy, client_token))?;
 
     // Build environment with client token, as admin token might be Virtual Account.
     let environment = environment_block(Some(client_token), false)?;
@@ -166,4 +156,30 @@ pub(crate) fn try_start_elevated(
         current_directory,
         startup_info,
     )
+}
+
+/// Elevates with `elevate`, then duplicates the result for impersonation and tags it as started by PEDM.
+///
+/// Setting a token's session ID, getting a usable linked token and adding a security attribute all need SeTcbPrivilege
+/// enabled on the process token, so the guard covers every step rather than rely on the service account enabling it by default.
+fn elevate_and_tag(elevate: impl FnOnce() -> Result<Token>) -> Result<Token> {
+    // UNTESTED: the guard must be taken before `elevate()`, which gets a UAC administrator's linked token: without
+    // SeTcbPrivilege that token is identification-level and cannot be duplicated. When changing this, elevate a split-token
+    // administrator as LocalSystem with SeTcbPrivilege disabled.
+    let _tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("enable SeTcbPrivilege")?;
+
+    let mut elevation = elevate()?.duplicate_impersonation()?;
+
+    let attribute = TokenSecurityAttribute {
+        name: win_api_wrappers::str::u16cstr!("PEDM_TAGGED").to_owned(),
+        flags: TOKEN_SECURITY_ATTRIBUTE_FLAG(0),
+        values: TokenSecurityAttributeValues::Uint64(vec![0x1337, 1337]),
+    };
+
+    elevation.apply_security_attribute(
+        TOKEN_SECURITY_ATTRIBUTE_OPERATION::TOKEN_SECURITY_ATTRIBUTE_OPERATION_ADD,
+        &attribute,
+    )?;
+
+    Ok(elevation)
 }
