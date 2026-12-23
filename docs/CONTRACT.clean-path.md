@@ -150,6 +150,7 @@ A KDC proxy that answers with a redirect fails the login: the messages go to the
 <a id="session-kdc"></a>
 Where a section below says that the client may use Kerberos, it does so as the proxy account with tickets from a KDC of the session's own, as for RDP credential injection.
 The client reaches that KDC through `/jet/KdcProxy` with a KDC token whose `jet_cred_id` is the association token's `jti`.
+The KDC is there once the Gateway accepted the connection; a request that comes up to 5 seconds earlier waits for it, so a client may ask for its tickets while it connects; without a connection by then, it is refused with 400.
 Its realm is the part of the proxy username after `@`, so the proxy username is then a user principal name, and it issues tickets for the proxy account and for the service principals the section names, built from the host of the token's destination.
 A ticket of a client of another realm is refused, even when its user name is that of the proxy account.
 Connections of the same provisioning keep the same KDC, so tickets a client cached stay valid for its next connection.
@@ -231,7 +232,7 @@ The Gateway injects credentials for `jet_ap` `smb`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400).
 
 After the response the Gateway negotiates with the target and authenticates to it with the target credential over the connection it opened: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise.
-When that fails, the Gateway closes the connection before reading from the client.
+When the target refuses the login, or none can be made with the target credential, the Gateway still negotiates with the client and answers each of its session setups with `STATUS_LOGON_FAILURE`, without the target account or its reason; when the connection to the target fails, it closes the client's before reading from it.
 
 The client negotiates with the Gateway, which offers SMB 2.0.2 to 3.1.1 and requires signing, and authenticates in SPNEGO as the proxy account, with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `cifs/<target host>`; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
 Any other authentication fails as with a file server.

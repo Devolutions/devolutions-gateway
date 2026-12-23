@@ -1786,6 +1786,34 @@ async fn smb_injection_refuses_rpc_inside_a_named_pipe_with_another_credential()
 
 // oracle: contract docs/CONTRACT.clean-path.md §smb-injection
 #[tokio::test]
+async fn smb_injection_answers_with_a_logon_failure_when_the_target_refuses_the_login() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (TARGET_USERNAME, "not the password"),
+        None,
+    )
+    .await?;
+
+    let error = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD)
+        .await
+        .err()
+        .context("the login went through")?;
+
+    let smb_error = error
+        .downcast_ref::<ironsmb_tokio::Error>()
+        .with_context(|| format!("not an SMB error: {error:#}"))?;
+    assert_eq!(smb_error.status(), Some(ironsmb_tokio::pdu::NtStatus::LOGON_FAILURE));
+    let text = format!("{error:#} {error:?}");
+    assert!(!text.contains(TARGET_USERNAME), "the client learned the account: {text}");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
 async fn smb_injection_relays_pipes_without_rpc_authentication() -> anyhow::Result<()> {
     let target = SmbTarget::start().await?;
     let (config_handle, _process) = start_gateway().await?;
@@ -2344,6 +2372,53 @@ async fn msrpc_injection_calls_the_target_as_the_target_credential() -> anyhow::
         "the target must see the target credential"
     );
     assert_eq!(echoed, b"through the Gateway");
+    Ok(())
+}
+
+// A client may ask for its tickets while it opens the connection they are for.
+// oracle: contract docs/CONTRACT.clean-path.md §session-kdc
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_kdc_answers_a_client_that_asks_before_its_connection_is_there() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = MsrpcTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&target.address.to_string(), "msrpc", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+
+    let (mut late, stream) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        while kdc_messages.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Long enough for the Gateway to have the request first.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut stream = injected_stream(http_port, &token).await?;
+        tokio::io::copy_bidirectional(&mut late, &mut stream).await?;
+        anyhow::Ok(())
+    });
+    let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD);
+    credentials.package = ironmsrpc_tokio::connector::AuthPackage::Kerberos;
+    credentials.kdc_url = Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy"));
+    let spn = format!("host/{}", target.address.ip());
+    let rpc = msrpc_bind_over(stream, &credentials, &spn, MsrpcTarget::INTERFACE).await?;
+    let caller = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+    )
+    .await??;
+
+    assert!(String::from_utf8(caller)?.to_lowercase().ends_with(TARGET_USERNAME));
     Ok(())
 }
 

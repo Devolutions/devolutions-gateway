@@ -8,11 +8,14 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use ironsmb_proxy::{AllowAll, AuthStep, Authenticator, AuthenticatorFactory, InboundConfig, reoriginate_with_pipes};
+use ironsmb_proxy::{
+    AllowAll, AuthStep, Authenticator, AuthenticatorFactory, Event, FrameReader, InboundConfig, Terminator,
+    reoriginate_with_pipes,
+};
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::{Client, ClientConfig, Credentials};
 use secrecy::ExposeSecret as _;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use uuid::Uuid;
 
@@ -143,10 +146,17 @@ where
     let outbound = Client::connect_stream(target, target_addr.host(), ClientConfig::default())
         .await
         .context("SMB negotiation with the target")?;
-    let session = outbound
-        .authenticate(&injection.target_credentials())
-        .await
-        .context("SMB authentication to the target")?;
+    let session = match outbound.authenticate(&injection.target_credentials()).await {
+        Ok(session) => session,
+        Err(error) => {
+            // A refusal, or credentials that make no login; not a connection that failed.
+            if matches!(error, ironsmb_tokio::Error::Connector(_)) {
+                drop(outbound);
+                refuse_logins(client).await;
+            }
+            return Err(error).context("SMB authentication to the target");
+        }
+    };
 
     let inbound = InboundConfig::new(injection.clients());
     let pipes = RpcPipes::new(
@@ -165,4 +175,50 @@ where
         .await
         .map(drop)
         .context("SMB relay")
+}
+
+/// Answers each login of the client with a logon failure, until it leaves or could have logged in no more.
+///
+/// The status alone reaches the client: what the target said may name the target credential.
+async fn refuse_logins(mut client: impl AsyncRead + AsyncWrite + Unpin) {
+    let config = InboundConfig::new(Arc::new(|| Ok(Box::new(RefusedLogin) as Box<dyn Authenticator>)));
+    let login_timeout = config.login_timeout;
+    let mut terminator = Terminator::new(Arc::new(config));
+    let mut frames = FrameReader::new();
+    let mut buf = vec![0; 16 * 1024];
+
+    let refuse = async {
+        loop {
+            match client.read(&mut buf).await? {
+                0 => return anyhow::Ok(()),
+                n => frames.push(&buf[..n]),
+            }
+            while let Some(frame) = frames.next_frame()? {
+                for event in terminator.receive(&frame) {
+                    match event {
+                        Event::Send(answer) | Event::Logoff { answer, .. } => {
+                            client.write_all(&ironsmb_tokio::pdu::transport_frame(&answer)?).await?;
+                        }
+                        // UNTESTED: only a client that does not follow the protocol gets there.
+                        Event::Close(_) => return Ok(()),
+                        // Nobody is logged in.
+                        Event::Calls(_) | Event::Cancel { .. } => {}
+                    }
+                }
+            }
+            client.flush().await?;
+        }
+    };
+    if let Ok(Err(error)) = tokio::time::timeout(login_timeout, refuse).await {
+        debug!(error = format!("{error:#}"), "The client left during its login");
+    }
+}
+
+/// A login that fails: the target refused the one it is for.
+struct RefusedLogin;
+
+impl Authenticator for RefusedLogin {
+    fn step(&mut self, _token: &[u8]) -> Result<AuthStep, String> {
+        Err("the target refused the login".to_owned())
+    }
 }

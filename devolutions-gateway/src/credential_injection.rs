@@ -713,6 +713,8 @@ fn random_32_bytes() -> Vec<u8> {
 pub struct SyntheticKdcRegistry {
     inner: Arc<Mutex<RegistryInner>>,
     cleanup_notify: Arc<Notify>,
+    /// Wakes everyone who waits whenever a KDC is published.
+    published: Arc<Notify>,
 }
 
 #[derive(Debug, Default)]
@@ -778,6 +780,7 @@ impl SyntheticKdcRegistry {
         Self {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
             cleanup_notify: Arc::new(Notify::new()),
+            published: Arc::new(Notify::new()),
         }
     }
 
@@ -802,6 +805,7 @@ impl SyntheticKdcRegistry {
                         kdc,
                     },
                 );
+                self.published.notify_waiters();
                 debug!(%jti, provision_generation, "Published synthetic KDC");
             }
         }
@@ -844,6 +848,22 @@ impl SyntheticKdcRegistry {
 
     pub(crate) fn get(&self, jti: Uuid) -> Option<Arc<CredentialInjectionKdc>> {
         self.inner.lock().live.get(&jti).map(|entry| Arc::clone(&entry.kdc))
+    }
+
+    /// Like [`Self::get`], and waits up to `limit` for a KDC that is not published yet.
+    pub(crate) async fn get_within(&self, jti: Uuid, limit: Duration) -> Option<Arc<CredentialInjectionKdc>> {
+        tokio::time::timeout(limit, async {
+            loop {
+                // Before the look: a KDC published in between is not missed.
+                let published = self.published.notified();
+                if let Some(kdc) = self.get(jti) {
+                    return kdc;
+                }
+                published.await;
+            }
+        })
+        .await
+        .ok()
     }
 
     /// Drop an interned KDC older than this provisioning generation.

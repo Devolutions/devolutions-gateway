@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::Router;
 use axum::extract::State;
 use axum::routing::post;
@@ -10,6 +12,7 @@ use crate::credential_injection::{
 use crate::extract::KdcToken;
 use crate::http::HttpError;
 use crate::kdc_connector::KdcConnector;
+use crate::provisioning::MappingStatus;
 use crate::target_addr::TargetAddr;
 use crate::token::{KdcDestination, KdcTokenClaims};
 
@@ -17,10 +20,14 @@ pub fn make_router<S>(state: DgwState) -> Router<S> {
     Router::new().route("/{token}", post(kdc_proxy)).with_state(state)
 }
 
+/// How long a KDC request may come before the connection whose KDC it is for: a client may start both at once.
+const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn kdc_proxy(
     State(DgwState {
         conf_handle,
         synthetic_kdc_registry,
+        provisioning,
         agent_tunnel_handle,
         ..
     }): State<DgwState>,
@@ -44,8 +51,14 @@ async fn kdc_proxy(
 
     match destination {
         KdcDestination::Inject { jti } => {
+            let limit = match provisioning.mapping_status(jti) {
+                MappingStatus::Available => PUBLICATION_TIMEOUT,
+                // No connection can publish it any more.
+                MappingStatus::Absent => Duration::ZERO,
+            };
             let kdc = synthetic_kdc_registry
-                .get(jti)
+                .get_within(jti, limit)
+                .await
                 .ok_or_else(|| HttpError::bad_request().msg("no live synthetic KDC published for this session"))?;
 
             debug!(
