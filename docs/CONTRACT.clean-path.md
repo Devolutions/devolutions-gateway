@@ -219,7 +219,8 @@ The target login depends on the target credential's username:
 - Any other username (`DOMAIN\user`, `user@realm` or `user`) binds with SASL `GSS-SPNEGO`: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise; over LDAPS for `ldaps`, and over plain LDAP with a sealing security layer for `ldap`.
 - On `/jet/fwd/tls` the Gateway's bind uses LDAPS whatever `jet_ap` says, since that route promises TLS to the target.
 
-The Gateway does not verify the target certificate, even with `tls_certificate_sha256` or `cert_thumb256`.
+When the target login uses TLS (LDAPS or StartTLS), the target must present the certificate that the provisioned connection option `tls_certificate_sha256`, or else the token's `cert_thumb256`, names, and the login fails otherwise, before the Gateway sends any credential; without either, the Gateway does not verify the target certificate.
+A login over plain LDAP has no certificate to compare, so neither has an effect there.
 Requests and responses then go through as on a direct connection.
 On the [forwarding routes](#fwd-injection) the client speaks plain LDAP inside the WebSocket on both routes, and the target login uses TLS as `jet_ap` says.
 

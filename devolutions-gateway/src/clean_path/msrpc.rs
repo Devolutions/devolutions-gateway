@@ -143,13 +143,25 @@ mod tests {
     // The client may wait for its KDC on the thread of its task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_kerberos_client_of_another_realm_is_not_the_proxy_account() {
-        use super::super::session_kdc::testing::{NAMESAKE, PASSWORD, PROXY_PRINCIPAL, is_reached, serve, session_kdc};
+        use super::super::session_kdc::testing::{
+            NAMESAKE, PASSWORD, PROXY_NAME, PROXY_PRINCIPAL, is_reached, serve, session_kdc_of,
+        };
 
-        for (principal, is_accepted) in [(PROXY_PRINCIPAL, true), (NAMESAKE, false)] {
-            let kdc = session_kdc(SERVICE, "target.example");
-            let kdc_url = serve(kdc.kdc_of(principal)).await;
+        for (proxy_username, is_accepted) in [
+            (PROXY_PRINCIPAL, true),
+            (PROXY_PRINCIPAL, false),
+            (PROXY_NAME, true),
+            (PROXY_NAME, false),
+        ] {
+            let kdc = session_kdc_of(SERVICE, "target.example", proxy_username);
+            let principal = if is_accepted {
+                format!("{PROXY_NAME}@{}", kdc.realm())
+            } else {
+                NAMESAKE.to_owned()
+            };
+            let kdc_url = serve(kdc.kdc_of(&principal)).await;
             let injection = MsrpcInjection {
-                credentials: MappedCredentials::for_test(PROXY_PRINCIPAL, PASSWORD),
+                credentials: MappedCredentials::for_test(proxy_username, PASSWORD),
                 krb_kdc: None,
                 kdc: Some(kdc),
                 target_host: "target.example".to_owned(),
@@ -159,7 +171,7 @@ mod tests {
             let address = TargetAddr::parse("tcp://target.example:135", None).expect("address");
             tokio::spawn(async move { relay(gateway, gateway_target, &address, injection).await });
 
-            let mut credentials = Credentials::new(principal, PASSWORD);
+            let mut credentials = Credentials::new(principal.as_str(), PASSWORD);
             credentials.package = AuthPackage::Kerberos;
             credentials.kdc_url = Some(kdc_url);
             let login = tokio::spawn(async move {
@@ -171,7 +183,11 @@ mod tests {
                 anyhow::Ok(client.call(&interface, 0, None, b"").await?)
             });
 
-            assert_eq!(is_reached(target).await, is_accepted, "{principal}");
+            assert_eq!(
+                is_reached(target).await,
+                is_accepted,
+                "{principal} for {proxy_username}"
+            );
             login.await.expect("no panic").expect_err("no target to call");
         }
     }

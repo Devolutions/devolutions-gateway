@@ -493,7 +493,7 @@ async fn prepare_injection(
     }
 
     if ldap_injection::injects(&claims.jet_ap) {
-        let injection = ldap_injection::LdapInjection::from_entry(
+        let mut injection = ldap_injection::LdapInjection::from_entry(
             &entry,
             &claims.jet_ap,
             &ctx.synthetic_kdc_registry,
@@ -501,6 +501,7 @@ async fn prepare_injection(
             first_target(claims)?,
         )
         .map_err(HandshakeError::Internal)?;
+        injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
         return Ok(Injection::Ldap(injection));
     }
 

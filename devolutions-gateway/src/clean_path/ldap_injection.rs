@@ -8,7 +8,7 @@ use ironldap_tokio::connector::acceptor::{KerberosService, NtlmUser};
 use ironldap_tokio::connector::{Credentials, SspiBackend, SspiPackage, Verdict};
 use ironldap_tokio::pdu::{Authentication, BindRequest, LdapResult, ResultCode};
 use ironldap_tokio::proxy::{ClientSasl, ProxyConfig, terminate_streams};
-use ironldap_tokio::{Auth, ClientConfig, TlsMode};
+use ironldap_tokio::{Auth, CertificateCheck, ClientConfig, TlsMode};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -19,6 +19,7 @@ use super::session_kdc::SessionKdc;
 use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
 use crate::target_addr::TargetAddr;
+use crate::tls::thumbprint::{self, Sha256Thumbprint};
 use crate::token::{ApplicationProtocol, Protocol};
 
 /// The NetBIOS computer name the Gateway gives in its NTLM challenges.
@@ -42,6 +43,8 @@ pub(crate) struct LdapInjection {
     ldaps: bool,
     /// The session's KDC, which gives the client tickets for the Gateway as `ldap/<host>`.
     kdc: Option<SessionKdc>,
+    /// The digest of the only certificate accepted from the target; any without one.
+    certificate_sha256: Option<[u8; 32]>,
 }
 
 impl LdapInjection {
@@ -73,7 +76,20 @@ impl LdapInjection {
                 .and_then(|options| options.krb_kdc())
                 .map(|url| url.as_str().to_owned()),
             ldaps: matches!(application_protocol, ApplicationProtocol::Known(Protocol::Ldaps)),
+            certificate_sha256: entry
+                .connection_options
+                .as_ref()
+                .and_then(|options| options.tls_certificate_sha256())
+                .copied(),
         })
+    }
+
+    /// Pins the target certificate to the token's thumbprint when the provisioned connection options
+    /// pin none.
+    pub(crate) fn pin_certificate_if_unpinned(&mut self, thumbprint: Option<&Sha256Thumbprint>) {
+        if self.certificate_sha256.is_none() {
+            self.certificate_sha256 = thumbprint.map(super::certificate_digest);
+        }
     }
 
     /// Runs LDAPS to the target whatever `jet_ap` says, for a route that promises TLS to the
@@ -90,8 +106,20 @@ impl LdapInjection {
 
         let mut config = ClientConfig::new(target_addr.host());
         config.port = Some(target_addr.port());
-        // As for RDP credential injection, the target certificate is not verified.
+        // The pinned certificate is the only one accepted; without a pin any is, as for RDP credential
+        // injection.
         config.tls_options.trust_server_certificate = true;
+        config.tls_options.certificate_check = self.certificate_sha256.map(|expected| {
+            CertificateCheck::new(move |presented| {
+                let accepted = presented.chain.first().is_some_and(|certificate| {
+                    super::certificate_digest(&thumbprint::compute_sha256_thumbprint(certificate)) == expected
+                });
+                if !accepted {
+                    warn!("The target does not present the pinned certificate");
+                }
+                accepted
+            })
+        });
 
         if username.contains('=') {
             config.tls = if self.ldaps { TlsMode::Ldaps } else { TlsMode::StartTls };
@@ -190,6 +218,7 @@ mod tests {
             krb_kdc: None,
             ldaps: false,
             kdc: None,
+            certificate_sha256: None,
         };
         let target = TargetAddr::parse("tcp://dc.example.com:389", None).expect("address");
 
@@ -199,16 +228,29 @@ mod tests {
     // The client may wait for its KDC on the thread of its task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_kerberos_client_of_another_realm_is_not_the_proxy_account() {
-        use super::super::session_kdc::testing::{NAMESAKE, PASSWORD, PROXY_PRINCIPAL, is_reached, serve, session_kdc};
+        use super::super::session_kdc::testing::{
+            NAMESAKE, PASSWORD, PROXY_NAME, PROXY_PRINCIPAL, is_reached, serve, session_kdc_of,
+        };
 
-        for (principal, is_accepted) in [(PROXY_PRINCIPAL, true), (NAMESAKE, false)] {
-            let kdc = session_kdc(SERVICE, "target.example");
-            let kdc_url = serve(kdc.kdc_of(principal)).await;
+        for (proxy_username, is_accepted) in [
+            (PROXY_PRINCIPAL, true),
+            (PROXY_PRINCIPAL, false),
+            (PROXY_NAME, true),
+            (PROXY_NAME, false),
+        ] {
+            let kdc = session_kdc_of(SERVICE, "target.example", proxy_username);
+            let principal = if is_accepted {
+                format!("{PROXY_NAME}@{}", kdc.realm())
+            } else {
+                NAMESAKE.to_owned()
+            };
+            let kdc_url = serve(kdc.kdc_of(&principal)).await;
             let injection = LdapInjection {
-                credentials: MappedCredentials::for_test(PROXY_PRINCIPAL, PASSWORD),
+                credentials: MappedCredentials::for_test(proxy_username, PASSWORD),
                 krb_kdc: None,
                 ldaps: false,
                 kdc: Some(kdc),
+                certificate_sha256: None,
             };
             let (client, gateway) = tokio::io::duplex(64 * 1024);
             let (target, gateway_target) = tokio::io::duplex(64 * 1024);
@@ -218,7 +260,7 @@ mod tests {
             let credentials = Credentials {
                 package: SspiPackage::Kerberos,
                 kdc_url: Some(kdc_url),
-                ..Credentials::new(principal.to_owned(), PASSWORD.to_owned())
+                ..Credentials::new(principal.clone(), PASSWORD.to_owned())
             };
             let config = ClientConfig::new("target.example").with_auth(Auth::Sasl(credentials));
             let login = tokio::spawn(async move {
@@ -227,7 +269,11 @@ mod tests {
                     .map(drop)
             });
 
-            assert_eq!(is_reached(target).await, is_accepted, "{principal}");
+            assert_eq!(
+                is_reached(target).await,
+                is_accepted,
+                "{principal} for {proxy_username}"
+            );
             login.await.expect("no panic").expect_err("no target to bind to");
         }
     }

@@ -382,10 +382,10 @@ fn checkout_injection(
                 .map_err(HttpError::internal().err())?,
         )
     } else if ldap_injection::injects(&claims.jet_ap) {
-        FwdInjection::Ldap(
-            LdapInjection::from_entry(&entry, &claims.jet_ap, registry, claims.jti, targets.first())
-                .map_err(HttpError::internal().err())?,
-        )
+        let mut injection = LdapInjection::from_entry(&entry, &claims.jet_ap, registry, claims.jti, targets.first())
+            .map_err(HttpError::internal().err())?;
+        injection.pin_certificate_if_unpinned(claims.cert_thumb256.as_ref());
+        FwdInjection::Ldap(injection)
     } else if smb::injects(&claims.jet_ap) {
         FwdInjection::Smb(
             SmbInjection::from_entry(&entry, registry, claims.jti, targets.first())

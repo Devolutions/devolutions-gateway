@@ -1009,6 +1009,54 @@ async fn ldap_injection_binds_to_the_target_over_starttls_for_a_distinguished_na
 
 // oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
 #[tokio::test]
+async fn ldap_injection_binds_only_to_a_target_presenting_the_pinned_certificate() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let right = hex::encode(sha256(&target.certificate));
+    let wrong = hex::encode(sha256(b"another certificate"));
+    // The name, the token's thumbprint, the provisioned one, and whether the target is accepted.
+    let cases = [
+        ("the token's", Some(&right), None, true),
+        ("another in the token", Some(&wrong), None, false),
+        ("the provisioned one", None, Some(&right), true),
+        ("another provisioned", None, Some(&wrong), false),
+        ("the provisioned one over the token's", Some(&wrong), Some(&right), true),
+        (
+            "another provisioned over the token's",
+            Some(&right),
+            Some(&wrong),
+            false,
+        ),
+        ("no pin", None, None, true),
+    ];
+
+    // A distinguished name takes TLS on both: StartTLS for `ldap`, LDAPS for `ldaps`.
+    for (jet_ap, port) in [("ldap", target.port), ("ldaps", target.ldaps_port)] {
+        for (name, in_token, provisioned, accepted) in &cases {
+            let mut extra = serde_json::json!({ "jti": uuid::Uuid::new_v4() });
+            if let Some(thumbprint) = in_token {
+                extra["cert_thumb256"] = thumbprint.as_str().into();
+            }
+            let token = association_token_with(&format!("127.0.0.1:{port}"), jet_ap, extra);
+            provision_target(
+                http_port,
+                &token,
+                (LdapTarget::ACCOUNT_DN, TARGET_PASSWORD),
+                provisioned.map(|thumbprint| serde_json::json!({ "tls_certificate_sha256": thumbprint })),
+            )
+            .await?;
+
+            let result = ldap_session(http_port, &token, PROXY_PASSWORD).await;
+
+            assert_eq!(result.is_ok(), *accepted, "{jet_ap}, {name}: {:?}", result.err());
+        }
+    }
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
+#[tokio::test]
 async fn ldap_injection_refuses_a_bind_other_than_the_proxy_credential() -> anyhow::Result<()> {
     let target = LdapTarget::start().await?;
     let (config_handle, _process) = start_gateway().await?;

@@ -6928,15 +6928,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
 
 [[package]]
-name = "portpicker"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be97d76faf1bfab666e1375477b23fde79eccf0276e9b63b92a39d676a889ba9"
-dependencies = [
- "rand 0.8.7",
-]
-
-[[package]]
 name = "postgres-protocol"
 version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8803,7 +8794,7 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 [[package]]
 name = "sspi"
 version = "0.24.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=ae7e2f77eea82a72ba2f5f241abf891f2a55ae56#ae7e2f77eea82a72ba2f5f241abf891f2a55ae56"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee#e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee"
 dependencies = [
  "async-dnssd",
  "async-recursion",
@@ -8828,7 +8819,6 @@ dependencies = [
  "picky-asn1-der",
  "picky-asn1-x509",
  "picky-krb",
- "portpicker",
  "rand 0.10.2",
  "rand_core 0.10.1",
  "reqwest 0.13.5",
@@ -11119,7 +11109,7 @@ dependencies = [
 [[package]]
 name = "winscard"
 version = "0.5.0"
-source = "git+https://github.com/Devolutions/sspi-rs.git?rev=ae7e2f77eea82a72ba2f5f241abf891f2a55ae56#ae7e2f77eea82a72ba2f5f241abf891f2a55ae56"
+source = "git+https://github.com/Devolutions/sspi-rs.git?rev=e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee#e75303b8c2e8a5d7c58ae8ccc6034fcb987845ee"
 dependencies = [
  "bitflags 2.13.1",
  "crypto-bigint 0.7.12",

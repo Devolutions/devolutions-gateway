@@ -500,7 +500,8 @@ struct TargetConnectionOptions {
     /// Format: as OpenSSH prints it, `SHA256:` followed by the unpadded base64 of the digest.
     ssh_host_key_sha256: Option<String>,
     /// SHA-256 thumbprint of the target's TLS certificate (DER), the only certificate the Gateway
-    /// accepts from the target when it injects credentials into an MS-TDS or a WinRM over HTTPS session.
+    /// accepts from the target when it injects credentials into an MS-TDS, an LDAP over TLS or a WinRM
+    /// over HTTPS session.
     ///
     /// Format: 64 hexadecimal digits.
     tls_certificate_sha256: Option<String>,

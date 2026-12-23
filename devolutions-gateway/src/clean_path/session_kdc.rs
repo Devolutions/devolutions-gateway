@@ -79,8 +79,16 @@ pub(super) mod testing {
     pub(in super::super) const NAMESAKE: &str = "proxy-user@OTHER.TEST";
     pub(in super::super) const PASSWORD: &str = "proxy-secret";
 
+    /// The proxy account by its name alone, which the session gives a realm of its own.
+    pub(in super::super) const PROXY_NAME: &str = "proxy-user";
+
     /// The KDC of a session for `service/host`, of which `PROXY_PRINCIPAL` is the proxy account.
     pub(in super::super) fn session_kdc(service: &str, host: &str) -> SessionKdc {
+        session_kdc_of(service, host, PROXY_PRINCIPAL)
+    }
+
+    /// The KDC of a session for `service/host`, of which `proxy_username` is the proxy account.
+    pub(in super::super) fn session_kdc_of(service: &str, host: &str, proxy_username: &str) -> SessionKdc {
         let jti = Uuid::new_v4();
         let services = vec![vec![service.to_owned(), host.to_owned()]];
         let expires_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
@@ -89,7 +97,7 @@ pub(super) mod testing {
                 Ok(CredentialInjectionKdc::for_test(
                     jti,
                     services,
-                    PROXY_PRINCIPAL,
+                    proxy_username,
                     PASSWORD,
                 ))
             })
@@ -104,7 +112,10 @@ pub(super) mod testing {
         /// The KDC that gives `principal` tickets for the session's service: the session's own, or
         /// that of another realm which the service trusts.
         pub(in super::super) fn kdc_of(&self, principal: &str) -> Arc<CredentialInjectionKdc> {
-            if principal == PROXY_PRINCIPAL {
+            if principal
+                .rsplit_once('@')
+                .is_some_and(|(_, realm)| realm == self.realm())
+            {
                 self.kdc()
             } else {
                 Arc::new(self.kdc.trusted_realm(principal, PASSWORD))
