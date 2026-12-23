@@ -273,6 +273,10 @@ Improved CPU usage is allowing more bytes to be processed in the same amount of 
 The flow control algorithm, particularly the window size, is a critical parameter for maintaining good throughput, especially when wide area network delays are present.
 Since such delays are common in almost all practical setups, it’s safe to say that this is the most important metric to optimize.
 
+The measurements above were taken with a window of 64 MiB per connection.
+The window is now 4 MiB, because it is also the memory held for a target that stops reading: it caps one connection to 4 MiB per round trip, which is about 335 Mbits/s with a round trip of 100 ms and 670 Mbits/s with 50 ms.
+Connections going through the same tunnel each have their own window.
+
 Other optimizations, while beneficial, primarily serve to reduce CPU usage and increase throughput on very high-speed networks.
 A speed of 30 Mbits/s is already considered high, but networks with throughput exceeding 1 Gbits/s also exist.
 Enhancing performance for these networks is valuable, particularly in reducing CPU usage as the volume of data processed increases.

@@ -29,6 +29,9 @@ tracing = "0.1"
 bytes = "1.10"
 bitvec = "1.0"
 
+# receive queues shared between tasks
+parking_lot = "0.12"
+
 [dev-dependencies]
 # Test infrastructure for socket manipulation.
 socket2 = "0.5"

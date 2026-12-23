@@ -5024,6 +5024,7 @@ dependencies = [
  "bytes 1.12.1",
  "futures-util",
  "jmux-proto",
+ "parking_lot",
  "socket2 0.5.10",
  "tokio 1.52.3",
  "tokio-util",

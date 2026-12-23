@@ -9,8 +9,9 @@ mod codec;
 mod config;
 mod event;
 mod id_allocator;
+mod receive_queue;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::future::Future;
 use std::io;
@@ -33,6 +34,7 @@ use tracing::{Instrument as _, Span};
 use self::codec::JmuxCodec;
 use self::event::TrafficCallback;
 use self::id_allocator::IdAllocator;
+use self::receive_queue::{Overrun, QueueReceiver, QueueSender, RECEIVE_WINDOW_SIZE, receive_queue};
 
 #[rustfmt::skip]
 pub use jmux_proto::DestinationUrl;
@@ -42,7 +44,6 @@ pub use self::config::{FilteringRule, JmuxConfig};
 pub use self::event::{EventOutcome, TrafficEvent, TransportProtocol};
 
 const MAXIMUM_PACKET_SIZE_IN_BYTES: u16 = 4 * 1024; // 4 kiB
-const WINDOW_ADJUSTMENT_THRESHOLD: u32 = 4 * 1024; // 4 kiB
 
 /// Backstop for flushing buffered messages, measured from the first unflushed byte.
 ///
@@ -61,7 +62,6 @@ const JMUX_FLUSH_MIN_SPACING: core::time::Duration = core::time::Duration::from_
 
 // The JMUX channel will require at most `MAXIMUM_PACKET_SIZE_IN_BYTES × JMUX_MESSAGE_CHANNEL_SIZE` bytes to be kept alive.
 const JMUX_MESSAGE_MPSC_CHANNEL_SIZE: usize = 512;
-const CHANNEL_DATA_MPSC_CHANNEL_SIZE: usize = 256;
 const INTERNAL_MPSC_CHANNEL_SIZE: usize = 32;
 
 pub type ApiResponseSender = oneshot::Sender<JmuxApiResponse>;
@@ -295,15 +295,15 @@ struct JmuxChannelCtx {
     local_id: LocalChannelId,
     local_state: JmuxChannelState,
 
-    initial_window_size: u32,
     window_size_updated: Arc<Notify>,
+    /// What the peer still accepts.
     window_size: Arc<AtomicUsize>,
-    remote_window_size: u32,
 
     maximum_packet_size: u16,
 
-    /// For payload received from the peer before JmuxApiRequest::Start is received.
-    pending_data: Vec<Bytes>,
+    /// What the peer sends, until the task writing to the target takes it: from the start for the channels the peer
+    /// opened, and once JmuxApiRequest::Start is received for the others.
+    data_rx: Option<QueueReceiver>,
 
     span: Span,
 
@@ -410,8 +410,6 @@ impl JmuxCtx {
 
 type MessageReceiver = mpsc::Receiver<Message>;
 type MessageSender = mpsc::Sender<Message>;
-type DataReceiver = mpsc::Receiver<Bytes>;
-type DataSender = mpsc::Sender<Bytes>;
 type InternalMessageSender = mpsc::Sender<InternalMessage>;
 
 enum InternalMessage {
@@ -552,9 +550,11 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
     } = task;
 
     let mut jmux_ctx = JmuxCtx::new();
-    let mut data_senders: HashMap<LocalChannelId, DataSender> = HashMap::new();
+    let mut data_senders: HashMap<LocalChannelId, QueueSender> = HashMap::new();
     let mut pending_channels: HashMap<LocalChannelId, (DestinationUrl, ApiResponseSender)> = HashMap::new();
-    let mut needs_window_adjustment: HashSet<LocalChannelId> = HashSet::new();
+    // Set when a peer sends more than the window of a channel. Its tunnel is not read until the target catches up:
+    // nothing is lost, and what the channel holds stays bounded. Channels that respect their window never cause this.
+    let mut overrun: Option<Overrun> = None;
     let (internal_msg_tx, mut internal_msg_rx) = mpsc::channel::<InternalMessage>(INTERNAL_MPSC_CHANNEL_SIZE);
 
     // Safety net against poor AsyncRead trait implementations.
@@ -589,10 +589,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                     JmuxApiRequest::Start { id, stream, leftover } => {
                         let channel = jmux_ctx.get_channel_mut(id).with_context(|| format!("couldn’t find channel with id {id}"))?;
 
-                        let (data_tx, data_rx) = mpsc::channel::<Bytes>(CHANNEL_DATA_MPSC_CHANNEL_SIZE);
-
-                        let data_tx = data_senders.entry(id).insert_entry(data_tx);
-                        let data_tx = data_tx.get();
+                        let data_rx = channel.data_rx.take().with_context(|| format!("channel with id {id} is started already"))?;
 
                         // Send leftover bytes if any.
                         if let Some(leftover) = leftover
@@ -609,6 +606,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             data_rx,
                             bytes_tx: Arc::clone(&channel.bytes_rx), // Invert rx and tx on "client side".
                             internal_msg_tx: internal_msg_tx.clone(),
+                            msg_to_send_tx: msg_to_send_tx.clone(),
                             local_id: channel.local_id,
                             serial: channel.serial,
                         }
@@ -629,21 +627,6 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         }
                         .spawn(channel.span.clone());
                         channel.reader_task = Some(reader_task);
-
-                        if !channel.pending_data.is_empty() {
-                            channel.span.in_scope(|| {
-                                debug!("Send pending data sent by peer");
-                            });
-
-                            for data in channel.pending_data.drain(..) {
-                                let _ = data_tx.send(data).await;
-                            }
-
-                            // Release some memory.
-                            channel.pending_data.shrink_to_fit();
-
-                            needs_window_adjustment.insert(id);
-                        }
                     }
                 }
             }
@@ -724,7 +707,6 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         let local_id = channel.local_id;
                         let serial = channel.serial;
                         let distant_id = channel.distant_id;
-                        let initial_window_size = channel.initial_window_size;
                         let maximum_packet_size = channel.maximum_packet_size;
                         let window_size_updated = Arc::clone(&channel.window_size_updated);
                         let window_size = Arc::clone(&channel.window_size);
@@ -732,7 +714,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         let bytes_tx = Arc::clone(&channel.bytes_tx);
                         let bytes_rx = Arc::clone(&channel.bytes_rx);
 
-                        let (data_tx, data_rx) = mpsc::channel::<Bytes>(CHANNEL_DATA_MPSC_CHANNEL_SIZE);
+                        let (data_tx, data_rx) = receive_queue(distant_id);
 
                         if data_senders.insert(channel.local_id, data_tx).is_some() {
                             anyhow::bail!("detected two streams with the same local ID {}", channel.local_id);
@@ -741,7 +723,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         jmux_ctx.register_channel(channel)?;
 
                         msg_to_send_tx
-                            .send(Message::open_success(distant_id, local_id, initial_window_size, maximum_packet_size))
+                            .send(Message::open_success(distant_id, local_id, RECEIVE_WINDOW_SIZE, maximum_packet_size))
                             .await
                             .context("couldn’t send OPEN SUCCESS message through mpsc channel")?;
 
@@ -756,6 +738,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             data_rx,
                             bytes_tx,
                             internal_msg_tx: internal_msg_tx.clone(),
+                            msg_to_send_tx: msg_to_send_tx.clone(),
                             local_id,
                             serial,
                         }
@@ -793,7 +776,10 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                     }
                 }
             }
-            msg = jmux_stream.next() => {
+            () = async { overrun.as_ref().expect("checked by the branch condition").ended().await }, if overrun.is_some() => {
+                overrun = None;
+            }
+            msg = jmux_stream.next(), if overrun.is_none() => {
                 let msg = match msg {
                     Some(msg) => msg,
                     None => {
@@ -882,14 +868,12 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             local_id,
                             local_state: JmuxChannelState::Streaming,
 
-                            initial_window_size: msg.initial_window_size,
                             window_size_updated: Arc::clone(&window_size_updated),
                             window_size: Arc::clone(&window_size),
-                            remote_window_size: msg.initial_window_size,
 
                             maximum_packet_size: msg.maximum_packet_size,
 
-                            pending_data: Vec::new(),
+                            data_rx: None,
 
                             span: channel_span,
 
@@ -933,6 +917,9 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             continue;
                         }
 
+                        let (data_tx, data_rx) = receive_queue(peer_id);
+                        data_senders.insert(local_id, data_tx);
+
                         let serial = jmux_ctx.allocate_serial();
                         jmux_ctx.register_channel(JmuxChannelCtx {
                             serial,
@@ -942,14 +929,12 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             local_id,
                             local_state: JmuxChannelState::Streaming,
 
-                            initial_window_size: msg.initial_window_size,
                             window_size_updated: Arc::new(Notify::new()),
                             window_size: Arc::new(AtomicUsize::new(usize::try_from(msg.initial_window_size).expect("u32-to-usize"))),
-                            remote_window_size: msg.initial_window_size,
 
                             maximum_packet_size: msg.maximum_packet_size,
 
-                            pending_data: Vec::new(),
+                            data_rx: Some(data_rx),
 
                             span: channel_span.exit(),
 
@@ -987,9 +972,6 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             continue;
                         }
 
-                        let payload_size = u32::try_from(msg.transfer_data.len()).expect("packet length is found by decoding a u16 in decoder");
-                        channel.remote_window_size = channel.remote_window_size.saturating_sub(payload_size);
-
                         let packet_size = Header::SIZE + msg.size();
                         if usize::from(channel.maximum_packet_size) < packet_size {
                             channel.span.in_scope(|| {
@@ -998,19 +980,13 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             continue;
                         }
 
-                        match data_senders.get_mut(&id) {
-                            Some(data_tx) => {
-                                let _ = data_tx.send(msg.transfer_data).await;
-                                needs_window_adjustment.insert(id);
-                            }
-                            None => {
-                                channel.span.in_scope(|| {
-                                    debug!("Received data but associated data sender is not yet available; storing data as pending");
-                                });
-
-                                // Temporarily store the transfer data.
-                                channel.pending_data.push(msg.transfer_data);
-                            }
+                        if let Some(data_tx) = data_senders.get(&id)
+                            && let Err(error) = data_tx.push(&msg.transfer_data)
+                        {
+                            channel.span.in_scope(|| {
+                                warn!("The peer sent more than the window of this channel; the tunnel waits for the target");
+                            });
+                            overrun = Some(error);
                         }
                     }
                     Message::Eof(msg) => {
@@ -1086,24 +1062,6 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             jmux_ctx.unregister(local_id, &traffic_callback); // Normal close
                             trace!("Channel closed");
                         }
-                    }
-                }
-            }
-            _ = core::future::ready(()), if !needs_window_adjustment.is_empty() => {
-                for channel_id in needs_window_adjustment.drain() {
-                    let Some(channel) = jmux_ctx.get_channel_mut(channel_id) else {
-                        continue;
-                    };
-
-                    let window_adjustment = channel.initial_window_size - channel.remote_window_size;
-
-                    if window_adjustment > WINDOW_ADJUSTMENT_THRESHOLD {
-                        msg_to_send_tx
-                            .send(Message::window_adjust(channel.distant_id, window_adjustment))
-                            .await
-                            .context("couldn’t send WINDOW ADJUST message")?;
-
-                        channel.remote_window_size = channel.initial_window_size;
                     }
                 }
             }
@@ -1256,10 +1214,11 @@ impl DataReaderTask {
 
 struct DataWriterTask {
     writer: tokio::io::WriteHalf<ErasedTargetStream>,
-    data_rx: DataReceiver,
+    data_rx: QueueReceiver,
     /// Tracks bytes written into the stream.
     bytes_tx: Arc<AtomicU64>,
     internal_msg_tx: InternalMessageSender,
+    msg_to_send_tx: MessageSender,
     local_id: LocalChannelId,
     serial: u64,
 }
@@ -1271,6 +1230,7 @@ impl DataWriterTask {
             mut data_rx,
             bytes_tx,
             internal_msg_tx,
+            msg_to_send_tx,
             local_id,
             serial,
         } = self;
@@ -1292,6 +1252,7 @@ impl DataWriterTask {
                     }
 
                     bytes_tx.fetch_add(data.len() as u64, Ordering::SeqCst);
+                    data_rx.taken(data.len(), &msg_to_send_tx).await;
                 }
 
                 let _ = writer.shutdown().await;
@@ -1426,11 +1387,10 @@ impl StreamResolverTask {
             match TcpStream::connect(socket_addr).await {
                 Ok(stream) => {
                     // Nagle's algorithm is deliberately left enabled here. Disabling it
-                    // costs about 25% of bulk throughput, because `DataWriterTask` writes
-                    // every ~4 kiB chunk straight to this socket with no buffering, so each
-                    // write can leave an undersized tail instead of coalescing it with the
-                    // next chunk. Buffering those writes first would make `TCP_NODELAY`
-                    // affordable.
+                    // costs about 25% of bulk throughput when `DataWriterTask` writes ~4 kiB
+                    // chunks, because each write can leave an undersized tail instead of
+                    // coalescing it with the next chunk. It gathers chunks only when this
+                    // socket is slower than the tunnel.
                     channel.target_ip = Some(socket_addr.ip());
                     return Ok(Box::new(stream));
                 }

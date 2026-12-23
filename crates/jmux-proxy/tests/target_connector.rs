@@ -1,9 +1,11 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use jmux_proto::{Bytes, BytesMut, DistantChannelId, Header, LocalChannelId, Message, ReasonCode};
 use jmux_proxy::{DestinationUrl, JmuxConfig, JmuxProxy, TrafficEvent};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -299,4 +301,201 @@ async fn a_packet_size_without_room_for_data_is_refused() {
 
     send_message(&mut peer, open(1, 9)).await;
     assert!(matches!(receive_message(&mut peer).await, Message::OpenSuccess(_)));
+}
+
+// oracle: JMUX-spec.md, each channel has its own window; the data sent here is far below the window the proxy gave.
+#[tokio::test]
+async fn a_target_that_stops_reading_leaves_the_other_channels_usable() {
+    let (proxy_stream, peer_stream) = tokio::io::duplex(8192);
+    let (proxy_reader, proxy_writer) = tokio::io::split(proxy_stream);
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
+    let proxy = JmuxProxy::new(Box::new(proxy_reader), Box::new(proxy_writer))
+        .with_config(JmuxConfig::permissive())
+        .with_target_connector_override(|destination| async move {
+            let stalled = destination.host() == "stalled.example";
+            let (target_stream, mut target_peer) = tokio::io::duplex(64);
+            tokio::spawn(async move {
+                if stalled {
+                    core::future::pending::<()>().await;
+                }
+                let mut payload = [0; 4];
+                target_peer.read_exact(&mut payload).await.expect("read target data");
+                target_peer.write_all(&payload).await.expect("echo target data");
+                core::future::pending::<()>().await;
+            });
+            Ok(Some(target_stream))
+        });
+    let _proxy_task = tokio::spawn(proxy.run());
+
+    let mut channels = Vec::new();
+    for (id, host) in [(7, "stalled.example"), (8, "healthy.example")] {
+        let open = Message::open(LocalChannelId::from(id), 4096, DestinationUrl::new("tcp", host, 443));
+        send_message(&mut peer_writer, open).await;
+        let Message::OpenSuccess(open_success) = receive_message(&mut peer_reader).await else {
+            panic!("expected OPEN SUCCESS");
+        };
+        assert!(open_success.initial_window_size > PACKETS * PAYLOAD);
+        channels.push(DistantChannelId::from(open_success.sender_channel_id));
+    }
+
+    const PACKETS: u32 = 400;
+    const PAYLOAD: u32 = 4000;
+    let payload = Bytes::from(vec![0; usize::try_from(PAYLOAD).expect("small")]);
+    timeout(TEST_TIMEOUT, async {
+        for _ in 0..PACKETS {
+            send_message(&mut peer_writer, Message::data(channels[0], payload.clone())).await;
+        }
+        send_message(
+            &mut peer_writer,
+            Message::data(channels[1], Bytes::from_static(b"ping")),
+        )
+        .await;
+    })
+    .await
+    .expect("the tunnel stopped reading");
+
+    loop {
+        match receive_message(&mut peer_reader).await {
+            Message::Data(data) => {
+                assert_eq!(data.recipient_channel_id, 8);
+                assert_eq!(data.transfer_data, b"ping"[..]);
+                break;
+            }
+            Message::WindowAdjust(adjust) => assert_eq!(adjust.recipient_channel_id, 7),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+}
+
+/// Opens a channel to a target that sends what it reads to the returned receiver, one permit of `reads` per KiB.
+async fn open_slow_target() -> (
+    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    DistantChannelId,
+    u32,
+    Arc<Semaphore>,
+    mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    let reads = Arc::new(Semaphore::new(0));
+    let (taken_tx, taken_rx) = mpsc::unbounded_channel();
+    let (proxy_stream, peer_stream) = tokio::io::duplex(8192);
+    let (proxy_reader, proxy_writer) = tokio::io::split(proxy_stream);
+    let (mut peer_reader, mut peer_writer) = tokio::io::split(peer_stream);
+    let target_reads = Arc::clone(&reads);
+    let proxy = JmuxProxy::new(Box::new(proxy_reader), Box::new(proxy_writer))
+        .with_config(JmuxConfig::permissive())
+        .with_target_connector_override(move |_| {
+            let (reads, taken_tx) = (Arc::clone(&target_reads), taken_tx.clone());
+            async move {
+                let (target_stream, mut target_peer) = tokio::io::duplex(1024);
+                tokio::spawn(async move {
+                    loop {
+                        reads.acquire().await.expect("never closed").forget();
+                        let mut block = vec![0; 1024];
+                        let read = target_peer.read(&mut block).await.expect("read target data");
+                        block.truncate(read);
+                        if read == 0 || taken_tx.send(block).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(Some(target_stream))
+            }
+        });
+    tokio::spawn(proxy.run());
+
+    let open = Message::open(
+        LocalChannelId::from(7),
+        4096,
+        DestinationUrl::new("tcp", "slow.example", 443),
+    );
+    send_message(&mut peer_writer, open).await;
+    let Message::OpenSuccess(open_success) = receive_message(&mut peer_reader).await else {
+        panic!("expected OPEN SUCCESS");
+    };
+    (
+        peer_reader,
+        peer_writer,
+        DistantChannelId::from(open_success.sender_channel_id),
+        open_success.initial_window_size,
+        reads,
+        taken_rx,
+    )
+}
+
+const SLOW_PAYLOAD: usize = 4000;
+
+/// A payload no other packet has.
+fn numbered_payload(index: usize) -> Bytes {
+    let number = u32::try_from(index).expect("small").to_be_bytes();
+    number.iter().copied().cycle().take(SLOW_PAYLOAD).collect()
+}
+
+// oracle: JMUX-spec.md, the window is what may be sent before it is adjusted; what the target did not take is in memory.
+#[tokio::test]
+async fn the_window_is_given_back_only_once_the_target_took_the_data() {
+    let (mut peer_reader, mut peer_writer, channel, window, reads, _taken) = open_slow_target().await;
+    assert_eq!(window, 4 * 1024 * 1024);
+
+    let packets = usize::try_from(window).expect("small") / SLOW_PAYLOAD;
+    for index in 0..packets {
+        timeout(
+            TEST_TIMEOUT,
+            send_message(&mut peer_writer, Message::data(channel, numbered_payload(index))),
+        )
+        .await
+        .expect("a whole window is accepted at once");
+    }
+
+    timeout(Duration::from_millis(300), receive_message(&mut peer_reader))
+        .await
+        .expect_err("the target took nothing");
+
+    reads.add_permits(1024);
+    let Message::WindowAdjust(adjust) = timeout(TEST_TIMEOUT, receive_message(&mut peer_reader))
+        .await
+        .expect("the target took 1 MiB")
+    else {
+        panic!("expected WINDOW ADJUST");
+    };
+    assert_eq!(adjust.recipient_channel_id, 7);
+    assert!(adjust.window_adjustment <= 1024 * 1024 + 1024);
+}
+
+// oracle: JMUX-spec.md lets the receiver ignore the excess; this side keeps it, as its documentation says.
+#[tokio::test]
+async fn a_peer_that_exceeds_the_window_loses_nothing() {
+    let (mut peer_reader, mut peer_writer, channel, window, reads, mut taken) = open_slow_target().await;
+    let window = usize::try_from(window).expect("small");
+    let packets = window * 2 / SLOW_PAYLOAD;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::clone(&accepted);
+    tokio::spawn(async move { while peer_reader.read_u8().await.is_ok() {} });
+    let sender = tokio::spawn(async move {
+        for index in 0..packets {
+            send_message(&mut peer_writer, Message::data(channel, numbered_payload(index))).await;
+            sent.fetch_add(SLOW_PAYLOAD, Ordering::SeqCst);
+        }
+        peer_writer
+    });
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = accepted.load(Ordering::SeqCst);
+    assert!(
+        (window..window + 64 * 1024).contains(&held),
+        "{held} bytes accepted for a window of {window}"
+    );
+
+    reads.add_permits(Semaphore::MAX_PERMITS);
+    let expected = (0..packets).flat_map(numbered_payload).collect::<Vec<u8>>();
+    let mut received = Vec::new();
+    timeout(TEST_TIMEOUT, async {
+        while received.len() < expected.len() {
+            received.extend(taken.recv().await.expect("target data"));
+        }
+    })
+    .await
+    .expect("the data the target takes frees the tunnel");
+    assert!(received == expected, "the target gets every byte, in order");
+    let _peer_writer = sender.await.expect("sender");
 }

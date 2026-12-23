@@ -484,7 +484,13 @@ pub struct ChannelOpen {
 
 impl ChannelOpen {
     pub const NAME: &'static str = "CHANNEL OPEN";
-    pub const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 64 * 1024 * 1024; // 64 MiB
+    /// What the peer may send on a channel before the target takes it, which is therefore the most that the
+    /// receiving side holds for a target that does not read.
+    ///
+    /// It also caps the speed of one connection, in each direction, to a window per round trip: 4 MiB is about
+    /// 335 Mbit/s with a round trip of 100 ms, 670 Mbit/s with 50 ms, and 3.3 Gbit/s with 10 ms. Connections of one
+    /// tunnel each have their own window.
+    pub const DEFAULT_INITIAL_WINDOW_SIZE: u32 = 4 * 1024 * 1024; // 4 MiB
     pub const FIXED_PART_SIZE: usize = 4 /* senderChannelId */ + 4 /* initialWindowSize */ + 2 /* maximumPacketSize */;
 
     pub fn new(id: LocalChannelId, maximum_packet_size: u16, destination_url: DestinationUrl) -> Self {
