@@ -3501,6 +3501,65 @@ async fn rdp_injection_over_tcp_gives_up_on_a_target_that_does_not_answer() -> a
     closed_within(Duration::from_secs(25), client).await
 }
 
+/// A TSRequest with an NTLM NEGOTIATE_MESSAGE ([MS-CSSP] 2.2.1, [MS-NLMP] 2.2.1.1).
+fn ntlm_negotiate_ts_request() -> Vec<u8> {
+    let mut request = vec![
+        0x30, 57, 0xA0, 3, 2, 1, 6, // Version 6
+        0xA1, 50, 0x30, 48, 0x30, 46, 0xA0, 44, 4, 42, // One token
+    ];
+    request.extend_from_slice(b"NTLMSSP\0");
+    request.extend_from_slice(&1u32.to_le_bytes());
+    request.extend_from_slice(&0xE208_8297u32.to_le_bytes());
+    request.extend_from_slice(&[0; 16]); // No domain, no workstation
+    request.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 15]);
+    request.extend_from_slice(&[0; 2]);
+    request
+}
+
+// oracle: spec [MS-CSSP] 3.1.5
+#[tokio::test]
+async fn rdp_injection_over_tcp_logs_in_on_both_sides() -> anyhow::Result<()> {
+    /// Reads one TSRequest and returns whether it carries an NTLM message of type `kind`.
+    async fn reads_ntlm(kind: u8, mut stream: impl tokio::io::AsyncRead + Unpin) -> anyhow::Result<bool> {
+        let mut received = vec![0; 4096];
+        let n = tokio::time::timeout(TIMEOUT, stream.read(&mut received)).await??;
+        let message = [b"NTLMSSP\0".as_slice(), &[kind, 0, 0, 0]].concat();
+        Ok(received[..n].windows(message.len()).any(|window| window == message))
+    }
+
+    let target = TlsTarget::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let token = association_token(&listener.local_addr()?.to_string(), "rdp");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        // The Gateway adds a cookie to the client's request: its length is in the TPKT header.
+        let mut header = [0; 4];
+        socket.read_exact(&mut header).await?;
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        socket.read_exact(&mut vec![0; length - header.len()]).await?;
+        socket.write_all(&rdp_connection_confirm(2, RDP_HYBRID)).await?;
+        let mut tls = target.acceptor.accept(socket).await?;
+        let negotiates = reads_ntlm(1, &mut tls).await?;
+        anyhow::Ok((negotiates, tls))
+    });
+    let (config, _gateway) = start_gateway().await?;
+    provision_target(config.http_port(), &token, ("user", TARGET_PASSWORD), None).await?;
+
+    let mut client = TcpStream::connect(("127.0.0.1", config.tcp_port())).await?;
+    client.write_all(&preconnection_pdu(&token)?).await?;
+    client.write_all(&rdp_connection_request(RDP_SSL | RDP_HYBRID)).await?;
+    let mut confirm = [0; 19];
+    tokio::time::timeout(TIMEOUT, client.read_exact(&mut confirm)).await??;
+    assert_eq!(confirm, rdp_connection_confirm(2, RDP_HYBRID));
+    let mut client = super::jet_fwd::tls_with_any_certificate("localhost", client).await?;
+    client.write_all(&ntlm_negotiate_ts_request()).await?;
+
+    assert!(reads_ntlm(2, &mut client).await?, "the client gets a challenge");
+    let (negotiates, _target) = tokio::time::timeout(TIMEOUT, server).await???;
+    assert!(negotiates, "the target gets a login");
+    Ok(())
+}
+
 // oracle: contract docs/CONTRACT.clean-path.md §credential-injection
 #[tokio::test]
 async fn the_tcp_listener_refuses_provisioned_credentials_it_cannot_inject() -> anyhow::Result<()> {

@@ -95,16 +95,18 @@ impl CredsspSession {
         let mut client_framed = ironrdp_tokio::MovableTokioFramed::new(client_stream);
         let mut server_framed = ironrdp_tokio::MovableTokioFramed::new(server_stream);
 
-        let client_credssp_fut = perform_credssp_as_server(
+        // Boxed: the state of the two logins would otherwise be part of every future around this one, and an
+        // unoptimized build then needs more stack than a worker thread has, which ends the whole process.
+        let client_credssp_fut = Box::pin(perform_credssp_as_server(
             &mut client_framed,
             client_addr,
             gateway_public_key,
             client_security_protocol,
             &credential_injection,
             &kdc_connector,
-        );
+        ));
 
-        let server_credssp_fut = perform_credssp_as_client(
+        let server_credssp_fut = Box::pin(perform_credssp_as_client(
             &mut server_framed,
             server_dns_name,
             server_public_key,
@@ -112,7 +114,7 @@ impl CredsspSession {
             &credential_injection,
             conf.credssp_use_windows_sspi,
             &kdc_connector,
-        );
+        ));
 
         // A client that fails or leaves ends the login with the target. The reverse does not hold: the
         // client gets the end of its own exchange first.

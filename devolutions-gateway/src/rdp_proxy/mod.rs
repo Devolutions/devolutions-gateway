@@ -51,7 +51,8 @@ where
     B: AsyncWrite + AsyncRead + Unpin + Send,
 {
     pub async fn run(self) -> anyhow::Result<()> {
-        handle(self).await
+        // Boxed to keep the state of the login off the stack of the worker thread, as in `CredsspSession::run`.
+        Box::pin(handle(self)).await
     }
 }
 
@@ -153,7 +154,7 @@ where
         .build();
 
     // CredSSP MITM + Connect Confirm intercept + bidirectional forward: owned by CredsspSession.
-    session.run(prepared).await
+    Box::pin(session.run(prepared)).await
 }
 
 #[derive(Debug)]

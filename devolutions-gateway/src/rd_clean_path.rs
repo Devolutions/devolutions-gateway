@@ -678,7 +678,8 @@ async fn handle_with_credential_injection(
         .server_security_protocol(server_security_protocol)
         .build();
 
-    session.run(prepared).await
+    // Boxed to keep the state of the login off the stack of the worker thread, as in `CredsspSession::run`.
+    Box::pin(session.run(prepared)).await
 }
 
 #[expect(clippy::too_many_arguments)]
