@@ -88,10 +88,12 @@ where
 
     // Boxed: the relays are large.
     let mut relay = Box::pin(relay(relay_stream, Watched::new(target, &moves)));
+    let mut pumped = false;
     let result = tokio::select! {
         result = relay.as_mut() => result,
         () = async {
             pumps.as_mut().await;
+            pumped = true;
             std::future::pending().await
         } => unreachable!("never ends"),
         () = async {
@@ -104,7 +106,9 @@ where
     };
     drop(relay);
 
-    while_moving(&moves, pumps).await;
+    if !pumped {
+        while_moving(&moves, pumps).await;
+    }
     result
 }
 
@@ -191,6 +195,25 @@ mod tests {
 
     use super::*;
     use crate::ending::PATIENCE;
+
+    // oracle: mutant that waits for the copies again once they are done
+    #[tokio::test]
+    async fn a_relay_may_end_after_its_client_and_its_last_answer() {
+        let (client, peer) = tokio::io::duplex(16);
+        drop(peer);
+
+        let relay = end_with_client(client, tokio::io::empty(), |mut stream, _| async move {
+            stream.shutdown().await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            anyhow::bail!("the result of the relay")
+        });
+
+        let error = tokio::time::timeout(PATIENCE / 2, relay)
+            .await
+            .expect("nothing is left to wait for")
+            .expect_err("the relay failed");
+        assert_eq!(error.to_string(), "the result of the relay");
+    }
 
     // oracle: mutant that wakes one direction only
     #[tokio::test]
