@@ -21,11 +21,9 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{error, info, warn};
 use win_api_wrappers::event::Event;
-use win_api_wrappers::process::Process;
-use win_api_wrappers::security::privilege::ScopedPrivileges;
+use win_api_wrappers::security::privilege::SharedPrivileges;
 use win_api_wrappers::utils::WideString;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::System::Shutdown::{
     EWX_FORCE, EWX_LOGOFF, EWX_POWEROFF, EWX_REBOOT, ExitWindowsEx, InitiateSystemShutdownW, LockWorkStation,
@@ -923,12 +921,8 @@ impl MessageProcessor {
                 self.stop_window_recording().await;
             }
             NowMessage::System(NowSystemMessage::Shutdown(shutdown_msg)) => {
-                let mut current_process_token =
-                    Process::current_process().token(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?;
-                let mut _priv_tcb = ScopedPrivileges::enter(
-                    &mut current_process_token,
-                    &[win_api_wrappers::security::privilege::SE_SHUTDOWN_NAME],
-                )?;
+                let _priv_shutdown =
+                    SharedPrivileges::acquire(&[win_api_wrappers::security::privilege::SE_SHUTDOWN_NAME])?;
 
                 let mut shutdown_flags = if shutdown_msg.is_reboot() {
                     EWX_REBOOT

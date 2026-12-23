@@ -13,10 +13,10 @@ use windows::Win32::Security::{
     self, AdjustTokenGroups, AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser,
     LOGON32_LOGON, LOGON32_PROVIDER, LUID_AND_ATTRIBUTES, RevertToSelf, SECURITY_ATTRIBUTES,
     SECURITY_IMPERSONATION_LEVEL, SECURITY_QUALITY_OF_SERVICE, SecurityIdentification, SecurityImpersonation,
-    SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_IMPERSONATE,
-    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_POLICY, TOKEN_MANDATORY_POLICY_ID, TOKEN_PRIVILEGES,
-    TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY, TOKEN_SOURCE, TOKEN_STATISTICS, TOKEN_TYPE, TokenElevationTypeDefault,
-    TokenElevationTypeFull, TokenElevationTypeLimited,
+    SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION_TYPE, TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_POLICY,
+    TOKEN_MANDATORY_POLICY_ID, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY, TOKEN_SOURCE,
+    TOKEN_STATISTICS, TOKEN_TYPE, TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
 };
 use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
 use windows::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
@@ -67,16 +67,6 @@ impl Token {
                 Handle::new_owned(user_token).expect("BUG: WTSQueryUserToken should return a valid handle")
             },
         })
-    }
-
-    /// Helper for enabling a privilege.
-    pub fn enable_privilege(&mut self, privilege_name: &U16CStr) -> anyhow::Result<()> {
-        let luid = lookup_privilege_value(None, privilege_name).context("lookup privilege")?;
-
-        self.adjust_privileges(&TokenPrivilegesAdjustment::Enable(vec![luid]))
-            .context("enable privilege")?;
-
-        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)] // Wrapper around `NtCreateToken`, which has a lot of arguments.
@@ -195,14 +185,34 @@ impl Token {
         )
     }
 
-    pub fn impersonate(&self) -> anyhow::Result<TokenImpersonation<'_>> {
-        TokenImpersonation::try_new(self)
+    /// Duplicates the token as an impersonation token, and enables `privileges` on the copy only.
+    ///
+    /// A privilege that the token does not hold is left out without an error, as with `AdjustTokenPrivileges`.
+    pub fn duplicate_with_privileges(&self, privileges: &[&U16CStr]) -> anyhow::Result<Self> {
+        let luids = privileges
+            .iter()
+            .map(|privilege| {
+                lookup_privilege_value(None, privilege)
+                    .with_context(|| format!("look up privilege {}", privilege.to_string_lossy()))
+            })
+            .collect::<anyhow::Result<Vec<LUID>>>()?;
+
+        let mut token = self.duplicate(
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_IMPERSONATE,
+            None,
+            SecurityImpersonation,
+            Security::TokenImpersonation,
+        )?;
+
+        token
+            .adjust_privileges(&TokenPrivilegesAdjustment::Enable(luids))
+            .context("enable privileges on the duplicated token")?;
+
+        Ok(token)
     }
 
-    pub fn reset_privileges(&mut self) -> anyhow::Result<()> {
-        // SAFETY: No preconditions.
-        unsafe { AdjustTokenPrivileges(self.handle.raw(), true, None, 0, None, None) }?;
-        Ok(())
+    pub fn impersonate(&self) -> anyhow::Result<TokenImpersonation<'_>> {
+        TokenImpersonation::try_new(self)
     }
 
     pub fn reset_groups(&mut self) -> anyhow::Result<()> {
@@ -582,56 +592,47 @@ impl Token {
         Ok(())
     }
 
-    // TODO(DGW-215): Update this API to take a vec of adjustements (we may enable, disable and remove at the same time).
-    // DisableAll could be a dedicated function.
-    pub fn adjust_privileges(&mut self, adjustment: &TokenPrivilegesAdjustment) -> anyhow::Result<()> {
-        match adjustment {
-            // SAFETY: FFI call with no outstanding precondition.
-            TokenPrivilegesAdjustment::DisableAllPrivileges => unsafe {
-                AdjustTokenPrivileges(self.handle.raw(), true, None, 0, None, None)?;
+    // TODO(DGW-215): Update this API to take a vec of adjustements (we may enable and disable at the same time).
+    /// Enables or disables privileges on the token itself.
+    ///
+    /// Not public, because the privileges of the process token are shared by every thread of the process.
+    /// Other crates use [`SharedPrivileges`](privilege::SharedPrivileges) for the process token, and [`Token::duplicate_with_privileges`] for a token of their own.
+    pub(crate) fn adjust_privileges(&mut self, adjustment: &TokenPrivilegesAdjustment) -> anyhow::Result<()> {
+        let (ids, attr) = match adjustment {
+            TokenPrivilegesAdjustment::Enable(ids) => (ids, Security::SE_PRIVILEGE_ENABLED),
+            TokenPrivilegesAdjustment::Disable(ids) => (ids, TOKEN_PRIVILEGES_ATTRIBUTES(0)),
+        };
+
+        let Some((first_id, other_ids)) = ids.split_first() else {
+            return Ok(());
+        };
+
+        let mut privileges = TokenPrivileges::new(
+            (),
+            LUID_AND_ATTRIBUTES {
+                Luid: *first_id,
+                Attributes: attr,
             },
-            TokenPrivilegesAdjustment::Enable(ids)
-            | TokenPrivilegesAdjustment::Disable(ids)
-            | TokenPrivilegesAdjustment::Remove(ids) => {
-                let attr = match adjustment {
-                    TokenPrivilegesAdjustment::Enable(_) => Security::SE_PRIVILEGE_ENABLED,
-                    TokenPrivilegesAdjustment::DisableAllPrivileges | TokenPrivilegesAdjustment::Disable(_) => {
-                        TOKEN_PRIVILEGES_ATTRIBUTES(0)
-                    }
-                    TokenPrivilegesAdjustment::Remove(_) => Security::SE_PRIVILEGE_REMOVED,
-                };
+        );
 
-                let mut iter = ids.iter();
-
-                let Some(first_id) = iter.next() else { return Ok(()) };
-
-                let first_element = LUID_AND_ATTRIBUTES {
-                    Luid: *first_id,
-                    Attributes: attr,
-                };
-
-                let mut privileges = TokenPrivileges::new((), first_element);
-
-                for id in ids {
-                    privileges.push(LUID_AND_ATTRIBUTES {
-                        Luid: *id,
-                        Attributes: attr,
-                    });
-                }
-
-                // SAFETY: FFI call with no outstanding precondition.
-                unsafe {
-                    AdjustTokenPrivileges(
-                        self.handle.raw(),
-                        false,
-                        Some(privileges.as_raw().as_ref()),
-                        0,
-                        None,
-                        None,
-                    )
-                }?;
-            }
+        for id in other_ids {
+            privileges.push(LUID_AND_ATTRIBUTES {
+                Luid: *id,
+                Attributes: attr,
+            });
         }
+
+        // SAFETY: FFI call with no outstanding precondition.
+        unsafe {
+            AdjustTokenPrivileges(
+                self.handle.raw(),
+                false,
+                Some(privileges.as_raw().as_ref()),
+                0,
+                None,
+                None,
+            )
+        }?;
 
         Ok(())
     }
@@ -754,11 +755,9 @@ pub enum TokenGroupAdjustment {
     Enable(TokenGroups),
 }
 
-pub enum TokenPrivilegesAdjustment {
-    DisableAllPrivileges,
+pub(crate) enum TokenPrivilegesAdjustment {
     Enable(Vec<LUID>),
     Disable(Vec<LUID>),
-    Remove(Vec<LUID>),
 }
 
 // FIXME: naming is confusing: too close to TokenSecurityAttributes (only the s is different…)
@@ -1041,7 +1040,6 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn get_token_information_linked_token() {
         if let Ok(mut linked_token) = Token::current_process_token().linked_token() {
-            linked_token.reset_privileges().unwrap();
             linked_token.reset_groups().unwrap();
         }
     }

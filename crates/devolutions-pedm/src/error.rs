@@ -38,7 +38,7 @@ where
         match error.downcast::<Error>() {
             Ok(error) => error,
             Err(error) => {
-                error!(%error, "Error handling request");
+                error!(error = format!("{error:#}"), "Error handling request");
 
                 Error::Internal
             }

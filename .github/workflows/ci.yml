@@ -2024,6 +2024,54 @@ jobs:
             throw 'the cross-session capture test did not run'
           }
 
+      # The tests elevate the logged-on runner user, whose token they take under a SeTcbPrivilege guard as the session manager does, and a temporary administrator that UAC gives a split token.
+      # They change that privilege on the process token, so they run on one thread.
+      - name: Run PEDM elevation tests as LocalSystem
+        if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $artifacts = cargo test --locked -p devolutions-pedm --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $testExe = $artifacts |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            Select-Object -ExpandProperty executable -Last 1
+          if (-not $testExe) {
+            throw 'cargo did not report the devolutions-pedm test executable'
+          }
+          $testExe = [System.IO.Path]::GetFullPath($testExe)
+          $outPath = Join-Path $env:RUNNER_TEMP 'pedm-elevation.out'
+          $batchPath = Join-Path $env:RUNNER_TEMP 'pedm-elevation.cmd'
+          $adminName = 'pedm-test-admin'
+          $adminPassword = "Aa1-$([guid]::NewGuid().ToString('N'))"
+          Set-Content -Path $batchPath -Encoding ascii -Value @(
+            "@set PEDM_TEST_ADMIN_NAME=$adminName"
+            "@set PEDM_TEST_ADMIN_PASSWORD=$adminPassword"
+            "@`"$testExe`" --ignored --test-threads=1 elevator::tests:: > `"$outPath`" 2>&1"
+            '@exit /b %ERRORLEVEL%'
+          )
+          try {
+            New-LocalUser -Name $adminName -Password (ConvertTo-SecureString $adminPassword -AsPlainText -Force) | Out-Null
+            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $adminName
+            psexec -accepteula -nobanner -s cmd.exe /c $batchPath
+            $exitCode = $LASTEXITCODE
+          } finally {
+            Remove-LocalUser -Name $adminName -ErrorAction SilentlyContinue
+            Remove-Item -Path $batchPath
+          }
+          if (Test-Path -Path $outPath) {
+            Get-Content -Path $outPath
+          }
+          if ($exitCode -ne 0) {
+            exit $exitCode
+          }
+          if (-not (Select-String -Path $outPath -SimpleMatch -Quiet 'test result: ok. 2 passed')) {
+            throw 'the PEDM elevation tests did not all run'
+          }
+
       # The script changes machine ACLs and Chocolatey sources; only safe on this disposable hosted runner.
       - name: Run elevated Chocolatey plan as LocalSystem
         if: ${{ !cancelled() && steps.build-policy-executables.outcome == 'success' }}

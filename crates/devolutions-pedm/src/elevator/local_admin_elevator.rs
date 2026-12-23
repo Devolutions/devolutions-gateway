@@ -10,7 +10,7 @@ use win_api_wrappers::identity::sid::{Sid, SidAndAttributes};
 use win_api_wrappers::raw::Win32::Foundation::LUID;
 use win_api_wrappers::raw::Win32::Security;
 use win_api_wrappers::raw::Win32::System::SystemServices;
-use win_api_wrappers::security::privilege::DEFAULT_ADMIN_PRIVILEGES;
+use win_api_wrappers::security::privilege::{self, DEFAULT_ADMIN_PRIVILEGES, SharedPrivileges};
 use win_api_wrappers::token::Token;
 
 use crate::elevator::Elevator;
@@ -80,6 +80,10 @@ impl Elevator for LocalAdminElevator {
             &self.source,
         )
         .context("create token")?;
+
+        // Setting a token's session ID requires SeTcbPrivilege enabled on the process token.
+        // Take it explicitly rather than rely on the service account enabling it by default.
+        let _tcb = SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).context("enable SeTcbPrivilege")?;
 
         admin_token
             .set_session_id(token.session_id()?)

@@ -8,9 +8,9 @@ use win_api_wrappers::raw::Win32::Foundation::LUID;
 use win_api_wrappers::raw::Win32::Security;
 use win_api_wrappers::raw::Win32::System::SystemServices;
 use win_api_wrappers::raw::core::HRESULT;
-use win_api_wrappers::security::privilege;
+use win_api_wrappers::security::privilege::{self, SharedPrivileges};
 use win_api_wrappers::str::u16cstr;
-use win_api_wrappers::token::{Token, TokenPrivilegesAdjustment};
+use win_api_wrappers::token::Token;
 
 pub(super) fn main() -> anyhow::Result<()> {
     // -- Configuration -- //
@@ -20,10 +20,16 @@ pub(super) fn main() -> anyhow::Result<()> {
     // -- Parameters -- //
 
     // Obtain a token handle from the current process.
-    // We just need TOKEN_ADJUST_PRIVILEGES and TOKEN_QUERY accesses.
-    let mut token = Process::current_process()
-        .token(Security::TOKEN_ADJUST_PRIVILEGES | Security::TOKEN_QUERY)
+    // We just need TOKEN_QUERY access.
+    let token = Process::current_process()
+        .token(Security::TOKEN_QUERY)
         .context("open current process token")?;
+
+    // SE_CREATE_TOKEN_NAME is required for performing the elevation, so it stays enabled until the end.
+    let _create_token_guard = expect_elevation
+        .then(|| SharedPrivileges::acquire(&[privilege::SE_CREATE_TOKEN_NAME]))
+        .transpose()
+        .context("enable SE_CREATE_TOKEN_NAME privilege")?;
 
     // Verify that the current account is assigned with the SE_CREATE_TOKEN_NAME privilege.
     println!("Retrieve the current account name...");
@@ -45,15 +51,11 @@ pub(super) fn main() -> anyhow::Result<()> {
 
             if expect_elevation {
                 assert!(has_create_token_right);
-                println!("Current user is assigned the SeCreateTokenPrivilege right. Enabling it...");
+                println!("Current user is assigned the SeCreateTokenPrivilege right.");
 
-                // SE_CREATE_TOKEN_NAME is required for performing the elevation.
                 let se_create_token_name_luid =
                     privilege::lookup_privilege_value(None, privilege::SE_CREATE_TOKEN_NAME)
                         .context("lookup SE_CREATE_TOKEN_NAME privilege")?;
-                token
-                    .adjust_privileges(&TokenPrivilegesAdjustment::Enable(vec![se_create_token_name_luid]))
-                    .context("enable SE_CREATE_TOKEN_NAME privilege")?;
 
                 // Verify the SE_CREATE_TOKEN_NAME privilege is actually enabled.
                 let se_create_token_name_is_enabled = token
