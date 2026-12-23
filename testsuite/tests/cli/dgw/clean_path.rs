@@ -2429,6 +2429,35 @@ async fn the_session_kdc_answers_a_client_that_asks_before_its_connection_is_the
     Ok(())
 }
 
+// The client learns that the target lacks the interface, not that the target cannot be reached.
+// oracle: [C706] appendix E, nca_s_unk_if
+#[tokio::test]
+async fn msrpc_injection_tells_the_client_that_the_target_lacks_an_interface() -> anyhow::Result<()> {
+    const MISSING: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::epm::EPM;
+
+    let target = MsrpcTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target.address.to_string(), "msrpc");
+    provision(config_handle.http_port(), &token, None).await?;
+
+    let rpc = msrpc_session_binding(config_handle.http_port(), &token, PROXY_PASSWORD, MISSING).await?;
+    let error = tokio::time::timeout(TIMEOUT, rpc.call(&MISSING, 0, None, b""))
+        .await?
+        .expect_err("the target lacks the interface");
+
+    assert!(
+        matches!(
+            error,
+            ironmsrpc_tokio::Error::Fault {
+                status: ironmsrpc_tokio::pdu::status::NCA_S_UNK_IF,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    Ok(())
+}
+
 // oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
 // The client reaches the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
 #[tokio::test(flavor = "multi_thread")]
@@ -2784,13 +2813,10 @@ pub(super) fn ssh_kerberos_config(
     );
     config.auth_methods = vec![ironssh_tokio::AuthMethodKind::GssapiWithMic];
     config.kerberos = Some(ironssh_tokio::KerberosSettings {
-        principal: principal.to_owned(),
-        password: zeroize::Zeroizing::new(PROXY_PASSWORD.to_owned()),
-        service_host: service_host.to_owned(),
         kdc_url: Some(kdc_url),
         client_computer_name: "client".to_owned(),
-        kdc_proxy_ca_certificate: None,
-        kdc_proxy_exclude_system_roots: false,
+        backend: ironssh_tokio::SspiBackend::Portable,
+        ..ironssh_tokio::KerberosSettings::new(principal, PROXY_PASSWORD.to_owned(), service_host)
     });
     config
 }

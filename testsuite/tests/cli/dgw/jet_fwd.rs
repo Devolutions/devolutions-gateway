@@ -1452,13 +1452,10 @@ async fn live_ssh_logs_in_with_kerberos_through_jet_fwd_and_kdc_proxy() -> anyho
         ironssh_async::HostKeyPolicy::AcceptAny,
     );
     config.kerberos = Some(ironssh_async::KerberosSettings {
-        principal: live.username.clone(),
-        password: live.password.clone().into(),
-        service_host: live.host().to_owned(),
         kdc_url: Some(live.kdc_proxy_url.clone()),
         client_computer_name: "browser".to_owned(),
-        kdc_proxy_ca_certificate: None,
-        kdc_proxy_exclude_system_roots: false,
+        backend: ironssh_async::SspiBackend::Portable,
+        ..ironssh_async::KerberosSettings::new(live.username.clone(), live.password.clone(), live.host())
     });
     // Kerberos only: the password method stays out, so a login proves the GSSAPI one.
     config.auth_methods = vec![ironssh_async::AuthMethodKind::GssapiWithMic];

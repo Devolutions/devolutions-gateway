@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use ironmsrpc_proxy::{AllowAll, reoriginate_streams};
 use ironmsrpc_server::{ConnectionConfig, KerberosService, SspiAuthenticator, User};
-use ironmsrpc_tokio::connector::{AuthPackage, BindConfig, Binder, Credentials};
+use ironmsrpc_tokio::connector::{AuthPackage, BindConfig, Binder, Credentials, SspiBackend};
 use ironmsrpc_tokio::pdu::{AuthLevel, SyntaxId};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -133,7 +133,8 @@ fn target_credentials(credentials: &MappedCredentials, krb_kdc: Option<&str>) ->
         AuthPackage::Ntlm
     };
     target.kdc_url = krb_kdc.map(str::to_owned);
-    target
+    // Never the library of Windows, which could log in as the account the Gateway runs as.
+    target.with_backend(SspiBackend::Portable)
 }
 
 /// The account clients authenticate to the Gateway with: the proxy credential, as `user` or

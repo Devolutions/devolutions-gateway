@@ -10,7 +10,7 @@ use camino::Utf8Path;
 use ironssh_pdu::{ChannelRequestKind, ChannelType};
 use ironssh_tokio::ChannelId;
 use ironssh_tokio::proxy::{AuthAttempt, ChannelExit, ProxyFilter, ProxyStream, ServerConfig, Upstream};
-use ironssh_tokio::{AuthMethodKind, Config, Credentials, HostKeyPolicy, KerberosSettings, UserKey};
+use ironssh_tokio::{AuthMethodKind, Config, Credentials, HostKeyPolicy, KerberosSettings, SspiBackend, UserKey};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::OnceCell;
@@ -114,13 +114,11 @@ impl SshInjection {
         if let (Some(kdc_url), Some(principal)) = (&self.krb_kdc, principal) {
             config.auth_methods = vec![AuthMethodKind::GssapiWithMic, AuthMethodKind::Password];
             config.kerberos = Some(KerberosSettings {
-                principal,
-                password: Zeroizing::new(password.to_owned()),
-                service_host: self.target_host.clone(),
                 kdc_url: Some(kdc_url.clone()),
                 client_computer_name: "gateway".to_owned(),
-                kdc_proxy_ca_certificate: None,
-                kdc_proxy_exclude_system_roots: false,
+                // Never the library of Windows, which could log in as the account the Gateway runs as.
+                backend: SspiBackend::Portable,
+                ..KerberosSettings::new(principal, password.to_owned(), self.target_host.clone())
             });
         }
         config
@@ -336,13 +334,10 @@ mod tests {
             let mut config = Config::new(Credentials::password("proxy-user", ""), HostKeyPolicy::AcceptAny);
             config.auth_methods = vec![AuthMethodKind::GssapiWithMic];
             config.kerberos = Some(KerberosSettings {
-                principal: principal.to_owned(),
-                password: Zeroizing::new(PASSWORD.to_owned()),
-                service_host: "target.example".to_owned(),
                 kdc_url: Some(kdc_url),
                 client_computer_name: "client".to_owned(),
-                kdc_proxy_ca_certificate: None,
-                kdc_proxy_exclude_system_roots: false,
+                backend: SspiBackend::Portable,
+                ..KerberosSettings::new(principal, PASSWORD.to_owned(), "target.example")
             });
             let login = tokio::spawn(ironssh_tokio::Client::connect_stream(client, config));
 
