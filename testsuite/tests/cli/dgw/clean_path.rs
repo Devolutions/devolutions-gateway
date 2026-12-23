@@ -1808,7 +1808,10 @@ async fn smb_injection_answers_with_a_logon_failure_when_the_target_refuses_the_
         .with_context(|| format!("not an SMB error: {error:#}"))?;
     assert_eq!(smb_error.status(), Some(ironsmb_tokio::pdu::NtStatus::LOGON_FAILURE));
     let text = format!("{error:#} {error:?}");
-    assert!(!text.contains(TARGET_USERNAME), "the client learned the account: {text}");
+    assert!(
+        !text.contains(TARGET_USERNAME),
+        "the client learned the account: {text}"
+    );
     Ok(())
 }
 

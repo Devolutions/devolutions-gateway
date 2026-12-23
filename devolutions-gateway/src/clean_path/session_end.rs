@@ -241,10 +241,14 @@ mod tests {
         let (client, mut peer) = tokio::io::duplex(16);
         let answer = vec![7; 100_000];
         let sent = answer.clone();
-        let relay = tokio::spawn(end_with_client(client, tokio::io::empty(), |mut stream, _| async move {
-            stream.write_all(&sent).await?;
-            Ok(())
-        }));
+        let relay = tokio::spawn(end_with_client(
+            client,
+            tokio::io::empty(),
+            |mut stream, _| async move {
+                stream.write_all(&sent).await?;
+                Ok(())
+            },
+        ));
         tokio::time::sleep(PATIENCE / 2).await;
 
         let mut received = Vec::new();

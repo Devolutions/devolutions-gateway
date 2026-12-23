@@ -305,7 +305,8 @@ async fn copy_tds_packets(
             return write_whole(writer, &buf[..read]).await;
         }
 
-        let packet_len = tds_packet_len(buf[..HEADER_LEN].try_into().expect("HEADER_LEN bytes")).map_err(CopyError::Source)?;
+        let packet_len =
+            tds_packet_len(buf[..HEADER_LEN].try_into().expect("HEADER_LEN bytes")).map_err(CopyError::Source)?;
         if packet_len > TLS_MAX_RECORD_PLAINTEXT && !warned {
             warned = true;
             warn!(
