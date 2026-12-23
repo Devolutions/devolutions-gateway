@@ -1,0 +1,435 @@
+//! How sessions with credential injection end: every connection the Gateway holds for one closes, and the
+//! session leaves the list, whatever its client and its target do.
+
+use std::any::Any;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use anyhow::Context as _;
+use futures_util::future::join_all;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use super::clean_path::{
+    LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, SmbTarget, SshTarget, TARGET_PASSWORD, TIMEOUT, TdsTarget,
+    WinRmTarget, bind_over_pipe, injected_stream, msrpc_bind_over, provision_target, rpc_ntlm, start_gateway,
+    tds_config,
+};
+use super::jet_fwd::{SESSION_ID, unsigned_token, websocket};
+
+/// How long the Gateway has to let go of a session that is over.
+const END: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Forward,
+    CleanPath,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protocol {
+    Ssh,
+    Tds,
+    Ldap,
+    Smb,
+    /// RPC that the client authenticates inside a named pipe.
+    SmbPipe,
+    WinRm,
+    Msrpc,
+}
+
+const PROTOCOLS: [Protocol; 7] = [
+    Protocol::Ssh,
+    Protocol::Tds,
+    Protocol::Ldap,
+    Protocol::Smb,
+    Protocol::SmbPipe,
+    Protocol::WinRm,
+    Protocol::Msrpc,
+];
+
+/// A client logged in through the Gateway, whose `request` waits for the target.
+struct LoggedIn {
+    request: tokio::task::JoinHandle<()>,
+}
+
+impl Protocol {
+    fn jet_ap(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Tds => "tds",
+            Self::Ldap => "ldap",
+            Self::Smb | Self::SmbPipe => "smb",
+            Self::WinRm => "winrm-http",
+            Self::Msrpc => "msrpc",
+        }
+    }
+
+    fn target_username(self) -> &'static str {
+        match self {
+            Self::Ldap => LdapTarget::LOGON_NAME,
+            _ => super::clean_path::TARGET_USERNAME,
+        }
+    }
+
+    /// Starts a server for the protocol; it runs until the returned value is dropped.
+    async fn target(self) -> anyhow::Result<(u16, Box<dyn Any>)> {
+        Ok(match self {
+            Self::Ssh => {
+                let target = SshTarget::start().await?;
+                (target.port, Box::new(target))
+            }
+            Self::Tds => {
+                let target = TdsTarget::start().await?;
+                (target.port, Box::new(target))
+            }
+            Self::Ldap => {
+                let target = LdapTarget::start().await?;
+                (target.port, Box::new(target))
+            }
+            Self::Smb | Self::SmbPipe => {
+                let target = SmbTarget::start().await?;
+                (target.port, Box::new(target))
+            }
+            Self::WinRm => {
+                let target = WinRmTarget::start(None).await?;
+                (target.address.port(), Box::new(target))
+            }
+            Self::Msrpc => {
+                let target = MsrpcTarget::start().await?;
+                (target.address.port(), Box::new(target))
+            }
+        })
+    }
+
+    /// Logs in over `stream` and makes a request, silences `target`, then makes another one.
+    async fn log_in(self, stream: tokio::io::DuplexStream, target: &Relay) -> anyhow::Result<LoggedIn> {
+        let request = match self {
+            Self::Ssh => {
+                let config = ironssh_tokio::Config::new(
+                    ironssh_tokio::Credentials::password(PROXY_USERNAME, PROXY_PASSWORD),
+                    ironssh_tokio::HostKeyPolicy::AcceptAny,
+                );
+                let ssh = ironssh_tokio::Client::connect_stream(stream, config).await?;
+                ssh.exec("echo hello").await?;
+                target.silence();
+                tokio::spawn(async move { drop(ssh.exec("echo again").await) })
+            }
+            Self::Tds => {
+                let mut sql = ironsql_tokio::Client::connect_over(stream, tds_config(PROXY_PASSWORD)).await?;
+                sql.execute("UPDATE t SET c = 1", &[]).await?;
+                target.silence();
+                tokio::spawn(async move { drop(sql.execute("UPDATE t SET c = 1", &[]).await) })
+            }
+            Self::Ldap => {
+                let mut config = ironldap_tokio::ClientConfig::new("gateway").with_auth(ironldap_tokio::Auth::Simple {
+                    name: PROXY_USERNAME.to_owned(),
+                    password: PROXY_PASSWORD.to_owned(),
+                });
+                config.allow_cleartext_password = true;
+                let ldap = ironldap_tokio::Client::connect_with_stream(stream, &config).await?;
+                ldap.who_am_i().await?;
+                target.silence();
+                tokio::spawn(async move { drop(ldap.who_am_i().await) })
+            }
+            Self::Smb | Self::SmbPipe => {
+                let smb =
+                    ironsmb_tokio::Client::connect_stream(stream, "gateway", ironsmb_tokio::ClientConfig::default())
+                        .await?;
+                let credentials = ironsmb_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD)
+                    .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm);
+                let session = smb.authenticate(&credentials).await?;
+                if self == Self::SmbPipe {
+                    let credentials = rpc_ntlm(PROXY_USERNAME, PROXY_PASSWORD);
+                    let authentication = Some((&credentials, "host/gateway"));
+                    let rpc =
+                        bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, authentication).await?;
+                    rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_ECHO, None, b"ping")
+                        .await?;
+                    target.silence();
+                    let request = tokio::spawn(async move {
+                        drop(
+                            rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_ECHO, None, b"ping")
+                                .await,
+                        );
+                        drop((session, smb));
+                    });
+                    return Ok(LoggedIn { request });
+                }
+                let tree = session.tree_connect(SmbTarget::SHARE).await?;
+                tree.read_file("hello.txt").await?;
+                target.silence();
+                tokio::spawn(async move { drop((tree.read_file("hello.txt").await, session, smb)) })
+            }
+            Self::WinRm => {
+                let mut credentials = ironwmi_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+                credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+                let mut winrm = ironwmi_tokio::WinRmConnector::http("gateway", credentials)
+                    .connect_over(ironwmi_tokio::UpstreamStream::plain(stream), WinRmTarget::NAMESPACE)
+                    .await?;
+                winrm.query(WinRmTarget::QUERY).await?;
+                target.silence();
+                tokio::spawn(async move { drop(winrm.query(WinRmTarget::QUERY).await) })
+            }
+            Self::Msrpc => {
+                let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD);
+                credentials.package = ironmsrpc_tokio::connector::AuthPackage::Ntlm;
+                let rpc = msrpc_bind_over(stream, &credentials, "host/gateway", MsrpcTarget::INTERFACE).await?;
+                rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_ECHO, None, b"ping")
+                    .await?;
+                target.silence();
+                tokio::spawn(async move {
+                    drop(
+                        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_ECHO, None, b"ping")
+                            .await,
+                    )
+                })
+            }
+        };
+        Ok(LoggedIn { request })
+    }
+}
+
+/// Stands between the Gateway and a target: it can silence the target, and counts the connections the Gateway
+/// holds open.
+struct Relay {
+    address: SocketAddr,
+    silent: watch::Sender<bool>,
+    open: Arc<AtomicUsize>,
+    accepted: Arc<AtomicUsize>,
+}
+
+impl Relay {
+    async fn start(target: u16) -> anyhow::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let silent = watch::Sender::new(false);
+        let (open, accepted) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+        let (is_silent, count, total) = (silent.subscribe(), Arc::clone(&open), Arc::clone(&accepted));
+        tokio::spawn(async move {
+            while let Ok((gateway, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                total.fetch_add(1, Ordering::SeqCst);
+                let (is_silent, count) = (is_silent.clone(), Arc::clone(&count));
+                tokio::spawn(async move {
+                    let _ = Self::relay(gateway, target, is_silent).await;
+                    count.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Ok(Self {
+            address,
+            silent,
+            open,
+            accepted,
+        })
+    }
+
+    /// Runs until the Gateway closes its connection; the end of the target does not end it.
+    async fn relay(gateway: TcpStream, target: u16, silent: watch::Receiver<bool>) -> anyhow::Result<()> {
+        let (mut from_gateway, mut to_gateway) = gateway.into_split();
+        let (mut from_target, mut to_target) = TcpStream::connect(("127.0.0.1", target)).await?.into_split();
+        let is_silent = silent.clone();
+        let answers = tokio::spawn(async move {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = from_target.read(&mut buf).await {
+                if !*is_silent.borrow() && to_gateway.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            // Dropping it would close this half.
+            std::future::pending::<()>().await;
+            drop(to_gateway);
+        });
+        let mut buf = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = from_gateway.read(&mut buf).await {
+            if !*silent.borrow() {
+                to_target.write_all(&buf[..n]).await?;
+            }
+        }
+        answers.abort();
+        Ok(())
+    }
+
+    fn silence(&self) {
+        self.silent.send_replace(true);
+    }
+}
+
+fn scope_token(scope: &str) -> String {
+    let claims = serde_json::json!({
+        "type": "scope",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+        "exp": 9999999999u64,
+        "scope": scope,
+    });
+    unsigned_token("SCOPE", &claims)
+}
+
+async fn session_count(http_port: u16) -> anyhow::Result<usize> {
+    let sessions: Vec<serde_json::Value> = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{http_port}/jet/sessions"))
+        .bearer_auth(scope_token("gateway.sessions.read"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(sessions.len())
+}
+
+async fn terminate(http_port: u16) -> anyhow::Result<()> {
+    reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{http_port}/jet/session/{SESSION_ID}/terminate"
+        ))
+        .bearer_auth(scope_token("gateway.session.terminate"))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+/// Waits until the session is out of the list and the Gateway holds no connection to the target.
+async fn wait_for_end(http_port: u16, target: &Relay, limit: Duration) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let (listed, open) = (session_count(http_port).await?, target.open.load(Ordering::SeqCst));
+        if listed == 0 && open == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{listed} sessions still listed, {open} connections to the target still open"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Opens a session with injection to `target` over `route`.
+async fn connect(
+    http_port: u16,
+    route: Route,
+    protocol: Protocol,
+    target: &Relay,
+) -> anyhow::Result<tokio::io::DuplexStream> {
+    let claims = serde_json::json!({
+        "dst_hst": target.address.to_string(),
+        "exp": 9999999999u64,
+        "jet_aid": SESSION_ID,
+        "jet_ap": protocol.jet_ap(),
+        "jet_cm": "fwd",
+        "jet_rec": "none",
+        "jti": uuid::Uuid::new_v4().to_string(),
+        "nbf": 0,
+    });
+    let token = unsigned_token("ASSOCIATION", &claims);
+    provision_target(http_port, &token, (protocol.target_username(), TARGET_PASSWORD), None).await?;
+    match route {
+        Route::Forward => {
+            let url = format!("ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}");
+            Ok(websocket(&url).await?.into_inner())
+        }
+        Route::CleanPath => injected_stream(http_port, &token).await,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Kill,
+    ClientLeaves,
+}
+
+/// Runs a session whose client waits for a silent target, and ends it with `end`.
+async fn session_ends(route: Route, protocol: Protocol, end: End) -> anyhow::Result<()> {
+    let (port, _target) = protocol.target().await?;
+    let target = Relay::start(port).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let mut gateway = connect(http_port, route, protocol, &target).await?;
+    // Cut by the test: a client library may keep its connection after the request is dropped.
+    let (stream, mut wire) = tokio::io::duplex(64 * 1024);
+    let wire = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut wire, &mut gateway).await });
+    let client = tokio::time::timeout(TIMEOUT, Box::pin(protocol.log_in(stream, &target)))
+        .await
+        .context("the login took too long")??;
+    // The request reaches the Gateway.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    anyhow::ensure!(!client.request.is_finished(), "the target is not silent");
+    anyhow::ensure!(session_count(http_port).await? == 1, "the session is not listed");
+
+    match end {
+        End::Kill => terminate(http_port).await?,
+        End::ClientLeaves => wire.abort(),
+    }
+
+    wait_for_end(http_port, &target, END).await?;
+    if end == End::Kill {
+        tokio::time::timeout(END, client.request)
+            .await
+            .context("the client still waits")??;
+    }
+    Ok(())
+}
+
+/// Fails with what failed for each protocol.
+async fn for_each_protocol<F>(test: impl Fn(Protocol) -> F) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let results = join_all(PROTOCOLS.map(|protocol| {
+        // Boxed: together they are too large for the stack of a test thread on Windows.
+        let test = Box::pin(test(protocol));
+        async move { test.await.map_err(|error| format!("{protocol:?}: {error:#}")) }
+    }))
+    .await;
+    let failures: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    anyhow::ensure!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+// oracle: a terminated session keeps no connection
+#[tokio::test]
+async fn a_kill_closes_every_connection_of_an_injected_session() -> anyhow::Result<()> {
+    for_each_protocol(|protocol| session_ends(Route::Forward, protocol, End::Kill)).await
+}
+
+// oracle: a terminated session keeps no connection
+#[tokio::test]
+async fn a_kill_closes_every_connection_of_an_injected_clean_path_session() -> anyhow::Result<()> {
+    for_each_protocol(|protocol| session_ends(Route::CleanPath, protocol, End::Kill)).await
+}
+
+// oracle: a session without a client is over
+#[tokio::test]
+async fn an_injected_session_ends_when_its_client_leaves_during_a_request() -> anyhow::Result<()> {
+    for_each_protocol(|protocol| session_ends(Route::Forward, protocol, End::ClientLeaves)).await
+}
+
+// oracle: a session without a client is over
+#[tokio::test]
+async fn an_injected_session_ends_when_its_client_leaves_before_the_target_answers() -> anyhow::Result<()> {
+    /// Some protocols notice only once their login to the target, limited to 30 seconds, gives up.
+    const LOGIN: Duration = Duration::from_secs(30);
+
+    for_each_protocol(|protocol| async move {
+        let (port, _target) = protocol.target().await?;
+        let target = Relay::start(port).await?;
+        target.silence();
+        let (config_handle, _process) = start_gateway().await?;
+        let http_port = config_handle.http_port();
+        let stream = connect(http_port, Route::Forward, protocol, &target).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), Box::pin(protocol.log_in(stream, &target))).await;
+        anyhow::ensure!(
+            target.accepted.load(Ordering::SeqCst) == 1,
+            "the Gateway did not connect to the target"
+        );
+
+        wait_for_end(http_port, &target, LOGIN + END).await
+    })
+    .await
+}

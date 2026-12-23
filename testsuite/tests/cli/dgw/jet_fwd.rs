@@ -20,7 +20,7 @@ use super::clean_path::{
     ssh_kerberos_config, start_gateway, tds_config, tds_windows_config,
 };
 
-const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
+pub(super) const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
 
 /// The Gateway route a test connects through.
 #[derive(Clone, Copy)]
@@ -129,7 +129,7 @@ pub(super) fn unsigned_token(cty: &str, claims: &serde_json::Value) -> String {
 }
 
 /// Opens the WebSocket at `url` and returns it as a byte stream, one binary message per write.
-async fn websocket(url: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
+pub(super) async fn websocket(url: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
     let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async(url))
         .await
         .context("WebSocket connection timed out")??;

@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::DgwState;
 use crate::clean_path::ldap_injection::{self, LdapInjection};
 use crate::clean_path::msrpc::{self, MsrpcInjection};
+use crate::clean_path::session_end::SessionEnd;
 use crate::clean_path::smb::{self, SmbInjection};
 use crate::clean_path::sql::{self, TdsInjection};
 use crate::clean_path::ssh::{self, SshInjection};
@@ -455,20 +456,29 @@ where
     .await
     .map_err(ForwardError::Internal)?;
 
+    let end = SessionEnd::new();
+    let connections = end.guard();
+    let client_stream = connections.guard(client_stream);
     let relay = async {
         match injection {
             FwdInjection::Tds(injection) => {
                 let strict = matches!(mode, UpstreamMode::Tls);
-                sql::relay(client_stream, connected.leg, &selected_target, injection, strict)
-                    .await
-                    .map_err(ForwardError::Internal)
+                sql::relay(
+                    client_stream,
+                    connections.guard(connected.leg),
+                    &selected_target,
+                    injection,
+                    strict,
+                )
+                .await
+                .map_err(ForwardError::Internal)
             }
             FwdInjection::Msrpc(injection) => {
                 let PreparedUpstream { session, .. } =
                     upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone())
                         .await
                         .map_err(ForwardError::BadGateway)?;
-                msrpc::relay(client_stream, session, &selected_target, injection)
+                msrpc::relay(client_stream, connections.guard(session), &selected_target, injection)
                     .await
                     .map_err(ForwardError::Internal)
             }
@@ -478,9 +488,14 @@ where
                 if matches!(mode, UpstreamMode::Tls) {
                     injection.require_ldaps();
                 }
-                ldap_injection::relay(client_stream, connected.leg, &selected_target, injection)
-                    .await
-                    .map_err(ForwardError::Internal)
+                ldap_injection::relay(
+                    client_stream,
+                    connections.guard(connected.leg),
+                    &selected_target,
+                    injection,
+                )
+                .await
+                .map_err(ForwardError::Internal)
             }
             FwdInjection::Ssh(injection) => {
                 let host_key = ssh::gateway_host_key().await.map_err(ForwardError::Internal)?;
@@ -488,7 +503,7 @@ where
                     upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone())
                         .await
                         .map_err(ForwardError::BadGateway)?;
-                ssh::relay(client_stream, session, injection, host_key)
+                ssh::relay(client_stream, connections.guard(session), injection, host_key)
                     .await
                     .map_err(ForwardError::Internal)
             }
@@ -497,7 +512,7 @@ where
                     upstream::prepare_upstream(connected, mode, claims.cert_thumb256.clone())
                         .await
                         .map_err(ForwardError::BadGateway)?;
-                smb::relay(client_stream, session, &selected_target, injection)
+                smb::relay(client_stream, connections.guard(session), &selected_target, injection)
                     .await
                     .map_err(ForwardError::Internal)
             }
@@ -508,17 +523,19 @@ where
                 }
                 let targets = nonempty::NonEmpty::new(selected_target.clone());
                 let (agent_id, session_id) = (claims.jet_agent_id, claims.jet_aid);
+                let target = connections.guard(connected.leg);
                 let reconnect = move || {
-                    let (targets, agent_tunnel_handle) = (targets.clone(), agent_tunnel_handle.clone());
+                    let (connections, targets, agent_tunnel_handle) =
+                        (connections.clone(), targets.clone(), agent_tunnel_handle.clone());
                     async move {
                         let connected =
                             upstream::connect_upstream(&targets, agent_id, session_id, agent_tunnel_handle.as_deref())
                                 .await
                                 .map_err(std::io::Error::other)?;
-                        Ok(connected.leg)
+                        Ok(connections.guard(connected.leg))
                     }
                 };
-                winrm::relay(client_stream, connected.leg, reconnect, &selected_target, injection)
+                winrm::relay(client_stream, target, reconnect, &selected_target, injection)
                     .await
                     .map_err(ForwardError::Internal)
             }
@@ -527,8 +544,14 @@ where
     // A panic on the client's input must still end the session below.
     let relay = std::panic::AssertUnwindSafe(relay).catch_unwind();
     let result = tokio::select! {
-        result = relay => result.unwrap_or_else(|_| Err(ForwardError::Internal(anyhow::anyhow!("the relay panicked")))),
-        () = notify_kill.notified() => Ok(()),
+        result = relay => {
+            end.after_grace();
+            result.unwrap_or_else(|_| Err(ForwardError::Internal(anyhow::anyhow!("the relay panicked"))))
+        }
+        () = notify_kill.notified() => {
+            drop(end);
+            Ok(())
+        }
     };
 
     // The relay's own outcome comes first: a failure to remove the session must not hide it.

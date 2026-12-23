@@ -203,13 +203,17 @@ impl CloseWebSocketHandle {
     }
 }
 
+/// How long a peer that does not read may hold up the close frame, and the connection with it.
+const CLOSE_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+
 /// A background "sentinel" task responsible for keeping the WebSocket connection alive
 /// and handling close requests.
 ///
 /// - Periodically sends Ping frames to ensure the connection remains active.
 /// - Listens for close requests, forwarding any received close frames to cleanly terminate
 ///   the WebSocket communication.
-/// - Terminates when either the close signal is processed or if sending the Ping frame fails.
+/// - Terminates when either the close signal is processed or if sending the Ping frame fails. A peer that
+///   does not read delays neither for more than a few seconds.
 pub fn spawn_websocket_sentinel_task<S>(
     mut ws: S,
     mut shutdown_signal: impl KeepAliveShutdown,
@@ -226,21 +230,29 @@ where
 
     tokio::spawn(
         async move {
-            loop {
+            let close = async {
                 tokio::select! {
-                    () = tokio::time::sleep(keep_alive_interval) => {
-                        if ws.send(WsWriteMsg::Ping).await.is_err() {
-                            break;
-                        }
-                    }
-                    frame = close_frame_receiver.recv() => {
-                        if let Some(frame) = frame {
-                            let _ = ws.send(WsWriteMsg::Close(frame)).await;
-                        }
+                    frame = close_frame_receiver.recv() => frame,
+                    () = shutdown_signal.wait() => None,
+                }
+            };
+            let keep_alive = async {
+                loop {
+                    tokio::time::sleep(keep_alive_interval).await;
+                    if ws.send(WsWriteMsg::Ping).await.is_err() {
                         break;
                     }
-                    () = shutdown_signal.wait() => break,
                 }
+            };
+
+            // The peer may have stopped reading, so a Ping on its way must not hold up the end.
+            let frame = tokio::select! {
+                frame = close => frame,
+                () = keep_alive => None,
+            };
+
+            if let Some(frame) = frame {
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws.send(WsWriteMsg::Close(frame))).await;
             }
         }
         .instrument(span),
@@ -248,5 +260,55 @@ where
 
     CloseWebSocketHandle {
         sender: close_frame_sender,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The WebSocket of a peer that does not read: nothing can be sent.
+    struct Stuck(#[expect(dead_code, reason = "tells whether the WebSocket is still held")] Arc<()>);
+
+    impl Sink<WsWriteMsg> for Stuck {
+        type Error = io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: WsWriteMsg) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_does_not_read_does_not_hold_a_closed_websocket() {
+        // Without and with a Ping on its way.
+        for before_close in [Duration::ZERO, Duration::from_secs(90)] {
+            let held = Arc::new(());
+            let close_handle = spawn_websocket_sentinel_task(
+                Stuck(Arc::clone(&held)),
+                Arc::new(tokio::sync::Notify::new()),
+                Duration::from_secs(60),
+            );
+            tokio::time::sleep(before_close).await;
+
+            close_handle.normal_close().await;
+            tokio::time::sleep(CLOSE_TIMEOUT * 2).await;
+
+            assert_eq!(Arc::strong_count(&held), 1, "closed after {before_close:?}");
+        }
     }
 }

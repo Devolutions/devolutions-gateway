@@ -9,6 +9,7 @@ mod jrec_push;
 mod kdc_proxy;
 mod preflight;
 mod recording_search;
+mod session_end;
 mod subscriber;
 mod tls_anchoring;
 mod traffic_audit;

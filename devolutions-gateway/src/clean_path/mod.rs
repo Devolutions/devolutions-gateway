@@ -10,6 +10,7 @@ mod credentials;
 mod ldap;
 pub(crate) mod ldap_injection;
 pub(crate) mod msrpc;
+pub(crate) mod session_end;
 mod session_kdc;
 pub(crate) mod smb;
 mod smb_rpc_pipes;
@@ -32,6 +33,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls;
 
 use self::pdu::{ErrorKind, Request, Response, Security};
+use self::session_end::SessionEnd;
 use crate::config::Conf;
 use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::{MappingStatus, ProvisioningStore};
@@ -159,83 +161,61 @@ pub async fn handle(
     let disconnect_interest = DisconnectInterest::from_reconnection_policy(claims.jet_reuse);
 
     let result = match injection {
-        Some(Injection::Ssh { injection, host_key }) => {
-            info!("Clean path SSH session with credential injection");
-            run_session(
-                &ctx,
-                info,
-                disconnect_interest,
-                ssh::relay(client_stream, session, injection, *host_key),
-            )
-            .await
-        }
-        Some(Injection::Ldap(injection)) => {
-            info!("Clean path LDAP session with credential injection");
-            run_session(
-                &ctx,
-                info,
-                disconnect_interest,
-                ldap_injection::relay(client_stream, session, &selected_target, injection),
-            )
-            .await
-        }
-        Some(Injection::WinRm(injection)) => {
-            info!("Clean path WinRM session with credential injection");
-            let reconnect = {
-                let counter = traffic.counter();
-                let targets = nonempty::NonEmpty::new(selected_target.clone());
-                let agent_id = claims.jet_agent_id;
-                let session_id = claims.jet_aid;
-                let agent_tunnel_handle = ctx.agent_tunnel_handle.clone();
-                move || {
-                    let (counter, targets, agent_tunnel_handle) =
-                        (counter.clone(), targets.clone(), agent_tunnel_handle.clone());
-                    async move {
-                        let connected =
-                            upstream::connect_upstream(&targets, agent_id, session_id, agent_tunnel_handle.as_deref())
+        Some(injection) => {
+            let end = SessionEnd::new();
+            let connections = end.guard();
+            let client_stream = connections.guard(client_stream);
+            let session = connections.guard(session);
+
+            let relay = async {
+                match injection {
+                    Injection::Ssh { injection, host_key } => {
+                        info!("Clean path SSH session with credential injection");
+                        ssh::relay(client_stream, session, injection, *host_key).await
+                    }
+                    Injection::Ldap(injection) => {
+                        info!("Clean path LDAP session with credential injection");
+                        ldap_injection::relay(client_stream, session, &selected_target, injection).await
+                    }
+                    Injection::WinRm(injection) => {
+                        info!("Clean path WinRM session with credential injection");
+                        let counter = traffic.counter();
+                        let targets = nonempty::NonEmpty::new(selected_target.clone());
+                        let agent_id = claims.jet_agent_id;
+                        let session_id = claims.jet_aid;
+                        let agent_tunnel_handle = ctx.agent_tunnel_handle.clone();
+                        let reconnect = move || {
+                            let (counter, connections) = (counter.clone(), connections.clone());
+                            let (targets, agent_tunnel_handle) = (targets.clone(), agent_tunnel_handle.clone());
+                            async move {
+                                let connected = upstream::connect_upstream(
+                                    &targets,
+                                    agent_id,
+                                    session_id,
+                                    agent_tunnel_handle.as_deref(),
+                                )
                                 .await
                                 .map_err(io::Error::other)?;
-                        Ok(counter.count(connected.leg))
+                                Ok(connections.guard(counter.count(connected.leg)))
+                            }
+                        };
+                        winrm::relay(client_stream, session, reconnect, &selected_target, injection).await
+                    }
+                    Injection::Msrpc(injection) => {
+                        info!("Clean path MS-RPC session with credential injection");
+                        msrpc::relay(client_stream, session, &selected_target, injection).await
+                    }
+                    Injection::Smb(injection) => {
+                        info!("Clean path SMB session with credential injection");
+                        smb::relay(client_stream, session, &selected_target, injection).await
+                    }
+                    Injection::Tds(injection) => {
+                        info!("Clean path TDS session with credential injection");
+                        sql::relay(client_stream, session, &selected_target, injection, false).await
                     }
                 }
             };
-            run_session(
-                &ctx,
-                info,
-                disconnect_interest,
-                winrm::relay(client_stream, session, reconnect, &selected_target, injection),
-            )
-            .await
-        }
-        Some(Injection::Msrpc(injection)) => {
-            info!("Clean path MS-RPC session with credential injection");
-            run_session(
-                &ctx,
-                info,
-                disconnect_interest,
-                msrpc::relay(client_stream, session, &selected_target, injection),
-            )
-            .await
-        }
-        Some(Injection::Smb(injection)) => {
-            info!("Clean path SMB session with credential injection");
-            run_session(
-                &ctx,
-                info,
-                disconnect_interest,
-                smb::relay(client_stream, session, &selected_target, injection),
-            )
-            .await
-        }
-        Some(Injection::Tds(injection)) => {
-            info!("Clean path TDS session with credential injection");
-            run_session(
-                &ctx,
-                info,
-                disconnect_interest,
-                sql::relay(client_stream, session, &selected_target, injection, false),
-            )
-            .await
+            run_session(&ctx, info, disconnect_interest, relay, end).await
         }
         None => {
             info!("Clean path forwarding");
@@ -288,12 +268,14 @@ pub(crate) fn certificate_digest(thumbprint: &Sha256Thumbprint) -> [u8; 32] {
     digest
 }
 
-/// Registers the session for its lifetime, so it is listed and can be killed, and runs `relay`.
+/// Registers the session for its lifetime, so it is listed and can be killed, and runs `relay`, whose
+/// connections `end` guards.
 async fn run_session(
     ctx: &CleanPathContext,
     info: SessionInfo,
     disconnect_interest: Option<DisconnectInterest>,
     relay: impl Future<Output = anyhow::Result<()>>,
+    end: SessionEnd,
 ) -> anyhow::Result<()> {
     let session_id = info.id;
     let notify_kill = Arc::new(Notify::new());
@@ -310,8 +292,14 @@ async fn run_session(
     // A panic on the client's input must still end the session below.
     let relay = std::panic::AssertUnwindSafe(relay).catch_unwind();
     let result = tokio::select! {
-        result = relay => result.unwrap_or_else(|_| Err(anyhow::anyhow!("the relay panicked"))),
-        () = notify_kill.notified() => Ok(()),
+        result = relay => {
+            end.after_grace();
+            result.unwrap_or_else(|_| Err(anyhow::anyhow!("the relay panicked")))
+        }
+        () = notify_kill.notified() => {
+            drop(end);
+            Ok(())
+        }
     };
 
     // The relay's own outcome comes first: a failure to remove the session must not hide it.

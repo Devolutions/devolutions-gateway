@@ -1199,6 +1199,23 @@ async fn ldap_injection_accepts_sasl_binds_with_ntlm_and_kerberos_as_the_proxy_a
     Ok(())
 }
 
+/// Opens a clean path session with credential injection for `token`, as a byte stream.
+pub(super) async fn injected_stream(http_port: u16, token: &str) -> anyhow::Result<tokio::io::DuplexStream> {
+    let mut client = Client::connect(http_port).await?;
+    client
+        .send_request(
+            &serde_json::json!({ "version": 1, "token": token, "security": "none" }),
+            &[],
+        )
+        .await?;
+    let response = client.read_response().await?;
+    anyhow::ensure!(
+        response["credential_injection"] == true,
+        "unexpected response: {response}"
+    );
+    Ok(client.into_stream())
+}
+
 /// Opens a clean path session for `token` with security `none` and binds as the proxy user with `password`.
 async fn ldap_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironldap_tokio::Client> {
     let mut client = Client::connect(http_port).await?;
@@ -1564,7 +1581,7 @@ async fn smb_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> a
 }
 
 /// NTLM credentials for RPC.
-fn rpc_ntlm(username: &str, password: &str) -> ironmsrpc_tokio::connector::Credentials {
+pub(super) fn rpc_ntlm(username: &str, password: &str) -> ironmsrpc_tokio::connector::Credentials {
     let mut credentials = ironmsrpc_tokio::connector::Credentials::new(username, password);
     credentials.package = ironmsrpc_tokio::connector::AuthPackage::Ntlm;
     credentials
@@ -1572,7 +1589,7 @@ fn rpc_ntlm(username: &str, password: &str) -> ironmsrpc_tokio::connector::Crede
 
 /// Binds `interface` over `pipe`, at packet privacy with `credentials` for the service `spn`, or without
 /// authentication.
-async fn bind_over_pipe(
+pub(super) async fn bind_over_pipe(
     session: &ironsmb_tokio::Session,
     pipe: &str,
     interface: ironmsrpc_tokio::pdu::SyntaxId,
@@ -1835,7 +1852,7 @@ impl SmbTarget {
     pub(super) const SHARE: &str = "data";
     pub(super) const CONTENT: &[u8] = b"served by the target";
     const ECHO_PIPE: &str = "echo";
-    const RPC_PIPE: &str = "echorpc";
+    pub(super) const RPC_PIPE: &str = "echorpc";
 
     pub(super) async fn start() -> anyhow::Result<Self> {
         let share = tempfile::tempdir()?;
