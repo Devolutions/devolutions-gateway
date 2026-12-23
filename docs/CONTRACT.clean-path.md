@@ -236,6 +236,11 @@ When that fails, the Gateway closes the connection before reading from the clien
 The client negotiates with the Gateway, which offers SMB 2.0.2 to 3.1.1 and requires signing, and authenticates in SPNEGO as the proxy account, with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `cifs/<target host>`; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
 Any other authentication fails as with a file server.
 The Gateway then makes each request of the client again on its own session to the target ([MS-SMB2]), without oplocks, leases or durable handles, which belong to a connection the client does not have.
+
+A named pipe is relayed like a file, except one that the client starts with an RPC bind ([MS-RPCE]) authenticated with NTLM, Kerberos or SPNEGO: there the Gateway injects credentials as for [MS-RPC](#msrpc-injection), so the client authenticates RPC as the proxy account too, with Kerberos tickets for `host/<target host>` from the same KDC, and the calls reach the target through the same pipe with the target credential, at packet privacy.
+RPC without authentication, and the Netlogon secure channel, are relayed.
+The client's session key is not the target's, so a call that encrypts a password with the session key of the pipe's SMB session, as some of the account management interfaces do, fails.
+
 On the [forwarding routes](#fwd-injection), the Gateway connects to the target as the route does without injection, through TLS on `/jet/fwd/tls`.
 
 <a id="winrm-injection"></a>

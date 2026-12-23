@@ -1563,6 +1563,227 @@ async fn smb_injection_accepts_kerberos_with_tickets_from_the_gateway_kdc() -> a
     Ok(())
 }
 
+/// NTLM credentials for RPC.
+fn rpc_ntlm(username: &str, password: &str) -> ironmsrpc_tokio::connector::Credentials {
+    let mut credentials = ironmsrpc_tokio::connector::Credentials::new(username, password);
+    credentials.package = ironmsrpc_tokio::connector::AuthPackage::Ntlm;
+    credentials
+}
+
+/// Binds `interface` over `pipe`, at packet privacy with `credentials` for the service `spn`, or without
+/// authentication.
+async fn bind_over_pipe(
+    session: &ironsmb_tokio::Session,
+    pipe: &str,
+    interface: ironmsrpc_tokio::pdu::SyntaxId,
+    authentication: Option<(&ironmsrpc_tokio::connector::Credentials, &str)>,
+) -> anyhow::Result<ironmsrpc_tokio::RpcClient<ironmsrpc_tokio::PipeTransport>> {
+    let ipc = tokio::time::timeout(TIMEOUT, session.tree_connect("IPC$")).await??;
+    let config = ironmsrpc_tokio::connector::BindConfig::new(vec![interface]);
+    let binder = match authentication {
+        Some((credentials, spn)) => ironmsrpc_tokio::sspi_binder(
+            config.with_auth_level(ironmsrpc_tokio::pdu::AuthLevel::PKT_PRIVACY),
+            credentials,
+            spn,
+        )?,
+        None => ironmsrpc_tokio::connector::Binder::new(config)?,
+    };
+    let rpc = tokio::time::timeout(TIMEOUT, ironmsrpc_tokio::RpcClient::connect_pipe(&ipc, pipe, binder))
+        .await
+        .context("MS-RPC bind timed out")??;
+    Ok(rpc)
+}
+
+/// The account that the RPC service behind the pipe sees.
+async fn rpc_caller(rpc: &ironmsrpc_tokio::RpcClient<ironmsrpc_tokio::PipeTransport>) -> anyhow::Result<String> {
+    let caller = tokio::time::timeout(
+        TIMEOUT,
+        rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
+    )
+    .await??;
+    Ok(String::from_utf8(caller)?.to_lowercase())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn smb_injection_covers_rpc_authentication_inside_a_named_pipe() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision(config_handle.http_port(), &token, None).await?;
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+    // Larger than a fragment and than what a pipe takes at once.
+    let big = (0..=u8::MAX).cycle().take(300_000).collect::<Vec<_>>();
+
+    let credentials = rpc_ntlm(PROXY_USERNAME, PROXY_PASSWORD);
+    let authentication = Some((&credentials, "host/gateway"));
+    let first = bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, authentication).await?;
+    let second = bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, authentication).await?;
+    let callers = [rpc_caller(&first).await?, rpc_caller(&second).await?];
+    let echoed = tokio::time::timeout(
+        TIMEOUT,
+        first.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_ECHO, None, &big),
+    )
+    .await??;
+    // A pipe that closes leaves the session and the other pipes alone.
+    tokio::time::timeout(TIMEOUT, first.close()).await??;
+    let after = rpc_caller(&second).await?;
+    let tree = tokio::time::timeout(TIMEOUT, session.tree_connect(SmbTarget::SHARE)).await??;
+    let read = tokio::time::timeout(TIMEOUT, tree.read_file("hello.txt")).await??;
+
+    for caller in callers.iter().chain([&after]) {
+        assert!(
+            caller.ends_with(TARGET_USERNAME),
+            "the target must see the target credential, not {caller:?}"
+        );
+    }
+    assert!(echoed == big, "the echo differs");
+    assert_eq!(read, SmbTarget::CONTENT);
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn smb_injection_refuses_rpc_inside_a_named_pipe_with_another_credential() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision(config_handle.http_port(), &token, None).await?;
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+
+    // What the target itself would accept.
+    let credentials = rpc_ntlm(TARGET_USERNAME, TARGET_PASSWORD);
+    let authentication = Some((&credentials, "host/gateway"));
+    let result = match bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, authentication).await {
+        // The last message of NTLM has no answer: the refusal comes with the first call.
+        Ok(rpc) => rpc_caller(&rpc).await,
+        Err(error) => Err(error),
+    };
+
+    assert!(result.is_err(), "the call went through as {result:?}");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn smb_injection_relays_pipes_without_rpc_authentication() -> anyhow::Result<()> {
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
+    provision(config_handle.http_port(), &token, None).await?;
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+
+    let rpc = bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, None).await?;
+    let caller = rpc_caller(&rpc).await?;
+    let ipc = tokio::time::timeout(TIMEOUT, session.tree_connect("IPC$")).await??;
+    let options = ironsmb_tokio::OpenOptions::new().read(true).write(true);
+    let pipe = tokio::time::timeout(TIMEOUT, ipc.open(SmbTarget::ECHO_PIPE, &options)).await??;
+    let echoed = tokio::time::timeout(TIMEOUT, pipe.transceive(b"no RPC".to_vec(), 1024)).await??;
+
+    assert_eq!(caller, "", "RPC without authentication names nobody");
+    assert_eq!(echoed, b"no RPC");
+    Ok(())
+}
+
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+// The client may reach the KDC with blocking requests: the counting KDC proxy needs a thread of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn smb_injection_accepts_kerberos_inside_a_named_pipe() -> anyhow::Result<()> {
+    const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
+
+    let target = SmbTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&format!("127.0.0.1:{}", target.port), "smb", jti);
+    provision_mapping(
+        http_port,
+        &token,
+        (PROXY_PRINCIPAL, PROXY_PASSWORD),
+        (TARGET_USERNAME, TARGET_PASSWORD),
+        None,
+    )
+    .await?;
+    let (kdc_proxy_port, kdc_messages) = spawn_counting_kdc_proxy(session_kdc_url(http_port, jti)).await?;
+    let session = smb_session_as(
+        http_port,
+        &token,
+        ironsmb_tokio::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD)
+            .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm),
+    )
+    .await?;
+
+    let mut credentials = ironmsrpc_tokio::connector::Credentials::new(PROXY_PRINCIPAL, PROXY_PASSWORD);
+    credentials.package = ironmsrpc_tokio::connector::AuthPackage::Kerberos;
+    credentials.kdc_url = Some(format!("http://127.0.0.1:{kdc_proxy_port}/KdcProxy"));
+    let authentication = Some((&credentials, "host/127.0.0.1"));
+    let rpc = bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, authentication).await?;
+    let caller = rpc_caller(&rpc).await?;
+
+    assert!(
+        caller.ends_with(TARGET_USERNAME),
+        "the target must see the target credential, not {caller:?}"
+    );
+    let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        kdc_messages >= 2,
+        "{kdc_messages} Kerberos messages went to the Gateway's KDC"
+    );
+    Ok(())
+}
+
+/// Live RPC at packet privacy inside a named pipe with credential injection: asks the endpoint mapper over
+/// `\pipe\epmapper`. Skipped unless the variables of `live_smb_injection_connects_to_a_share_of_the_target` are set.
+// oracle: contract docs/CONTRACT.clean-path.md §smb-injection
+#[tokio::test]
+async fn live_smb_injection_maps_an_endpoint_over_an_authenticated_pipe() -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_SMB_TARGET"),
+        std::env::var("DGW_TEST_SMB_USERNAME"),
+        std::env::var("DGW_TEST_SMB_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_SMB_TARGET, DGW_TEST_SMB_USERNAME or DGW_TEST_SMB_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let connection_options = std::env::var("DGW_TEST_SMB_KRB_KDC")
+        .ok()
+        .map(|krb_kdc| serde_json::json!({ "krb_kdc": krb_kdc }));
+    let (config_handle, _process) = start_gateway().await?;
+    let token = association_token(&target, "smb");
+    provision_target(
+        config_handle.http_port(),
+        &token,
+        (&username, &password),
+        connection_options,
+    )
+    .await?;
+    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
+
+    let credentials = rpc_ntlm(PROXY_USERNAME, PROXY_PASSWORD);
+    let authentication = Some((&credentials, "host/gateway"));
+    let rpc = bind_over_pipe(&session, "epmapper", ironmsrpc_tokio::epm::EPM, authentication).await?;
+    let port = tokio::time::timeout(
+        TIMEOUT,
+        ironmsrpc_tokio::epm::map_tcp_with(&rpc, REMOTE_SERVICE_CONTROL),
+    )
+    .await??;
+
+    assert_ne!(port, 0);
+    Ok(())
+}
+
+/// MS-SCMR, which Windows registers on TCP on every machine.
+const REMOTE_SERVICE_CONTROL: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::pdu::SyntaxId::new(
+    ironmsrpc_tokio::pdu::Uuid::new(
+        0x367A_BB81,
+        0x9844,
+        0x35F1,
+        [0xAD, 0x32, 0x98, 0xF0, 0x38, 0x00, 0x10, 0x03],
+    ),
+    2,
+    0,
+);
+
 /// Opens a clean path session for `token` with security `none` and authenticates as the proxy
 /// user with `password`, with NTLM.
 async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironsmb_tokio::Session> {
@@ -1602,7 +1823,8 @@ async fn smb_session_as(
     Ok(session)
 }
 
-/// A file server whose one account is the target credential, with a share holding `hello.txt`.
+/// A file server whose one account is the target credential, with a share holding `hello.txt` and two pipes:
+/// one that echoes, and the RPC service of [`MsrpcTarget`], which accepts the target credential.
 pub(super) struct SmbTarget {
     pub(super) port: u16,
     share: tempfile::TempDir,
@@ -1612,12 +1834,22 @@ pub(super) struct SmbTarget {
 impl SmbTarget {
     pub(super) const SHARE: &str = "data";
     pub(super) const CONTENT: &[u8] = b"served by the target";
+    const ECHO_PIPE: &str = "echo";
+    const RPC_PIPE: &str = "echorpc";
 
     pub(super) async fn start() -> anyhow::Result<Self> {
         let share = tempfile::tempdir()?;
         std::fs::write(share.path().join("hello.txt"), Self::CONTENT)?;
+        let users = vec![ironmsrpc_server::User::new(TARGET_USERNAME, "", TARGET_PASSWORD)];
+        let rpc = ironmsrpc_server::PipeEndpoint::new(
+            ironmsrpc_server::Services::new(vec![Arc::new(MsrpcEcho)]),
+            ironmsrpc_server::ConnectionConfig::new(Vec::new())
+                .with_authenticator(Arc::new(ironmsrpc_server::SspiAuthenticator::new("TARGET", users))),
+        );
         let config = ironsmb_server::ServerConfig::default()
             .with_user(ironsmb_server::User::new(TARGET_USERNAME, TARGET_PASSWORD))
+            .with_pipe(Self::ECHO_PIPE, Arc::new(|| Box::<ironsmb_server::EchoPipe>::default()))
+            .with_pipe(Self::RPC_PIPE, Arc::new(move || Box::new(RpcPipe(rpc.open()))))
             .with_share(ironsmb_server::Share::new(Self::SHARE, share.path()));
         let server = ironsmb_server::Server::bind("127.0.0.1:0", config).await?;
         let port = server.local_addr().port();
@@ -1626,6 +1858,19 @@ impl SmbTarget {
             share,
             _server: server.spawn(),
         })
+    }
+}
+
+/// One open of an RPC pipe, as a pipe of the file server.
+struct RpcPipe(ironmsrpc_server::PipeServer);
+
+impl ironsmb_server::PipeHandler for RpcPipe {
+    fn write(&mut self, data: &[u8]) {
+        self.0.write(data);
+    }
+
+    fn next_message(&mut self) -> Option<Vec<u8>> {
+        self.0.next_message()
     }
 }
 

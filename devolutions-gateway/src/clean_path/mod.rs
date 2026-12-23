@@ -12,6 +12,7 @@ pub(crate) mod ldap_injection;
 pub(crate) mod msrpc;
 mod session_kdc;
 pub(crate) mod smb;
+mod smb_rpc_pipes;
 pub(crate) mod sql;
 pub(crate) mod ssh;
 mod sspi_acceptor;

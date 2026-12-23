@@ -1,13 +1,14 @@
 //! SMB2/3 credential injection: the Gateway is the file server the client authenticates to with
 //! the provisioned proxy credential (NTLM or Kerberos), and authenticates to the target with the provisioned
-//! target credential; each request of the client is made again on the Gateway's own session.
+//! target credential; each request of the client is made again on the Gateway's own session. A named
+//! pipe in which the client authenticates RPC too is injected inside as well (`smb_rpc_pipes`).
 //!
 //! See `docs/CONTRACT.clean-path.md` (`smb-injection`).
 
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use ironsmb_proxy::{AllowAll, AuthStep, Authenticator, AuthenticatorFactory, InboundConfig, reoriginate};
+use ironsmb_proxy::{AllowAll, AuthStep, Authenticator, AuthenticatorFactory, InboundConfig, reoriginate_with_pipes};
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::{Client, ClientConfig, Credentials};
 use secrecy::ExposeSecret as _;
@@ -16,7 +17,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
+use super::msrpc::{self, RpcAuthentication};
 use super::session_kdc::SessionKdc;
+use super::smb_rpc_pipes::RpcPipes;
 use super::sspi_acceptor::{ProxyCredentialAcceptor, Step};
 use crate::credential_injection::{SyntheticKdcRegistry, host_service_names};
 use crate::provisioning::ProvisioningEntry;
@@ -35,8 +38,10 @@ pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
 pub(crate) struct SmbInjection {
     credentials: MappedCredentials,
     krb_kdc: Option<String>,
-    /// The session's KDC, which gives the client tickets for the Gateway as `cifs/<host>`.
+    /// The session's KDC, which gives the client tickets for the Gateway as `cifs/<host>`, and as
+    /// `host/<host>` for RPC inside a named pipe.
     kdc: Option<SessionKdc>,
+    target_host: String,
 }
 
 impl SmbInjection {
@@ -49,17 +54,13 @@ impl SmbInjection {
         target: &TargetAddr,
     ) -> anyhow::Result<Self> {
         let credentials = MappedCredentials::from_entry(entry)?;
-        let kdc = SessionKdc::checkout(
-            entry,
-            registry,
-            jti,
-            &credentials,
-            target.host(),
-            host_service_names(SERVICE, target.host()),
-        )?;
+        let mut services = host_service_names(SERVICE, target.host());
+        services.push(vec![msrpc::SERVICE.to_owned(), target.host().to_owned()]);
+        let kdc = SessionKdc::checkout(entry, registry, jti, &credentials, target.host(), services)?;
         Ok(Self {
             credentials,
             kdc,
+            target_host: target.host().to_owned(),
             krb_kdc: entry
                 .connection_options
                 .as_ref()
@@ -134,10 +135,19 @@ where
         .context("SMB authentication to the target")?;
 
     let inbound = InboundConfig::new(injection.clients());
+    let pipes = RpcPipes::new(
+        RpcAuthentication::new(
+            &injection.credentials,
+            injection.krb_kdc.as_deref(),
+            injection.kdc.as_ref(),
+            &injection.target_host,
+        ),
+        target_addr.host(),
+    );
     // The KDC stays published while the session lasts; the credentials are not needed any more.
     let SmbInjection { kdc: _kdc, .. } = injection;
 
-    reoriginate(client, session, Arc::new(inbound), AllowAll)
+    reoriginate_with_pipes(client, session, Arc::new(inbound), AllowAll, Arc::new(pipes))
         .await
         .map(drop)
         .context("SMB relay")
