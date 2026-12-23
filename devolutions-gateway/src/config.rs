@@ -406,7 +406,7 @@ impl Conf {
             conf_file.provisioner_private_key_file.as_deref(),
             conf_file.provisioner_private_key_data.as_ref(),
         )
-        .context("provisioner public key")?;
+        .context("provisioner private key")?;
 
         let sub_provisioner_public_key = conf_file
             .sub_provisioner_public_key
@@ -1208,7 +1208,8 @@ pub mod dto {
         /// (e.g., Chrome, macOS). Therefore, we strongly recommend using certificates that comply with
         /// these standards.
         ///
-        /// If unset, the default is `true`.
+        /// If unset, the runtime default is `false` (compatibility mode).
+        /// Newly generated configuration files set it to `true`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub tls_verify_strict: Option<bool>,
 
