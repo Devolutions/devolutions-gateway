@@ -94,7 +94,16 @@ pub(crate) fn has_unrecorded_malformed_operation_id(
     }
     #[cfg(not(windows))]
     let _ = context;
-    !Uuid::try_parse(id).is_ok_and(|uuid| *uuid.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == *id)
+    parse_canonical_uuid(id).is_none()
+}
+
+/// Parses a UUID written in its lowercase hyphenated form, the only form the channel accepts.
+///
+/// `Uuid::parse_str` also accepts uppercase, simple, braced and URN forms, which the channel treats as malformed.
+fn parse_canonical_uuid(value: &str) -> Option<Uuid> {
+    Uuid::try_parse(value)
+        .ok()
+        .filter(|uuid| *uuid.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == *value)
 }
 
 pub(crate) struct ChannelReporter {
@@ -562,9 +571,9 @@ async fn resolve_target(
     target_user_uuid: &str,
     registry_epoch: &str,
 ) -> anyhow::Result<now_package_broker::registration::RegisteredEndpoint> {
-    let target = Uuid::parse_str(target_user_uuid).context("invalid target user UUID")?;
+    let target = parse_canonical_uuid(target_user_uuid).context("invalid target user UUID")?;
     anyhow::ensure!(!target.is_nil(), "target user UUID is nil");
-    let epoch = Uuid::parse_str(registry_epoch).context("invalid registry epoch")?;
+    let epoch = parse_canonical_uuid(registry_epoch).context("invalid registry epoch")?;
     let registration = context
         .registration()
         .cloned()
@@ -696,8 +705,29 @@ const SETTLE_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(test)]
 mod tests {
     use agent_channel_proto::ManagerScanState;
+    use rstest::rstest;
 
     use super::*;
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §instances
+    #[rstest]
+    #[case::uppercase("67E55044-10B1-426F-9247-BB680E5FE0C8")]
+    #[case::simple("67e5504410b1426f9247bb680e5fe0c8")]
+    #[case::braced("{67e55044-10b1-426f-9247-bb680e5fe0c8}")]
+    #[case::urn("urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8")]
+    #[case::empty("")]
+    fn a_uuid_not_in_lowercase_hyphenated_form_is_malformed(#[case] value: &str) {
+        assert_eq!(parse_canonical_uuid(value), None);
+    }
+
+    // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §instances
+    #[test]
+    fn a_lowercase_hyphenated_uuid_is_accepted() {
+        assert_eq!(
+            parse_canonical_uuid("67e55044-10b1-426f-9247-bb680e5fe0c8"),
+            Some(Uuid::from_u128(0x67e55044_10b1_426f_9247_bb680e5fe0c8))
+        );
+    }
 
     // oracle: mutant package operations reserve a shared non-operation request permit
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
