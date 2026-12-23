@@ -4316,7 +4316,7 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn grant_elevation_is_independent_of_the_manager_scope() {
+    fn bypass_token_elevation_is_independent_of_the_manager_scope() {
         let mut ctx = ExecutionContext {
             kill_processes: Vec::new(),
             pre_command: None,

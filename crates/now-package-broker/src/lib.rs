@@ -10,6 +10,8 @@ mod audit;
 #[cfg(windows)]
 mod auth;
 #[cfg(windows)]
+pub mod bypass_token;
+#[cfg(windows)]
 pub mod command_builder;
 #[cfg(windows)]
 pub mod evaluator;
@@ -40,8 +42,6 @@ pub mod policy_store;
 pub mod policy_watcher;
 #[cfg(windows)]
 pub mod registration;
-#[cfg(windows)]
-pub mod remote_grant;
 #[cfg(windows)]
 pub mod server;
 #[cfg(windows)]

@@ -18,18 +18,18 @@ pub fn build_scoop_command(request: &PackageRequest) -> anyhow::Result<Vec<Strin
     build_scoop(request, false)
 }
 
-/// Build a Scoop command for a remote grant.
+/// Build a Scoop command for a bypass request.
 ///
-/// Unlike [`build_scoop_command`], this accepts an update: a grant authorizes updating the installed app
+/// Unlike [`build_scoop_command`], this accepts an update: a bypass token authorizes updating the installed app
 /// itself, without proof of the bucket it was installed from, so the bucket Scoop records at install is the
-/// one the grant expects.
-/// The caller must enforce the grant's target-user token and requested elevation.
-pub(super) fn build_scoop_remote_grant_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
+/// one the bypass token expects.
+/// The caller must enforce the bypass token's target-user token and requested elevation.
+pub(super) fn build_scoop_bypass_command(request: &PackageRequest) -> anyhow::Result<Vec<String>> {
     build_scoop(request, true)
 }
 
-fn build_scoop(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<Vec<String>> {
-    validate_scoop_request(request, remote_grant)?;
+fn build_scoop(request: &PackageRequest, bypass: bool) -> anyhow::Result<Vec<String>> {
+    validate_scoop_request(request, bypass)?;
 
     let operation = match request.operation {
         Operation::Install => "install",
@@ -89,13 +89,13 @@ fn build_scoop(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<V
     ])
 }
 
-fn validate_scoop_request(request: &PackageRequest, remote_grant: bool) -> anyhow::Result<()> {
+fn validate_scoop_request(request: &PackageRequest, bypass: bool) -> anyhow::Result<()> {
     // UNTESTED: refusing every local update keeps Scoop from updating an app from a bucket other than the one
     // the request names, until the broker reads the bucket recorded at install (`scoop-install.json` or
     // `install.json` in the app's current version directory).
     // Scoop resolves that directory from `SCOOP`, its `root_path` setting or its own location, so such a check
     // must resolve it the way the `scoop.ps1` the broker runs does.
-    if request.operation == Operation::Update && !remote_grant {
+    if request.operation == Operation::Update && !bypass {
         bail!(
             "Scoop updates are not supported by the broker because Scoop updates an app from the bucket recorded at install, not from the requested bucket"
         );
@@ -440,13 +440,13 @@ mod tests {
 
     // oracle: contract crates/agent-channel-proto/CONTRACT.package-management.md §operations
     #[test]
-    fn remote_grant_update_runs_scoop_update() {
+    fn bypass_update_runs_scoop_update() {
         for (source, package_ref) in [("main", "main/7zip"), ("", "7zip")] {
             let mut request = make_request();
             request.operation = Operation::Update;
             request.source.name = source.to_owned();
             request.source.url = None;
-            let cmd = crate::command_builder::build_remote_grant_command(&request).expect("remote grant update");
+            let cmd = crate::command_builder::build_bypass_command(&request).expect("bypass token update");
             assert!(
                 script_of(&cmd).contains(&format!("& $scoop 'update' '{package_ref}';")),
                 "{source:?}"

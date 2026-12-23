@@ -10,7 +10,8 @@ The UniGetUI IPC and broker request details below describe cross-component behav
 
 - **Authority**: DVLS, which sends package-management requests and stores reported inventory.
 - **Agent**: Devolutions Agent, which discovers UniGetUI instances, routes requests and reports results.
-- **Broker**: the Agent package broker, which validates authorization tokens and executes operations.
+- **Broker**: the Agent package broker, which validates bypass tokens and executes operations.
+- **Bypass token**: the single-use authorization the Agent issues for one Authority-ordered package operation, which the Broker runs without evaluating local policy.
 - **Instance**: one running UniGetUI process and its IPC endpoint.
 - **Target user SID**: the Windows user SID whose session supplies the UniGetUI instance for an operation.
 - **Scope**: proven user or machine installation ownership, or unknown when ownership cannot be established.
@@ -61,7 +62,7 @@ Agent and Authority versions that do not both enforce the UUID and epoch fields 
 Remote inventory and remote writes have separate Agent configuration switches, both enabled by default.
 They are `DeviceManagement.RemoteInventoryEnabled` and `DeviceManagement.RemoteWritesEnabled` in the Agent configuration.
 When inventory is disabled, the Agent reports `SAFE_ENDPOINT_UNAVAILABLE` without querying UniGetUI.
-When writes are disabled, the Agent rejects a new operation without contacting UniGetUI or issuing a grant.
+When writes are disabled, the Agent rejects a new operation without contacting UniGetUI or issuing a bypass token.
 Previously journaled operation IDs retain their recorded status.
 Neither switch disables discovery.
 Neither switch gates software catalog synchronization, because a catalog changes what users are offered but installs nothing by itself.
@@ -113,7 +114,7 @@ Restoring an older mapping store with the same epoch can lose mappings without a
 
 UniGetUI connects to `\\.\pipe\Devolutions.Now.PackageBroker.Registration.v1`, served by the Broker inside the `DevolutionsAgent` service.
 It is separate from the Broker execution pipe, which serves one HTTP request per connection from a small shared pool, so held connections would starve it.
-Grant execution stays on the Broker execution pipe.
+Bypass execution stays on the Broker execution pipe.
 The Agent creates the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`; if that fails, registration is unavailable and discovery reports `COLLECTION_FAILED`.
 The pipe rejects remote clients, and its DACL denies NETWORK access while granting SYSTEM and Administrators full control and `BUILTIN\Users` only `FILE_GENERIC_READ` and `FILE_WRITE_DATA`, never `FILE_APPEND_DATA`, which for pipes is `FILE_CREATE_PIPE_INSTANCE`.
 UniGetUI opens the pipe with `GENERIC_READ | FILE_WRITE_DATA` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
@@ -128,8 +129,8 @@ UniGetUI does not open the server process, because a standard user cannot obtain
 On any failure, UniGetUI closes the connection without sending data and retries under the reconnect rules.
 UniGetUI applies the same check to every Broker execution pipe connection before writing to it.
 On the execution pipe, a failed check is a transport failure that is never retried on another route; after the request was sent, the outcome is `UNKNOWN`.
-The issuing Broker keeps grants in memory, and a grant becomes invalid when that Broker instance stops.
-The grant client applies the same server check to the event connection and requires its server PID to match the execution connection; an event authentication failure after submission is `UNKNOWN`.
+The issuing Broker keeps bypass tokens in memory, and a bypass token becomes invalid when that Broker instance stops.
+The bypass client applies the same server check to the event connection and requires its server PID to match the execution connection; an event authentication failure after submission is `UNKNOWN`.
 Same-user code can duplicate UniGetUI's pipe handles, so these checks do not guarantee process-exclusive output confidentiality.
 The Agent obtains the connected process ID with `GetNamedPipeClientProcessId`, opens the process immediately and retains that handle for the connection.
 It reads only the bounded `Hello` before authenticating the client, and sends no response until authentication succeeds.
@@ -142,8 +143,8 @@ UniGetUI must be installed for all users in an administrator-protected directory
 The Agent logs the reason when those checks reject a registration.
 Signature verification uses the retained image file and rejects a different signed file substituted at its path.
 Values that UniGetUI reports about itself are never used for identity or targeting.
-The client process ID identifies only the process that connected; same-user code may be able to duplicate the connected handle and read or write later frames, including `Request` arguments that carry a grant.
-Such a process may redeem a grant only for its bound SID and effectful payload.
+The client process ID identifies only the process that connected; same-user code may be able to duplicate the connected handle and read or write later frames, including `Request` arguments that carry a bypass token.
+Such a process may redeem a bypass token only for its bound SID and effectful payload.
 An operation response on this connection alone does not establish the operation's outcome.
 Registration does not prove which process sends a later frame.
 
@@ -251,7 +252,7 @@ It ignores updates of a manager that the result does not list or whose `updatesC
 `sourceName` is empty for uninstall and may be empty for update, as specified in `CONTRACT.package-management.md §operations`.
 For update and uninstall, `reportedScope` is the selected inventory row's `reported_scope`, including an empty string when no scope was reported.
 For install, `reportedScope` is omitted.
-UniGetUI submits `ExecutePackageOperation` to the Broker with the grant under `CONTRACT.package-management.md §operations`.
+UniGetUI submits `ExecutePackageOperation` to the Broker with the bypass token under `CONTRACT.package-management.md §operations`.
 When the Broker accepts or rejects the request, or its response is lost or times out after the request may have been sent, UniGetUI answers `Unknown` without waiting for the package process to exit.
 UniGetUI answers `Failed` only when it can prove that the request was not sent.
 `Unknown` means UniGetUI cannot establish the outcome; `error` is empty unless `status` is `Failed`.
@@ -538,28 +539,33 @@ The administrator may request an elevated WinGet update or uninstall without a c
 When the manager cannot select the authorized row by scope, UniGetUI checks its current installed list immediately before submission.
 It rejects the operation unless exactly one listed installation matches the manager and package ID and that installation is the authorized row.
 The installed list may omit an installation that the manager can act on, so the manager may affect another installation accessible to the target user's unelevated token.
-The Agent mints an opaque, short-lived, single-use grant, also called a bypass token, held in the Broker's memory.
-The grant binds the target user SID, operation type, manager, source, package ID, version, scope, requested elevation and Broker request ID.
-For an admitted operation while remote writes are enabled, when the Broker's source-name or remote-grant command validation rejects the bound request, the Agent records and reports a known failure without minting a grant or sending `ExecutePackageOperation`, even when the Broker, the target user or every UniGetUI instance is unavailable.
+The Agent mints an opaque, short-lived, single-use bypass token, held in the Broker's memory.
+The bypass token binds the target user SID, operation type, manager, source, package ID, version, scope, requested elevation and Broker request ID.
+For an admitted operation while remote writes are enabled, when the Broker's source-name or bypass command validation rejects the bound request, the Agent records and reports a known failure without minting a bypass token or sending `ExecutePackageOperation`, even when the Broker, the target user or every UniGetUI instance is unavailable.
 UniGetUI sends `POST /v1/package-operations/execute-grant` over the Broker's named pipe while running unelevated as the target user.
 UniGetUI opens the execution pipe with `GENERIC_READ | FILE_WRITE_DATA` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, never `GENERIC_WRITE`, which includes `FILE_CREATE_PIPE_INSTANCE`; the Broker grants that right only to SYSTEM and Administrators, so an open requesting it fails for standard users.
 The request uses `Content-Type: application/json`, `Accept: application/json` and exactly one `X-Devolutions-Package-Grant` header.
-Before sending the grant, UniGetUI authenticates the pipe server as the live Broker service.
+The 1.x wire names keep the spelling they shipped with: the `execute-grant` route, the `X-Devolutions-Package-Grant` header, the `GrantExecutionResponse` and `RemoteGrant` values, and the `grant` argument of `ExecutePackageOperation`.
+The 2.0 bypass route, `POST /v2/package-requests/execute-bypass`, and its request, response and errors are specified in [`policies/CONTRACT.wire.md` §bypass][Broker wire contract bypass] of now-libraries, not here.
+For the 2.0 route, this contract specifies only how the Agent issues a bypass token, what the token binds, and the Agent's side of the operation.
+Unless a rule names the 2.0 route, the rules of this section apply to the 1.x route.
+The 1.x route's request, response and errors remain specified in this contract.
+Before sending the bypass token, UniGetUI authenticates the pipe server as the live Broker service.
 It uses the server authentication in `CONTRACT.package-management.md §registration`.
 The Broker accepts `application/json` content types with parameters, including `charset=utf-8`; the JSON body is UTF-8.
 The `Accept` value is exactly `application/json`, ignoring case and surrounding whitespace.
-The grant is 1 to 2,048 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9._~:-]*`.
-Header names are case-insensitive; duplicate grant or `Accept` headers are rejected.
-The client validates the grant before sending it and does not send it with any other Broker request.
-The Broker independently validates the decoded request and the pipe caller's SID against the grant before execution, and atomically consumes a matching grant while creating its outcome record.
+The bypass token is 1 to 2,048 ASCII characters matching `[A-Za-z0-9][A-Za-z0-9._~:-]*`.
+Header names are case-insensitive; duplicate bypass token or `Accept` headers are rejected.
+The client validates the bypass token before sending it and does not send it with any other Broker request.
+The Broker independently validates the decoded request and the pipe caller's SID against the bypass token before execution, and atomically consumes a matching bypass token while creating its outcome record.
 The caller is the named pipe's connected client security context, which must also match the captured connecting process.
 A client that delegates its connected handle delegates that connection's authority.
-The Broker rejects an invalid, expired, reused or mismatched grant rather than applying local policy.
-The Broker rejects missing, duplicate, invalid or unsupported grant requests before consuming a grant or starting work.
-Once consumed, a grant is never restored, even if submission or response delivery fails.
-The legacy `POST /v1/package-operations/execute` route rejects any request carrying the grant header.
-If the grant route is unavailable, including an older Broker's 404 response, UniGetUI does not retry through the legacy route or execute locally.
-The Agent, UniGetUI and Broker reject execution-affecting fields not authorized by the grant.
+The Broker rejects an invalid, expired, reused or mismatched bypass token rather than applying local policy.
+The Broker rejects missing, duplicate, invalid or unsupported bypass requests before consuming a bypass token or starting work.
+Once consumed, a bypass token is never restored, even if submission or response delivery fails.
+The legacy `POST /v1/package-operations/execute` route rejects any request carrying the bypass token header.
+If the bypass route is unavailable, including an older Broker's 404 response, UniGetUI does not retry through the legacy route or execute locally.
+The Agent, UniGetUI and Broker reject execution-affecting fields not authorized by the bypass token.
 The Authority request does not authorize custom parameters or hooks, so remote requests carrying them are rejected.
 UniGetUI's broker request builder maps source, custom parameters and pre-operation, post-operation and kill-before-operation commands into the request.
 These execution-affecting fields are visible in the [UniGetUI broker request builder][UniGetUI broker request fields].
@@ -570,17 +576,17 @@ It sends the canonical Broker name to UniGetUI.
 The Broker compares `Manager` to the authorized manager using ASCII case-insensitive comparison of the Broker enum spelling.
 An alias without an agreed mapping is rejected.
 `Source.Name`, `Package.Id` and a nonempty requested version are compared exactly as decoded Unicode strings, without trimming or case folding.
-For an update with an empty source, `Source.Name` is empty and `Source.Url` is absent; the grant binds the choice of the manager's default feed.
+For an update with an empty source, `Source.Name` is empty and `Source.Url` is absent; the bypass token binds the choice of the manager's default feed.
 For uninstall, `Source.Name` is empty and `Source.Url` is absent.
 An empty requested version requires an absent Broker `Package.Version`; a nonempty requested version must not be dropped or replaced.
-The Broker compares `Options.Scope` to the scope bound by the grant.
+The Broker compares `Options.Scope` to the scope bound by the bypass token.
 For WinGet and all installs, that scope is the administrator's requested execution scope.
 For PowerShell and PowerShell 7 updates, and PowerShell 7 uninstalls, `reported_scope` selects the Broker scope: `user` or `machine` ignoring ASCII case maps to `User` or `Machine`, an empty value maps to an absent scope, and any other nonempty value is rejected.
 When that scope is absent, UniGetUI applies the unique-row rule before submission.
 For other updates and uninstalls, the Broker scope is `User` and UniGetUI applies the unique-row rule.
-The Broker rejects any `Source.Url` the grant does not authorize.
+The Broker rejects any `Source.Url` the bypass token does not authorize.
 Matching a source name or URL in the request alone does not establish the feed the manager uses.
-For install and update, the grant binds the requested source name or the choice of the target user's default feed.
+For install and update, the bypass token binds the requested source name or the choice of the target user's default feed.
 On every route, a Chocolatey install or update that the Broker would otherwise run is rejected when its `Source.Name` is `cygwin`, `python`, `ruby`, `webpi`, `windowsfeature` or `windowsfeatures` ignoring ASCII case, or consists only of ASCII digits, because Chocolatey reads such a name as a source type that runs another installer; the response is HTTP 422, `Code` `ValidationFailed` and the `Message` `Chocolatey package source name '<name>' selects a Chocolatey source type, not a configured source`, where `<name>` is the `Source.Name`.
 Chocolatey 1.0 and 1.1 read the name with .NET `Enum.TryParse`, which also accepts a sign, surrounding spaces and comma lists, but those need no rule of their own: the Broker rejects a source name with surrounding whitespace and accepts only Chocolatey source names that start with an ASCII letter or digit and contain only ASCII letters, digits, `.`, `-`, `_` and spaces, and the all-digit rule also covers numbers that select no type.
 On every route, a `PowerShell` install, update or uninstall that would run elevated is rejected before anything runs, because the elevated run uses the target user's linked administrator token and so reads that user's own registry, where the user's unelevated processes can register the package provider assemblies that Windows PowerShell's PackageManagement loads without checking their signatures, and redirect the folders it searches for them, so code running unelevated as that user could get code loaded into the elevated run.
@@ -593,40 +599,40 @@ It also rejects `Interactive`, `SkipHashCheck`, `PreRelease` and `UninstallPrevi
 When the manager's Broker builder supports `NoUpgrade`, the Agent binds it as true and the Broker requires it for an install.
 Any future execution-affecting request field must be explicitly authorized or rejected.
 
-The Agent and the Broker refuse every remote uninstall that names the Devolutions Agent, and no local policy, setting or grant lifts this rule.
+The Agent and the Broker refuse every remote uninstall that names the Devolutions Agent, and no local policy, setting or bypass token lifts this rule.
 An uninstall names the Devolutions Agent when its manager and package ID are WinGet `Devolutions.Agent` or Chocolatey `devo-agent`, compared ignoring ASCII case after removing from the package ID a reference suffix that starts at its first `#` and then a version suffix that starts at its last `@`.
 A WinGet uninstall also names it when its package ID contains the product code of the installed Devolutions Agent MSI in hyphenated form, compared ignoring ASCII case.
 When the Agent cannot read the installed product code, it refuses every uninstall with the known failure `cannot verify that the operation does not uninstall the Devolutions Agent: nothing was started`.
 Otherwise, it refuses an uninstall that names the Devolutions Agent with the known failure `the Devolutions Agent cannot be uninstalled remotely: nothing was started`.
-The Agent decides both refusals before it mints a grant, and each is the reported failure even when the Broker, the target user or every UniGetUI instance is unavailable.
+The Agent decides both refusals before it mints a bypass token, and each is the reported failure even when the Broker, the target user or every UniGetUI instance is unavailable.
 An uninstall that the Agent does not admit, that arrives while remote writes are disabled, or that the Agent rejects as invalid gets the result of that check instead, and nothing is started for it either.
 Unlike the capacity failures, the Agent records both refusals, so a repeated delivery of the operation ID returns the recorded failure.
-The Broker applies the same rule on the grant route without consulting local policy, before it consumes a grant.
-When the Broker cannot read the installed product code, it rejects every `Uninstall` grant request with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
-Otherwise, it rejects an `Uninstall` grant request that names the Devolutions Agent with the same status and code and the `Message` `the package broker does not uninstall the Devolutions Agent`.
+The Broker applies the same rule on the 1.x bypass route without consulting local policy, before it consumes a bypass token.
+When the Broker cannot read the installed product code, it rejects every `Uninstall` 1.x bypass request with HTTP 422, `Code` `ValidationFailed` and the `Message` `the package broker cannot verify that the request does not uninstall the Devolutions Agent`.
+Otherwise, it rejects an `Uninstall` 1.x bypass request that names the Devolutions Agent with the same status and code and the `Message` `the package broker does not uninstall the Devolutions Agent`.
 A remote install or update of the Devolutions Agent is not refused by this rule.
 
 The Broker requires `RequestKind` to be `PackageRequest` and `RequestVersion` to be `1.0`.
 The request is a JSON `PackageRequest`; unknown or duplicate fields at any object level are rejected.
-The Agent generates a Broker request ID as a lowercase, hyphenated UUID and binds it to the grant.
+The Agent generates a Broker request ID as a lowercase, hyphenated UUID and binds it to the bypass token.
 UniGetUI preserves that ID, and the Broker rejects a different `RequestId`.
-`CreatedAt` is excluded from the grant; the Broker parses it as an RFC 3339 timestamp and measures grant expiry independently of it.
+`CreatedAt` is excluded from the bypass token; the Broker parses it as an RFC 3339 timestamp and measures bypass token expiry independently of it.
 The Broker's request-ID deduplication includes `CreatedAt` in its request fingerprint.
-The Broker requires `Client.Transport` to be `HttpNamedPipe` and `Client.RequestedElevation` to match the grant.
+The Broker requires `Client.Transport` to be `HttpNamedPipe` and `Client.RequestedElevation` to match the bypass token.
 It resolves `Client.EffectiveUser` to the authenticated pipe caller's SID and verifies `Client.ClientExecutablePath` against the retained process image.
-Those two string values are excluded from the grant; their verified SID and image must match the authenticated process, and the SID must match the grant.
-`Client.ClientVersion` is excluded from the grant and is not evidence of authorization.
-The actual execution token must have exactly the elevation bound to the grant.
+Those two string values are excluded from the bypass token; their verified SID and image must match the authenticated process, and the SID must match the bypass token.
+`Client.ClientVersion` is excluded from the bypass token and is not evidence of authorization.
+The actual execution token must have exactly the elevation bound to the bypass token.
 The Broker rejects an elevated request unless the Authority requested WinGet `Machine` execution scope.
 `IncludeCommandPreview` must be false, and `CaptureOutput` must be true.
 UniGetUI uses captured stdout and stderr only for local result parsing; it does not send them to the Agent or Authority or write them to logs.
-For grant operations, the Broker authenticates the connecting process before sending any event frames and rejects an unverified connector without disclosing output.
+For bypass operations, the Broker authenticates the connecting process before sending any event frames and rejects an unverified connector without disclosing output.
 This check does not prevent another process with a duplicate connected handle from reading the frames.
-The grant client authenticates the event pipe as described in `CONTRACT.package-management.md §registration`.
+The bypass client authenticates the event pipe as described in `CONTRACT.package-management.md §registration`.
 The legacy event pipe and its user-SID access rules remain unchanged.
-For grant operations, the Broker emits `Finish` only after both output readers have completed without losing data.
+For bypass operations, the Broker emits `Finish` only after both output readers have completed without losing data.
 On a read failure, reader panic, invalid UTF-8, output overflow or other loss, it closes the event stream without `Finish`.
-The grant client accepts output only after a valid `Hello` and `Finish` with no overflow or malformed frames and only when it can establish that no output was lost or injected.
+The bypass client accepts output only after a valid `Hello` and `Finish` with no overflow or malformed frames and only when it can establish that no output was lost or injected.
 The v1 event stream cannot establish completeness: another reader can consume whole frames without leaving a gap visible to the client.
 Output never establishes a package outcome; when the operation's verdict depends on output, the Agent reports `UNKNOWN`.
 When the Broker record shows that the process exited, its exit code establishes the outcome.
@@ -643,19 +649,19 @@ Any other exit code is a known failure whose error is exactly `<manager> exited 
 For example, a `Winget` request whose process exits with `0x8A150010` fails with `Winget exited with code 2316632080`, not `-1978335216`.
 An exit code does not prove the package's state: exit code 0 can mean that nothing changed, and a nonzero code can be a success that needs a restart.
 
-The Broker atomically records consumption of each grant in memory before starting its authorized operation.
-The record is bound to the issued grant and Broker request ID and records positive evidence of process start and termination, including the exit code when available.
+The Broker atomically records consumption of each bypass token in memory before starting its authorized operation.
+The record is bound to the issued bypass token and Broker request ID and records positive evidence of process start and termination, including the exit code when available.
 The Agent reads the record in process; a registration response alone cannot establish start, failure or success.
 A missing, evicted or restart-lost record, a mismatch, or an outcome that cannot otherwise be verified is `UNKNOWN`.
-A Broker rejection establishes only that the rejected request started no work; it does not prove that another request did not or cannot consume the same grant.
-After a grant has been made available to UniGetUI, the Agent reports an unverified outcome as `UNKNOWN`, not a definite failure.
+A Broker rejection establishes only that the rejected request started no work; it does not prove that another request did not or cannot consume the same bypass token.
+After a bypass token has been made available to UniGetUI, the Agent reports an unverified outcome as `UNKNOWN`, not a definite failure.
 The in-memory Broker record need not survive a restart.
 The Agent waits up to 60 seconds from dispatch to observe a Broker record.
 When the first record observed within that wait is `Consumed`, the Agent waits up to 60 seconds from that observation for `Started` or `Exited`, without exceeding 30 minutes from dispatch.
 Once the Broker proves the process started, the Agent waits for it to exit while its record remains available and has not become `Unobservable`, until the Agent stops or 30 minutes have elapsed since dispatch began.
 When an execution fails or is cancelled without a recorded exit, the Broker marks its retained record `Unobservable`.
 The Agent reports `UNKNOWN` when it observes `Unobservable`.
-When the Agent proves that it did not send `ExecutePackageOperation` to UniGetUI, it withdraws the grant and stops waiting once it has recorded the current state of the Broker record, keeping any start evidence or exit that record shows.
+When the Agent proves that it did not send `ExecutePackageOperation` to UniGetUI, it withdraws the bypass token and stops waiting once it has recorded the current state of the Broker record, keeping any start evidence or exit that record shows.
 The Agent durably records observed start evidence before continuing to wait for termination.
 A wait that ends without evidence of exit reports `UNKNOWN`.
 
@@ -675,7 +681,7 @@ The Authority does not record success or failure for a result whose field and st
 The Authority ignores `success` when the status is `UNKNOWN`.
 Agent and Authority versions must both understand `UNKNOWN` when they exchange operation results, including queued results after reconnect or rollback.
 Mixed versions that do not satisfy this requirement are unsupported.
-The Agent durably records an operation before making a grant for it available and does not submit another operation for the same operation ID.
+The Agent durably records an operation before making a bypass token for it available and does not submit another operation for the same operation ID.
 The Authority's new operation ID is a UUID in 36-character lowercase 8-4-4-4-12 hexadecimal form.
 The Agent compares and echoes the ID exactly as sent.
 A recorded operation retains its replay rules even when its ID is outside that form.
@@ -730,8 +736,8 @@ An interrupted index replacement does not discard the entries that the Agent per
 When the operation journal is missing, the Agent creates a new one; operations recorded only in the missing journal may execute again.
 The Authority may submit a new operation ID after an `UNKNOWN` outcome only by explicitly accepting that the earlier operation may have completed.
 The Broker's request-ID replay tracking does not replace this Authority operation-ID tracking.
-The Broker-owned record is looked up by the issued grant and Broker request ID, not by an operation ID supplied in a registration response.
-A rejection is a failure only before a grant for that operation has been made available and when the journal confirms that no earlier submission could have started.
+The Broker-owned record is looked up by the issued bypass token and Broker request ID, not by an operation ID supplied in a registration response.
+A rejection is a failure only before a bypass token for that operation has been made available and when the journal confirms that no earlier submission could have started.
 A lost or malformed response after submission is not evidence of failure.
 An unrecoverable record in an existing journal is `UNKNOWN`, and any UniGetUI recovery query uses the same resolved instance.
 Local broker policy is bypassed only for a valid DVLS-authorized operation; local policy continues to govern user self-service operations.
@@ -742,7 +748,7 @@ The exact requested-version semantics for each operation are provisional as desc
 
 Local policy can allow elevated WinGet updates without naming packages, so the Broker proves before each one that an administrator installed the package machine-wide.
 The rule applies to a request on the local-policy route whose manager is WinGet, whose operation is `Update` and that runs elevated; audit mode does not lift it.
-Remote grants follow `CONTRACT.package-management.md §operations` instead.
+Bypass requests follow `CONTRACT.package-management.md §operations` instead.
 When such a request selects no scope, neither typed nor through custom parameters, the Broker treats it as a request for the machine scope, both when it matches policy rules and in the `--scope machine` it passes to WinGet.
 
 Before the update starts, the Broker asks WinGet which installed package the update would act on.
@@ -787,9 +793,9 @@ After a failed attempt, it tries again after 1, 2, 5 and 15 minutes, then hourly
 An update that arrives before the sources exist fails after the 60-second limit, with a message to try again shortly.
 
 <a id="broker-grant-response"></a>
-## Broker grant response
+## Broker 1.x bypass response
 
-A successful grant execution returns HTTP 200, `Content-Type: application/json` and a JSON object with the following fields.
+A successful 1.x bypass execution returns HTTP 200, `Content-Type: application/json` and a JSON object with the following fields.
 All fields are required and non-null unless marked optional.
 Unknown or duplicate members are rejected at every object level.
 
@@ -809,27 +815,27 @@ Unknown or duplicate members are rejected at every object level.
 | `Operation.EventChannel` | When present, an object with `Kind: LocalPipe` and a `Path` string of 1 to 1,024 characters. |
 
 `Policy`, `Decision`, `RuleId` and `Diagnostics` are forbidden, including as null values.
-Responses contain no grant value, captured stdout or stderr, command preview or execution command line.
+Responses contain no bypass token value, captured stdout or stderr, command preview or execution command line.
 The client checks the route, HTTP status, response kind, version, authorization, echoed request ID and operation before using the response.
 It does not rely on response headers, which the named-pipe transport may not expose.
 If required output is unavailable, truncated, overflowed, stolen or unparseable, the result is `UNKNOWN` unless another trusted source establishes the outcome.
 
 <a id="broker-grant-errors"></a>
-## Broker grant errors
+## Broker 1.x bypass errors
 
-Except for an older Broker's 404, a rejected request returns an `ErrorResponse` JSON object with required `ResponseKind`, `ResponseVersion`, `Server`, `Code` and `Message` fields.
+Except for an older Broker's 404, a rejected 1.x bypass request returns an `ErrorResponse` JSON object with required `ResponseKind`, `ResponseVersion`, `Server`, `Code` and `Message` fields.
 `ResponseKind` is `ErrorResponse`, `ResponseVersion` is `1.0`, and `Server` has the same shape as in `CONTRACT.package-management.md §broker-grant-response`.
 `Message` is a nonempty string of at most 2,048 characters.
 An optional non-null `Details` array contains objects with optional nullable `Code` and `Path` strings of at most 128 and 512 characters, respectively, and a required nonempty `Message` of at most 2,048 characters.
 Unknown members, `Validation` and `Management` are rejected.
-Messages and details contain no grant value, captured output, command preview or execution command line.
+Messages and details contain no bypass token value, captured output, command preview or execution command line.
 
 | Rejection | HTTP | `Code` |
 | --- | --- | --- |
-| Missing grant | 401 | `Unauthenticated` |
-| Duplicate, malformed, empty or oversized grant header | 400 | `BadRequest` |
-| Invalid, expired, consumed or mismatched grant, or unauthorized request fields | 403 | `Forbidden` |
-| Any grant header on legacy `/execute` | 400 | `BadRequest` |
+| Missing bypass token | 401 | `Unauthenticated` |
+| Duplicate, malformed, empty or oversized bypass token header | 400 | `BadRequest` |
+| Invalid, expired, consumed or mismatched bypass token, or unauthorized request fields | 403 | `Forbidden` |
+| Any bypass token header on legacy `/execute` | 400 | `BadRequest` |
 | Missing, duplicate or unsupported `Accept`, or unsupported request version | 400 | `BadRequest` |
 | Failed pipe-client authentication | 401 | `Unauthorized` |
 | Ambiguous source name or other non-policy security validation failure | 422 | `ValidationFailed` |
@@ -837,29 +843,29 @@ Messages and details contain no grant value, captured output, command preview or
 | Request body over the Broker limit | 413 | `PayloadTooLarge` |
 | Unsupported request content type | 415 | `UnsupportedMediaType` |
 | Conflicting request or operation identity | 409 | `Conflict` |
-| Grant route not implemented by a rebuilt Broker | 501 | `UnsupportedEndpoint` |
-| Grant route absent on an older Broker | 404 | No structured body is required. |
-| Broker over its connection limit, overall or for the caller's user, and not serving the request in a grant slot as described below | 503 | `BrokerBusy` |
+| Bypass route not implemented by a rebuilt Broker | 501 | `UnsupportedEndpoint` |
+| Bypass route absent on an older Broker | 404 | No structured body is required. |
+| Broker over its connection limit, overall or for the caller's user, and not serving the request in a bypass slot as described below | 503 | `BrokerBusy` |
 
 The Broker classifies a connection over its connection limit from its request line and headers, before routing the request.
-A `POST /v1/package-operations/execute-grant` request with exactly one grant header naming a pending grant, one that is issued, unexpired, unconsumed and not revoked, is served instead of refused, unless 8 such connections are already being served or another one presents the same grant.
-A connection stops counting against these 8 when its grant expires, even while the Broker is still serving it, and the Broker never consumes an expired grant.
-A request over the limit that is not served this way gets the busy reply, which therefore never consumes a grant.
+A `POST /v1/package-operations/execute-grant` request with exactly one bypass token header naming a pending bypass token, one that is issued, unexpired, unconsumed and not revoked, is served instead of refused, unless 8 such connections are already being served or another one presents the same bypass token.
+A connection stops counting against these 8 when its bypass token expires, even while the Broker is still serving it, and the Broker never consumes an expired bypass token.
+A request over the limit that is not served this way gets the busy reply, which therefore never consumes a bypass token.
 The Broker sends `BrokerBusy` only in the busy reply, so a client tells that reply from any other 503 by its code, without reading headers.
-The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its grants once, before it expires, and no other connection presents them, the Broker never answers the Agent's grant requests busy, whatever other connections it has.
-A busy reply to a grant request therefore means that one of these conditions did not hold; like any other rejection, it does not establish the operation's outcome.
-While the Broker is already reading or answering 16 connections over its limit, not counting those served in grant slots, it closes a further one without reading its request or responding, which also consumes no grant.
+The Agent never runs more than 8 concurrent package operations, so while UniGetUI presents each of its bypass tokens once, before it expires, and no other connection presents them, the Broker never answers the Agent's bypass requests busy, whatever other connections it has.
+A busy reply to a bypass request therefore means that one of these conditions did not hold; like any other rejection, it does not establish the operation's outcome.
+While the Broker is already reading or answering 16 connections over its limit, not counting those served in bypass slots, it closes a further one without reading its request or responding, which also consumes no bypass token.
 Each rejection starts no work for that request.
-It consumes no grant, except that a consumed grant may have been used by an earlier request.
-Another concurrent request may independently consume the same grant.
-No rejection establishes that the overall granted operation did not or cannot start.
+It consumes no bypass token, except that a consumed bypass token may have been used by an earlier request.
+Another concurrent request may independently consume the same bypass token.
+No rejection establishes that the overall authorized operation did not or cannot start.
 When several defects apply, the Broker may return any corresponding error from the table.
 An HTTP parser may close the connection or return a transport-level error for an oversized wire header.
-The client does not copy an untrusted response body or grant into exceptions, traces or logs.
+The client does not copy an untrusted response body or bypass token into exceptions, traces or logs.
 Other errors, disconnects, timeouts and malformed or lost responses do not prove that work did not start.
 The client reports an unresolvable outcome as `UNKNOWN` and does not retry either execute route.
 The shared SDK exposes `ExecuteGrant(request, grant, cancellationToken)` returning `GrantExecutionResponse`, and `OpenGrantEventChannel(response, cancellationToken)` returning an operation event channel.
-Existing status and cancellation requests use the Broker-issued operation ID without a grant header.
+Existing status and cancellation requests use the Broker-issued operation ID without a bypass token header.
 
 <a id="provisional-errors"></a>
 ## Provisional error-code proposal
@@ -897,8 +903,8 @@ While its operation journal retains the operation ID, the Agent does not replay 
 ## Required changes outside this repository
 
 UniGetUI must expose each safely reportable canonical Broker source name as `sourceName` independently of its display label, or leave `sourceName` empty when it cannot establish that identity.
-UniGetUI must pass the Agent-minted operation token through IPC to the package broker's named pipe without elevating its process.
-UniGetUI must reject remote operations when broker routing is disabled, the manager is unsupported, the source cannot use broker routing, or the token does not authorize all execution-affecting fields; it must not fall back to local process execution.
+UniGetUI must pass the Agent-minted bypass token through IPC to the package broker's named pipe without elevating its process.
+UniGetUI must reject remote operations when broker routing is disabled, the manager is unsupported, the source cannot use broker routing, or the bypass token does not authorize all execution-affecting fields; it must not fall back to local process execution.
 This fail-closed requirement covers the existing local-fallback paths in [PackageOperations.cs][UniGetUI operation fallback].
 The current fixed mapping is in [`BrokerRequestBuilder.TryMapManagerName`][UniGetUI manager mapping] at commit `da6be7b86100302a79a208e7ab4d5c6fcd695fd5`.
 A Broker route for the UniGetUI `Installer` manager requires feed-item resolution, installer hash, identity and signature verification, and installed-version receipt handling; adding a manager enum value alone is insufficient.
@@ -910,6 +916,7 @@ DVLS/RDM shows the Agent-reported user and session in an instance picker and sen
 [UniGetUI operation fallback]: https://github.com/Devolutions/UniGetUI/blob/da6be7b86100302a79a208e7ab4d5c6fcd695fd5/src/UniGetUI.PackageEngine.Operations/PackageOperations.cs#L387-L514
 [UniGetUI broker request fields]: https://github.com/Devolutions/UniGetUI/blob/da6be7b86100302a79a208e7ab4d5c6fcd695fd5/src/UniGetUI.PackageEngine.AgentBroker/BrokerRequestBuilder.cs#L53-L84
 [UniGetUI package scope aliases]: https://github.com/Devolutions/UniGetUI/blob/da6be7b86100302a79a208e7ab4d5c6fcd695fd5/src/UniGetUI.PackageEngine.Enums/Enums.cs#L11-L18
+[Broker wire contract bypass]: https://github.com/Devolutions/now-libraries/blob/bd8760e4664835d3b420aa481ed00c753848a115/policies/CONTRACT.wire.md#bypass
 [dotnet tool install]: https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-tool-install#options
 [WinInstaller runner]: https://github.com/Devolutions/UniGetUI/blob/da6be7b86100302a79a208e7ab4d5c6fcd695fd5/src/UniGetUI.PackageEngine.Managers.WinInstaller/Internal/WinInstallerRunner.cs#L30-L106
 [WinInstaller manager]: https://github.com/Devolutions/UniGetUI/blob/da6be7b86100302a79a208e7ab4d5c6fcd695fd5/src/UniGetUI.PackageEngine.Managers.WinInstaller/WinInstaller.cs

@@ -704,7 +704,7 @@ impl OperationJournal {
 
     /// Durably records that the Broker proved the process of an operation [`admitted`](Self::admit) for `request` started.
     ///
-    /// Call it after the grant is delivered and before [`complete`](Self::complete) when the evidence exists.
+    /// Call it after the bypass token is delivered and before [`complete`](Self::complete) when the evidence exists.
     /// The evidence is never withdrawn, so recording it again succeeds.
     pub(super) fn mark_started(&self, authority_id: &str, request: &PackageOperationRequest) -> anyhow::Result<()> {
         #[cfg(test)]
