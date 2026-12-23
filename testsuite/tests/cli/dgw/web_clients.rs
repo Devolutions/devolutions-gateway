@@ -144,6 +144,7 @@ impl WebSqlTarget {
                 vec![certificate.clone()],
                 certified.signing_key.serialize_der(),
             )?),
+            ..ironsql_server::ServerConfig::default()
         };
         let server = ironsql_server::Server::bind("127.0.0.1:0", config, WebSqlHandler)
             .await?

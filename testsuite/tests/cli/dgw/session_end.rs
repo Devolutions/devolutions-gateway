@@ -295,8 +295,8 @@ async fn terminate(http_port: u16) -> anyhow::Result<()> {
 }
 
 /// Waits until the session is out of the list and the Gateway holds no connection to the target.
-async fn wait_for_end(http_port: u16, target: &Relay, limit: Duration) -> anyhow::Result<()> {
-    let deadline = tokio::time::Instant::now() + limit;
+async fn wait_for_end(http_port: u16, target: &Relay) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + END;
     loop {
         let (listed, open) = (session_count(http_port).await?, target.open.load(Ordering::SeqCst));
         if listed == 0 && open == 0 {
@@ -367,7 +367,7 @@ async fn session_ends(route: Route, protocol: Protocol, end: End) -> anyhow::Res
         End::ClientLeaves => wire.abort(),
     }
 
-    wait_for_end(http_port, &target, END).await?;
+    wait_for_end(http_port, &target).await?;
     if end == End::Kill {
         tokio::time::timeout(END, client.request)
             .await
@@ -413,9 +413,6 @@ async fn an_injected_session_ends_when_its_client_leaves_during_a_request() -> a
 // oracle: a session without a client is over
 #[tokio::test]
 async fn an_injected_session_ends_when_its_client_leaves_before_the_target_answers() -> anyhow::Result<()> {
-    /// Some protocols notice only once their login to the target, limited to 30 seconds, gives up.
-    const LOGIN: Duration = Duration::from_secs(30);
-
     for_each_protocol(|protocol| async move {
         let (port, _target) = protocol.target().await?;
         let target = Relay::start(port).await?;
@@ -429,7 +426,7 @@ async fn an_injected_session_ends_when_its_client_leaves_before_the_target_answe
             "the Gateway did not connect to the target"
         );
 
-        wait_for_end(http_port, &target, LOGIN + END).await
+        wait_for_end(http_port, &target).await
     })
     .await
 }

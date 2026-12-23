@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
 use super::msrpc::{self, RpcAuthentication};
+use super::session_end::end_with_client;
 use super::session_kdc::SessionKdc;
 use super::smb_rpc_pipes::RpcPipes;
 use super::sspi_acceptor::{ProxyCredentialAcceptor, Step};
@@ -116,12 +117,22 @@ impl Authenticator for ProxyCredentialSessions {
 }
 
 /// Runs the SMB session between `client` and the target reached through `target`.
+///
+/// It logs in to the target before it reads from the client, whose end it watches meanwhile.
 pub(crate) async fn relay<C, T>(
     client: C,
     target: T,
     target_addr: &TargetAddr,
     injection: SmbInjection,
 ) -> anyhow::Result<()>
+where
+    C: AsyncRead + AsyncWrite + Send + 'static,
+    T: AsyncRead + AsyncWrite + Send + 'static,
+{
+    end_with_client(client, |client| serve(client, target, target_addr, injection)).await
+}
+
+async fn serve<C, T>(client: C, target: T, target_addr: &TargetAddr, injection: SmbInjection) -> anyhow::Result<()>
 where
     C: AsyncRead + AsyncWrite + Send + 'static,
     T: AsyncRead + AsyncWrite + Send + 'static,

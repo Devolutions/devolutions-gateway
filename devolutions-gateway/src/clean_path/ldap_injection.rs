@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
+use super::session_end::end_with_client;
 use super::session_kdc::SessionKdc;
 use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
@@ -202,9 +203,12 @@ where
     let authenticator = |request: &BindRequest| injection.authenticate(request);
     let forward_all = |_: ironldap_tokio::connector::Direction, _: &ironldap_tokio::pdu::LdapMessage| Verdict::Forward;
 
-    terminate_streams(client, target, &config, authenticator, forward_all)
-        .await
-        .context("LDAP relay")
+    end_with_client(client, |client| async {
+        terminate_streams(client, target, &config, authenticator, forward_all)
+            .await
+            .context("LDAP relay")
+    })
+    .await
 }
 
 #[cfg(test)]

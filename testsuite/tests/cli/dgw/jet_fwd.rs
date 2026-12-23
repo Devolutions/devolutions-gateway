@@ -712,6 +712,7 @@ async fn tds_runs_mars_sessions_and_a_bulk_load_through_jet_fwd_tls() -> anyhow:
             vec![certificate.clone()],
             certified.signing_key.serialize_der(),
         )?),
+        ..ironsql_server::ServerConfig::default()
     };
     let server = ironsql_server::Server::bind("127.0.0.1:0", config, MarsHandler)
         .await?
@@ -1305,9 +1306,14 @@ async fn live_tds_strict_bulk_inserts_through_jet_fwd_tls() -> anyhow::Result<()
     Ok(())
 }
 
-/// The leaf certificate a TLS server at `target` (`host:port`) presents, read without verifying it, as a
-/// client that pins it would have recorded it.
-async fn target_leaf_certificate(target: &str) -> anyhow::Result<Vec<u8>> {
+/// A TLS connection over `stream` to `host`, whatever certificate it presents.
+pub(super) async fn tls_with_any_certificate<S>(
+    host: &str,
+    stream: S,
+) -> anyhow::Result<tokio_rustls::client::TlsStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio_rustls::rustls;
 
     #[derive(Debug)]
@@ -1354,14 +1360,17 @@ async fn target_leaf_certificate(target: &str) -> anyhow::Result<Vec<u8>> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
         .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(rustls::pki_types::ServerName::try_from(host.to_owned())?, stream);
+    Ok(tokio::time::timeout(TIMEOUT, tls).await??)
+}
+
+/// The leaf certificate a TLS server at `target` (`host:port`) presents, read without verifying it, as a
+/// client that pins it would have recorded it.
+async fn target_leaf_certificate(target: &str) -> anyhow::Result<Vec<u8>> {
     let host = target.rsplit_once(':').map_or(target, |(host, _)| host);
     let socket = tokio::time::timeout(TIMEOUT, tokio::net::TcpStream::connect(target)).await??;
-    let tls = tokio::time::timeout(
-        TIMEOUT,
-        tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(rustls::pki_types::ServerName::try_from(host.to_owned())?, socket),
-    )
-    .await??;
+    let tls = tls_with_any_certificate(host, socket).await?;
     let leaf = tls
         .get_ref()
         .1
