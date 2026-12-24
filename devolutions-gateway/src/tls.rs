@@ -1038,6 +1038,19 @@ pub mod danger {
             signature: &DigitallySignedStruct,
             is_tls13: bool,
         ) -> Result<HandshakeSignatureValid, Error> {
+            // Offered for TLS 1.2, in the list that both versions share.
+            if is_tls13
+                && matches!(
+                    signature.scheme,
+                    SignatureScheme::RSA_PKCS1_SHA1
+                        | SignatureScheme::RSA_PKCS1_SHA256
+                        | SignatureScheme::RSA_PKCS1_SHA384
+                        | SignatureScheme::RSA_PKCS1_SHA512
+                        | SignatureScheme::ECDSA_SHA1_Legacy
+                )
+            {
+                return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+            }
             let (_, algorithms) = self
                 .algorithms
                 .mapping
@@ -1392,6 +1405,29 @@ mod dangerous_connect_tests {
         key: &PrivateKey,
         version: &'static rustls::SupportedProtocolVersion,
     ) -> io::Result<()> {
+        connect_to_with_scheme(certificate, key, version, None).await
+    }
+
+    /// [`connect_to`] a server that signs with `scheme`, if there is one, even where TLS does not allow it.
+    async fn connect_to_with_scheme(
+        certificate: Vec<u8>,
+        key: &PrivateKey,
+        version: &'static rustls::SupportedProtocolVersion,
+        scheme: Option<rustls::SignatureScheme>,
+    ) -> io::Result<()> {
+        #[derive(Debug)]
+        struct OneScheme(Arc<dyn rustls::sign::SigningKey>, rustls::SignatureScheme);
+
+        impl rustls::sign::SigningKey for OneScheme {
+            fn choose_scheme(&self, _: &[rustls::SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+                self.0.choose_scheme(&[self.1])
+            }
+
+            fn algorithm(&self) -> rustls::SignatureAlgorithm {
+                self.0.algorithm()
+            }
+        }
+
         #[derive(Debug)]
         struct Resolver(Arc<rustls::sign::CertifiedKey>);
 
@@ -1404,6 +1440,10 @@ mod dangerous_connect_tests {
         install_default_crypto_provider();
         let key = pki_types::PrivatePkcs8KeyDer::from(key.to_pkcs8().expect("PKCS #8")).into();
         let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).expect("key");
+        let key = match scheme {
+            Some(scheme) => Arc::new(OneScheme(key, scheme)),
+            None => key,
+        };
         let certified = rustls::sign::CertifiedKey::new(vec![certificate.into()], key);
         let config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
             .with_no_client_auth()
@@ -1438,6 +1478,29 @@ mod dangerous_connect_tests {
         let error = connect_to(certificate, &rsa_key(), version).await.expect_err("refused");
 
         assert!(error.to_string().contains("BadSignature"), "{error}");
+    }
+
+    // oracle: RFC 8446 §4.4.3, RSA signatures use RSASSA-PSS; RFC 5246 §7.4.1.4.1 has PKCS #1 v1.5
+    #[rstest]
+    #[case(rustls::SignatureScheme::RSA_PKCS1_SHA256)]
+    #[case(rustls::SignatureScheme::RSA_PKCS1_SHA384)]
+    #[case(rustls::SignatureScheme::RSA_PKCS1_SHA512)]
+    #[tokio::test]
+    async fn pkcs1_signatures_are_for_tls_1_2_only(#[case] scheme: rustls::SignatureScheme) {
+        let key = rsa_key();
+        let certificate = certificate(&key, RSA_SHA256);
+
+        connect_to_with_scheme(certificate.clone(), &key, &rustls::version::TLS12, Some(scheme))
+            .await
+            .expect("accepted over TLS 1.2");
+        let error = connect_to_with_scheme(certificate, &key, &rustls::version::TLS13, Some(scheme))
+            .await
+            .expect_err("refused over TLS 1.3");
+
+        assert!(
+            error.to_string().contains("SignedHandshakeWithUnadvertisedSigScheme"),
+            "{error}"
+        );
     }
 
     // oracle: contract docs/CONTRACT.clean-path.md §security-tls, the client decides whether to trust the certificate
