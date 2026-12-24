@@ -251,7 +251,7 @@ The Gateway injects credentials for `jet_ap` `winrm-http` and `winrm-https`.
 The request's `security` must be `none`, and any other mode is malformed (`http` 400): the client speaks WinRM over HTTP to the Gateway, with the message encryption of its authentication, as to a WinRM server on port 5985.
 
 The client authenticates as the proxy account with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `HTTP/<target host>`, through SPNEGO (`Negotiate`) or the `Kerberos` scheme; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
-The client may also use CredSSP ([MS-CSSP]), in TLS with a certificate the Gateway generates and the client binds to the exchange rather than verify: NTLM inside, as above, with the proxy credential as the delegated credentials, or Kerberos inside, with tickets for `WSMAN/<target host>` from the session's KDC.
+The client may also use CredSSP ([MS-CSSP]), version 5 or later, in TLS with a certificate the Gateway generates and the client binds to the exchange rather than verify: NTLM inside, as above, with the proxy credential as the delegated credentials, or Kerberos inside, with tickets for `WSMAN/<target host>` from the session's KDC.
 Any other authentication gets HTTP 401, as from a WinRM server.
 The Gateway ends the session of a client that has not made an authenticated request two minutes after the response.
 

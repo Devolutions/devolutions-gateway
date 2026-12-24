@@ -493,6 +493,7 @@ tail -f /var/log/devolutions-agent/agent.log | grep -i "download\|proxy"
 - Separately perform the TLS upgrade for both the client and the server, effectively acting as a man-in-the-middle.
   -  The client must trust the TLS certificate configured in the Devolutions Gateway.
 - Separately perform CredSSP authentication as server with the client, and as client with the target.
+  Both must support version 5 or later of CredSSP; older versions are refused.
   - The fake, proxy credentials are used with the client.
   - The real, target credentials are used with the target.
 - Proceed with the usual two-way forwarding (except we can actually see and inspect all the traffic)

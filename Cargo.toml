@@ -37,9 +37,9 @@ tracing-appender = { git = "https://github.com/CBenoit/tracing.git", rev = "4209
 picky-asn1 = { git = "https://github.com/Devolutions/picky-rs.git", rev = "77ab005f988cc576bc72c7efdcefe678e3567ab6" }
 picky-asn1-der = { git = "https://github.com/Devolutions/picky-rs.git", rev = "77ab005f988cc576bc72c7efdcefe678e3567ab6" }
 # Service tickets for the SPNs of every credential-injection protocol, not only TERMSRV.
-kdc = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "1149163b141343ef0b3cfe6d2124741435d93618" }
+kdc = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "e69dcaf9172a9404159b1393132adbc1ccb98a1d" }
 # Kerberos clients inside CredSSP authorized by the WinRM acceptor itself, which the ironmeta crates build on.
-sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "1149163b141343ef0b3cfe6d2124741435d93618" }
+sspi = { git = "https://github.com/Devolutions/sspi-rs.git", rev = "e69dcaf9172a9404159b1393132adbc1ccb98a1d" }
 
 [workspace.lints.rust]
 # Declare the custom cfgs.
