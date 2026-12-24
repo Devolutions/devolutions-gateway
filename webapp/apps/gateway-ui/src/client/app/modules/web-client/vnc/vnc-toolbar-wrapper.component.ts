@@ -27,6 +27,7 @@ import {
       [initialWheelSpeed]="initialState?.wheelSpeed ?? 1"
       [wheelSpeedControl]="wheelSpeedControl"
       [clipboardActionButtons]="actions"
+      [sessionActions]="sessionActions"
       [sessionInfo]="sessionInfo"
       [sessionInfoTemplate]="sessionInfoTemplate"
       (windowsKeyPress)="remoteClient.metaKey()"
@@ -42,6 +43,7 @@ import {
 export class VncToolbarWrapperComponent {
   @Input() remoteClient!: UserInteraction;
   @Input() actions: ToolbarAction[] = [];
+  @Input() sessionActions: ToolbarAction[] = [];
   @Input() dynamicResizeSupported = true;
   @Input() sessionInfo: ToolbarSessionInfo | null = null;
   @Input() sessionInfoTemplate: TemplateRef<ToolbarSessionInfoTemplateContext> | null = null;

@@ -1,0 +1,116 @@
+// Dark in both app themes, to match the UltraVNC chat window of the desktop clients.
+// PrimeNG renders the dialog's parts, so they do not carry this component's scope.
+:host ::ng-deep .vnc-chat-dialog {
+  --chat-header-bg: #0c111d;
+  --chat-bg: #161b26;
+  --chat-border-color: #2f3441;
+  --chat-text-color: #fff;
+  --chat-muted-text-color: #96989d;
+  --chat-local-color: #3aa3ff;
+  --chat-remote-color: #ff6666;
+
+  background: var(--chat-bg);
+  border: 1px solid var(--chat-border-color);
+  color: var(--chat-text-color);
+  font-size: 15px;
+
+  .p-dialog-header {
+    background: var(--chat-header-bg);
+    border-bottom: 1px solid var(--chat-border-color);
+    color: var(--chat-text-color);
+    padding: 0 12px;
+  }
+
+  .p-dialog-header .p-button.p-button-text {
+    color: var(--chat-text-color) !important;
+
+    &:not(:disabled):hover {
+      background: var(--chat-border-color) !important;
+      color: var(--chat-text-color) !important;
+    }
+  }
+
+  .p-dialog-content {
+    flex: 1;
+    gap: 10px;
+    padding: 12px 10px;
+    background: var(--chat-bg);
+    color: var(--chat-text-color);
+  }
+
+  .p-dialog-footer {
+    background: var(--chat-bg);
+    border-top: 1px solid var(--chat-border-color);
+    padding: 10px;
+  }
+
+  .p-dialog-footer .p-button {
+    min-width: 100px;
+    background: transparent;
+    border: 1px solid var(--chat-border-color);
+    color: var(--chat-text-color);
+
+    &:not(:disabled):hover {
+      background: var(--chat-border-color);
+      color: var(--chat-text-color);
+    }
+  }
+
+  .vnc-chat-title {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 24px;
+    font-weight: 700;
+
+    .dvl-icon {
+      font-size: 36px;
+    }
+  }
+
+  .vnc-chat-log {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    user-select: text;
+
+    p {
+      margin: 0 0 4px;
+      line-height: 20px;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  .vnc-chat-warning {
+    color: var(--chat-muted-text-color);
+  }
+
+  .vnc-chat-sender-local {
+    color: var(--chat-local-color);
+  }
+
+  .vnc-chat-sender-remote {
+    color: var(--chat-remote-color);
+  }
+
+  .vnc-chat-input {
+    flex-shrink: 0;
+    height: 75px;
+    padding: 8px 4px;
+    resize: none;
+    background: transparent;
+    border: 1px solid var(--chat-border-color);
+    border-radius: 4px;
+    color: var(--chat-text-color);
+    font: inherit;
+
+    &::placeholder {
+      color: var(--chat-muted-text-color);
+    }
+
+    &:focus {
+      border-color: var(--chat-local-color);
+      outline: none;
+    }
+  }
+}

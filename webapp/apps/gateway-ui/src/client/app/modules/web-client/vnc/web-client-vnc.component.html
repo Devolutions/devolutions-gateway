@@ -16,6 +16,7 @@
       <vnc-toolbar-wrapper
         [remoteClient]="remoteClient"
         [actions]="clipboardActionButtons"
+        [sessionActions]="sessionActions"
         [sessionInfo]="sessionInfo"
         [dynamicResizeSupported]="dynamicResizeSupported"
         [initialState]="{ dynamicResize: dynamicResizeEnabled, cursorCrosshair: cursorOverrideActive, wheelSpeed: wheelSpeed }"
@@ -28,6 +29,15 @@
       </vnc-toolbar-wrapper>
     </div>
   }
+
+  <vnc-chat
+    [visible]="chatVisible"
+    [messages]="chatMessages"
+    [remoteName]="chatRemoteName"
+    [focusOnShow]="chatOpenedByUser"
+    [send]="sendChatMessage"
+    (chatClose)="closeChat()">
+  </vnc-chat>
 
   <!-- UNTESTED: the prompt is appended to the element that requestFullscreen() targets, because the browser draws nothing outside it while fullscreen.
        Appended elsewhere, a fullscreen session waits on a prompt nobody can see; keep appendTo on that element. -->
