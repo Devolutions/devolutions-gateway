@@ -9,15 +9,20 @@ use anyhow::Context as _;
 use base64::prelude::*;
 use futures_util::{SinkExt as _, StreamExt as _};
 use ironldap_async::connector::sspi;
+use rstest::rstest;
+use testsuite::cli::{dgw_tokio_cmd, wait_for_tcp_port};
+use testsuite::dgw_config::DgwConfig;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio_rustls::rustls;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt as _};
 
 use super::clean_path::{
     LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, RecordTarget, SmbTarget, SshTarget, TARGET_PASSWORD,
-    TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, WinRmTarget, msrpc_bind_over, provision,
-    provision_mapping, provision_target, records_per_message, session_kdc_url, sha256, spawn_counting_kdc_proxy,
-    ssh_kerberos_config, start_gateway, tds_config, tds_windows_config,
+    TARGET_USERNAME, TIMEOUT, TLS_MAX_RECORD_PLAINTEXT, TdsTarget, TlsTarget, WinRmTarget, acceptor_without_the_key,
+    msrpc_bind_over, provision, provision_mapping, provision_target, records_per_message, session_kdc_url, sha256,
+    spawn_counting_kdc_proxy, ssh_kerberos_config, start_gateway, tds_config, tds_windows_config,
 };
 
 pub(super) const SESSION_ID: &str = "6f0e8a4c-2b1d-4e7a-9c3f-5d8b1a2e7c40";
@@ -2390,7 +2395,7 @@ async fn ldap_injection_binds_to_an_ldaps_target_through_jet_fwd_tls() -> anyhow
 
 /// A TCP target on loopback that echoes every connection, and its address.
 async fn echo_target() -> anyhow::Result<std::net::SocketAddr> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
@@ -2423,18 +2428,18 @@ async fn start_validating_gateway() -> anyhow::Result<(
 )> {
     let key = picky::key::PrivateKey::generate_rsa(2048)?;
     let public_key_data = format!("m{}", BASE64_STANDARD.encode(key.to_public_key()?.to_der()?));
-    let config_handle = testsuite::dgw_config::DgwConfig::builder()
+    let config_handle = DgwConfig::builder()
         .provisioner_public_key_data(public_key_data)
         .build()
         .init()
         .context("init config")?;
-    let mut process = testsuite::cli::dgw_tokio_cmd()
+    let mut process = dgw_tokio_cmd()
         .env("DGATEWAY_CONFIG_PATH", config_handle.config_dir())
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
         .spawn()
         .context("start Devolutions Gateway")?;
-    testsuite::cli::wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
+    wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
     Ok((config_handle, process, key))
 }
 
@@ -2777,7 +2782,7 @@ async fn a_malformed_authentication_token_ends_its_session() -> anyhow::Result<(
 // oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
 #[tokio::test]
 async fn winrm_injection_names_the_target_port_in_its_requests() -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let target = listener.local_addr()?;
     let (config_handle, _process) = start_gateway().await?;
     let stream = injected_fwd(config_handle.http_port(), &target.to_string(), "winrm-http", Route::Tcp).await?;
@@ -2870,7 +2875,7 @@ async fn jet_fwd_tls_sends_each_tds_packet_in_a_record_whatever_the_messages() -
 async fn key_exchange_probe(
     target: String,
 ) -> anyhow::Result<(std::net::SocketAddr, tokio::sync::oneshot::Receiver<Option<u16>>)> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (group_tx, group_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
@@ -3037,7 +3042,7 @@ async fn record_probe(
     const PRELOGIN: u8 = 0x12;
     const APPLICATION_DATA: u8 = 23;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (records_tx, records_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -3108,5 +3113,76 @@ async fn tds_injection_keeps_each_packet_of_a_large_request_in_one_tls_record() 
             "MARS {mars}: {request:?}"
         );
     }
+    Ok(())
+}
+
+// oracle: RFC 5246 §7.4.3 and RFC 8446 §4.4.3, the server signs the handshake with the key of its certificate
+#[rstest]
+#[case::with_the_key(None)]
+#[case::without_the_key_tls_1_2(Some(&rustls::version::TLS12))]
+#[case::without_the_key_tls_1_3(Some(&rustls::version::TLS13))]
+#[tokio::test]
+async fn http_forwarding_with_dangerous_tls_checks_that_the_target_has_the_key_of_its_certificate(
+    #[case] without_the_key: Option<&'static rustls::SupportedProtocolVersion>,
+    #[values("https", "wss")] scheme: &str,
+) -> anyhow::Result<()> {
+    let acceptor = match without_the_key {
+        Some(version) => acceptor_without_the_key(version)?,
+        None => TlsTarget::new()?.acceptor,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let target = format!("{scheme}://127.0.0.1:{}", listener.local_addr()?.port());
+    // Whether the target received a request.
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let Ok(mut tls) = acceptor.accept(socket).await else {
+            return Ok(false);
+        };
+        let received = tls.read(&mut [0; 4096]).await.unwrap_or(0) > 0;
+        if received {
+            tls.write_all(b"HTTP/1.1 418 Teapot\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await?;
+            tls.shutdown().await?;
+        }
+        anyhow::Ok(received)
+    });
+
+    let config = DgwConfig::builder()
+        .disable_token_validation(true)
+        .enable_unstable(true)
+        .build()
+        .init()?;
+    let mut gateway = dgw_tokio_cmd()
+        .env("DGATEWAY_CONFIG_PATH", config.config_dir())
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    wait_for_tcp_port(&mut gateway, config.http_port()).await?;
+    let token = unsigned_token(
+        "BRIDGE",
+        &serde_json::json!({ "target_host": target, "jet_aid": SESSION_ID, "nbf": 0, "exp": 9999999999u64 }),
+    );
+    let mut request = reqwest::Client::new()
+        .get(format!(
+            "http://127.0.0.1:{}/jet/fwd/http/{SESSION_ID}",
+            config.http_port()
+        ))
+        .bearer_auth(token)
+        .header("Dgw-Request-Target", "GET /")
+        .header("Dgw-Dangerous-Tls", "true");
+    if scheme == "wss" {
+        request = request
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+    }
+    let response = tokio::time::timeout(TIMEOUT, request.send()).await??;
+
+    let received = tokio::time::timeout(TIMEOUT, server).await???;
+    assert_eq!(received, without_the_key.is_none(), "{response:?}");
+    // The Gateway does not relay the answer of a target that refuses a WebSocket.
+    let is_relayed = scheme == "https" && received;
+    assert_eq!(response.status().as_u16(), if is_relayed { 418 } else { 502 });
     Ok(())
 }

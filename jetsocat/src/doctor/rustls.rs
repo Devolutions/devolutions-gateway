@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Context as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::{DigitallySignedStruct, Error, SignatureScheme, pki_types};
 
 use crate::doctor::macros::diagnostic;
@@ -79,12 +81,17 @@ fn rustls_fetch_chain(
         .with_context(|| format!("failed to connect to {subject_name}..."))
         .inspect_err(|_| help::failed_to_connect_to_server(ctx, subject_name))?;
 
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder();
+    let verifier = Arc::new(HandshakeSignatureInspector {
+        algorithms: config.crypto_provider().signature_verification_algorithms,
+        error: Mutex::new(None),
+    });
+    let config = config
         .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(NoCertificateVerification))
+        .with_custom_certificate_verifier(Arc::<HandshakeSignatureInspector>::clone(&verifier))
         .with_no_client_auth();
 
-    let config = std::sync::Arc::new(config);
+    let config = Arc::new(config);
     let subject_name = pki_types::ServerName::try_from(subject_name.to_owned()).context("invalid DNS name")?;
     let mut client = rustls::ClientConnection::new(config, subject_name).context("failed to create TLS client")?;
 
@@ -113,6 +120,14 @@ fn rustls_fetch_chain(
 
     crate::doctor::log_chain(server_certificates.iter());
     help::x509_io_link(ctx, server_certificates.iter());
+
+    // The certificates are of use to the next checks all the same.
+    if let Some(error) = verifier.error.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        return Err(anyhow::Error::new(error).context(
+            "failed to verify the signature of the TLS handshake with the server certificate; \
+             the server may not use the private key of this certificate",
+        ));
+    }
 
     Ok(())
 }
@@ -280,10 +295,23 @@ impl InspectCert for pki_types::CertificateDer<'_> {
     }
 }
 
+/// Accepts any certificate and any handshake signature, and keeps what is wrong with the latter for the report.
 #[derive(Debug)]
-struct NoCertificateVerification;
+struct HandshakeSignatureInspector {
+    algorithms: WebPkiSupportedAlgorithms,
+    error: Mutex<Option<Error>>,
+}
 
-impl ServerCertVerifier for NoCertificateVerification {
+impl HandshakeSignatureInspector {
+    fn accept(&self, result: Result<HandshakeSignatureValid, Error>) -> HandshakeSignatureValid {
+        result.unwrap_or_else(|error| {
+            *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+            HandshakeSignatureValid::assertion()
+        })
+    }
+}
+
+impl ServerCertVerifier for HandshakeSignatureInspector {
     fn verify_server_cert(
         &self,
         _: &pki_types::CertificateDer<'_>,
@@ -297,37 +325,33 @@ impl ServerCertVerifier for NoCertificateVerification {
 
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &pki_types::CertificateDer<'_>,
-        _: &DigitallySignedStruct,
+        message: &[u8],
+        certificate: &pki_types::CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        Ok(self.accept(verify_tls12_signature(
+            message,
+            certificate,
+            signature,
+            &self.algorithms,
+        )))
     }
 
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &pki_types::CertificateDer<'_>,
-        _: &DigitallySignedStruct,
+        message: &[u8],
+        certificate: &pki_types::CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        Ok(self.accept(verify_tls13_signature(
+            message,
+            certificate,
+            signature,
+            &self.algorithms,
+        )))
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA1,
-            SignatureScheme::ECDSA_SHA1_Legacy,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-            SignatureScheme::ED448,
-        ]
+        self.algorithms.supported_schemes()
     }
 }

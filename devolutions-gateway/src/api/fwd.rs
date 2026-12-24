@@ -597,7 +597,6 @@ async fn fwd_http(
     use axum::extract::FromRequestParts as _; // from_request_parts
     use axum::http::{Response, header};
     use http_body_util::BodyExt as _; // into_data_stream
-    use tokio_rustls::rustls;
     use tokio_tungstenite::connect_async_tls_with_config;
 
     // Default HTTP client for typical usage.
@@ -606,18 +605,17 @@ async fn fwd_http(
     // Dangerous HTTP client, only to be used when absolutely necessary.
     // E.g.: VMware services are often using untrusted self-signed certificates.
     static DANGEROUS_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        // The options of reqwest for this do not check that the server has the key of its certificate.
+        let mut config = crate::tls::dangerous_client_config();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         reqwest::Client::builder()
-            .tls_danger_accept_invalid_hostnames(true)
-            .tls_danger_accept_invalid_certs(true)
+            .tls_backend_preconfigured(config)
             .build()
             .expect("parameters known to be valid only")
     });
 
     static DANGEROUS_TLS_CONNECTOR: LazyLock<tokio_tungstenite::Connector> = LazyLock::new(|| {
-        rustls::client::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(crate::tls::danger::NoCertificateVerification))
-            .with_no_client_auth()
+        crate::tls::dangerous_client_config()
             .pipe(Arc::new)
             .pipe(tokio_tungstenite::Connector::Rustls)
     });

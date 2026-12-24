@@ -3330,14 +3330,14 @@ impl tokio::io::AsyncWrite for Tapped {
     }
 }
 
-pub(super) struct TlsTarget {
+pub(crate) struct TlsTarget {
     cert_der: Vec<u8>,
     server_config: Arc<rustls::ServerConfig>,
-    acceptor: TlsAcceptor,
+    pub(crate) acceptor: TlsAcceptor,
 }
 
 impl TlsTarget {
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
         let cert_der = certified.cert.der().to_vec();
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
@@ -3354,6 +3354,32 @@ impl TlsTarget {
             server_config,
         })
     }
+}
+
+/// A TLS server that shows a certificate and signs the handshake with another key.
+pub(crate) fn acceptor_without_the_key(
+    version: &'static rustls::SupportedProtocolVersion,
+) -> anyhow::Result<TlsAcceptor> {
+    #[derive(Debug)]
+    struct Resolver(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for Resolver {
+        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    let key = rcgen::KeyPair::generate()?.serialize_der();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let certified = rustls::sign::CertifiedKey::new(
+        vec![TlsTarget::new()?.cert_der.into()],
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)?,
+    );
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[version])?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Resolver(Arc::new(certified))));
+    Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 /// A PRELOGIN body with VERSION and ENCRYPTION options ([MS-TDS] §2.2.6.5).
@@ -3682,6 +3708,51 @@ async fn rdp_injection_selects_the_protocol_it_speaks_with_the_client() -> anyho
     // The target never answers the login: only the client leaving can end it this soon.
     drop(client.ws);
     tokio::time::timeout(TIMEOUT * 2, server).await??.context("target")?;
+    Ok(())
+}
+
+// oracle: RFC 5246 §7.4.3 and RFC 8446 §4.4.3, the server signs the handshake with the key of its certificate
+#[rstest]
+#[tokio::test]
+async fn a_target_without_the_key_of_its_certificate_is_refused(
+    #[values(&rustls::version::TLS12, &rustls::version::TLS13)] version: &'static rustls::SupportedProtocolVersion,
+    #[values(false, true)] rdp_injection: bool,
+) -> anyhow::Result<()> {
+    let acceptor = acceptor_without_the_key(version)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        if rdp_injection {
+            socket.read_exact(&mut [0; 19]).await?;
+            socket.write_all(&rdp_connection_confirm(2, RDP_HYBRID)).await?;
+        }
+        // The Gateway sends nothing on the connection it refuses.
+        let mut received = Vec::new();
+        if let Ok(mut tls) = acceptor.accept(socket).await {
+            let _ = tls.read_to_end(&mut received).await;
+        }
+        anyhow::Ok(received)
+    });
+
+    if rdp_injection {
+        let response = injected_rdp_response(port).await?;
+        assert!(response.error.is_some(), "{response:?}");
+    } else {
+        let (config, _gateway) = start_gateway().await?;
+        let token = association_token(&format!("127.0.0.1:{port}"), "tls");
+        let mut client = Client::connect(config.http_port()).await?;
+        client
+            .send_request(
+                &serde_json::json!({ "version": 1, "token": token, "security": "tls" }),
+                &[],
+            )
+            .await?;
+        let response = client.read_response().await?;
+        assert_eq!(response["error"]["code"], 502, "{response}");
+    }
+
+    assert!(tokio::time::timeout(TIMEOUT, server).await???.is_empty());
     Ok(())
 }
 

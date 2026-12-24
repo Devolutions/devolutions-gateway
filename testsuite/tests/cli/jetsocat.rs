@@ -427,6 +427,66 @@ CAUw7C29C79Fv1C5qfPrmAESrciIxpg0X40KPMbp1ZWVbd4=
 -----END CERTIFICATE-----";
 }
 
+// On Windows, the doctor under test uses Schannel only.
+// oracle: RFC 5246 §7.4.3 and RFC 8446 §4.4.3, the server signs the handshake with the key of its certificate
+#[cfg(not(windows))]
+#[rstest]
+#[case::with_the_key(None)]
+#[case::without_the_key_tls_1_2(Some(&rustls::version::TLS12))]
+#[case::without_the_key_tls_1_3(Some(&rustls::version::TLS13))]
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_reports_a_server_without_the_key_of_its_certificate(
+    #[case] without_the_key: Option<&'static rustls::SupportedProtocolVersion>,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    use crate::cli::dgw::clean_path::{TlsTarget, acceptor_without_the_key};
+
+    let acceptor = match without_the_key {
+        Some(version) => acceptor_without_the_key(version)?,
+        None => TlsTarget::new()?.acceptor,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port().to_string();
+    let _server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let _ = acceptor.accept(socket).await;
+        }
+    });
+
+    let output = tokio::task::spawn_blocking(move || {
+        jetsocat_assert_cmd()
+            .args([
+                "doctor",
+                "--subject-name",
+                "localhost",
+                "--server-port",
+                &port,
+                "--network",
+                "--format",
+                "json",
+            ])
+            .timeout(HANG_TIMEOUT)
+            .output()
+    })
+    .await??;
+
+    let report: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let result = |name: &str| report.iter().find(|entry| entry["name"] == name);
+    let fetched = result("rustls_fetch_chain").context("fetch")?;
+    assert_eq!(fetched["success"], without_the_key.is_none(), "{fetched}");
+    if without_the_key.is_some() {
+        let error = fetched["error"].as_str().context("error")?;
+        assert!(error.contains("signature of the TLS handshake"), "{error}");
+    }
+    // The certificate itself is checked in any case.
+    assert_eq!(result("rustls_check_san_extension").context("SAN")?["success"], true);
+    Ok(())
+}
+
 #[test]
 fn doctor_missing_san_and_eku() {
     // Checks that are expected to fail because the certificate is missing SAN and EKU.

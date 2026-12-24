@@ -19,10 +19,7 @@ static DEFAULT_CIPHER_SUITES: &[rustls::SupportedCipherSuite] = rustls::crypto::
 // We’ll reuse the same TLS client config for all proxy-based TLS connections.
 // (TlsConnector is just a wrapper around the config providing the `connect` method.)
 static DANGEROUS_TLS_CONNECTOR: LazyLock<tokio_rustls::TlsConnector> = LazyLock::new(|| {
-    let mut config = rustls::client::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification))
-        .with_no_client_auth();
+    let mut config = dangerous_client_config();
 
     // Disable TLS resumption because it’s not supported by some services such as CredSSP.
     //
@@ -53,6 +50,17 @@ static SAFE_TLS_CONNECTOR: LazyLock<tokio_rustls::TlsConnector> = LazyLock::new(
 static THUMBPRINT_ANCHORED_CONNECTORS: LazyLock<
     Mutex<HashMap<thumbprint::Sha256Thumbprint, tokio_rustls::TlsConnector>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The TLS client configuration that accepts any certificate, from a server that has the key of the one it shows.
+pub(crate) fn dangerous_client_config() -> rustls::ClientConfig {
+    let builder = rustls::ClientConfig::builder();
+    let algorithms = builder.crypto_provider().signature_verification_algorithms;
+
+    builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification::new(algorithms)))
+        .with_no_client_auth()
+}
 
 pub async fn dangerous_connect<IO>(dns_name: String, stream: IO) -> io::Result<TlsStream<IO>>
 where
@@ -991,10 +999,91 @@ pub mod sanity {
 
 pub mod danger {
     use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-    use tokio_rustls::rustls::{DigitallySignedStruct, Error, SignatureScheme, pki_types};
+    use tokio_rustls::rustls::crypto::WebPkiSupportedAlgorithms;
+    use tokio_rustls::rustls::{
+        CertificateError, DigitallySignedStruct, Error, PeerMisbehaved, SignatureScheme, pki_types,
+    };
+    use x509_cert::der::asn1::{AnyRef, BitStringRef};
+    use x509_cert::der::{self, Decode as _, SliceReader, Tag, Tagged};
 
+    /// Accepts any certificate, and requires the server to have its key.
+    ///
+    /// Whoever compares the certificate afterwards, with a pin or within the authentication, thus knows that it
+    /// is the certificate of the server at the other end.
     #[derive(Debug)]
-    pub struct NoCertificateVerification;
+    pub struct NoCertificateVerification {
+        algorithms: WebPkiSupportedAlgorithms,
+    }
+
+    impl NoCertificateVerification {
+        pub fn new(algorithms: WebPkiSupportedAlgorithms) -> Self {
+            Self { algorithms }
+        }
+
+        /// Checks the signature of the handshake with the key of `certificate`.
+        ///
+        /// The functions of rustls for this only take X.509 v3 certificates, but the one that SQL Server
+        /// generates for itself is of version 1.
+        fn verify_signature(
+            &self,
+            message: &[u8],
+            certificate: &pki_types::CertificateDer<'_>,
+            signature: &DigitallySignedStruct,
+            is_tls13: bool,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            let (_, algorithms) = self
+                .algorithms
+                .mapping
+                .iter()
+                .find(|(scheme, _)| *scheme == signature.scheme)
+                .ok_or(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme)?;
+            // The first one is on the curve that TLS 1.3 requires; TLS 1.2 leaves the curve open.
+            let algorithms = if is_tls13 {
+                &algorithms[..algorithms.len().min(1)]
+            } else {
+                algorithms
+            };
+
+            let (key_algorithm, key) =
+                public_key(certificate).map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+
+            if algorithms.iter().any(|algorithm| {
+                algorithm.public_key_alg_id().as_ref() == key_algorithm
+                    && algorithm.verify_signature(key, message, signature.signature()).is_ok()
+            }) {
+                Ok(HandshakeSignatureValid::assertion())
+            } else {
+                Err(Error::InvalidCertificate(CertificateError::BadSignature))
+            }
+        }
+    }
+
+    /// The contents of the algorithm identifier, and the key, of the public key of `certificate`.
+    ///
+    /// Nothing else is parsed: what is wrong with the rest of the certificate is no reason to refuse it here.
+    fn public_key<'a>(certificate: &'a pki_types::CertificateDer<'_>) -> der::Result<(&'a [u8], &'a [u8])> {
+        let certificate = AnyRef::from_der(certificate)?;
+        let to_be_signed = AnyRef::decode(&mut SliceReader::new(certificate.value())?)?;
+
+        let mut fields = SliceReader::new(to_be_signed.value())?;
+        let mut field = AnyRef::decode(&mut fields)?;
+        // The version is absent from version 1.
+        if Tagged::tag(&field).is_context_specific() {
+            field = AnyRef::decode(&mut fields)?;
+        }
+        // After the serial number: signature, issuer, validity, subject, subjectPublicKeyInfo.
+        for _ in 0..5 {
+            field = AnyRef::decode(&mut fields)?;
+        }
+
+        let mut public_key = SliceReader::new(field.value())?;
+        let algorithm = AnyRef::decode(&mut public_key)?;
+        let key = BitStringRef::decode(&mut public_key)?;
+        Ok((
+            algorithm.value(),
+            key.as_bytes().ok_or_else(|| Tag::BitString.value_error())?,
+        ))
+    }
 
     impl ServerCertVerifier for NoCertificateVerification {
         fn verify_server_cert(
@@ -1010,38 +1099,24 @@ pub mod danger {
 
         fn verify_tls12_signature(
             &self,
-            _: &[u8],
-            _: &pki_types::CertificateDer<'_>,
-            _: &DigitallySignedStruct,
+            message: &[u8],
+            certificate: &pki_types::CertificateDer<'_>,
+            signature: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            Ok(HandshakeSignatureValid::assertion())
+            self.verify_signature(message, certificate, signature, false)
         }
 
         fn verify_tls13_signature(
             &self,
-            _: &[u8],
-            _: &pki_types::CertificateDer<'_>,
-            _: &DigitallySignedStruct,
+            message: &[u8],
+            certificate: &pki_types::CertificateDer<'_>,
+            signature: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, Error> {
-            Ok(HandshakeSignatureValid::assertion())
+            self.verify_signature(message, certificate, signature, true)
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::RSA_PKCS1_SHA1,
-                SignatureScheme::ECDSA_SHA1_Legacy,
-                SignatureScheme::RSA_PKCS1_SHA256,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA384,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                SignatureScheme::RSA_PKCS1_SHA512,
-                SignatureScheme::ECDSA_NISTP521_SHA512,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PSS_SHA384,
-                SignatureScheme::RSA_PSS_SHA512,
-                SignatureScheme::ED25519,
-                SignatureScheme::ED448,
-            ]
+            self.algorithms.supported_schemes()
         }
     }
 }
@@ -1243,5 +1318,148 @@ mod key_exchange_tests {
                 .expect("chain");
             assert!(chain == *expected, "certificate {i}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dangerous_connect_tests {
+    use picky::hash::HashAlgorithm;
+    use picky::key::{EcCurve, PrivateKey};
+    use picky::signature::SignatureAlgorithm;
+    use picky::x509::certificate::CertificateBuilder;
+    use picky::x509::date::UtcDate;
+    use picky::x509::name::DirectoryName;
+    use rstest::rstest;
+    use x509_cert::der::asn1::AnyRef;
+    use x509_cert::der::{Encode as _, Reader as _, SliceReader, Tag, Tagged as _};
+
+    use super::*;
+
+    /// A self-signed certificate for another host, which expired in 2020.
+    fn certificate(key: &PrivateKey, signature: SignatureAlgorithm) -> Vec<u8> {
+        CertificateBuilder::new()
+            .validity(
+                UtcDate::ymd(2019, 1, 1).expect("date"),
+                UtcDate::ymd(2020, 1, 1).expect("date"),
+            )
+            .self_signed(DirectoryName::new_common_name("another.example"), key)
+            .signature_hash_type(signature)
+            .build()
+            .expect("certificate")
+            .to_der()
+            .expect("DER")
+    }
+
+    /// `certificate` without its version and its extensions, as in X.509 v1. Its own signature is wrong.
+    fn version_1(certificate: &[u8]) -> Vec<u8> {
+        fn elements(contents: &[u8]) -> Vec<AnyRef<'_>> {
+            let mut reader = SliceReader::new(contents).expect("reader");
+            let mut elements = Vec::new();
+            while !reader.is_finished() {
+                elements.push(AnyRef::decode(&mut reader).expect("element"));
+            }
+            elements
+        }
+        fn sequence(elements: &[AnyRef<'_>]) -> Vec<u8> {
+            let contents: Vec<u8> = elements
+                .iter()
+                .flat_map(|element| element.to_der().expect("DER"))
+                .collect();
+            AnyRef::new(Tag::Sequence, &contents)
+                .expect("sequence")
+                .to_der()
+                .expect("DER")
+        }
+
+        let certificate = AnyRef::from_der(certificate).expect("certificate");
+        let mut parts = elements(certificate.value());
+        let mut fields = elements(parts[0].value());
+        fields.retain(|field| !field.tag().is_context_specific());
+        let to_be_signed = sequence(&fields);
+        parts[0] = AnyRef::from_der(&to_be_signed).expect("contents");
+        sequence(&parts)
+    }
+
+    async fn connect_to(
+        certificate: Vec<u8>,
+        key: &PrivateKey,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> io::Result<()> {
+        #[derive(Debug)]
+        struct Resolver(Arc<rustls::sign::CertifiedKey>);
+
+        impl rustls::server::ResolvesServerCert for Resolver {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        install_default_crypto_provider();
+        let key = pki_types::PrivatePkcs8KeyDer::from(key.to_pkcs8().expect("PKCS #8")).into();
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).expect("key");
+        let certified = rustls::sign::CertifiedKey::new(vec![certificate.into()], key);
+        let config = rustls::ServerConfig::builder_with_protocol_versions(&[version])
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(Resolver(Arc::new(certified))));
+
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let (client, _server) = tokio::join!(
+            dangerous_connect("server.example".to_owned(), client),
+            tokio_rustls::TlsAcceptor::from(Arc::new(config)).accept(server),
+        );
+        client.map(drop)
+    }
+
+    fn rsa_key() -> PrivateKey {
+        PrivateKey::generate_rsa(2048).expect("key")
+    }
+
+    const RSA_SHA256: SignatureAlgorithm = SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA2_256);
+
+    // oracle: RFC 5246 §7.4.3 and RFC 8446 §4.4.3, the server signs the handshake with the key of its certificate
+    #[rstest]
+    #[tokio::test]
+    async fn a_server_without_the_key_of_its_certificate_is_refused(
+        #[values(&rustls::version::TLS12, &rustls::version::TLS13)] version: &'static rustls::SupportedProtocolVersion,
+        #[values(false, true)] is_version_1: bool,
+    ) {
+        let mut certificate = certificate(&rsa_key(), RSA_SHA256);
+        if is_version_1 {
+            certificate = version_1(&certificate);
+        }
+
+        let error = connect_to(certificate, &rsa_key(), version).await.expect_err("refused");
+
+        assert!(error.to_string().contains("BadSignature"), "{error}");
+    }
+
+    // oracle: contract docs/CONTRACT.clean-path.md §security-tls, the client decides whether to trust the certificate
+    #[rstest]
+    #[case::rsa(rsa_key(), RSA_SHA256, false)]
+    #[case::signed_with_sha1(rsa_key(), SignatureAlgorithm::RsaPkcs1v15(HashAlgorithm::SHA1), false)]
+    #[case::version_1(rsa_key(), RSA_SHA256, true)]
+    #[case::p256(
+        PrivateKey::generate_ec(EcCurve::NistP256).expect("key"),
+        SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_256),
+        false
+    )]
+    #[case::p384(
+        PrivateKey::generate_ec(EcCurve::NistP384).expect("key"),
+        SignatureAlgorithm::Ecdsa(HashAlgorithm::SHA2_384),
+        false
+    )]
+    #[tokio::test]
+    async fn any_certificate_is_accepted_from_a_server_that_has_its_key(
+        #[case] key: PrivateKey,
+        #[case] signature: SignatureAlgorithm,
+        #[case] is_version_1: bool,
+        #[values(&rustls::version::TLS12, &rustls::version::TLS13)] version: &'static rustls::SupportedProtocolVersion,
+    ) {
+        let mut certificate = certificate(&key, signature);
+        if is_version_1 {
+            certificate = version_1(&certificate);
+        }
+
+        connect_to(certificate, &key, version).await.expect("accepted");
     }
 }

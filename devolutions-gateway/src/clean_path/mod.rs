@@ -617,14 +617,11 @@ async fn secure(
 }
 
 /// TLS client config for target handshakes: the client, not the Gateway, decides whether to trust
-/// the target certificate chain, so no verification happens here.
+/// the target certificate chain, so only the target's possession of its key is verified here.
 static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| Arc::new(tls_config(&[])));
 
 fn tls_config(alpn: &[String]) -> rustls::ClientConfig {
-    let mut config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(crate::tls::danger::NoCertificateVerification))
-        .with_no_client_auth();
+    let mut config = crate::tls::dangerous_client_config();
     // The client may use tls-server-end-point channel bindings, which a resumed session would not change,
     // but services such as CredSSP do not support resumption at all.
     config.resumption = rustls::client::Resumption::disabled();
