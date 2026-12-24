@@ -747,7 +747,8 @@ async fn tds_injection_with_the_tds_prelogin_security_mode_is_malformed() -> any
 
 /// Live Windows-authentication login with credential injection, skipped unless `DGW_TEST_TDS_TARGET` names a
 /// SQL Server as `host:1433`; the target credential comes from `DGW_TEST_TDS_USERNAME` (`DOMAIN\\user`) and
-/// `DGW_TEST_TDS_PASSWORD`, and `DGW_TEST_TDS_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+/// `DGW_TEST_TDS_PASSWORD`, and `DGW_TEST_TDS_KRB_KDC` optionally names the KDC as `tcp://host:88`
+/// or as the URL of its KDC proxy, `https://host/KdcProxy`.
 // oracle: contract docs/CONTRACT.clean-path.md §tds-injection
 #[tokio::test]
 async fn live_tds_injection_runs_a_query_on_the_target() -> anyhow::Result<()> {
@@ -1111,7 +1112,8 @@ async fn ldap_injection_with_the_tls_security_mode_is_malformed() -> anyhow::Res
 
 /// Live bind with credential injection, skipped unless `DGW_TEST_LDAP_TARGET` names a directory server as
 /// `host:389`; the target credential comes from `DGW_TEST_LDAP_USERNAME` (`DOMAIN\user`) and
-/// `DGW_TEST_LDAP_PASSWORD`, and `DGW_TEST_LDAP_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+/// `DGW_TEST_LDAP_PASSWORD`, and `DGW_TEST_LDAP_KRB_KDC` optionally names the KDC as `tcp://host:88`
+/// or as the URL of its KDC proxy, `https://host/KdcProxy`.
 // oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
 #[tokio::test]
 async fn live_ldap_injection_binds_to_the_target() -> anyhow::Result<()> {
@@ -1342,7 +1344,8 @@ async fn smb_injection_refuses_an_authentication_other_than_the_proxy_credential
 
 /// Live session with credential injection, skipped unless `DGW_TEST_SMB_TARGET` names a file server as
 /// `host:445`; the target credential comes from `DGW_TEST_SMB_USERNAME` (`DOMAIN\user`) and
-/// `DGW_TEST_SMB_PASSWORD`, and `DGW_TEST_SMB_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+/// `DGW_TEST_SMB_PASSWORD`, and `DGW_TEST_SMB_KRB_KDC` optionally names the KDC as `tcp://host:88`
+/// or as the URL of its KDC proxy, `https://host/KdcProxy`.
 // oracle: contract docs/CONTRACT.clean-path.md §smb-injection
 #[tokio::test]
 async fn live_smb_injection_connects_to_a_share_of_the_target() -> anyhow::Result<()> {
@@ -1982,7 +1985,8 @@ async fn winrm_injection_refuses_an_authentication_other_than_the_proxy_credenti
 
 /// Live query with credential injection, skipped unless `DGW_TEST_WINRM_TARGET` names a WinRM server as
 /// `host:5985`; the target credential comes from `DGW_TEST_WINRM_USERNAME` (`DOMAIN\user`) and
-/// `DGW_TEST_WINRM_PASSWORD`, and `DGW_TEST_WINRM_KRB_KDC` optionally names the KDC as `tcp://host:88`.
+/// `DGW_TEST_WINRM_PASSWORD`, and `DGW_TEST_WINRM_KRB_KDC` optionally names the KDC as `tcp://host:88`
+/// or as the URL of its KDC proxy, `https://host/KdcProxy`.
 // oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
 #[tokio::test]
 async fn live_winrm_injection_queries_the_target() -> anyhow::Result<()> {
@@ -2499,7 +2503,7 @@ where
 /// Live endpoint mapper lookup with credential injection, skipped unless `DGW_TEST_MSRPC_TARGET` names a domain
 /// controller's endpoint mapper as `host:135`; the target credential comes from `DGW_TEST_MSRPC_USERNAME`
 /// (`DOMAIN\user`) and `DGW_TEST_MSRPC_PASSWORD`, and `DGW_TEST_MSRPC_KRB_KDC` optionally names the KDC as
-/// `tcp://host:88`.
+/// `tcp://host:88` or as the URL of its KDC proxy, `https://host/KdcProxy`.
 // oracle: contract docs/CONTRACT.clean-path.md §msrpc-injection
 #[tokio::test]
 async fn live_msrpc_injection_maps_an_endpoint_on_the_target() -> anyhow::Result<()> {

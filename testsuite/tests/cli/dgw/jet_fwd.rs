@@ -977,6 +977,21 @@ impl Live {
             .map_or(self.target.as_str(), |(host, _)| host)
     }
 
+    /// Whether `whoami` printed the target account. Windows prints it in the code page of the console, so that
+    /// each accented letter is some byte that is not ASCII.
+    fn is_account(&self, whoami: &[u8]) -> bool {
+        let account = self.username.rsplit('\\').next().unwrap_or(&self.username);
+        let expected: Vec<u8> = account
+            .chars()
+            .map(|c| u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(b'?'))
+            .collect();
+        let printed: Vec<u8> = whoami.iter().map(|b| if b.is_ascii() { *b } else { b'?' }).collect();
+        printed
+            .trim_ascii_end()
+            .to_ascii_lowercase()
+            .ends_with(&expected.to_ascii_lowercase())
+    }
+
     async fn fwd(&self, jet_ap: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
         fwd(self._gateway.0.http_port(), &self.target, jet_ap, Route::Tcp).await
     }
@@ -2189,16 +2204,8 @@ async fn live_ssh_injection_takes_kerberos_from_the_client_through_jet_fwd_tcp()
     .context("SSH login through the Gateway")?;
     let output = tokio::time::timeout(TIMEOUT, ssh.exec("whoami")).await??;
 
-    let account = live
-        .username
-        .rsplit('\\')
-        .next()
-        .unwrap_or(&live.username)
-        .to_lowercase();
     assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .to_lowercase()
-            .contains(&account),
+        live.is_account(&output.stdout),
         "the target runs the command as the target account"
     );
     Ok(())
@@ -2250,16 +2257,8 @@ async fn live_ssh_injection_logs_in_to_the_target_with_kerberos_through_jet_fwd_
     .context("SSH login through the Gateway")?;
     let output = tokio::time::timeout(TIMEOUT, ssh.exec("whoami")).await??;
 
-    let account = live
-        .username
-        .rsplit('\\')
-        .next()
-        .unwrap_or(&live.username)
-        .to_lowercase();
     assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .to_lowercase()
-            .contains(&account),
+        live.is_account(&output.stdout),
         "the target runs the command as the target account"
     );
     let kdc_messages = kdc_messages.load(std::sync::atomic::Ordering::SeqCst);
