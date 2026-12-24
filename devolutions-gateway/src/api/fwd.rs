@@ -25,6 +25,7 @@ use crate::clean_path::smb::{self, SmbInjection};
 use crate::clean_path::sql::{self, TdsInjection};
 use crate::clean_path::ssh::{self, SshInjection};
 use crate::clean_path::winrm::{self, WinRmInjection};
+use crate::client_left::{MarkedClient, client_left};
 use crate::config::Conf;
 use crate::credential_injection::SyntheticKdcRegistry;
 use crate::extract::{AssociationToken, BridgeToken, RawAccessToken};
@@ -180,7 +181,7 @@ async fn handle_fwd(
 
     let result = Forward::builder()
         .client_addr(source_addr)
-        .client_stream(stream)
+        .client_stream(MarkedClient(stream))
         .conf(conf)
         .claims(claims)
         .sessions(sessions)
@@ -193,20 +194,25 @@ async fn handle_fwd(
         .instrument(span.clone())
         .await;
 
-    match &result {
-        Ok(_) => close_handle.normal_close().await,
-        Err(ForwardError::BadGateway(_)) => close_handle.bad_gateway().await,
-        Err(ForwardError::Internal(_)) => close_handle.server_error("internal error".to_owned()).await,
+    let error = match result {
+        Ok(()) => return close_handle.normal_close().await,
+        Err(error) => error,
     };
+    let is_bad_gateway = matches!(error, ForwardError::BadGateway(_));
+    let error = anyhow::Error::new(error);
 
-    if let Err(error) = result {
-        span.in_scope(|| {
-            error!(
-                error = format!("{:#}", anyhow::Error::new(error)),
-                "WebSocket forwarding failure"
-            );
-        });
+    if client_left(&error) {
+        close_handle.normal_close().await;
+        span.in_scope(|| info!(reason = format!("{error:#}"), "WebSocket forwarding ended abruptly"));
+        return;
     }
+
+    if is_bad_gateway {
+        close_handle.bad_gateway().await;
+    } else {
+        close_handle.server_error("internal error".to_owned()).await;
+    }
+    span.in_scope(|| error!(error = format!("{error:#}"), "WebSocket forwarding failure"));
 }
 
 #[derive(TypedBuilder)]

@@ -34,6 +34,7 @@ use tokio_rustls::rustls;
 
 use self::pdu::{ErrorKind, Request, Response, Security};
 use self::session_end::SessionEnd;
+use crate::client_left::client_left;
 use crate::config::Conf;
 use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::{MappingStatus, ProvisioningStore};
@@ -237,10 +238,9 @@ pub async fn handle(
         }
     };
 
-    let outcome = if result.is_ok() {
-        audit::Outcome::Normal
-    } else {
-        audit::Outcome::Abnormal
+    let outcome = match &result {
+        Err(error) if !client_left(error) => audit::Outcome::Abnormal,
+        _ => audit::Outcome::Normal,
     };
     traffic.finish(&ctx.traffic_audit_handle, outcome);
 

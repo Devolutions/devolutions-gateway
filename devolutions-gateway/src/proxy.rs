@@ -375,7 +375,7 @@ async fn read_up_to(reader: &mut (impl AsyncRead + Unpin), buf: &mut [u8]) -> io
 }
 
 /// Walks source chain and check for status codes like ECONNRESET or ECONNABORTED that we don’t consider to be actual errors
-fn is_really_an_error(original_error: &io::Error) -> bool {
+pub(crate) fn is_really_an_error(original_error: &io::Error) -> bool {
     use std::error::Error as _;
 
     let mut dyn_error: Option<&dyn std::error::Error> = Some(original_error);
@@ -383,7 +383,10 @@ fn is_really_an_error(original_error: &io::Error) -> bool {
     while let Some(source_error) = dyn_error.take() {
         if let Some(io_error) = source_error.downcast_ref::<io::Error>() {
             match io_error.kind() {
-                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionAborted => {
+                io::ErrorKind::ConnectionReset
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe => {
                     return false;
                 }
                 io::ErrorKind::Other => {

@@ -6,6 +6,7 @@ use axum::response::Response;
 use tracing::Instrument as _;
 
 use crate::DgwState;
+use crate::client_left::{MarkedClient, client_left};
 use crate::http::HttpError;
 
 /// WebSocket route of the clean path handshake.
@@ -44,13 +45,17 @@ pub async fn handler(
                     agent_tunnel_handle: state.agent_tunnel_handle,
                     traffic_audit_handle: state.traffic_audit_handle,
                 },
-                stream,
+                MarkedClient(stream),
                 source_addr,
             )
             .await;
 
             match result {
                 Ok(()) => close_handle.normal_close().await,
+                Err(error) if client_left(&error) => {
+                    close_handle.normal_close().await;
+                    info!(client = %source_addr, reason = format!("{error:#}"), "Clean path session ended abruptly");
+                }
                 Err(error) => {
                     close_handle.server_error("clean path failure".to_owned()).await;
                     error!(client = %source_addr, error = format!("{error:#}"), "Clean path failure");

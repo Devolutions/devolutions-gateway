@@ -9,6 +9,7 @@ use devolutions_gateway_task::ShutdownSignal;
 use tracing::Instrument as _;
 
 use crate::DgwState;
+use crate::client_left::{MarkedClient, client_left};
 use crate::config::Conf;
 use crate::http::HttpError;
 use crate::recording::ActiveRecordings;
@@ -81,7 +82,7 @@ async fn handle_socket(
     );
 
     let result = crate::rd_clean_path::handle(
-        stream,
+        MarkedClient(stream),
         source_addr,
         conf,
         &token_cache,
@@ -96,6 +97,11 @@ async fn handle_socket(
     .await;
 
     if let Err(error) = result {
+        if client_left(&error) {
+            close_handle.normal_close().await;
+            info!(client = %source_addr, reason = format!("{error:#}"), "RDP session ended abruptly");
+            return;
+        }
         close_handle.server_error("forwarding failure".to_owned()).await;
         error!(client = %source_addr, error = format!("{error:#}"), "RDP failure");
     } else {

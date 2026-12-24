@@ -7,52 +7,17 @@
 //! benign disconnect detection logic. However, testing HTTPS requires TLS configuration
 //! which is not included in the default test setup.
 
+use std::time::Duration;
+
 use anyhow::Context as _;
 use rstest::rstest;
-use testsuite::cli::{dgw_tokio_cmd, wait_for_tcp_port};
-use testsuite::dgw_config::{DgwConfig, DgwConfigHandle, VerbosityProfile};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Child;
+use testsuite::dgw_config::{DgwConfig, VerbosityProfile};
+use testsuite::loopback;
+use tokio::io::AsyncWriteExt;
 
-/// Starts a gateway instance and returns the process and a handle to collect stderr.
-///
-/// The gateway is configured with DEBUG logging enabled to capture disconnect logs.
-/// Stderr is collected in a background task and returned when the handle is awaited.
-async fn start_gateway_with_logs(
-    config_handle: &DgwConfigHandle,
-) -> anyhow::Result<(Child, tokio::task::JoinHandle<Vec<String>>)> {
-    let mut process = dgw_tokio_cmd()
-        .env("DGATEWAY_CONFIG_PATH", config_handle.config_dir())
-        .env("RUST_LOG", "devolutions_gateway=debug")
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to start Devolutions Gateway")?;
-
-    let stderr = process.stderr.take().context("failed to take stderr")?;
-    let stderr_handle = tokio::spawn(async move {
-        let mut stderr_reader = BufReader::new(stderr);
-        let mut lines = Vec::new();
-        let mut line_buf = String::new();
-        loop {
-            match stderr_reader.read_line(&mut line_buf).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    lines.push(line_buf.clone());
-                    line_buf.clear();
-                }
-                Err(_) => break,
-            }
-        }
-        lines
-    });
-
-    // Wait for HTTP port to be ready.
-    wait_for_tcp_port(&mut process, config_handle.http_port()).await?;
-
-    Ok((process, stderr_handle))
-}
+use super::clean_path::TIMEOUT;
+use super::jet_fwd::{SESSION_ID, unsigned_token};
+use super::preflight::start_gateway_with_logs;
 
 /// Test that benign HTTP disconnects log DEBUG, not ERROR.
 ///
@@ -72,7 +37,7 @@ async fn benign_http_disconnect(#[case] payload: Option<&[u8]>) -> anyhow::Resul
         .init()
         .context("init config")?;
 
-    let (mut process, stderr_handle) = start_gateway_with_logs(&config_handle).await?;
+    let (mut process, log_handle) = start_gateway_with_logs(&config_handle).await?;
 
     // 2) Connect to HTTP port.
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", config_handle.http_port()))
@@ -88,25 +53,78 @@ async fn benign_http_disconnect(#[case] payload: Option<&[u8]>) -> anyhow::Resul
     drop(stream);
 
     // Wait a bit for the log to be written.
-    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // 5) Stop the gateway and collect logs.
     let _ = process.start_kill();
-    let stderr_lines = tokio::time::timeout(tokio::time::Duration::from_secs(5), stderr_handle)
+    let log_lines = tokio::time::timeout(Duration::from_secs(5), log_handle)
         .await
-        .context("timeout waiting for stderr")?
-        .context("wait for stderr collection")?;
+        .context("timeout waiting for the logs")?
+        .context("wait for log collection")?;
     let _ = process.wait().await;
 
-    // 6) Verify no ERROR logs about "HTTP server" or "handle_http_peer failed".
-    let has_error = stderr_lines.iter().any(|line| {
+    // 6) Verify there are logs, but no ERROR logs about "HTTP server" or "handle_http_peer failed".
+    let has_error = log_lines.iter().any(|line| {
         line.contains("ERROR") && (line.contains("HTTP server") || line.contains("handle_http_peer failed"))
     });
 
+    assert!(
+        log_lines.iter().any(|line| line.contains("DEBUG")),
+        "the logs are missing"
+    );
     assert!(
         !has_error,
         "Expected no ERROR logs for benign HTTP disconnect, but found one"
     );
 
+    Ok(())
+}
+
+// oracle: RFC 6455 §7.1.7: a peer may lose its connection without a close frame; it is no fault of the Gateway
+#[rstest]
+#[tokio::test]
+async fn a_websocket_client_that_vanishes_at_once_is_not_logged_as_an_error(
+    #[values("/jet/cleanpath", "/jet/rdp", "/jet/jmux")] path: &str,
+    #[values(false, true)] reset: bool,
+) -> anyhow::Result<()> {
+    let config_handle = DgwConfig::builder()
+        .disable_token_validation(true)
+        .build()
+        .init()
+        .context("init config")?;
+    let (mut process, log_handle) = start_gateway_with_logs(&config_handle).await?;
+    let port = config_handle.http_port();
+    let token = unsigned_token(
+        "JMUX",
+        &serde_json::json!({
+            "dst_hst": "tcp://127.0.0.1:0",
+            "exp": 9999999999u64,
+            "jet_aid": SESSION_ID,
+            "jet_ap": "unknown",
+            "jet_rec": "none",
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "nbf": 0,
+        }),
+    );
+    let stream = loopback::connect(port).await?;
+    let url = format!("ws://127.0.0.1:{port}{path}?token={token}");
+    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream)).await??;
+
+    let stream = ws.into_inner();
+    if reset {
+        stream.set_zero_linger()?;
+    }
+    drop(stream);
+
+    // The Gateway logs it at once.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    process.start_kill()?;
+    let log_lines = tokio::time::timeout(TIMEOUT, log_handle).await??;
+    let errors: Vec<_> = log_lines.iter().filter(|line| line.contains("ERROR")).collect();
+    anyhow::ensure!(
+        log_lines.iter().any(|line| line.contains(path)),
+        "the client is not in the logs"
+    );
+    anyhow::ensure!(errors.is_empty(), "{errors:#?}");
     Ok(())
 }

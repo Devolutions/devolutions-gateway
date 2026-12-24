@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use futures_util::future::join_all;
+use rstest::rstest;
+use testsuite::dgw_config::DgwConfig;
 use testsuite::loopback;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,6 +22,7 @@ use super::clean_path::{
     tds_config,
 };
 use super::jet_fwd::{SESSION_ID, unsigned_token, websocket};
+use super::preflight::start_gateway_with_logs;
 
 /// How long the Gateway has to let go of a session that is over.
 const END: Duration = Duration::from_secs(25);
@@ -194,11 +197,12 @@ impl Protocol {
     }
 }
 
-/// Stands between the Gateway and a target: it can silence the target, and counts the connections the Gateway
-/// holds open.
+/// Stands between two sides: it can silence the one it connects to, such as a target, and counts the connections
+/// that the other one, such as the Gateway, holds open.
 struct Relay {
     address: SocketAddr,
     silent: watch::Sender<bool>,
+    cut: watch::Sender<Option<Cut>>,
     open: Arc<AtomicUsize>,
     accepted: Arc<AtomicUsize>,
 }
@@ -208,15 +212,17 @@ impl Relay {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let silent = watch::Sender::new(false);
+        let cut = watch::Sender::new(None);
         let (open, accepted) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
         let (is_silent, count, total) = (silent.subscribe(), Arc::clone(&open), Arc::clone(&accepted));
+        let is_cut = cut.subscribe();
         tokio::spawn(async move {
             while let Ok((gateway, _)) = listener.accept().await {
                 count.fetch_add(1, Ordering::SeqCst);
                 total.fetch_add(1, Ordering::SeqCst);
-                let (is_silent, count) = (is_silent.clone(), Arc::clone(&count));
+                let (is_silent, is_cut, count) = (is_silent.clone(), is_cut.clone(), Arc::clone(&count));
                 tokio::spawn(async move {
-                    let _ = Self::relay(gateway, target, is_silent).await;
+                    let _ = Self::relay(gateway, target, is_silent, is_cut).await;
                     count.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -224,40 +230,61 @@ impl Relay {
         Ok(Self {
             address,
             silent,
+            cut,
             open,
             accepted,
         })
     }
 
     /// Runs until the Gateway closes its connection; the end of the target does not end it.
-    async fn relay(gateway: TcpStream, target: u16, silent: watch::Receiver<bool>) -> anyhow::Result<()> {
-        let (mut from_gateway, mut to_gateway) = gateway.into_split();
-        let (mut from_target, mut to_target) = loopback::connect(target).await?.into_split();
-        let is_silent = silent.clone();
-        let answers = tokio::spawn(async move {
+    async fn relay(
+        mut gateway: TcpStream,
+        target: u16,
+        silent: watch::Receiver<bool>,
+        mut cut: watch::Receiver<Option<Cut>>,
+    ) -> anyhow::Result<()> {
+        let mut target = loopback::connect(target).await?;
+        let (mut from_gateway, mut to_gateway) = gateway.split();
+        let (mut from_target, mut to_target) = target.split();
+        let answers = async {
             let mut buf = vec![0; 64 * 1024];
             while let Ok(n @ 1..) = from_target.read(&mut buf).await {
-                if !*is_silent.borrow() && to_gateway.write_all(&buf[..n]).await.is_err() {
+                if !*silent.borrow() && to_gateway.write_all(&buf[..n]).await.is_err() {
                     break;
                 }
             }
-            // Dropping it would close this half.
             std::future::pending::<()>().await;
-            drop(to_gateway);
-        });
-        let mut buf = vec![0; 64 * 1024];
-        while let Ok(n @ 1..) = from_gateway.read(&mut buf).await {
-            if !*silent.borrow() {
-                to_target.write_all(&buf[..n]).await?;
+        };
+        let requests = async {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = from_gateway.read(&mut buf).await {
+                if !*silent.borrow() {
+                    to_target.write_all(&buf[..n]).await?;
+                }
             }
+            anyhow::Ok(())
+        };
+        let how = tokio::select! {
+            result = requests => return result,
+            () = answers => unreachable!("never ends"),
+            how = cut.wait_for(Option::is_some) => *how?,
+        };
+        if how == Some(Cut::Reset) {
+            target.set_zero_linger()?;
         }
-        answers.abort();
         Ok(())
     }
 
     fn silence(&self) {
         self.silent.send_replace(true);
     }
+}
+
+/// How a side that vanishes leaves its TCP connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    End,
+    Reset,
 }
 
 fn scope_token(scope: &str) -> String {
@@ -312,8 +339,11 @@ async fn wait_for_end(http_port: u16, target: &Relay) -> anyhow::Result<()> {
 }
 
 /// Opens a session with injection to `target` over `route`.
+///
+/// The WebSocket goes to `ws_port`: that of the Gateway, or of a [`Relay`] to it.
 async fn connect(
     http_port: u16,
+    ws_port: u16,
     route: Route,
     protocol: Protocol,
     target: &Relay,
@@ -332,10 +362,10 @@ async fn connect(
     provision_target(http_port, &token, (protocol.target_username(), TARGET_PASSWORD), None).await?;
     match route {
         Route::Forward => {
-            let url = format!("ws://127.0.0.1:{http_port}/jet/fwd/tcp/{SESSION_ID}?token={token}");
+            let url = format!("ws://127.0.0.1:{ws_port}/jet/fwd/tcp/{SESSION_ID}?token={token}");
             Ok(websocket(&url).await?.into_inner())
         }
-        Route::CleanPath => injected_stream(http_port, &token).await,
+        Route::CleanPath => injected_stream(ws_port, &token).await,
     }
 }
 
@@ -351,7 +381,7 @@ async fn session_ends(route: Route, protocol: Protocol, end: End) -> anyhow::Res
     let target = Relay::start(port).await?;
     let (config_handle, _process) = start_gateway().await?;
     let http_port = config_handle.http_port();
-    let mut gateway = connect(http_port, route, protocol, &target).await?;
+    let mut gateway = connect(http_port, http_port, route, protocol, &target).await?;
     // Cut by the test: a client library may keep its connection after the request is dropped.
     let (stream, mut wire) = tokio::io::duplex(64 * 1024);
     let wire = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut wire, &mut gateway).await });
@@ -420,7 +450,7 @@ async fn an_injected_session_ends_when_its_client_leaves_before_the_target_answe
         target.silence();
         let (config_handle, _process) = start_gateway().await?;
         let http_port = config_handle.http_port();
-        let stream = connect(http_port, Route::Forward, protocol, &target).await?;
+        let stream = connect(http_port, http_port, Route::Forward, protocol, &target).await?;
         let _ = tokio::time::timeout(Duration::from_secs(2), Box::pin(protocol.log_in(stream, &target))).await;
         anyhow::ensure!(
             target.accepted.load(Ordering::SeqCst) == 1,
@@ -428,6 +458,75 @@ async fn an_injected_session_ends_when_its_client_leaves_before_the_target_answe
         );
 
         wait_for_end(http_port, &target).await
+    })
+    .await
+}
+
+/// Runs a session whose client vanishes: its TCP connection is cut while the WebSocket is open.
+async fn client_vanishes(route: Route, protocol: Protocol, during_login: bool, cut: Cut) -> anyhow::Result<()> {
+    let (port, _target) = protocol.target().await?;
+    let target = Relay::start(port).await?;
+    if during_login {
+        target.silence();
+    }
+    let config_handle = DgwConfig::builder()
+        .disable_token_validation(true)
+        .build()
+        .init()
+        .context("init config")?;
+    let (mut process, logs) = start_gateway_with_logs(&config_handle).await?;
+    let http_port = config_handle.http_port();
+    let network = Relay::start(http_port).await?;
+    let stream = connect(http_port, network.address.port(), route, protocol, &target).await?;
+    let mut login = Box::pin(protocol.log_in(stream, &target));
+    let client = if during_login {
+        None
+    } else {
+        let client = tokio::time::timeout(TIMEOUT, &mut login).await;
+        Some(client.context("the login took too long")??)
+    };
+    // The request reaches the Gateway.
+    tokio::select! {
+        _ = &mut login, if during_login => anyhow::bail!("the target is not silent"),
+        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+
+    network.cut.send_replace(Some(cut));
+
+    wait_for_end(http_port, &target).await?;
+    drop((client, login));
+    // The failure is logged once the connections are closed.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    process.start_kill()?;
+    let logs = tokio::time::timeout(TIMEOUT, logs).await??;
+    anyhow::ensure!(
+        logs.iter().any(|line| line.contains("with credential injection")),
+        "the session is not in the logs"
+    );
+    let errors: Vec<_> = logs.iter().filter(|line| line.contains("ERROR")).collect();
+    anyhow::ensure!(errors.is_empty(), "{errors:#?}");
+    Ok(())
+}
+
+// oracle: RFC 6455 §7.1.7: a peer may lose its connection without a close frame; it is no fault of the Gateway
+#[rstest]
+#[tokio::test]
+async fn a_client_that_vanishes_is_not_logged_as_an_error(
+    #[values(Route::Forward, Route::CleanPath)] route: Route,
+    #[values(false, true)] during_login: bool,
+    #[values(Cut::End, Cut::Reset)] cut: Cut,
+) -> anyhow::Result<()> {
+    // Windows loses connections over loopback under load, and resets in particular: nothing sends those again, so
+    // that the Gateway learns that the client left from its next keep-alive only.
+    let more_tries = if cfg!(windows) { 2 } else { 0 };
+    for_each_protocol(|protocol| async move {
+        for _ in 0..more_tries {
+            match client_vanishes(route, protocol, during_login, cut).await {
+                Ok(()) => return Ok(()),
+                Err(error) => eprintln!("{protocol:?}, another try: {error:#}"),
+            }
+        }
+        client_vanishes(route, protocol, during_login, cut).await
     })
     .await
 }

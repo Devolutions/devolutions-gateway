@@ -8,6 +8,7 @@ use devolutions_gateway_task::ShutdownSignal;
 use tracing::Instrument as _;
 
 use crate::DgwState;
+use crate::client_left::{MarkedClient, client_left};
 use crate::extract::JmuxToken;
 use crate::http::HttpError;
 use crate::session::SessionMessageSender;
@@ -71,7 +72,7 @@ async fn handle_socket(
 
     let session_id = claims.jet_aid;
     let result = crate::jmux::handle(
-        stream,
+        MarkedClient(stream),
         claims,
         sessions,
         subscriber_tx,
@@ -82,6 +83,11 @@ async fn handle_socket(
     .await;
 
     if let Err(error) = result {
+        if client_left(&error) {
+            close_handle.normal_close().await;
+            info!(client = %source_addr, reason = format!("{error:#}"), "JMUX tunnel ended abruptly");
+            return;
+        }
         close_handle.server_error("JMUX failure".to_owned()).await;
         error!(client = %source_addr, error = format!("{error:#}"), "JMUX failure");
     } else {

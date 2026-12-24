@@ -20,7 +20,7 @@ const PREFLIGHT_SCOPE_TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJ0eX
 ///
 /// The gateway is configured with DEBUG logging enabled to capture preflight operation logs.
 /// Stdout is collected in a background task and returned when the handle is awaited.
-async fn start_gateway_with_logs(
+pub(super) async fn start_gateway_with_logs(
     config_handle: &DgwConfigHandle,
 ) -> anyhow::Result<(Child, tokio::task::JoinHandle<Vec<String>>)> {
     let mut process = dgw_tokio_cmd()
