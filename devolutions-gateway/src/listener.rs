@@ -236,10 +236,10 @@ async fn run_https_listener(listener: TcpListener, state: DgwState) -> anyhow::R
 ///
 /// Walks the error chain and returns true if any cause is a `std::io::Error`
 /// with kind `BrokenPipe`, `ConnectionReset`, or `UnexpectedEof`.
-fn is_benign_disconnect(err: &anyhow::Error) -> bool {
+fn is_benign_disconnect(err: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
 
-    err.chain().any(|cause| {
+    std::iter::successors(Some(err), |err| err.source()).any(|cause| {
         if let Some(ioe) = cause.downcast_ref::<std::io::Error>() {
             return matches!(ioe.kind(), BrokenPipe | ConnectionReset | UnexpectedEof);
         }
@@ -256,8 +256,9 @@ async fn handle_https_peer(
     let tls_stream = match tls_acceptor.accept(stream).await {
         Ok(stream) => tokio_rustls::TlsStream::Server(stream),
         Err(e) => {
+            let is_benign = is_benign_disconnect(&e);
             let e = anyhow::Error::from(e);
-            if is_benign_disconnect(&e) {
+            if is_benign {
                 debug!(error = format!("{e:#}"), %peer_addr, "TLS handshake ended by peer");
                 return Ok(());
             } else {
@@ -302,9 +303,10 @@ where
                 return Ok(());
             }
 
-            // Then check for underlying io::Error kinds via anyhow chain.
+            // Then check for underlying io::Error kinds, before anyhow hides the type of a boxed error.
+            let is_benign = is_benign_disconnect(&*error);
             let error = anyhow::Error::from_boxed(error);
-            if is_benign_disconnect(&error) {
+            if is_benign {
                 debug!(error = format!("{error:#}"), %peer_addr, "Client disconnected");
                 Ok(())
             } else {

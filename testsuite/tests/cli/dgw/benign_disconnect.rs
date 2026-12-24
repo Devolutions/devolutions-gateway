@@ -24,11 +24,14 @@ use super::preflight::start_gateway_with_logs;
 /// Tests various scenarios where clients disconnect without error:
 /// - Connecting and immediately closing (e.g., health checks, port scanners)
 /// - Sending partial request then closing (e.g., aborted browser requests)
+/// - Resetting the connection in both cases (e.g., lost networks, killed programs)
 #[rstest]
-#[case::connect_and_close(None)]
-#[case::abort_mid_request(Some("GET /jet/health HTTP/1.1\r\nHost: localhost\r\n".as_bytes()))]
+#[case::connect_and_close(None, false)]
+#[case::connect_and_reset(None, true)]
+#[case::abort_mid_request(Some("GET /jet/health HTTP/1.1\r\nHost: localhost\r\n".as_bytes()), false)]
+#[case::reset_mid_request(Some("GET /jet/health HTTP/1.1\r\nHost: localhost\r\n".as_bytes()), true)]
 #[tokio::test]
-async fn benign_http_disconnect(#[case] payload: Option<&[u8]>) -> anyhow::Result<()> {
+async fn benign_http_disconnect(#[case] payload: Option<&[u8]>, #[case] reset: bool) -> anyhow::Result<()> {
     // 1) Start the gateway with DEBUG logging.
     let config_handle = DgwConfig::builder()
         .disable_token_validation(true)
@@ -49,7 +52,11 @@ async fn benign_http_disconnect(#[case] payload: Option<&[u8]>) -> anyhow::Resul
         stream.write_all(data).await.context("failed to send payload")?;
     }
 
-    // 4) Close the connection.
+    // 4) Close or reset the connection, once the Gateway reads from it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if reset {
+        stream.set_zero_linger()?;
+    }
     drop(stream);
 
     // Wait a bit for the log to be written.
