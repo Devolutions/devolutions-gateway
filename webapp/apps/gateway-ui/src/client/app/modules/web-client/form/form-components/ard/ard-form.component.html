@@ -13,6 +13,11 @@
     <div [hidden]="!showMoreSettings" class="col-12 gateway-form-group">
 
       <div class="col-12 gateway-form-group">
+        <web-client-ard-session-target-control [parentForm]="form"
+                                               [inputFormData]="inputFormData"></web-client-ard-session-target-control>
+      </div>
+
+      <div class="col-12 gateway-form-group">
         <web-client-ard-start-mode-control [parentForm]="form"
                                            [inputFormData]="inputFormData"></web-client-ard-start-mode-control>
       </div>

@@ -38,6 +38,7 @@ import { KeyFilterModule } from 'primeng/keyfilter';
 import { WebClientActiveDirectoryComponent } from './active-directory/web-client-active-directory.component';
 import { ArdOnlyInputEncryptionComponent } from './form/form-controls/ard-only-input-encryption/ard-only-input-encryption.component';
 import { ArdQualityModeControlComponent } from './form/form-controls/ard-quality-mode-control/ard-quality-mode-control.component';
+import { ArdSessionTargetControlComponent } from './form/form-controls/ard-session-target-control/ard-session-target-control.component';
 import { ArdStartModeControlComponent } from './form/form-controls/ard-start-mode-control/ard-start-mode-control.component';
 import { AutoClipboardControlComponent } from './form/form-controls/auto-clipboard-control/auto-clipboard-control.component';
 import { ColorFormatControlComponent } from './form/form-controls/color-format-control/color-format-control.component';
@@ -118,6 +119,7 @@ const routes: Routes = [
     // SharingApprovalModeControlComponent,
     UltraVirtualDisplayControlComponent,
     ArdQualityModeControlComponent,
+    ArdSessionTargetControlComponent,
     ArdStartModeControlComponent,
     ArdOnlyInputEncryptionComponent,
     TabViewComponent,

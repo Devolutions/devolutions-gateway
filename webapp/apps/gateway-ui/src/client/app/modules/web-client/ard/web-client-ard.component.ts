@@ -19,6 +19,7 @@ import {
   ardHideCurtain,
   ardOnlyInputEncryption,
   ardQualityMode,
+  ardSessionTarget,
   ardShowCurtain,
   Backend,
   credentialsCallback,
@@ -73,6 +74,10 @@ const ArdPendingTimeoutMs = 10_000;
 
 // Each resize under scale to fit renegotiates the server scale factor, so a window drag sends only its final size.
 const ViewportResizeDebounceMs = 100;
+
+// Identifies the Gateway to the Mac.
+// UNTESTED: must fit in 64 UTF-8 bytes, or the session ignores the chosen session target too; check when changing it.
+const ArdComputerName = 'Devolutions Gateway Standalone';
 
 const Utf8Encoder = new TextEncoder();
 
@@ -458,7 +463,6 @@ export class WebClientArdComponent
   protected startConnectionProcess(): void {
     this.getFormData()
       .pipe(
-        takeUntil(this.destroyed$),
         tap(() => this.setupClipboardHandling(this.formData.autoClipboard)),
         switchMap(() => this.fetchParameters(this.formData)),
         switchMap((params) => this.fetchTokens(params)),
@@ -466,6 +470,7 @@ export class WebClientArdComponent
           this.handleError(error.message);
           return EMPTY;
         }),
+        takeUntil(this.destroyed$),
       )
       .subscribe((params) => {
         this.callConnect(params);
@@ -483,7 +488,14 @@ export class WebClientArdComponent
   }
 
   private fetchParameters(formData: ArdFormDataInput): Observable<IronARDConnectionParameters> {
-    const { hostname, ardQualityMode, wheelSpeedFactor = 1, ardOnlyInputEncryption, ardStartMode } = formData;
+    const {
+      hostname,
+      ardQualityMode,
+      wheelSpeedFactor = 1,
+      ardOnlyInputEncryption,
+      ardStartMode,
+      ardSessionTarget,
+    } = formData;
     const extractedData: ExtractedHostnamePort = this.utils.string.extractHostnameAndPort(hostname, DefaultArdPort);
 
     const sessionId: string = uuidv4();
@@ -497,6 +509,7 @@ export class WebClientArdComponent
       gatewayAddress,
       ardQualityMode,
       ardStartMode,
+      ardSessionTarget,
       wheelSpeedFactor,
       sessionId,
       ardOnlyInputEncryption,
@@ -529,6 +542,8 @@ export class WebClientArdComponent
 
     configBuilder.withExtension(ardOnlyInputEncryption(connectionParameters.ardOnlyInputEncryption));
     configBuilder.withExtension(wheelSpeedFactor(connectionParameters.wheelSpeedFactor));
+
+    configBuilder.withExtension(ardSessionTarget(connectionParameters.ardSessionTarget, ArdComputerName));
 
     this.ardStartMode = connectionParameters.ardStartMode;
     configBuilder.withExtension(ardControlMode(connectionParameters.ardStartMode));
