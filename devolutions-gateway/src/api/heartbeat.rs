@@ -153,17 +153,7 @@ pub(crate) struct RecordingStorageResult {
 }
 
 pub(crate) fn recording_storage_health(recording_path: &std::path::Path) -> RecordingStorageResult {
-    let recording_storage_is_writeable = {
-        let probe_file = recording_path.join("probe");
-
-        let is_ok = std::fs::write(&probe_file, ".").is_ok();
-
-        if is_ok {
-            let _ = std::fs::remove_file(probe_file);
-        }
-
-        is_ok
-    };
+    let recording_storage_is_writeable = is_writeable(recording_path);
 
     let (recording_storage_total_space, recording_storage_available_space) = query_storage_space(recording_path);
 
@@ -172,6 +162,18 @@ pub(crate) fn recording_storage_health(recording_path: &std::path::Path) -> Reco
         recording_storage_total_space,
         recording_storage_available_space,
     }
+}
+
+/// Checks that a file can be written in `directory`.
+///
+/// Each check has a file of its own, as several run at once: every recording that starts makes one. The operating
+/// system removes the file when it is closed, a crash included.
+fn is_writeable(directory: &std::path::Path) -> bool {
+    use std::io::Write as _;
+
+    tempfile::tempfile_in(directory)
+        .and_then(|mut file| file.write_all(b"."))
+        .is_ok()
 }
 
 /// Queries total and available disk space for the given path.

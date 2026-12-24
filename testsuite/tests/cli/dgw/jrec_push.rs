@@ -252,3 +252,49 @@ async fn a_producer_that_offers_the_second_push_protocol_gets_it_and_its_viewer_
     );
     expect_viewers(&mut push, 0).await;
 }
+
+// oracle: mutant that checks the recording storage with one file for every check
+#[tokio::test]
+async fn recordings_that_start_together_are_all_accepted() -> anyhow::Result<()> {
+    const ROUNDS: usize = 5;
+    const RECORDINGS: usize = 40;
+
+    let recordings = tempfile::tempdir()?;
+    let config_handle = DgwConfig::builder()
+        .disable_token_validation(true)
+        .recording_path(recordings.path().to_owned())
+        .build()
+        .init()?;
+    let _process = start_dgw(&config_handle).await?;
+    let http_port = config_handle.http_port();
+
+    for _ in 0..ROUNDS {
+        // Connected first, so that the requests arrive together.
+        let mut sockets = Vec::new();
+        for _ in 0..RECORDINGS {
+            sockets.push(testsuite::loopback::connect(http_port).await?);
+        }
+        let pushes = sockets.into_iter().map(|socket| async move {
+            let session_id = Uuid::new_v4();
+            let url = format!(
+                "ws://127.0.0.1:{http_port}/jet/jrec/push/{session_id}?fileType=webm&token={}",
+                push_token(session_id)
+            );
+            tokio_tungstenite::client_async(url, socket).await.map(drop)
+        });
+        let refused = futures_util::future::join_all(pushes)
+            .await
+            .into_iter()
+            .filter_map(Result::err)
+            .map(|error| error.to_string())
+            .collect::<Vec<_>>();
+        assert!(refused.is_empty(), "{} of {RECORDINGS}: {refused:?}", refused.len());
+    }
+
+    let others = std::fs::read_dir(recordings.path())?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| Uuid::parse_str(name).is_err())
+        .collect::<Vec<_>>();
+    assert!(others.is_empty(), "the checks left {others:?}");
+    Ok(())
+}
