@@ -1,0 +1,49 @@
+<!-- UNTESTED: the dialog is rendered in place, so it hides with its session tab and stays visible in full screen.
+     Appended elsewhere, it would cover other sessions or vanish in full screen; check both when changing appendTo.
+     UNTESTED: Escape must not close the dialog, because the user may press it for the remote session; check this when changing closeOnEscape. -->
+<p-dialog #dialog
+          [modal]="false"
+          [visible]="visible"
+          (visibleChange)="!$event && chatClose.emit()"
+          (onShow)="onShow()"
+          [closeOnEscape]="false"
+          [focusTrap]="false"
+          [focusOnShow]="false"
+          [maximizable]="true"
+          [style]="{ width: '570px', height: '580px' }"
+          [breakpoints]="{ '600px': '90vw' }"
+          [maskStyle]="{ 'background-color': 'transparent' }"
+          appendTo="self"
+          styleClass="vnc-chat-dialog">
+  <ng-template #header>
+    <div class="vnc-chat-title">
+      <i class="dvl-icon dvl-icon-chat" aria-hidden="true"></i>
+      <!-- The dialog's aria-labelledby points at this id; a custom header drops PrimeNG's own title element. -->
+      <span [id]="dialog.ariaLabelledBy">Chat</span>
+    </div>
+  </ng-template>
+
+  <div #log class="vnc-chat-log" role="log" tabindex="0" aria-label="Chat messages">
+    <p class="vnc-chat-warning">Warning: by default, this session does not use any encryption. Do not use it to send sensitive data unless you are sure your connection is secure (by using an encryption plugin, for example).</p>
+    @for (message of messages; track $index) {
+      <p>
+        <span [class]="'vnc-chat-sender-' + message.sender">&lt;{{ message.sender === 'local' ? 'You' : remoteName }}&gt;:</span>
+        {{ message.text }}
+      </p>
+    }
+  </div>
+
+  <textarea #input
+            class="vnc-chat-input"
+            name="message"
+            aria-label="Send message"
+            placeholder="Send message"
+            autocomplete="off"
+            [maxlength]="maxMessageLength"
+            [(ngModel)]="draft"
+            (keydown.enter)="onEnter($event)"></textarea>
+
+  <ng-template #footer>
+    <p-button label="Close" severity="secondary" (onClick)="chatClose.emit()"></p-button>
+  </ng-template>
+</p-dialog>

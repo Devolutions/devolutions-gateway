@@ -22,6 +22,7 @@ import { WebClientFormComponent } from '@gateway/modules/web-client/form/web-cli
 import { RdpToolbarWrapperComponent } from '@gateway/modules/web-client/rdp/rdp-toolbar-wrapper.component';
 import { WebClientSshComponent } from '@gateway/modules/web-client/ssh/web-client-ssh.component';
 import { WebClientTelnetComponent } from '@gateway/modules/web-client/telnet/web-client-telnet.component';
+import { VncChatComponent } from '@gateway/modules/web-client/vnc/chat/vnc-chat.component';
 import { VncToolbarWrapperComponent } from '@gateway/modules/web-client/vnc/vnc-toolbar-wrapper.component';
 import { WebClientVncComponent } from '@gateway/modules/web-client/vnc/web-client-vnc.component';
 import { WasmInitResolver } from '@gateway/shared/resolvers/wasm-init.resolver';
@@ -78,6 +79,7 @@ const routes: Routes = [
     ArdToolbarWrapperComponent,
     RdpToolbarWrapperComponent,
     VncToolbarWrapperComponent,
+    VncChatComponent,
     WebActiveDirectoryComponent,
     CredentialsPromptComponent,
     FullScreenAlertsComponent,

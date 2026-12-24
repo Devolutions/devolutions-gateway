@@ -21,16 +21,21 @@ import {
   enableExtendedClipboard,
   jpegQualityLevel,
   pixelFormat,
+  ultraChatCallback,
+  ultraChatMessage,
+  ultraChatOpen,
   ultraVirtualDisplay,
   wheelSpeedFactor,
 } from '@devolutions/iron-remote-desktop-vnc';
 import { DVL_VNC_ICON, JET_VNC_URL } from '@gateway/app.constants';
 import { AnalyticService, ProtocolString } from '@gateway/shared/services/analytic.service';
+import { ToolbarAction } from '@shared/components/floating-session-toolbar/models/floating-session-toolbar-action.model';
 import { WheelSpeedControl } from '@shared/components/floating-session-toolbar/models/floating-session-toolbar-config.model';
 import { Encoding } from '@shared/enums/encoding.enum';
 import { ComponentResizeObserverService } from '@shared/services/component-resize-observer.service';
 import { ExtractedHostnamePort } from '@shared/services/utils/string.service';
 import { v4 as uuidv4 } from 'uuid';
+import { ChatMessage } from './chat/vnc-chat.component';
 
 @Component({
   standalone: false,
@@ -56,6 +61,18 @@ export class WebClientVncComponent
     max: 3,
     step: 0.1,
   };
+
+  sessionActions: ToolbarAction[] = [];
+  // ──
+
+  // ── Chat ──────────────────────────────────────────────────────────────────
+  chatVisible = false;
+  // UNTESTED: a chat the server opens must not take the keyboard focus.
+  // Otherwise what the user is typing into the remote session, such as a password, goes to the chat and Enter sends it.
+  // Check this when changing how the chat window shows.
+  chatOpenedByUser = false;
+  chatMessages: readonly ChatMessage[] = [];
+  chatRemoteName = '';
   // ──
 
   private componentResizeObserverDisconnect?: () => void;
@@ -102,6 +119,69 @@ export class WebClientVncComponent
   onWheelSpeedChange(factor: number): void {
     this.setWheelSpeedFactor(factor);
   }
+
+  // ── Chat ──────────────────────────────────────────────────────────────────
+  readonly sendChatMessage = (text: string): boolean => {
+    const accepted = this.invokeChatExtension(ultraChatMessage(text));
+    if (accepted) {
+      this.addChatMessage({ sender: 'local', text });
+    }
+    return accepted;
+  };
+
+  closeChat(): void {
+    this.chatVisible = false;
+    this.invokeChatExtension(ultraChatOpen(false));
+  }
+
+  private openChat(): void {
+    if (this.invokeChatExtension(ultraChatOpen(true))) {
+      this.showChat(true);
+    }
+  }
+
+  private showChatOpenedByServer(): void {
+    // The server also reports a chat the user opened.
+    if (!this.chatVisible) {
+      this.showChat(false);
+    }
+  }
+
+  /** Shows an empty chat window. */
+  private showChat(openedByUser: boolean): void {
+    this.chatOpenedByUser = openedByUser;
+    this.chatMessages = [];
+    this.chatVisible = true;
+  }
+
+  private offerChat(): void {
+    this.sessionActions = [
+      {
+        id: 'chat',
+        label: 'Chat',
+        tooltip: 'Exchange text messages with the person at the remote computer.',
+        icon: 'dvl-icon dvl-icon-chat',
+        action: () => this.openChat(),
+        enabled: () => !this.chatVisible,
+      },
+    ];
+  }
+
+  private addChatMessage(message: ChatMessage): void {
+    this.chatMessages = [...this.chatMessages, message];
+  }
+
+  /** Whether the session accepted the request. */
+  private invokeChatExtension(extension: unknown): boolean {
+    try {
+      this.remoteClient.invokeExtension(extension);
+      return true;
+    } catch (err) {
+      this.handleSessionError(err);
+      return false;
+    }
+  }
+  // ──
 
   private setWheelSpeedFactor(factor: number): void {
     this.wheelSpeed = factor;
@@ -210,6 +290,8 @@ export class WebClientVncComponent
   }
 
   protected callConnect(connectionParameters: IronVNCConnectionParameters): void {
+    this.chatRemoteName = connectionParameters.host;
+
     const configBuilder = this.remoteClient
       .configBuilder()
       .withDestination(connectionParameters.host)
@@ -221,6 +303,25 @@ export class WebClientVncComponent
       .withExtension(
         dynamicResizingSupportedCallback(() => {
           this.dynamicResizeSupported = true;
+        }),
+      )
+      .withExtension(
+        ultraChatCallback((event) => {
+          switch (event.type) {
+            case 'available':
+              this.offerChat();
+              break;
+            case 'opened':
+              this.showChatOpenedByServer();
+              break;
+            case 'message':
+              this.showChatOpenedByServer();
+              this.addChatMessage({ sender: 'remote', text: event.text });
+              break;
+            case 'closed':
+              this.chatVisible = false;
+              break;
+          }
         }),
       )
       .withExtension(enableCursor(connectionParameters.enableCursor))
