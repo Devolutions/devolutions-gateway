@@ -2,6 +2,7 @@
 //! early is reset, and the peer loses what it did not read yet.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -59,7 +60,9 @@ async fn connect(route: Route, http_port: u16, token: &str) -> anyhow::Result<We
     };
     let stream = loopback::connect_with(http_port, |socket| socket.set_recv_buffer_size(SMALL_RECEIVE_BUFFER)).await?;
     let url = format!("ws://127.0.0.1:{http_port}{path}");
-    let (mut ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream)).await??;
+    let (mut ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream))
+        .await
+        .context("the WebSocket handshake timed out")??;
     if let Route::CleanPath = route {
         let request = serde_json::to_vec(&serde_json::json!({ "version": 1, "token": token, "security": "none" }))?;
         let mut message = u32::try_from(request.len())?.to_be_bytes().to_vec();
@@ -68,7 +71,8 @@ async fn connect(route: Route, http_port: u16, token: &str) -> anyhow::Result<We
         let mut answer = Vec::new();
         while answer.len() < 4 || answer.len() < 4 + usize::try_from(u32::from_be_bytes(answer[..4].try_into()?))? {
             let message = tokio::time::timeout(TIMEOUT, ws.next())
-                .await?
+                .await
+                .context("the clean path response timed out")?
                 .context("no response")??;
             answer.extend_from_slice(&message.into_data());
         }
@@ -78,15 +82,33 @@ async fn connect(route: Route, http_port: u16, token: &str) -> anyhow::Result<We
     Ok(ws)
 }
 
+struct SlowTarget {
+    reading: tokio::task::JoinHandle<()>,
+    received: Arc<AtomicUsize>,
+}
+
+impl SlowTarget {
+    /// Waits for the end of the connection.
+    async fn has_received(self, expected: usize) -> anyhow::Result<()> {
+        let end = tokio::time::timeout(TIMEOUT, self.reading).await;
+        let received = self.received.load(Ordering::SeqCst);
+        end.with_context(|| format!("no end after {received} bytes of {expected}"))??;
+        anyhow::ensure!(received == expected, "ended after {received} bytes of {expected}");
+        Ok(())
+    }
+}
+
 /// A target that takes one connection, reads slowly until its end and returns how much it got, while it never
 /// stops sending.
-async fn slow_target() -> anyhow::Result<(u16, tokio::task::JoinHandle<usize>)> {
+async fn slow_target() -> anyhow::Result<(u16, SlowTarget)> {
     let socket = TcpSocket::new_v4()?;
     socket.set_recv_buffer_size(SMALL_RECEIVE_BUFFER)?;
     socket.bind(([127, 0, 0, 1], 0).into())?;
     let listener = socket.listen(1)?;
     let port = listener.local_addr()?.port();
-    let received = tokio::spawn(async move {
+    let received = Arc::<AtomicUsize>::default();
+    let count = Arc::clone(&received);
+    let reading = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
         let (mut reader, mut writer) = stream.into_split();
         let sending = tokio::spawn(async move {
@@ -94,16 +116,14 @@ async fn slow_target() -> anyhow::Result<(u16, tokio::task::JoinHandle<usize>)> 
                 tokio::time::sleep(PAUSE).await;
             }
         });
-        let mut received = 0;
         let mut buf = vec![0; SLOW_READ];
         while let Ok(n @ 1..) = reader.read(&mut buf).await {
-            received += n;
+            count.fetch_add(n, Ordering::SeqCst);
             tokio::time::sleep(PAUSE).await;
         }
         sending.abort();
-        received
     });
-    Ok((port, received))
+    Ok((port, SlowTarget { reading, received }))
 }
 
 // oracle: mutant that closes both connections once the client left
@@ -112,7 +132,7 @@ async fn slow_target() -> anyhow::Result<(u16, tokio::task::JoinHandle<usize>)> 
 #[case(Route::CleanPath)]
 #[tokio::test]
 async fn a_slow_target_gets_everything_from_a_client_that_left(#[case] route: Route) -> anyhow::Result<()> {
-    let (port, received) = slow_target().await?;
+    let (port, target) = slow_target().await?;
     let (config_handle, _process) = start_gateway().await?;
     let mut ws = connect(route, config_handle.http_port(), &association_token(port, "unknown")).await?;
 
@@ -124,8 +144,7 @@ async fn a_slow_target_gets_everything_from_a_client_that_left(#[case] route: Ro
     let reading = tokio::spawn(async move { while let Some(Ok(_)) = ws_rx.next().await {} });
     ws_tx.close().await?;
 
-    let received = tokio::time::timeout(TIMEOUT, received).await??;
-    assert_eq!(received, SENT);
+    target.has_received(SENT).await?;
     reading.abort();
     Ok(())
 }
@@ -254,7 +273,7 @@ pub(crate) async fn jmux(http_port: u16) -> anyhow::Result<ironmsrpc_async::jmux
 // oracle: mutant that stops reading from the targets once the tunnel is closed
 #[tokio::test]
 async fn a_slow_target_gets_everything_from_a_jmux_tunnel_that_closed() -> anyhow::Result<()> {
-    let (port, received) = slow_target().await?;
+    let (port, target) = slow_target().await?;
     let (config_handle, _process) = start_gateway().await?;
     let mux = jmux(config_handle.http_port()).await?;
     let mut channel = tokio::time::timeout(TIMEOUT, mux.open(&format!("tcp://127.0.0.1:{port}"))).await??;
@@ -263,8 +282,7 @@ async fn a_slow_target_gets_everything_from_a_jmux_tunnel_that_closed() -> anyho
     channel.close().await?;
     drop((channel, mux));
 
-    let received = tokio::time::timeout(TIMEOUT, received).await??;
-    assert_eq!(received, SENT);
+    target.has_received(SENT).await?;
     Ok(())
 }
 
