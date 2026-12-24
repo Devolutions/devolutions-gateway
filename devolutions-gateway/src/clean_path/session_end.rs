@@ -16,11 +16,11 @@ use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOw
 
 use crate::ending::{self, CopyError, Watched, while_moving};
 
-/// How long a client has to log in, for the protocols whose crate does not limit it.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a client has to log in to a WinRM or MS-RPC session.
+pub(super) const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Runs `relay`, and gives it up when `logged_in` is not notified in time: a client that never logs in would
-/// otherwise hold the session and its connection to the target for ever.
+/// Runs the WinRM `relay`, whose crate has no limit for this, and gives it up when `logged_in` is not notified in
+/// time: a client that never logs in would otherwise hold the session and its connection to the target for ever.
 pub(super) async fn unless_login_is_late(
     relay: impl Future<Output = anyhow::Result<()>>,
     logged_in: &Notify,
