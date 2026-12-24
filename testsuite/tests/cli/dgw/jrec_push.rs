@@ -61,7 +61,7 @@ fn recordings_read_token() -> String {
 }
 
 async fn active_recordings(http_port: u16) -> Vec<Uuid> {
-    reqwest::Client::new()
+    testsuite::loopback::http_client()
         .get(format!("http://127.0.0.1:{http_port}/jet/jrec/list?active=true"))
         .bearer_auth(recordings_read_token())
         .timeout(Duration::from_secs(10))

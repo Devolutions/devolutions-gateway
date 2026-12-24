@@ -150,7 +150,7 @@ pub(super) mod testing {
     /// Whether anything comes from the Gateway to the `target` before it leaves: the Gateway speaks
     /// to the target only for a client that it accepted.
     pub(in super::super) async fn is_reached(mut target: tokio::io::DuplexStream) -> bool {
-        tokio::time::timeout(std::time::Duration::from_secs(10), target.read_u8())
+        tokio::time::timeout(std::time::Duration::from_secs(60), target.read_u8())
             .await
             .expect("the Gateway reaches the target or leaves")
             .is_ok()

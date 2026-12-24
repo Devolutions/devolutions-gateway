@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use futures_util::{AsyncReadExt as _, AsyncWriteExt as _, SinkExt as _, StreamExt as _};
 use rstest::rstest;
+use testsuite::loopback;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Notify;
@@ -56,9 +57,7 @@ async fn connect(route: Route, http_port: u16, token: &str) -> anyhow::Result<We
         Route::Forward => format!("/jet/fwd/tcp/{SESSION_ID}?token={token}"),
         Route::CleanPath => "/jet/cleanpath".to_owned(),
     };
-    let socket = TcpSocket::new_v4()?;
-    socket.set_recv_buffer_size(SMALL_RECEIVE_BUFFER)?;
-    let stream = socket.connect(([127, 0, 0, 1], http_port).into()).await?;
+    let stream = loopback::connect_with(http_port, |socket| socket.set_recv_buffer_size(SMALL_RECEIVE_BUFFER)).await?;
     let url = format!("ws://127.0.0.1:{http_port}{path}");
     let (mut ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream)).await??;
     if let Route::CleanPath = route {
@@ -233,7 +232,7 @@ async fn a_slow_client_gets_everything_from_an_injected_target_that_left(#[case]
 }
 
 /// Opens a JMUX tunnel to any port of this machine.
-pub(super) async fn jmux(http_port: u16) -> anyhow::Result<ironmsrpc_async::jmux::Jmux> {
+pub(crate) async fn jmux(http_port: u16) -> anyhow::Result<ironmsrpc_async::jmux::Jmux> {
     let token = unsigned_token(
         "JMUX",
         &serde_json::json!({

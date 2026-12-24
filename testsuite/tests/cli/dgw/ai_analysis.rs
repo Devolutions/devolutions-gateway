@@ -65,7 +65,7 @@ impl Gateway {
         Self {
             config,
             process,
-            client: reqwest::Client::new(),
+            client: testsuite::loopback::http_client(),
         }
     }
 

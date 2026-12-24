@@ -42,7 +42,7 @@ async fn start_with_log_file() -> anyhow::Result<(DgwConfigHandle, tokio::proces
 #[tokio::test]
 async fn lists_and_downloads_retained_log_files() -> anyhow::Result<()> {
     let (config, _process) = start_with_log_file().await?;
-    let client = reqwest::Client::new();
+    let client = testsuite::loopback::http_client();
     let base = format!("http://127.0.0.1:{}/jet/diagnostics/logs/files", config.http_port());
     let token = scope_token("gateway.diagnostics.read");
 
@@ -87,7 +87,7 @@ async fn lists_and_downloads_retained_log_files() -> anyhow::Result<()> {
 #[tokio::test]
 async fn log_routes_enforce_diagnostics_scope_before_path_extraction() -> anyhow::Result<()> {
     let (config, _process) = start_with_log_file().await?;
-    let client = reqwest::Client::new();
+    let client = testsuite::loopback::http_client();
     let base = format!("http://127.0.0.1:{}/jet/diagnostics/logs/files", config.http_port());
     let wrong_scope = scope_token("gateway.sessions.read");
 

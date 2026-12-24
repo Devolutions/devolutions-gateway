@@ -1,3 +1,3 @@
 mod agent;
-mod dgw;
+pub(crate) mod dgw;
 mod jetsocat;

@@ -22,6 +22,7 @@ dynosaur = "0.3"
 escargot = "0.5"
 expect-test = "1.5"
 fastrand = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tempfile = "3"
@@ -77,7 +78,6 @@ picky = { version = "7.0.0-rc.31", default-features = false, features = ["jose",
 proxy-socks = { path = "../crates/proxy-socks" }
 quinn = { version = "0.11", default-features = false, features = ["bloom", "log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rstest = "0.25"
 rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 rustls-pemfile = "2"

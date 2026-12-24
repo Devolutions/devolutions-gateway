@@ -975,9 +975,15 @@ async fn a_new_task_never_resumes_from_an_earlier_task() {
     let (settings, requests) = spawn_ai_provider(|index| if index == 1 { 503 } else { 0 }).await;
     let first = harness.start_created(session_id, settings.clone()).await;
     // As if Gateway stopped while the first Task waited for its next attempt.
-    tokio::time::timeout(Duration::from_secs(3), harness.run(first))
-        .await
-        .expect_err("the first Task waits for its next attempt");
+    let second_request = tokio::time::timeout(Duration::from_secs(60), async {
+        while requests.lock().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    tokio::select! {
+        result = harness.run(first) => panic!("the first Task waits for its next attempt: {result:?}"),
+        reached = second_request => reached.expect("the first Task asks about a second chunk"),
+    }
     assert!(harness.workspace(session_id).join("chunk-0000.json").exists());
     harness
         .store

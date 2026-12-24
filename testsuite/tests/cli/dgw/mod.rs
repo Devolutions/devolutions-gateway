@@ -1,13 +1,13 @@
 mod ai_analysis;
 mod benign_disconnect;
-mod clean_path;
+pub(crate) mod clean_path;
 mod cli_args;
 mod diagnostics;
 mod heartbeat;
 mod jet_fwd;
 mod jrec_push;
 mod kdc_proxy;
-mod last_bytes;
+pub(crate) mod last_bytes;
 mod preflight;
 mod recording_search;
 mod session_end;

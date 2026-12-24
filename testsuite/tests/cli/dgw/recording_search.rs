@@ -141,7 +141,7 @@ async fn start_with_recordings() -> anyhow::Result<(tempfile::TempDir, DgwConfig
 }
 
 async fn search(http_port: u16, scope: &str, request: serde_json::Value) -> anyhow::Result<reqwest::Response> {
-    reqwest::Client::new()
+    testsuite::loopback::http_client()
         .post(format!("http://127.0.0.1:{http_port}/jet/jrec/search"))
         .bearer_auth(scope_token(scope))
         .json(&request)

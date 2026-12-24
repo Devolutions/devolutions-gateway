@@ -10,6 +10,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use rstest::rstest;
 use testsuite::cli::{dgw_tokio_cmd, wait_for_tcp_port};
 use testsuite::dgw_config::{DgwConfig, DgwConfigHandle};
+use testsuite::loopback;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Child;
@@ -18,7 +19,10 @@ use tokio_rustls::rustls;
 use tokio_tungstenite::tungstenite::Message;
 
 const SESSION_ID: &str = "3a6c2f7e-1d0b-4c5e-9a8f-2b7d6e4c1a90";
-pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+/// Tells a hang from a machine that is slow: loopback connections of some stall for ten seconds under load.
+///
+/// Less than the 30 seconds after which the Gateway ends any session that is over, which would hide a late end.
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(25);
 
 // oracle: contract docs/CONTRACT.clean-path.md §security-tls
 #[tokio::test]
@@ -1467,7 +1471,7 @@ pub(super) async fn spawn_counting_kdc_proxy(
                         let mut body = vec![0u8; length.context("no Content-Length")?];
                         socket.read_exact(&mut body).await?;
                         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let reply = reqwest::Client::new()
+                        let reply = loopback::http_client()
                             .post(&upstream)
                             .header("Content-Type", "application/kerberos")
                             .body(body)
@@ -1593,7 +1597,7 @@ pub(super) fn rpc_ntlm(username: &str, password: &str) -> ironmsrpc_tokio::conne
 
 /// Binds `interface` over `pipe`, at packet privacy with `credentials` for the service `spn`, or without
 /// authentication.
-pub(super) async fn bind_over_pipe(
+pub(crate) async fn bind_over_pipe(
     session: &ironsmb_tokio::Session,
     pipe: &str,
     interface: ironmsrpc_tokio::pdu::SyntaxId,
@@ -1616,7 +1620,9 @@ pub(super) async fn bind_over_pipe(
 }
 
 /// The account that the RPC service behind the pipe sees.
-async fn rpc_caller(rpc: &ironmsrpc_tokio::RpcClient<ironmsrpc_tokio::PipeTransport>) -> anyhow::Result<String> {
+pub(crate) async fn rpc_caller(
+    rpc: &ironmsrpc_tokio::RpcClient<ironmsrpc_tokio::PipeTransport>,
+) -> anyhow::Result<String> {
     let caller = tokio::time::timeout(
         TIMEOUT,
         rpc.call(&MsrpcTarget::INTERFACE, MsrpcTarget::OP_WHOAMI, None, b""),
@@ -1660,109 +1666,6 @@ async fn smb_injection_covers_rpc_authentication_inside_a_named_pipe() -> anyhow
     }
     assert!(echoed == big, "the echo differs");
     assert_eq!(read, SmbTarget::CONTENT);
-    Ok(())
-}
-
-/// More exchanges than a new connection acknowledges at once, and less time than they take when each waits for
-/// a delayed acknowledgement (40 ms on Linux).
-const EXCHANGES: u32 = 100;
-const EXCHANGES_LIMIT: Duration = Duration::from_secs(2);
-
-/// Waits long enough for the Gateway to relay the first part of a message alone.
-///
-/// Not a sleep, which takes some 15 ms on Windows, however short.
-async fn between_parts() {
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_millis(1) {
-        tokio::task::yield_now().await;
-    }
-}
-
-// SMB clients write a frame in two parts: the second must not wait until the target acknowledges the first.
-// oracle: mutant leaving Nagle's algorithm on for the connection to the target
-#[tokio::test]
-async fn smb_injection_does_not_hold_small_messages_back() -> anyhow::Result<()> {
-    let target = SmbTarget::start().await?;
-    let (config_handle, _process) = start_gateway().await?;
-    let token = association_token(&format!("127.0.0.1:{}", target.port), "smb");
-    provision(config_handle.http_port(), &token, None).await?;
-    let session = smb_session(config_handle.http_port(), &token, PROXY_PASSWORD).await?;
-    let rpc = bind_over_pipe(&session, SmbTarget::RPC_PIPE, MsrpcTarget::INTERFACE, None).await?;
-
-    let start = std::time::Instant::now();
-    for _ in 0..EXCHANGES {
-        rpc_caller(&rpc).await?;
-    }
-
-    let took = start.elapsed();
-    assert!(took < EXCHANGES_LIMIT, "{EXCHANGES} calls took {took:?}");
-    Ok(())
-}
-
-/// A target that sends each message of 8 bytes back in two parts; returns its port.
-async fn spawn_two_part_echo() -> anyhow::Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await?;
-        socket.set_nodelay(true)?;
-        let mut message = [0; 8];
-        while socket.read_exact(&mut message).await.is_ok() {
-            let (head, body) = message.split_at(4);
-            socket.write_all(head).await?;
-            between_parts().await;
-            socket.write_all(body).await?;
-        }
-        anyhow::Ok(())
-    });
-    Ok(port)
-}
-
-// oracle: mutant leaving Nagle's algorithm on for the connection to the target
-#[tokio::test]
-async fn a_jmux_channel_does_not_hold_small_messages_back() -> anyhow::Result<()> {
-    use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    let port = spawn_two_part_echo().await?;
-    let (config_handle, _process) = start_gateway().await?;
-    let mux = super::last_bytes::jmux(config_handle.http_port()).await?;
-    let mut channel = tokio::time::timeout(TIMEOUT, mux.open(&format!("tcp://127.0.0.1:{port}"))).await??;
-
-    let start = std::time::Instant::now();
-    for _ in 0..EXCHANGES {
-        channel.write_all(b"head").await?;
-        between_parts().await;
-        channel.write_all(b"body").await?;
-        let mut answer = [0; 8];
-        channel.read_exact(&mut answer).await?;
-        assert_eq!(&answer, b"headbody");
-    }
-
-    let took = start.elapsed();
-    assert!(took < EXCHANGES_LIMIT, "{EXCHANGES} exchanges took {took:?}");
-    Ok(())
-}
-
-// oracle: mutant leaving Nagle's algorithm on for either connection
-#[tokio::test]
-async fn the_relay_does_not_hold_small_messages_back() -> anyhow::Result<()> {
-    let port = spawn_two_part_echo().await?;
-    let (config_handle, _process) = start_gateway().await?;
-    let mut client = Client::connect(config_handle.http_port()).await?;
-    let request = serde_json::json!({ "version": 1, "token": token(port), "security": "none" });
-    client.send_request(&request, b"").await?;
-    client.read_response().await?;
-
-    let start = std::time::Instant::now();
-    for _ in 0..EXCHANGES {
-        client.write(b"head").await?;
-        between_parts().await;
-        client.write(b"body").await?;
-        assert_eq!(client.read_exact(8).await?, b"headbody");
-    }
-
-    let took = start.elapsed();
-    assert!(took < EXCHANGES_LIMIT, "{EXCHANGES} exchanges took {took:?}");
     Ok(())
 }
 
@@ -1941,7 +1844,7 @@ const REMOTE_SERVICE_CONTROL: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::
 
 /// Opens a clean path session for `token` with security `none` and authenticates as the proxy
 /// user with `password`, with NTLM.
-async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironsmb_tokio::Session> {
+pub(crate) async fn smb_session(http_port: u16, token: &str, password: &str) -> anyhow::Result<ironsmb_tokio::Session> {
     let credentials = ironsmb_tokio::Credentials::new(PROXY_USERNAME, password)
         .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm);
     smb_session_as(http_port, token, credentials).await
@@ -1980,8 +1883,8 @@ async fn smb_session_as(
 
 /// A file server whose one account is the target credential, with a share holding `hello.txt` and two pipes:
 /// one that echoes, and the RPC service of [`MsrpcTarget`], which accepts the target credential.
-pub(super) struct SmbTarget {
-    pub(super) port: u16,
+pub(crate) struct SmbTarget {
+    pub(crate) port: u16,
     share: tempfile::TempDir,
     _server: ironsmb_server::ServerHandle,
 }
@@ -1990,9 +1893,9 @@ impl SmbTarget {
     pub(super) const SHARE: &str = "data";
     pub(super) const CONTENT: &[u8] = b"served by the target";
     const ECHO_PIPE: &str = "echo";
-    pub(super) const RPC_PIPE: &str = "echorpc";
+    pub(crate) const RPC_PIPE: &str = "echorpc";
 
-    pub(super) async fn start() -> anyhow::Result<Self> {
+    pub(crate) async fn start() -> anyhow::Result<Self> {
         let share = tempfile::tempdir()?;
         std::fs::write(share.path().join("hello.txt"), Self::CONTENT)?;
         let users = vec![ironmsrpc_server::User::new(TARGET_USERNAME, "", TARGET_PASSWORD)];
@@ -2648,13 +2551,13 @@ async fn live_msrpc_injection_maps_an_endpoint_on_the_target() -> anyhow::Result
 
 /// An RPC server accepting the target credential, with one interface that echoes stubs and names
 /// the caller.
-pub(super) struct MsrpcTarget {
+pub(crate) struct MsrpcTarget {
     pub(super) address: std::net::SocketAddr,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl MsrpcTarget {
-    pub(super) const INTERFACE: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::pdu::SyntaxId::new(
+    pub(crate) const INTERFACE: ironmsrpc_tokio::pdu::SyntaxId = ironmsrpc_tokio::pdu::SyntaxId::new(
         ironmsrpc_tokio::pdu::Uuid::new(0x1234_5678, 0x9ABC, 0xDEF0, [1, 2, 3, 4, 5, 6, 7, 8]),
         1,
         0,
@@ -2711,7 +2614,7 @@ impl ironmsrpc_server::Service for MsrpcEcho {
 }
 
 pub(super) const PROXY_USERNAME: &str = "proxy-user";
-pub(super) const PROXY_PASSWORD: &str = "proxy-secret";
+pub(crate) const PROXY_PASSWORD: &str = "proxy-secret";
 pub(super) const TARGET_USERNAME: &str = "target-user";
 pub(super) const TARGET_PASSWORD: &str = "target-secret";
 
@@ -2728,7 +2631,7 @@ fn preflight_token() -> String {
 }
 
 /// Provisions the proxy and target credentials for `token`, and the target host key fingerprint when given.
-pub(super) async fn provision(http_port: u16, token: &str, ssh_host_key_sha256: Option<&str>) -> anyhow::Result<()> {
+pub(crate) async fn provision(http_port: u16, token: &str, ssh_host_key_sha256: Option<&str>) -> anyhow::Result<()> {
     let connection_options =
         ssh_host_key_sha256.map(|fingerprint| serde_json::json!({ "ssh_host_key_sha256": fingerprint }));
     provision_target(http_port, token, (TARGET_USERNAME, TARGET_PASSWORD), connection_options).await
@@ -2777,7 +2680,7 @@ pub(super) async fn provision_mapping(
         }));
     }
 
-    let outputs: Vec<serde_json::Value> = reqwest::Client::new()
+    let outputs: Vec<serde_json::Value> = loopback::http_client()
         .post(format!("http://127.0.0.1:{http_port}/jet/preflight"))
         .bearer_auth(preflight_token())
         .json(&operations)
@@ -2975,7 +2878,7 @@ async fn live_ssh_injection_runs_a_command_on_the_target() -> anyhow::Result<()>
     Ok(())
 }
 
-pub(super) async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
+pub(crate) async fn start_gateway() -> anyhow::Result<(DgwConfigHandle, Child)> {
     let config_handle = DgwConfig::builder()
         .disable_token_validation(true)
         .build()
@@ -3005,7 +2908,7 @@ async fn claim_one_traffic_event(http_port: u16) -> anyhow::Result<serde_json::V
     });
     let token = format!("{header}.{}.ZHVtbXk", BASE64_URL_SAFE_NO_PAD.encode(body.to_string()));
     let url = format!("http://127.0.0.1:{http_port}/jet/traffic/claim?lease_ms=60000&max=10");
-    let client = reqwest::Client::new();
+    let client = loopback::http_client();
 
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     loop {
@@ -3026,7 +2929,7 @@ async fn claim_one_traffic_event(http_port: u16) -> anyhow::Result<serde_json::V
 }
 
 /// An unsigned association token for `127.0.0.1:<port>`.
-fn token(port: u16) -> String {
+pub(crate) fn token(port: u16) -> String {
     token_for(&format!("127.0.0.1:{port}"))
 }
 
@@ -3036,7 +2939,7 @@ fn token_for(target: &str) -> String {
 }
 
 /// An unsigned association token for `target` and the application protocol `jet_ap`.
-fn association_token(target: &str, jet_ap: &str) -> String {
+pub(crate) fn association_token(target: &str, jet_ap: &str) -> String {
     association_token_with_jti(target, jet_ap, uuid::Uuid::new_v4())
 }
 
@@ -3090,17 +2993,18 @@ async fn echo_once(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite
 }
 
 /// A WebSocket client of `/jet/cleanpath` that sees the binary messages as one byte stream.
-struct Client {
+pub(crate) struct Client {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
     buf: Vec<u8>,
 }
 
 impl Client {
-    async fn connect(port: u16) -> anyhow::Result<Self> {
+    pub(crate) async fn connect(port: u16) -> anyhow::Result<Self> {
         let url = format!("ws://127.0.0.1:{port}/jet/cleanpath");
-        let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async_with_config(url, None, true))
+        let stream = tokio_tungstenite::MaybeTlsStream::Plain(loopback::connect(port).await?);
+        let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream))
             .await
-            .context("connect timed out")??;
+            .context("the WebSocket handshake timed out")??;
         Ok(Self { ws, buf: Vec::new() })
     }
 
@@ -3153,13 +3057,13 @@ impl Client {
         theirs
     }
 
-    async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+    pub(crate) async fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         self.ws.send(Message::Binary(bytes.to_vec().into())).await?;
         Ok(())
     }
 
     /// Sends the request PDU and `trailing` in one message, so the trailing bytes arrive before the response.
-    async fn send_request(&mut self, request: &serde_json::Value, trailing: &[u8]) -> anyhow::Result<()> {
+    pub(crate) async fn send_request(&mut self, request: &serde_json::Value, trailing: &[u8]) -> anyhow::Result<()> {
         let body = serde_json::to_vec(request)?;
         let mut message = u32::try_from(body.len())?.to_be_bytes().to_vec();
         message.extend_from_slice(&body);
@@ -3167,14 +3071,14 @@ impl Client {
         self.write(&message).await
     }
 
-    async fn read_response(&mut self) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn read_response(&mut self) -> anyhow::Result<serde_json::Value> {
         let len = self.read_exact(4).await?;
         let len = u32::from_be_bytes(len.try_into().expect("4 bytes"));
         let body = self.read_exact(usize::try_from(len)?).await?;
         Ok(serde_json::from_slice(&body)?)
     }
 
-    async fn read_exact(&mut self, n: usize) -> anyhow::Result<Vec<u8>> {
+    pub(crate) async fn read_exact(&mut self, n: usize) -> anyhow::Result<Vec<u8>> {
         while self.buf.len() < n {
             let message = tokio::time::timeout(TIMEOUT, self.ws.next())
                 .await

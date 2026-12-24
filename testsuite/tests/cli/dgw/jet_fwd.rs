@@ -131,9 +131,11 @@ pub(super) fn unsigned_token(cty: &str, claims: &serde_json::Value) -> String {
 /// Opens the WebSocket at `url` and returns it as a byte stream, one binary message per write, sent at once as
 /// browsers do.
 pub(super) async fn websocket(url: &str) -> anyhow::Result<Compat<tokio::io::DuplexStream>> {
-    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::connect_async_with_config(url, None, true))
+    let port = reqwest::Url::parse(url)?.port().context("no port")?;
+    let stream = testsuite::loopback::connect(port).await?;
+    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream))
         .await
-        .context("WebSocket connection timed out")??;
+        .context("the WebSocket handshake timed out")??;
 
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
@@ -988,7 +990,7 @@ impl KdcProxyPost {
     async fn post(request: &sspi::NetworkRequest) -> sspi::Result<Vec<u8>> {
         let error =
             |e: &dyn std::fmt::Display| sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, e.to_string());
-        let response = reqwest::Client::new()
+        let response = testsuite::loopback::http_client()
             .post(request.url.as_str())
             .header("Content-Type", "application/kerberos")
             .body(request.data.clone())
@@ -2550,7 +2552,7 @@ async fn jet_fwd_accepts_a_jet_reuse_token_beside_an_open_connection_and_a_kill_
     });
     let token =
         picky::jose::jwt::CheckedJwtSig::new_with_cty(picky::jose::jws::JwsAlg::RS256, "SCOPE", claims).encode(&key)?;
-    reqwest::Client::new()
+    testsuite::loopback::http_client()
         .post(format!(
             "http://127.0.0.1:{http_port}/jet/session/{SESSION_ID}/terminate"
         ))
@@ -2754,7 +2756,7 @@ async fn a_malformed_authentication_token_ends_its_session() -> anyhow::Result<(
         "exp": 9999999999u64,
         "scope": "gateway.sessions.read",
     });
-    let client = reqwest::Client::new();
+    let client = testsuite::loopback::http_client();
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     loop {
         let sessions: Vec<serde_json::Value> = client

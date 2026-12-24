@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use futures_util::future::join_all;
+use testsuite::loopback;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -21,7 +22,7 @@ use super::clean_path::{
 use super::jet_fwd::{SESSION_ID, unsigned_token, websocket};
 
 /// How long the Gateway has to let go of a session that is over.
-const END: Duration = Duration::from_secs(15);
+const END: Duration = Duration::from_secs(25);
 
 #[derive(Clone, Copy, Debug)]
 enum Route {
@@ -231,7 +232,7 @@ impl Relay {
     /// Runs until the Gateway closes its connection; the end of the target does not end it.
     async fn relay(gateway: TcpStream, target: u16, silent: watch::Receiver<bool>) -> anyhow::Result<()> {
         let (mut from_gateway, mut to_gateway) = gateway.into_split();
-        let (mut from_target, mut to_target) = TcpStream::connect(("127.0.0.1", target)).await?.into_split();
+        let (mut from_target, mut to_target) = loopback::connect(target).await?.into_split();
         let is_silent = silent.clone();
         let answers = tokio::spawn(async move {
             let mut buf = vec![0; 64 * 1024];
@@ -271,7 +272,7 @@ fn scope_token(scope: &str) -> String {
 }
 
 async fn session_count(http_port: u16) -> anyhow::Result<usize> {
-    let sessions: Vec<serde_json::Value> = reqwest::Client::new()
+    let sessions: Vec<serde_json::Value> = loopback::http_client()
         .get(format!("http://127.0.0.1:{http_port}/jet/sessions"))
         .bearer_auth(scope_token("gateway.sessions.read"))
         .send()
@@ -283,7 +284,7 @@ async fn session_count(http_port: u16) -> anyhow::Result<usize> {
 }
 
 async fn terminate(http_port: u16) -> anyhow::Result<()> {
-    reqwest::Client::new()
+    loopback::http_client()
         .post(format!(
             "http://127.0.0.1:{http_port}/jet/session/{SESSION_ID}/terminate"
         ))

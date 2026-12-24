@@ -224,7 +224,7 @@ mod tests {
         #[case] failed: bool,
         #[case] keepalive: bool,
     ) -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let (server, mut client, _listener) = loopback_pair().await?;
             let (_shutdown, signal) = ShutdownHandle::new();
             let interval = if keepalive {
@@ -286,7 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn webm_peer_can_close_immediately_after_end() -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let (server, mut client, _listener) = loopback_pair().await?;
             let (_shutdown, signal) = ShutdownHandle::new();
             let (mut messages, close) =
@@ -311,7 +311,7 @@ mod tests {
 
     #[tokio::test]
     async fn webm_acknowledges_a_close_already_received_by_the_stream() -> anyhow::Result<()> {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let (server, mut client, _listener) = loopback_pair().await?;
             let (_shutdown, signal) = ShutdownHandle::new();
             let (mut messages, close) =

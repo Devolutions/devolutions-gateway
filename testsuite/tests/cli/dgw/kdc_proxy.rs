@@ -52,7 +52,7 @@ async fn kdc_proxy_never_dials_the_kdc_directly_for_a_missing_explicit_agent() {
     let kdc_addr = kdc.local_addr().expect("read fake kdc address");
 
     let token = kdc_token(&format!("tcp://{kdc_addr}"), Uuid::new_v4());
-    let response = reqwest::Client::new()
+    let response = testsuite::loopback::http_client()
         .post(format!("http://127.0.0.1:{}/jet/KdcProxy/{token}", config.http_port()))
         .body(KDC_PROXY_REQUEST)
         .timeout(Duration::from_secs(10))

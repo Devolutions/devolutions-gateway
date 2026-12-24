@@ -13,6 +13,9 @@ const ASSERT_CMD_TIMEOUT: Duration = Duration::from_millis(600);
 #[cfg(windows)]
 const ASSERT_CMD_TIMEOUT: Duration = Duration::from_millis(1300);
 
+/// For commands that end on their own: only one that hangs takes this long, even on a busy machine.
+const HANG_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[cfg(not(windows))]
 const MCP_REQUEST_SETTLE_DURATION: Duration = Duration::from_millis(600);
 #[cfg(windows)]
@@ -132,7 +135,7 @@ async fn forward_hello_world() {
     // Connect to the listener and read the output using assert_cmd.
     let client_output = jetsocat_assert_cmd()
         .env("JETSOCAT_ARGS", format!("forward - tcp://{listener_addr}"))
-        .timeout(ASSERT_CMD_TIMEOUT)
+        .timeout(HANG_TIMEOUT)
         .assert();
 
     // Kill the listener.
@@ -176,7 +179,7 @@ async fn jmux_proxy_read_hello_world() {
     // Connect to the JMUX client's local listener.
     let client_output = jetsocat_assert_cmd()
         .env("JETSOCAT_ARGS", format!("forward - tcp://{proxy_listen_addr}"))
-        .timeout(ASSERT_CMD_TIMEOUT)
+        .timeout(HANG_TIMEOUT)
         .assert();
 
     // Kill all processes.
@@ -231,7 +234,7 @@ async fn jmux_proxy_write_hello_world() {
             "JETSOCAT_ARGS",
             format!("forward tcp://{proxy_listen_addr} 'cmd://echo hello world' --no-proxy"),
         )
-        .timeout(ASSERT_CMD_TIMEOUT)
+        .timeout(HANG_TIMEOUT)
         .assert()
         .success();
 
