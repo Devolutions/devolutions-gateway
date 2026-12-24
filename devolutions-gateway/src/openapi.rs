@@ -481,6 +481,8 @@ struct PreflightOperation {
     /// checkout. After checkout, Gateway retains the credentials for later connections authorized
     /// for the same association.
     ///
+    /// Data of "provision-connection-options" is also kept as long as the credentials of the same token.
+    ///
     /// Optional parameter for "provision-token", "provision-credentials", and
     /// "provision-connection-options" kinds.
     time_to_live: Option<u32>,

@@ -1061,6 +1061,33 @@ async fn ldap_injection_binds_only_to_a_target_presenting_the_pinned_certificate
     Ok(())
 }
 
+// oracle: mutant that lets connection options expire before the credentials they were provisioned with
+#[tokio::test]
+async fn a_pinned_certificate_is_checked_as_long_as_credentials_are_injected() -> anyhow::Result<()> {
+    let target = LdapTarget::start().await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let token = association_token(&format!("127.0.0.1:{}", target.ldaps_port), "ldaps");
+    provision_target(http_port, &token, (LdapTarget::ACCOUNT_DN, TARGET_PASSWORD), None).await?;
+    let options = serde_json::json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "kind": "provision-connection-options",
+        "token": token,
+        "connection_options": { "tls_certificate_sha256": hex::encode(sha256(b"another certificate")) },
+        "time_to_live": 1,
+    });
+    preflight(http_port, &[options]).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let result = ldap_session(http_port, &token, PROXY_PASSWORD).await;
+
+    assert!(
+        result.is_err(),
+        "the Gateway logged in to a target with another certificate"
+    );
+    Ok(())
+}
+
 // oracle: contract docs/CONTRACT.clean-path.md §ldap-injection
 #[tokio::test]
 async fn ldap_injection_refuses_a_bind_other_than_the_proxy_credential() -> anyhow::Result<()> {
@@ -2693,10 +2720,15 @@ pub(super) async fn provision_mapping(
         }));
     }
 
+    preflight(http_port, &operations).await
+}
+
+/// Runs preflight operations, all of which must succeed.
+async fn preflight(http_port: u16, operations: &[serde_json::Value]) -> anyhow::Result<()> {
     let outputs: Vec<serde_json::Value> = loopback::http_client()
         .post(format!("http://127.0.0.1:{http_port}/jet/preflight"))
         .bearer_auth(preflight_token())
-        .json(&operations)
+        .json(operations)
         .send()
         .await?
         .error_for_status()?
