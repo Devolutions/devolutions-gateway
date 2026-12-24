@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use anyhow::Context as _;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use jmux_proto::{ChannelData, DistantChannelId, Header, LocalChannelId, Message, ReasonCode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -479,7 +479,7 @@ impl<T: AsyncWrite + Unpin + Send + 'static> JmuxSenderTask<T> {
         } = self;
 
         let mut jmux_writer = tokio::io::BufWriter::with_capacity(16 * 1024, jmux_writer);
-        let mut buf = bytes::BytesMut::new();
+        let mut buf = BytesMut::new();
         let mut needs_flush = false;
         // `None` until the first flush, so the first message out is never held back.
         let mut last_flush: Option<tokio::time::Instant> = None;
@@ -612,16 +612,16 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         }
                     }
                     JmuxApiRequest::Start { id, stream, leftover } => {
-                        let channel = jmux_ctx.get_channel_mut(id).with_context(|| format!("couldn’t find channel with id {id}"))?;
-
-                        let data_rx = channel.data_rx.take().with_context(|| format!("channel with id {id} is started already"))?;
-
-                        // Send leftover bytes if any.
-                        if let Some(leftover) = leftover
-                            && let Err(error) = msg_to_send_tx.send(Message::data(channel.distant_id, leftover)).await
-                        {
-                            error!(%error, "Couldn't send leftover bytes");
-                        }
+                        // The peer may close the channel at any time, also before the requester starts it. Only this
+                        // client is concerned: dropping the stream closes its connection.
+                        let Some(channel) = jmux_ctx.get_channel_mut(id) else {
+                            debug!(channel.id = %id, "The channel to start is gone");
+                            continue;
+                        };
+                        let Some(data_rx) = channel.data_rx.take() else {
+                            warn!(channel.id = %id, "The channel is started already");
+                            continue;
+                        };
 
                         let stream = Box::new(stream) as ErasedTargetStream;
                         let (reader, writer) = tokio::io::split(stream);
@@ -645,6 +645,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         channel.reading = Some(channel_over.clone().drop_guard());
 
                         DataReaderTask {
+                            leftover,
                             reader,
                             local_id: channel.local_id,
                             serial: channel.serial,
@@ -788,6 +789,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         }
 
                         DataReaderTask {
+                            leftover: None,
                             reader,
                             local_id,
                             serial,
@@ -953,15 +955,30 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
 
                         let channel_span = info_span!(parent: parent_span.clone(), "channel", %local_id, %peer_id, url = %destination_url).entered();
 
-                        trace!("Successfully opened channel");
-
-                        if api_response_tx.send(JmuxApiResponse::Success { id: local_id }).is_err() {
-                            warn!("Couldn’t send success API response through mpsc channel");
-                            continue;
-                        }
+                        let is_usable = if usize::from(msg.maximum_packet_size) <= DATA_OVERHEAD {
+                            warn!(msg.maximum_packet_size, "Maximum packet size too small to carry data");
+                            let _ = api_response_tx.send(JmuxApiResponse::Failure {
+                                id: local_id,
+                                reason_code: ReasonCode::GENERAL_FAILURE,
+                            });
+                            false
+                        } else if api_response_tx.send(JmuxApiResponse::Success { id: local_id }).is_err() {
+                            debug!("Nobody waits for this channel any more");
+                            false
+                        } else {
+                            trace!("Successfully opened channel");
+                            true
+                        };
 
                         let (data_tx, data_rx) = receive_queue(peer_id);
-                        data_senders.insert(local_id, data_tx);
+
+                        // A channel that is not used is closed at once, and exists until the peer closes it too.
+                        let local_state = if is_usable {
+                            data_senders.insert(local_id, data_tx);
+                            JmuxChannelState::Streaming
+                        } else {
+                            JmuxChannelState::Closed
+                        };
 
                         let serial = jmux_ctx.allocate_serial();
                         jmux_ctx.register_channel(JmuxChannelCtx {
@@ -970,7 +987,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                             distant_state: JmuxChannelState::Streaming,
 
                             local_id,
-                            local_state: JmuxChannelState::Streaming,
+                            local_state,
 
                             window_size_updated: Arc::new(Notify::new()),
                             window_size: Arc::new(AtomicUsize::new(usize::try_from(msg.initial_window_size).expect("u32-to-usize"))),
@@ -992,6 +1009,13 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
 
                             reading: None,
                         })?;
+
+                        if !is_usable {
+                            msg_to_send_tx
+                                .send(Message::close(peer_id))
+                                .await
+                                .context("couldn’t send CLOSE message")?;
+                        }
                     }
                     Message::WindowAdjust(msg) => {
                         let id = LocalChannelId::from(msg.recipient_channel_id);
@@ -1076,6 +1100,7 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
                         warn!(local_id = %id, %destination_url, %msg.reason_code, "Channel opening failed: {}", msg.description);
 
                         let _ = api_response_tx.send(JmuxApiResponse::Failure { id, reason_code: msg.reason_code });
+                        jmux_ctx.id_allocator.free(id);
                     }
                     Message::Close(msg) => {
                         let local_id = LocalChannelId::from(msg.recipient_channel_id);
@@ -1121,6 +1146,8 @@ async fn scheduler_task_impl<T: AsyncRead + Unpin + Send + 'static>(task: JmuxSc
 const DATA_OVERHEAD: usize = Header::SIZE + ChannelData::FIXED_PART_SIZE;
 
 struct DataReaderTask {
+    /// Sent before what the reader gives.
+    leftover: Option<Bytes>,
     reader: tokio::io::ReadHalf<ErasedTargetStream>,
     local_id: LocalChannelId,
     serial: u64,
@@ -1174,6 +1201,7 @@ impl DataReaderTask {
         use futures_util::StreamExt as _;
 
         let Self {
+            leftover,
             reader,
             local_id,
             serial,
@@ -1196,6 +1224,9 @@ impl DataReaderTask {
         trace!("Started forwarding");
 
         let forward = async {
+            let leftover = futures_util::stream::iter(leftover.map(|bytes| Ok(BytesMut::from(bytes))));
+            let mut bytes_stream = leftover.chain(&mut bytes_stream);
+
             while let Some(bytes) = bytes_stream.next().await {
                 let mut bytes = match bytes {
                     Ok(bytes) => bytes,
