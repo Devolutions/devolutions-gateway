@@ -16,29 +16,28 @@ impl transport::KeepAliveShutdown for KeepAliveShutdownSignal {
     }
 }
 
-/// A WebSocket wrapped by [`handle`].
+/// A WebSocket wrapped by [`handle_with_closing_handshake`].
 pub struct HandledWebSocket<S> {
     /// The WebSocket as a byte stream.
     pub stream: S,
-    pub close_handle: transport::CloseWebSocketHandle,
+    pub close_handle: ClosingHandshakeHandle,
     /// The close code the client sends, known once `stream` has returned end of file for its close frame.
     pub received_close: ReceivedClose,
 }
 
 /// Spawns a keep-alive task and wraps the WebSocket into a type implementing AsyncRead and AsyncWrite.
+///
+/// For a stream that is read to its end before it is closed; otherwise, see [`handle_with_closing_handshake`].
 pub fn handle(
     ws: WebSocket,
     shutdown_signal: impl transport::KeepAliveShutdown,
     keep_alive_interval: time::Duration,
-) -> HandledWebSocket<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
+) -> (
+    impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    transport::CloseWebSocketHandle,
+) {
     let (ws, close_handle) = with_sentinel(ws, shutdown_signal, keep_alive_interval);
-    let received_close = ReceivedClose::default();
-
-    HandledWebSocket {
-        stream: websocket_compat(ws, received_close.clone()),
-        close_handle,
-        received_close,
-    }
+    (websocket_compat(ws, ReceivedClose::default()), close_handle)
 }
 
 /// Like [`handle`], but the returned handle waits for the closing handshake.
@@ -49,26 +48,32 @@ pub fn handle_with_closing_handshake(
     ws: WebSocket,
     shutdown_signal: impl transport::KeepAliveShutdown,
     keep_alive_interval: time::Duration,
-) -> (
-    impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    ClosingHandshakeHandle,
-) {
+) -> HandledWebSocket<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
     let (ws, sentinel) = with_sentinel(ws, shutdown_signal, keep_alive_interval);
     let close_handle = ClosingHandshakeHandle {
         sentinel,
         ws: ws.shared(),
     };
+    let received_close = ReceivedClose::default();
 
-    (websocket_compat(ws, ReceivedClose::default()), close_handle)
+    HandledWebSocket {
+        stream: websocket_compat(ws, received_close.clone()),
+        close_handle,
+        received_close,
+    }
 }
 
-/// Like [`handle`], but drops the text messages instead of reading their bytes.
+/// Like [`handle_with_closing_handshake`], but drops the text messages instead of reading their bytes.
 pub fn handle_binary(
     ws: WebSocket,
     shutdown_signal: impl transport::KeepAliveShutdown,
     keep_alive_interval: time::Duration,
 ) -> HandledWebSocket<impl AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-    let (ws, close_handle) = with_sentinel(ws, shutdown_signal, keep_alive_interval);
+    let (ws, sentinel) = with_sentinel(ws, shutdown_signal, keep_alive_interval);
+    let close_handle = ClosingHandshakeHandle {
+        sentinel,
+        ws: ws.shared(),
+    };
     let received_close = ReceivedClose::default();
     let ws = ws.filter(|item| future::ready(!matches!(item, Ok(ws::Message::Text(_)))));
 
@@ -139,6 +144,17 @@ impl ClosingHandshakeHandle {
 
     pub async fn server_error(self, message: String) {
         self.sentinel.server_error(message).await;
+        wait_for_close(self.ws, time::Duration::from_secs(5)).await;
+    }
+
+    pub async fn bad_gateway(self) {
+        self.sentinel.bad_gateway().await;
+        wait_for_close(self.ws, time::Duration::from_secs(5)).await;
+    }
+
+    /// See [`transport::CloseWebSocketHandle::app_close`].
+    pub async fn app_close(self, code: u16) {
+        self.sentinel.app_close(code).await;
         wait_for_close(self.ws, time::Duration::from_secs(5)).await;
     }
 }

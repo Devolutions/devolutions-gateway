@@ -64,7 +64,7 @@ async fn handle_socket(
 ) {
     let crate::ws::HandledWebSocket {
         stream, close_handle, ..
-    } = crate::ws::handle(
+    } = crate::ws::handle_with_closing_handshake(
         ws,
         crate::ws::KeepAliveShutdownSignal(shutdown_signal),
         keep_alive_interval,
@@ -84,12 +84,12 @@ async fn handle_socket(
 
     if let Err(error) = result {
         if client_left(&error) {
-            close_handle.normal_close().await;
             info!(client = %source_addr, reason = format!("{error:#}"), "JMUX tunnel ended abruptly");
+            close_handle.normal_close().await;
             return;
         }
-        close_handle.server_error("JMUX failure".to_owned()).await;
         error!(client = %source_addr, error = format!("{error:#}"), "JMUX failure");
+        close_handle.server_error("JMUX failure".to_owned()).await;
     } else {
         close_handle.normal_close().await;
     }

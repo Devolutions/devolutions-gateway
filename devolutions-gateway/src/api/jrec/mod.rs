@@ -198,7 +198,7 @@ async fn handle_jrec_push(
         stream,
         close_handle,
         received_close,
-    } = crate::ws::handle(
+    } = crate::ws::handle_with_closing_handshake(
         ws,
         crate::ws::KeepAliveShutdownSignal(shutdown_signal.clone()),
         keep_alive_interval,
@@ -228,8 +228,8 @@ async fn handle_jrec_push(
             close_handle.app_close(STORAGE_FULL_CLOSE_CODE).await;
         }
         Err(error) => {
-            close_handle.server_error("forwarding failure".to_owned()).await;
             error!(client = %source_addr, error = format!("{error:#}"), "WebSocket-JREC failure");
+            close_handle.server_error("forwarding failure".to_owned()).await;
         }
     }
 }

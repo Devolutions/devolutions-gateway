@@ -166,7 +166,7 @@ async fn handle_fwd(
 ) {
     let crate::ws::HandledWebSocket {
         stream, close_handle, ..
-    } = crate::ws::handle(
+    } = crate::ws::handle_with_closing_handshake(
         ws,
         crate::ws::KeepAliveShutdownSignal(shutdown_signal),
         Duration::from_secs(conf.debug.ws_keep_alive_interval),
@@ -202,17 +202,17 @@ async fn handle_fwd(
     let error = anyhow::Error::new(error);
 
     if client_left(&error) {
-        close_handle.normal_close().await;
         span.in_scope(|| info!(reason = format!("{error:#}"), "WebSocket forwarding ended abruptly"));
+        close_handle.normal_close().await;
         return;
     }
 
+    span.in_scope(|| error!(error = format!("{error:#}"), "WebSocket forwarding failure"));
     if is_bad_gateway {
         close_handle.bad_gateway().await;
     } else {
         close_handle.server_error("internal error".to_owned()).await;
     }
-    span.in_scope(|| error!(error = format!("{error:#}"), "WebSocket forwarding failure"));
 }
 
 #[derive(TypedBuilder)]
@@ -726,11 +726,7 @@ async fn fwd_http(
         let subscriber_tx = state.subscriber_tx;
 
         client_ws.on_upgrade(move |client_ws| {
-            let crate::ws::HandledWebSocket {
-                stream: client_stream,
-                close_handle: client_close_handle,
-                ..
-            } = crate::ws::handle(
+            let (client_stream, client_close_handle) = crate::ws::handle(
                 client_ws,
                 crate::ws::KeepAliveShutdownSignal(shutdown_signal),
                 Duration::from_secs(conf.debug.ws_keep_alive_interval),

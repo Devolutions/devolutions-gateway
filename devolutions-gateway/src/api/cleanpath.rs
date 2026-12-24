@@ -53,12 +53,12 @@ pub async fn handler(
             match result {
                 Ok(()) => close_handle.normal_close().await,
                 Err(error) if client_left(&error) => {
-                    close_handle.normal_close().await;
                     info!(client = %source_addr, reason = format!("{error:#}"), "Clean path session ended abruptly");
+                    close_handle.normal_close().await;
                 }
                 Err(error) => {
-                    close_handle.server_error("clean path failure".to_owned()).await;
                     error!(client = %source_addr, error = format!("{error:#}"), "Clean path failure");
+                    close_handle.server_error("clean path failure".to_owned()).await;
                 }
             }
         }

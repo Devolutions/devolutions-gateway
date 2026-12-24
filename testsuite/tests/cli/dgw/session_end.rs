@@ -11,12 +11,16 @@ use anyhow::Context as _;
 use futures_util::future::join_all;
 use futures_util::{SinkExt as _, StreamExt as _};
 use rstest::rstest;
-use testsuite::dgw_config::DgwConfig;
+use testsuite::cli::{dgw_tokio_cmd, wait_for_tcp_port};
+use testsuite::dgw_config::{DgwConfig, DgwConfigHandle};
 use testsuite::loopback;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Child;
 use tokio::sync::watch;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 use super::clean_path::{
     LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, SmbTarget, SshTarget, TARGET_PASSWORD, TIMEOUT, TdsTarget,
@@ -575,30 +579,213 @@ async fn an_rpc_call_fails_when_the_target_does_not_answer_the_bind(
     Ok(())
 }
 
-// oracle: RFC 6455 §7.4.1: 1011 tells the client that the server failed; a reset connection tells nothing
-#[tokio::test]
-async fn an_rdp_client_that_is_still_sending_learns_why_the_gateway_closes() -> anyhow::Result<()> {
-    let (config, _gateway) = start_gateway().await?;
-    let stream = loopback::connect(config.http_port()).await?;
-    let url = format!("ws://127.0.0.1:{}/jet/rdp", config.http_port());
-    let (mut ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream)).await??;
+/// The WebSocket routes, each with a session that the Gateway ends.
+#[derive(Clone, Copy, Debug)]
+enum WebSocketRoute {
+    Rdp,
+    CleanPath,
+    Jmux,
+    JrecPush,
+    ForwardTcp,
+    ForwardTls,
+    /// A WebSocket to a target that closes it.
+    ForwardHttp,
+    /// A WebSocket to a target whose connection is reset.
+    ForwardHttpReset,
+}
 
-    // The first message is no RDCleanPath request; the others are still unread when the Gateway gives up.
-    for _ in 0..16 {
-        ws.feed(Message::Binary(vec![0xFF; 16 * 1024].into())).await?;
-    }
-    ws.flush().await?;
-    // The end of the connection arrives before the client reads.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    let close = loop {
-        let message = tokio::time::timeout(TIMEOUT, ws.next())
-            .await?
-            .context("no close frame")??;
-        if let Message::Close(frame) = message {
-            break frame.context("no close code")?;
+/// Connects a client to `route`, for a session that ends once the client has sent its first message.
+async fn websocket_of_a_session_that_ends(
+    http_port: u16,
+    route: WebSocketRoute,
+) -> anyhow::Result<WebSocketStream<TcpStream>> {
+    let association = |port: u16| {
+        unsigned_token(
+            "ASSOCIATION",
+            &serde_json::json!({
+                "dst_hst": format!("tcp://127.0.0.1:{port}"), "jet_cm": "fwd", "jet_ap": "unknown", "jet_rec": "none",
+                "jet_aid": SESSION_ID, "jti": uuid::Uuid::new_v4(), "nbf": 0, "exp": 9999999999u64,
+            }),
+        )
+    };
+    let unreachable_port =
+        || -> anyhow::Result<u16> { Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port()) };
+    let mut bearer = None;
+    let path = match route {
+        // The first message is not a request that these know.
+        WebSocketRoute::Rdp => "rdp".to_owned(),
+        WebSocketRoute::CleanPath => "cleanpath".to_owned(),
+        WebSocketRoute::Jmux => {
+            let token = unsigned_token(
+                "JMUX",
+                &serde_json::json!({
+                    "dst_hst": "tcp://127.0.0.1:0", "jet_ap": "unknown", "jet_rec": "none", "jet_aid": SESSION_ID,
+                    "jti": uuid::Uuid::new_v4(), "nbf": 0, "exp": 9999999999u64,
+                }),
+            );
+            format!("jmux?token={token}")
+        }
+        // The recording is not the one of the token.
+        WebSocketRoute::JrecPush => {
+            let token = unsigned_token(
+                "JREC",
+                &serde_json::json!({
+                    "jet_rop": "push", "jet_aid": uuid::Uuid::new_v4(), "jti": uuid::Uuid::new_v4(), "nbf": 0,
+                    "exp": 9999999999u64,
+                }),
+            );
+            format!("jrec/push/{SESSION_ID}?fileType=webm&token={token}")
+        }
+        WebSocketRoute::ForwardTcp => {
+            format!("fwd/tcp/{SESSION_ID}?token={}", association(unreachable_port()?))
+        }
+        WebSocketRoute::ForwardTls => {
+            format!("fwd/tls/{SESSION_ID}?token={}", association(unreachable_port()?))
+        }
+        WebSocketRoute::ForwardHttp | WebSocketRoute::ForwardHttpReset => {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let target = format!("ws://127.0.0.1:{}", listener.local_addr()?.port());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await?;
+                let mut ws = tokio_tungstenite::accept_async(stream).await?;
+                ws.next().await.context("no message")??;
+                if matches!(route, WebSocketRoute::ForwardHttpReset) {
+                    ws.into_inner().set_zero_linger()?;
+                    return Ok(());
+                }
+                ws.close(None).await?;
+                while ws.next().await.is_some() {}
+                anyhow::Ok(())
+            });
+            bearer = Some(unsigned_token(
+                "BRIDGE",
+                &serde_json::json!({ "target_host": target, "jet_aid": SESSION_ID, "nbf": 0, "exp": 9999999999u64 }),
+            ));
+            format!("fwd/http/{SESSION_ID}")
         }
     };
-    assert_eq!(u16::from(close.code), 1011);
+
+    let mut request = format!("ws://127.0.0.1:{http_port}/jet/{path}").into_client_request()?;
+    if let Some(token) = bearer {
+        let headers = request.headers_mut();
+        headers.insert("Authorization", format!("Bearer {token}").parse()?);
+        headers.insert("Dgw-Request-Target", "GET /".parse()?);
+    }
+    let stream = loopback::connect(http_port).await?;
+    let (ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(request, stream)).await??;
+    Ok(ws)
+}
+
+async fn start_gateway_with_every_route() -> anyhow::Result<(DgwConfigHandle, Child)> {
+    let config = DgwConfig::builder()
+        .disable_token_validation(true)
+        .enable_unstable(true)
+        .build()
+        .init()?;
+    let mut gateway = dgw_tokio_cmd()
+        .env("DGATEWAY_CONFIG_PATH", config.config_dir())
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    wait_for_tcp_port(&mut gateway, config.http_port()).await?;
+    Ok((config, gateway))
+}
+
+// oracle: RFC 6455 §7.4.1, the code of the close frame tells why; a reset connection tells nothing
+#[rstest]
+#[case::rdp(WebSocketRoute::Rdp, Some(1011))]
+#[case::clean_path(WebSocketRoute::CleanPath, Some(1011))]
+// A message that JMUX does not know ends the tunnel, and is no failure of the Gateway.
+#[case::jmux(WebSocketRoute::Jmux, Some(1000))]
+#[case::jrec_push(WebSocketRoute::JrecPush, Some(1011))]
+#[case::forward_tcp(WebSocketRoute::ForwardTcp, Some(1014))]
+#[case::forward_tls(WebSocketRoute::ForwardTls, Some(1014))]
+// The relay closes it without a code.
+#[case::forward_http(WebSocketRoute::ForwardHttp, None)]
+#[case::forward_http_reset(WebSocketRoute::ForwardHttpReset, None)]
+#[tokio::test]
+async fn a_client_that_is_still_sending_learns_why_the_gateway_closes(
+    #[case] route: WebSocketRoute,
+    #[case] expected_code: Option<u16>,
+) -> anyhow::Result<()> {
+    let (config, _gateway) = start_gateway_with_every_route().await?;
+    let mut ws = websocket_of_a_session_that_ends(config.http_port(), route).await?;
+
+    // Most of it is still unread when the Gateway gives up.
+    for _ in 0..16 {
+        // An early reset shows in what is received.
+        let _ = ws.feed(Message::Binary(vec![0xFF; 16 * 1024].into())).await;
+    }
+    let _ = ws.flush().await;
+    // The end of the connection arrives before the client reads.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let code = tokio::time::timeout(TIMEOUT, close_code(ws.into_inner())).await??;
+    assert_eq!(code, expected_code);
+    Ok(())
+}
+
+/// Reads what the server sends up to its close frame, and returns the code there.
+///
+/// Read from the connection, because tungstenite reports a code that it does not know, like 1014, as 1002.
+async fn close_code(mut stream: TcpStream) -> anyhow::Result<Option<u16>> {
+    // RFC 6455 §5.2
+    loop {
+        let opcode = stream.read_u8().await? & 0x0F;
+        let len = match stream.read_u8().await? {
+            126 => u64::from(stream.read_u16().await?),
+            127 => stream.read_u64().await?,
+            len => u64::from(len),
+        };
+        let mut payload = vec![0; usize::try_from(len)?];
+        stream.read_exact(&mut payload).await?;
+        if opcode == 0x8 {
+            return Ok(payload.first_chunk().map(|code| u16::from_be_bytes(*code)));
+        }
+    }
+}
+
+// oracle: RFC 6455 §7.1.1, a server may close the connection at any time after its close frame
+#[rstest]
+#[tokio::test]
+async fn clients_that_never_close_their_side_are_let_go(
+    #[values(
+        WebSocketRoute::Rdp,
+        WebSocketRoute::CleanPath,
+        WebSocketRoute::Jmux,
+        WebSocketRoute::JrecPush,
+        WebSocketRoute::ForwardTcp
+    )]
+    route: WebSocketRoute,
+) -> anyhow::Result<()> {
+    const CLIENTS: usize = 100;
+
+    let (config, _gateway) = start_gateway_with_every_route().await?;
+    let mut sockets = Vec::new();
+    for _ in 0..CLIENTS {
+        sockets.push(websocket_of_a_session_that_ends(config.http_port(), route).await?);
+    }
+    let clients = join_all(sockets.into_iter().enumerate().map(|(i, mut ws)| {
+        async move {
+            // JMUX waits for the 65535 bytes that these announce.
+            let _ = ws.send(Message::Binary(vec![0xFF; 65535].into())).await;
+            // The answers to close frames are left out: this is the connection below the WebSocket.
+            let mut stream = ws.into_inner();
+            let mut received = Vec::new();
+            if i % 2 == 0 {
+                let _ = stream.read_to_end(&mut received).await;
+            } else {
+                // Frames without end: binary, masked with zeros, empty.
+                while stream.write_all(&[0x82, 0x80, 0, 0, 0, 0]).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+    }));
+
+    // The Gateway waits 5 s for each; one after the other would take minutes.
+    tokio::time::timeout(Duration::from_secs(20), clients)
+        .await
+        .context("the Gateway holds connections")?;
     Ok(())
 }
