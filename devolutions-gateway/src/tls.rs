@@ -53,7 +53,14 @@ static THUMBPRINT_ANCHORED_CONNECTORS: LazyLock<
 
 /// The TLS client configuration that accepts any certificate, from a server that has the key of the one it shows.
 pub(crate) fn dangerous_client_config() -> rustls::ClientConfig {
-    let builder = rustls::ClientConfig::builder();
+    dangerous_client_config_with_versions(rustls::DEFAULT_VERSIONS)
+}
+
+/// [`dangerous_client_config`] limited to `versions`.
+pub(crate) fn dangerous_client_config_with_versions(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> rustls::ClientConfig {
+    let builder = rustls::ClientConfig::builder_with_protocol_versions(versions);
     let algorithms = builder.crypto_provider().signature_verification_algorithms;
 
     builder

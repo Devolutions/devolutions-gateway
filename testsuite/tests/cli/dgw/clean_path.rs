@@ -3414,10 +3414,12 @@ async fn read_tds_packet(socket: &mut TcpStream) -> anyhow::Result<Vec<u8>> {
 
 /// A TDS 7.x server side: the TLS handshake inside PRELOGIN packets, then raw TLS records,
 /// echoing the first application data.
+///
+/// As SQL Server does, it takes each message for a whole flight, and the connection fails otherwise.
 async fn tds_tls_echo_once(mut socket: TcpStream, config: Arc<rustls::ServerConfig>) -> anyhow::Result<()> {
     let mut conn = rustls::ServerConnection::new(config)?;
 
-    while conn.is_handshaking() {
+    while conn.is_handshaking() || conn.wants_write() {
         if conn.wants_write() {
             let mut out = Vec::new();
             while conn.wants_write() {
@@ -3428,8 +3430,16 @@ async fn tds_tls_echo_once(mut socket: TcpStream, config: Arc<rustls::ServerConf
             let payload = read_tds_packet(&mut socket).await?;
             conn.read_tls(&mut payload.as_slice())?;
             conn.process_new_packets()?;
+            anyhow::ensure!(
+                conn.wants_write() || !conn.is_handshaking(),
+                "a message ended before the flight of the client"
+            );
         }
     }
+    anyhow::ensure!(
+        conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2),
+        "TLS 1.3 sends messages after its handshake"
+    );
 
     let mut plaintext = Vec::new();
     while plaintext.is_empty() {

@@ -135,6 +135,8 @@ pub(crate) struct PreloginFraming<IO> {
     read_header: [u8; HEADER_LEN],
     read_header_filled: usize,
     read_payload_remaining: usize,
+    /// The TLS records of the current flight, sent as one message on flush.
+    flight: Vec<u8>,
     /// INVARIANT: `write_pos <= write_buf.len()`.
     write_buf: Vec<u8>,
     write_pos: usize,
@@ -149,6 +151,7 @@ impl<IO> PreloginFraming<IO> {
             read_header: [0; HEADER_LEN],
             read_header_filled: 0,
             read_payload_remaining: 0,
+            flight: Vec::new(),
             write_buf: Vec::new(),
             write_pos: 0,
             packet_id: 1,
@@ -157,8 +160,30 @@ impl<IO> PreloginFraming<IO> {
 
     /// Stops the PRELOGIN framing once the TLS handshake is complete.
     pub(crate) fn end_framing(&mut self) {
-        debug_assert_eq!(self.write_pos, self.write_buf.len(), "handshake bytes are flushed");
+        debug_assert!(
+            self.flight.is_empty() && self.write_pos == self.write_buf.len(),
+            "handshake bytes are flushed"
+        );
         self.framing = false;
+    }
+
+    /// Puts the current flight in PRELOGIN packets, of which only the last ends the message.
+    fn frame_flight(&mut self) {
+        let mut chunks = self.flight.chunks(HANDSHAKE_PACKET_SIZE - HEADER_LEN).peekable();
+        while let Some(chunk) = chunks.next() {
+            let status = if chunks.peek().is_none() { STATUS_EOM } else { 0 };
+            let packet_len =
+                u16::try_from(HEADER_LEN + chunk.len()).expect("INVARIANT: bounded by HANDSHAKE_PACKET_SIZE");
+
+            self.write_buf.extend_from_slice(&[PACKET_TYPE_PRELOGIN, status]);
+            self.write_buf.extend_from_slice(&packet_len.to_be_bytes());
+            self.write_buf.extend_from_slice(&[0, 0]); // SPID
+            self.write_buf.push(self.packet_id); // PacketID
+            self.write_buf.push(0); // Window
+            self.write_buf.extend_from_slice(chunk);
+            self.packet_id = self.packet_id.wrapping_add(1);
+        }
+        self.flight.clear();
     }
 }
 
@@ -244,28 +269,21 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for PreloginFraming<IO> {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
 
-        let n = buf.len().min(HANDSHAKE_PACKET_SIZE - HEADER_LEN);
-        let packet_len = u16::try_from(HEADER_LEN + n).expect("INVARIANT: bounded by HANDSHAKE_PACKET_SIZE");
-
-        this.write_buf.extend_from_slice(&[PACKET_TYPE_PRELOGIN, STATUS_EOM]);
-        this.write_buf.extend_from_slice(&packet_len.to_be_bytes());
-        this.write_buf.extend_from_slice(&[0, 0]); // SPID
-        this.write_buf.push(this.packet_id); // PacketID
-        this.write_buf.push(0); // Window
-        this.write_buf.extend_from_slice(&buf[..n]);
-        this.packet_id = this.packet_id.wrapping_add(1);
-
-        Poll::Ready(Ok(n))
+        // SQL Server closes the connection when the TLS records of a flight come as several messages.
+        this.flight.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.frame_flight();
         ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        this.frame_flight();
         ready!(this.poll_drain(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
@@ -360,5 +378,26 @@ mod tests {
         let mut raw = [0u8; 3];
         server.read_exact(&mut raw).await.unwrap();
         assert_eq!(&raw, b"raw");
+    }
+
+    // oracle: spec MS-TDS §2.2.3.1.2 (EOM is the last packet of a message), 4096-byte packets until LOGIN7
+    #[tokio::test]
+    async fn records_of_a_flight_travel_in_one_message() {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let mut framing = PreloginFraming::new(client);
+
+        framing.write_all(&[1; 3000]).await.unwrap();
+        framing.write_all(&[2; 3000]).await.unwrap();
+        framing.flush().await.unwrap();
+        drop(framing);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await.unwrap();
+
+        assert_eq!(sent[..8], [0x12, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        // 6000 - 4088 + 8 = 0x0780
+        assert_eq!(sent[4096..4104], [0x12, 0x01, 0x07, 0x80, 0x00, 0x00, 0x02, 0x00]);
+        assert_eq!(sent.len(), 4096 + 0x0780);
+        let payload = [&sent[8..4096], &sent[4104..]].concat();
+        assert_eq!(payload, [[1; 3000], [2; 3000]].concat());
     }
 }

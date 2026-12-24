@@ -576,7 +576,7 @@ async fn secure(
     match request.security {
         Security::None => Ok((TargetSession::Plain(leg), None, None)),
         Security::Tls => {
-            let tls = tls_connect(target, leg, &request.alpn, cert_thumb256).await?;
+            let tls = tls_connect(target, leg, client_config(&request.alpn), cert_thumb256).await?;
             let chain = peer_chain(&tls)?;
             Ok((TargetSession::Tls(Box::new(tls)), Some(chain), None))
         }
@@ -585,7 +585,7 @@ async fn secure(
                 ldap::StartTlsError::Io(error) => HandshakeError::Refused(error.into()),
                 error => HandshakeError::Refused(error.into()),
             })?;
-            let tls = tls_connect(target, leg, &request.alpn, cert_thumb256).await?;
+            let tls = tls_connect(target, leg, client_config(&request.alpn), cert_thumb256).await?;
             let chain = peer_chain(&tls)?;
             Ok((TargetSession::Tls(Box::new(tls)), Some(chain), None))
         }
@@ -602,7 +602,10 @@ async fn secure(
             match response.encryption {
                 Some(tds::Encryption::On | tds::Encryption::Required) => {
                     let framed = tds::PreloginFraming::new(leg);
-                    let mut tls = tls_connect(target, framed, &request.alpn, cert_thumb256).await?;
+                    // The target would put the session tickets of TLS 1.3, which follow the handshake, in
+                    // PRELOGIN packets too.
+                    let config = Arc::new(tls_config(&[&rustls::version::TLS12], &request.alpn));
+                    let mut tls = tls_connect(target, framed, config, cert_thumb256).await?;
                     tls.get_mut().0.end_framing();
                     let chain = peer_chain(&tls)?;
                     Ok((TargetSession::TdsTls(Box::new(tls)), Some(chain), Some(response.raw)))
@@ -618,10 +621,11 @@ async fn secure(
 
 /// TLS client config for target handshakes: the client, not the Gateway, decides whether to trust
 /// the target certificate chain, so only the target's possession of its key is verified here.
-static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| Arc::new(tls_config(&[])));
+static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> =
+    LazyLock::new(|| Arc::new(tls_config(rustls::DEFAULT_VERSIONS, &[])));
 
-fn tls_config(alpn: &[String]) -> rustls::ClientConfig {
-    let mut config = crate::tls::dangerous_client_config();
+fn tls_config(versions: &[&'static rustls::SupportedProtocolVersion], alpn: &[String]) -> rustls::ClientConfig {
+    let mut config = crate::tls::dangerous_client_config_with_versions(versions);
     // The client may use tls-server-end-point channel bindings, which a resumed session would not change,
     // but services such as CredSSP do not support resumption at all.
     config.resumption = rustls::client::Resumption::disabled();
@@ -629,22 +633,24 @@ fn tls_config(alpn: &[String]) -> rustls::ClientConfig {
     config
 }
 
+fn client_config(alpn: &[String]) -> Arc<rustls::ClientConfig> {
+    if alpn.is_empty() {
+        Arc::clone(&TLS_CONFIG)
+    } else {
+        Arc::new(tls_config(rustls::DEFAULT_VERSIONS, alpn))
+    }
+}
+
 async fn tls_connect<IO>(
     target: &TargetAddr,
     stream: IO,
-    alpn: &[String],
+    config: Arc<rustls::ClientConfig>,
     cert_thumb256: Option<&Sha256Thumbprint>,
 ) -> Result<TlsStream<IO>, HandshakeError>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt as _;
-
-    let config = if alpn.is_empty() {
-        Arc::clone(&TLS_CONFIG)
-    } else {
-        Arc::new(tls_config(alpn))
-    };
 
     let server_name = rustls::pki_types::ServerName::try_from(target.host().to_owned())
         .map_err(|e| HandshakeError::Internal(anyhow::Error::new(e).context("invalid target server name")))?;

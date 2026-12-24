@@ -122,7 +122,7 @@ The `ENCRYPTION` option of that response selects what follows.
 
 | Target `ENCRYPTION` | Gateway action |
 | --- | --- |
-| `ENCRYPT_ON` (1) or `ENCRYPT_REQ` (3) | TLS handshake of [`tls`](#security-tls), with each TLS handshake record sent and received inside TDS packets of type PRELOGIN (18), as [MS-TDS] §3.2.5.3 describes; after the handshake, TLS records travel unwrapped |
+| `ENCRYPT_ON` (1) or `ENCRYPT_REQ` (3) | TLS handshake of [`tls`](#security-tls), with each TLS handshake record sent and received inside TDS packets of type PRELOGIN (18), as [MS-TDS] §3.2.5.3 describes, and TLS 1.2 at most; after the handshake, TLS records travel unwrapped |
 | `ENCRYPT_NOT_SUP` (2) | no TLS; the relay carries TDS in plaintext |
 | `ENCRYPT_OFF` (0), any other value, or no `ENCRYPTION` option | `http` 502, because the target would encrypt only the login packet and the Gateway cannot tell where encryption stops |
 
