@@ -213,7 +213,8 @@ async fn a_slow_client_gets_everything_from_an_injected_target_that_left(#[case]
 
     // The SSH client reads at once, so its stream is the one that is slow.
     let (ours, theirs) = tokio::io::duplex(SLOW_READ);
-    tokio::spawn(async move {
+    // Tells what the client received from the Gateway, and how that ended.
+    let slow_client = tokio::spawn(async move {
         let (mut ws_tx, mut ws_rx) = ws.split();
         let (mut reader, mut writer) = tokio::io::split(ours);
         let to_gateway = async {
@@ -226,24 +227,49 @@ async fn a_slow_client_gets_everything_from_an_injected_target_that_left(#[case]
             let _ = ws_tx.close().await;
         };
         let from_gateway = async {
-            while let Some(Ok(message)) = ws_rx.next().await {
+            let started = std::time::Instant::now();
+            let (mut received, mut messages, mut longest_wait) = (0, 0, Duration::ZERO);
+            let end = loop {
+                let waiting = std::time::Instant::now();
+                let message = ws_rx.next().await;
+                longest_wait = longest_wait.max(waiting.elapsed());
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    end => break format!("{end:?}"),
+                };
+                received += message.len();
+                messages += 1;
+                if let Message::Close(frame) = &message {
+                    break format!("{frame:?}");
+                }
                 if let Message::Binary(data) = message
                     && writer.write_all(&data).await.is_err()
                 {
-                    break;
+                    break "the SSH client left".to_owned();
                 }
                 tokio::time::sleep(PAUSE * 4).await;
-            }
+            };
             let _ = writer.shutdown().await;
+            format!(
+                "{received} bytes in {messages} messages and {:?}, waiting up to {longest_wait:?} for one, then: {end}",
+                started.elapsed()
+            )
         };
-        tokio::join!(to_gateway, from_gateway);
+        tokio::join!(to_gateway, from_gateway).1
     });
     let config = ironssh_tokio::Config::new(
         ironssh_tokio::Credentials::password(PROXY_USERNAME, PROXY_PASSWORD),
         ironssh_tokio::HostKeyPolicy::AcceptAny,
     );
     let ssh = tokio::time::timeout(TIMEOUT, ironssh_tokio::Client::connect_stream(theirs, config)).await??;
-    let output = tokio::time::timeout(TIMEOUT, ssh.exec(&format!("print {SENT} and leave"))).await??;
+    let output = match tokio::time::timeout(TIMEOUT, ssh.exec(&format!("print {SENT} and leave"))).await {
+        Ok(Ok(output)) => output,
+        failure => {
+            drop(ssh);
+            let received = tokio::time::timeout(TIMEOUT, slow_client).await;
+            anyhow::bail!("{failure:?}; from the Gateway: {received:?}");
+        }
+    };
 
     assert_eq!(output.stdout.len(), SENT);
     assert_eq!(output.exit_status, Some(0));

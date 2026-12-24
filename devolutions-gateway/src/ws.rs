@@ -8,6 +8,8 @@ use futures::{SinkExt as _, StreamExt as _};
 use tap::Pipe as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::ending::{LONGEST, PATIENCE};
+
 pub struct KeepAliveShutdownSignal(pub ShutdownSignal);
 
 impl transport::KeepAliveShutdown for KeepAliveShutdownSignal {
@@ -139,38 +141,50 @@ pub struct ClosingHandshakeHandle {
 impl ClosingHandshakeHandle {
     pub async fn normal_close(self) {
         self.sentinel.normal_close().await;
-        wait_for_close(self.ws, time::Duration::from_secs(5)).await;
+        wait_for_close(self.ws, PATIENCE).await;
     }
 
     pub async fn server_error(self, message: String) {
         self.sentinel.server_error(message).await;
-        wait_for_close(self.ws, time::Duration::from_secs(5)).await;
+        wait_for_close(self.ws, PATIENCE).await;
     }
 
     pub async fn bad_gateway(self) {
         self.sentinel.bad_gateway().await;
-        wait_for_close(self.ws, time::Duration::from_secs(5)).await;
+        wait_for_close(self.ws, PATIENCE).await;
     }
 
     /// See [`transport::CloseWebSocketHandle::app_close`].
     pub async fn app_close(self, code: u16) {
         self.sentinel.app_close(code).await;
-        wait_for_close(self.ws, time::Duration::from_secs(5)).await;
+        wait_for_close(self.ws, PATIENCE).await;
     }
 }
 
-async fn wait_for_close(mut ws: transport::Shared<WebSocket>, timeout: time::Duration) {
+/// Reads until the client closes too, as long as it sends something at least every `patience`, though not for ever.
+///
+/// A client that sends without closing may still have the last bytes to read, which a reset would take from it. One
+/// that is silent gets them from the operating system.
+async fn wait_for_close(mut ws: transport::Shared<WebSocket>, patience: time::Duration) {
     // Reading also flushes the Close response tungstenite queues when the peer closes first.
     let drain = async {
-        while let Some(message) = ws.next().await {
-            if let Err(error) = message {
-                debug!(%error, "WebSocket closing handshake failed");
-                break;
+        loop {
+            match tokio::time::timeout(patience, ws.next()).await {
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(error))) => {
+                    debug!(%error, "WebSocket closing handshake failed");
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    debug!("WebSocket closing handshake timed out");
+                    break;
+                }
             }
         }
     };
-    if tokio::time::timeout(timeout, drain).await.is_err() {
-        debug!("WebSocket closing handshake timed out");
+    if tokio::time::timeout(LONGEST, drain).await.is_err() {
+        debug!("The client does not close the WebSocket");
     }
 }
 
@@ -399,6 +413,41 @@ mod tests {
             .await
             .context("close deadline failed to bound cleanup")?;
         assert!(deadline <= started.elapsed());
+        Ok(())
+    }
+
+    // oracle: mutant that closes the connection a fixed time after the close frame
+    #[tokio::test]
+    async fn a_client_that_still_sends_has_time_to_read_the_end() -> anyhow::Result<()> {
+        const PATIENCE: Duration = Duration::from_secs(1);
+
+        let (server, client, _listener) = loopback_pair().await?;
+        let (_shutdown, signal) = ShutdownHandle::new();
+        let (mut messages, close) = handle_messages(server, KeepAliveShutdownSignal(signal), Duration::from_secs(60));
+        let (mut client_tx, mut client_rx) = client.split();
+        let closing = ChildTask::spawn(async move {
+            messages.send(vec![7; 1024].into()).await?;
+            drop(messages);
+            close.sentinel.normal_close().await;
+            wait_for_close(close.ws, PATIENCE).await;
+            anyhow::Ok(())
+        });
+
+        // It sends, and reads nothing for longer than the server waits for a silent client.
+        let started = std::time::Instant::now();
+        while started.elapsed() < PATIENCE * 3 {
+            client_tx
+                .send(Message::Binary(vec![1].into()))
+                .await
+                .context("the server closed the connection")?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let last = client_rx.next().await.context("no message")??;
+        assert_eq!(last, Message::Binary(vec![7; 1024].into()));
+        assert!(client_rx.next().await.context("no close frame")??.is_close());
+        client_tx.flush().await?;
+        closing.join().await??;
         Ok(())
     }
 

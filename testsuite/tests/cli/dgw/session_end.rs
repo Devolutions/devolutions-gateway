@@ -783,8 +783,8 @@ async fn clients_that_never_close_their_side_are_let_go(
         }
     }));
 
-    // The Gateway waits 5 s for each; one after the other would take minutes.
-    tokio::time::timeout(Duration::from_secs(20), clients)
+    // The Gateway waits 5 s for each that is silent and 30 s for the others; one after the other would take minutes.
+    tokio::time::timeout(Duration::from_secs(45), clients)
         .await
         .context("the Gateway holds connections")?;
     Ok(())
