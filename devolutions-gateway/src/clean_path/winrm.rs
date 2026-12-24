@@ -18,8 +18,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell};
 
+use super::session_end::unless_login_is_late;
 use super::session_kdc::SessionKdc;
 use super::sspi_acceptor::InProcessKdc;
 use crate::credential_injection::{SyntheticKdcRegistry, host_service_names};
@@ -184,7 +185,11 @@ where
 
     let first: Arc<Mutex<Option<Box<dyn TargetIo>>>> = Arc::new(Mutex::new(Some(Box::new(target))));
     let reconnect = Arc::new(reconnect);
+    // The Gateway needs a target once a client that logged in makes its first request.
+    let logged_in = Arc::new(Notify::new());
+    let is_logged_in = Arc::clone(&logged_in);
     let dial = move || {
+        is_logged_in.notify_one();
         let first = first.lock().unwrap_or_else(PoisonError::into_inner).take();
         let reconnect = Arc::clone(&reconnect);
         let host = host.clone();
@@ -197,7 +202,8 @@ where
         }
     };
 
-    handler.serve_dialing(client, None, dial).await.context("WinRM relay")
+    let relay = async { handler.serve_dialing(client, None, dial).await.context("WinRM relay") };
+    unless_login_is_late(relay, &logged_in).await
 }
 
 /// CredSSP with the client: its TLS runs with a self-signed certificate the Gateway generates once
@@ -297,6 +303,50 @@ mod tests {
 
         let config = injection.server_config().await.expect("server configuration");
         assert_eq!(config.idle_timeout, None);
+    }
+
+    // oracle: mutant without a limit on the login of the client
+    #[tokio::test(start_paused = true)]
+    async fn a_client_has_to_log_in_but_may_then_stay_idle() {
+        for logs_in in [false, true] {
+            let injection = WinRmInjection {
+                credentials: MappedCredentials::for_test("proxy", "secret"),
+                krb_kdc: None,
+                https: false,
+                certificate_sha256: None,
+                kdc: None,
+            };
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let (_target, gateway_target) = tokio::io::duplex(64 * 1024);
+            let address = TargetAddr::parse("tcp://target.example:5985", None).expect("address");
+            let reconnect = || async { Err::<tokio::io::DuplexStream, _>(io::ErrorKind::ConnectionRefused.into()) };
+            let session =
+                tokio::spawn(async move { relay(gateway, gateway_target, reconnect, &address, injection).await });
+
+            let mut silent = None;
+            if logs_in {
+                let mut credentials = Credentials::new("proxy", "secret");
+                credentials.package = AuthPackage::Ntlm;
+                let mut winrm = WinRmConnector::http("target.example", credentials)
+                    .connect_over(UpstreamStream::plain(client), "root/cimv2")
+                    .await
+                    .expect("connect");
+                tokio::spawn(async move {
+                    // The target does not answer.
+                    let _ = winrm.query("SELECT * FROM Win32_Service").await;
+                    std::future::pending::<()>().await;
+                    drop(winrm);
+                });
+            } else {
+                silent = Some(client);
+            }
+
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            assert!(!session.is_finished(), "the client still has time");
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            assert_eq!(session.is_finished(), !logs_in, "logs in: {logs_in}");
+            drop(silent);
+        }
     }
 
     // The client waits for its KDC on the thread of its task.

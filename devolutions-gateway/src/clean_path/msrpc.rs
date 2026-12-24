@@ -5,18 +5,26 @@
 //! See `docs/CONTRACT.clean-path.md` (`msrpc-injection`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
-use ironmsrpc_proxy::{AllowAll, reoriginate_streams};
-use ironmsrpc_server::{ConnectionConfig, KerberosService, SspiAuthenticator, User};
-use ironmsrpc_tokio::connector::{AuthPackage, BindConfig, Binder, Credentials, SspiBackend};
-use ironmsrpc_tokio::pdu::{AuthLevel, SyntaxId};
+use ironmsrpc_proxy::{AllowAll, reoriginate_to};
+use ironmsrpc_server::{
+    Authenticator, ConnectionConfig, KerberosService, ServerResult, ServerSecurityProvider, SspiAuthenticator, User,
+};
+use ironmsrpc_tokio::connector::{
+    AuthPackage, BindConfig, Binder, Credentials, ProtectedPdu, SecurityToken, SspiBackend,
+};
+use ironmsrpc_tokio::pdu::{AuthLevel, AuthType, SyntaxId};
+use ironmsrpc_tokio::{RpcClient, StreamTransport, Transport};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
+use super::session_end::unless_login_is_late;
 use super::session_kdc::SessionKdc;
 use crate::credential_injection::SyntheticKdcRegistry;
 use crate::provisioning::ProvisioningEntry;
@@ -28,6 +36,9 @@ const COMPUTER_NAME: &str = "GATEWAY";
 
 /// The service class of the principal MS-RPC clients ask a ticket for.
 pub(super) const SERVICE: &str = "host";
+
+/// How long the bind to the target may take, with what its KDC needs to answer.
+const BIND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Whether the Gateway injects credentials into MS-RPC for this application protocol.
 pub(crate) fn injects(application_protocol: &ApplicationProtocol) -> bool {
@@ -111,8 +122,27 @@ impl RpcAuthentication {
             .with_min_auth_level(AuthLevel::CONNECT)
     }
 
-    /// The bind of `interfaces` to the target at `host`.
-    pub(super) fn binder(&self, interfaces: &[SyntaxId], host: &str) -> ironmsrpc_tokio::Result<Binder> {
+    /// The Gateway's association with the target at `host`, for `interfaces`.
+    ///
+    /// The client's first call waits for it, and nothing else ends that wait when the target says nothing.
+    pub(super) async fn bind<T: Transport>(
+        &self,
+        target: T,
+        interfaces: &[SyntaxId],
+        host: &str,
+    ) -> ironmsrpc_tokio::Result<RpcClient<T>> {
+        let binder = self.binder(interfaces, host)?;
+        tokio::time::timeout(BIND_TIMEOUT, RpcClient::bind(target, binder))
+            .await
+            .unwrap_or_else(|_| {
+                Err(ironmsrpc_tokio::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the target did not answer the bind in time",
+                )))
+            })
+    }
+
+    fn binder(&self, interfaces: &[SyntaxId], host: &str) -> ironmsrpc_tokio::Result<Binder> {
         let config = BindConfig::new(interfaces.to_vec())
             .with_ndr64(false)
             .with_auth_level(AuthLevel::PKT_PRIVACY);
@@ -164,18 +194,129 @@ where
     );
     // The KDC stays published while the session lasts; the credentials are not needed any more.
     let MsrpcInjection { kdc: _kdc, .. } = injection;
-    let inbound = authentication.inbound();
+    // A client that logged in may wait as long as it wants before its first call.
+    let logged_in = Arc::new(Notify::new());
+    let inbound = authentication.inbound().with_authenticator(Arc::new(WatchedLogins {
+        inner: Arc::<SspiAuthenticator>::clone(&authentication.clients),
+        logged_in: Arc::clone(&logged_in),
+    }));
     let host = target_addr.host().to_owned();
-    let binder_for = move |interfaces: &[SyntaxId]| authentication.binder(interfaces, &host);
+    let connect = |_, interfaces: Vec<SyntaxId>| async move {
+        authentication
+            .bind(StreamTransport::new(target), &interfaces, &host)
+            .await
+    };
 
-    reoriginate_streams(client, target, binder_for, inbound, &mut AllowAll)
-        .await
-        .context("MS-RPC relay")
+    let relay = async {
+        reoriginate_to(StreamTransport::new(client), connect, inbound, &mut AllowAll)
+            .await
+            .context("MS-RPC relay")
+    };
+    unless_login_is_late(relay, &logged_in).await
+}
+
+/// Tells when a client has logged in.
+#[derive(Debug)]
+struct WatchedLogins<A> {
+    inner: Arc<A>,
+    logged_in: Arc<Notify>,
+}
+
+impl<A: Authenticator> Authenticator for WatchedLogins<A> {
+    fn acceptor(&self, auth_type: AuthType) -> Option<Box<dyn ServerSecurityProvider>> {
+        Some(Box::new(WatchedLogin {
+            inner: self.inner.acceptor(auth_type)?,
+            logged_in: Arc::clone(&self.logged_in),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct WatchedLogin {
+    inner: Box<dyn ServerSecurityProvider>,
+    logged_in: Arc<Notify>,
+}
+
+impl ServerSecurityProvider for WatchedLogin {
+    fn auth_type(&self) -> AuthType {
+        self.inner.auth_type()
+    }
+
+    fn accept(&mut self, client_token: &[u8]) -> ServerResult<SecurityToken> {
+        let token = self.inner.accept(client_token)?;
+        if token.complete {
+            self.logged_in.notify_one();
+        }
+        Ok(token)
+    }
+
+    fn client_name(&self) -> Option<String> {
+        self.inner.client_name()
+    }
+
+    fn token_size(&mut self, level: AuthLevel) -> ServerResult<usize> {
+        self.inner.token_size(level)
+    }
+
+    fn protect(&mut self, pdu: ProtectedPdu<'_>) -> ServerResult<()> {
+        self.inner.protect(pdu)
+    }
+
+    fn unprotect(&mut self, pdu: ProtectedPdu<'_>) -> ServerResult<()> {
+        self.inner.unprotect(pdu)
+    }
+
+    fn set_channel_bindings(&mut self, sec_channel_bindings: Vec<u8>) -> bool {
+        self.inner.set_channel_bindings(sec_channel_bindings)
+    }
+
+    fn channel_bound(&self) -> Option<bool> {
+        self.inner.channel_bound()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // oracle: mutant without a limit on the login of the client
+    #[tokio::test(start_paused = true)]
+    async fn a_client_has_to_log_in_but_may_then_stay_idle() {
+        for logs_in in [false, true] {
+            let injection = MsrpcInjection {
+                credentials: MappedCredentials::for_test("proxy", "secret"),
+                krb_kdc: None,
+                kdc: None,
+                target_host: "target.example".to_owned(),
+            };
+            let (client, gateway) = tokio::io::duplex(64 * 1024);
+            let (_target, gateway_target) = tokio::io::duplex(64 * 1024);
+            let address = TargetAddr::parse("tcp://target.example:135", None).expect("address");
+            let session = tokio::spawn(async move { relay(gateway, gateway_target, &address, injection).await });
+
+            let (mut silent, mut idle) = (None, None);
+            if logs_in {
+                let mut credentials = Credentials::new("proxy", "secret");
+                credentials.package = AuthPackage::Ntlm;
+                let interface = SyntaxId::new(ironmsrpc_tokio::pdu::Uuid::new(1, 2, 3, [4; 8]), 1, 0);
+                let config = BindConfig::new(vec![interface]).with_auth_level(AuthLevel::PKT_PRIVACY);
+                let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, "host/target.example").expect("binder");
+                idle = Some(
+                    RpcClient::bind(StreamTransport::new(client), binder)
+                        .await
+                        .expect("bind"),
+                );
+            } else {
+                silent = Some(client);
+            }
+
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert!(!session.is_finished(), "the client still has time");
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert_eq!(session.is_finished(), !logs_in, "logs in: {logs_in}");
+            drop((silent, idle));
+        }
+    }
 
     // The client may wait for its KDC on the thread of its task.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -215,8 +356,7 @@ mod tests {
                 let interface = SyntaxId::new(ironmsrpc_tokio::pdu::Uuid::new(1, 2, 3, [4; 8]), 1, 0);
                 let config = BindConfig::new(vec![interface]).with_auth_level(AuthLevel::PKT_PRIVACY);
                 let binder = ironmsrpc_tokio::sspi_binder(config, &credentials, "host/target.example")?;
-                let transport = ironmsrpc_tokio::StreamTransport::new(client);
-                let client = ironmsrpc_tokio::RpcClient::bind(transport, binder).await?;
+                let client = RpcClient::bind(StreamTransport::new(client), binder).await?;
                 anyhow::Ok(client.call(&interface, 0, None, b"").await?)
             });
 

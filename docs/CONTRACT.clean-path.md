@@ -253,6 +253,7 @@ The request's `security` must be `none`, and any other mode is malformed (`http`
 The client authenticates as the proxy account with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `HTTP/<target host>`, through SPNEGO (`Negotiate`) or the `Kerberos` scheme; a proxy username of the form `DOMAIN\user` also accepts `user` alone.
 The client may also use CredSSP ([MS-CSSP]), in TLS with a certificate the Gateway generates and the client binds to the exchange rather than verify: NTLM inside, as above, with the proxy credential as the delegated credentials, or Kerberos inside, with tickets for `WSMAN/<target host>` from the session's KDC.
 Any other authentication gets HTTP 401, as from a WinRM server.
+The Gateway ends the session of a client that has not made an authenticated request two minutes after the response.
 
 The Gateway forwards each request on its own connection to the target, authenticated with the target credential: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise.
 For `winrm-http` it uses HTTP with message encryption; for `winrm-https` it runs TLS with the target and binds the authentication to the target certificate, which must be the one that the provisioned connection option `tls_certificate_sha256`, or else the token's `cert_thumb256`, names; without either, the Gateway does not verify it.
@@ -269,10 +270,11 @@ The request's `security` must be `none`, and any other mode is malformed (`http`
 
 The client binds to the Gateway any interface it wants, and authenticates as the proxy account with NTLM, as the proxy credential's username with its password, or [Kerberos](#session-kdc), with tickets for `host/<target host>`, or SPNEGO offering either, at authentication level `RPC_C_AUTHN_LEVEL_CONNECT` or higher.
 A bind with any other credential fails, and a call on an association below that level is refused with `ERROR_ACCESS_DENIED`; the Gateway sends nothing to the target for such a client.
+It ends the session of a client that has not authenticated two minutes after the response.
 
 At the client's first call, the Gateway binds the interfaces the client bound to the target, over the connection it opened before the response, authenticated with the target credential at packet privacy: Negotiate with the provisioned connection option `krb_kdc` as the KDC when it is present, NTLM otherwise, and the service principal `host/<target host>`.
 It then makes each call of the client again there, adding later interfaces with `alter_context`; a call on an interface the target does not offer faults with `nca_s_unk_if`.
-When that bind fails, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722); the target's refusal of the target credential may instead reach the client as `ERROR_ACCESS_DENIED` at its first call.
+When that bind fails, or takes more than 30 seconds, every call faults with `RPC_S_SERVER_UNAVAILABLE` (1722); the target's refusal of the target credential may instead reach the client as `ERROR_ACCESS_DENIED` at its first call.
 On the [forwarding routes](#fwd-injection), the Gateway connects to the target as the route does without injection, through TLS on `/jet/fwd/tls`.
 
 [RFC 4253]: https://www.rfc-editor.org/rfc/rfc4253

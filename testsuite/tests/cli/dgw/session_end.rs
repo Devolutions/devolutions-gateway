@@ -530,3 +530,45 @@ async fn a_client_that_vanishes_is_not_logged_as_an_error(
     })
     .await
 }
+
+/// How long a target that accepts a connection and then says nothing may hold a call of the client.
+const SILENT_TARGET: Duration = Duration::from_secs(45);
+
+/// `in_pipe`: RPC that the client authenticates inside a named pipe, whose target falls silent once the pipe is open.
+// oracle: mutant without a limit on the bind to the target
+#[rstest]
+#[tokio::test]
+async fn an_rpc_call_fails_when_the_target_does_not_answer_the_bind(
+    #[values(false, true)] in_pipe: bool,
+) -> anyhow::Result<()> {
+    let protocol = if in_pipe { Protocol::SmbPipe } else { Protocol::Msrpc };
+    let (port, _target) = protocol.target().await?;
+    let target = Relay::start(port).await?;
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let stream = connect(http_port, http_port, Route::CleanPath, protocol, &target).await?;
+
+    let (interface, credentials) = (MsrpcTarget::INTERFACE, rpc_ntlm(PROXY_USERNAME, PROXY_PASSWORD));
+    let answer = if in_pipe {
+        let smb = ironsmb_tokio::Client::connect_stream(stream, "gateway", ironsmb_tokio::ClientConfig::default());
+        let smb = smb.await?;
+        let session = ironsmb_tokio::Credentials::new(PROXY_USERNAME, PROXY_PASSWORD)
+            .with_package(ironsmb_tokio::connector::SspiPackage::Ntlm);
+        let session = smb.authenticate(&session).await?;
+        let authentication = Some((&credentials, "host/gateway"));
+        let rpc = bind_over_pipe(&session, SmbTarget::RPC_PIPE, interface, authentication).await?;
+        target.silence();
+        let call = rpc.call(&interface, MsrpcTarget::OP_ECHO, None, b"ping");
+        tokio::time::timeout(SILENT_TARGET, call).await
+    } else {
+        let rpc = msrpc_bind_over(stream, &credentials, "host/gateway", interface).await?;
+        target.silence();
+        let call = rpc.call(&interface, MsrpcTarget::OP_ECHO, None, b"ping");
+        tokio::time::timeout(SILENT_TARGET, call).await
+    };
+    anyhow::ensure!(
+        answer.context("the call still waits")?.is_err(),
+        "a silent target answered"
+    );
+    Ok(())
+}

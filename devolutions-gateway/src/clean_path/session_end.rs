@@ -8,12 +8,36 @@ use std::io;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 
 use crate::ending::{self, CopyError, Watched, while_moving};
+
+/// How long a client has to log in, for the protocols whose crate does not limit it.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `relay`, and gives it up when `logged_in` is not notified in time: a client that never logs in would
+/// otherwise hold the session and its connection to the target for ever.
+pub(super) async fn unless_login_is_late(
+    relay: impl Future<Output = anyhow::Result<()>>,
+    logged_in: &Notify,
+) -> anyhow::Result<()> {
+    // Boxed: the relays are large.
+    let mut relay = Box::pin(relay);
+    tokio::select! {
+        result = &mut relay => return result,
+        login = tokio::time::timeout(LOGIN_TIMEOUT, logged_in.notified()) => {
+            if login.is_err() {
+                info!("The client did not log in in time");
+                return Ok(());
+            }
+        }
+    }
+    relay.await
+}
 
 /// Ends the connections it guards when dropped.
 pub(crate) struct SessionEnd {

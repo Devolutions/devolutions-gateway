@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use ironmsrpc_proxy::{AllowAll, PduFramer, reoriginate_to};
 use ironmsrpc_tokio::pdu::{AuthType, HEADER_SIZE, PacketType, SEC_TRAILER_SIZE, SyntaxId, frame_len};
-use ironmsrpc_tokio::{Error, PipeTransport, RpcClient, SessionKey, Transport, TransportReader, TransportWriter};
+use ironmsrpc_tokio::{Error, PipeTransport, SessionKey, Transport, TransportReader, TransportWriter};
 use ironsmb_proxy::{ClientPipe, PipeInterceptor, PipeOpen, PipeReader, PipeService, PipeWriter};
 use ironsmb_tokio::File;
 
@@ -72,8 +72,8 @@ async fn serve(
             .application_key()
             .and_then(|key| key.try_into().ok())
             .map(SessionKey::new);
-        let binder = authentication.binder(&interfaces, target_host)?;
-        RpcClient::bind(PipeTransport::new(target).with_session_key(session_key), binder).await
+        let target = PipeTransport::new(target).with_session_key(session_key);
+        authentication.bind(target, &interfaces, target_host).await
     };
     reoriginate_to(ClientPipeTransport(client), connect, inbound, &mut AllowAll).await
 }
