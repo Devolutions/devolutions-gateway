@@ -2181,6 +2181,54 @@ async fn winrm_injection_accepts_credssp_with_kerberos_from_the_gateway_kdc() ->
     Ok(())
 }
 
+// oracle: contract docs/CONTRACT.clean-path.md §winrm-injection
+// The client reaches the KDC with blocking requests.
+#[rstest]
+#[case::ntlm(false)]
+#[case::kerberos(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn live_winrm_injection_takes_credssp_from_the_client(#[case] kerberos: bool) -> anyhow::Result<()> {
+    let (Ok(target), Ok(username), Ok(password)) = (
+        std::env::var("DGW_TEST_WINRM_TARGET"),
+        std::env::var("DGW_TEST_WINRM_USERNAME"),
+        std::env::var("DGW_TEST_WINRM_PASSWORD"),
+    ) else {
+        eprintln!("DGW_TEST_WINRM_TARGET, DGW_TEST_WINRM_USERNAME or DGW_TEST_WINRM_PASSWORD is not set; skipping");
+        return Ok(());
+    };
+    let (config_handle, _process) = start_gateway().await?;
+    let http_port = config_handle.http_port();
+    let jti = uuid::Uuid::new_v4();
+    let token = association_token_with_jti(&target, "winrm-http", jti);
+    let proxy_username = if kerberos {
+        "proxy-user@PROXY.TEST"
+    } else {
+        PROXY_USERNAME
+    };
+    provision_mapping(
+        http_port,
+        &token,
+        (proxy_username, PROXY_PASSWORD),
+        (&username, &password),
+        None,
+    )
+    .await?;
+
+    let mut credentials = ironwmi_tokio::Credentials::new(proxy_username, PROXY_PASSWORD);
+    if kerberos {
+        credentials.package = ironwmi_tokio::AuthPackage::Kerberos;
+        credentials.kdc_url = Some(session_kdc_url(http_port, jti));
+    } else {
+        credentials.package = ironwmi_tokio::AuthPackage::Ntlm;
+    }
+    let host = target.rsplit_once(':').map_or(target.as_str(), |(host, _)| host);
+    let mut client = winrm_credssp_session(http_port, &token, host, credentials).await?;
+    let systems = tokio::time::timeout(TIMEOUT, client.query("SELECT * FROM Win32_OperatingSystem")).await??;
+
+    assert_eq!(systems.len(), 1);
+    Ok(())
+}
+
 /// Opens a clean path session for `token` with security `none` and authenticates with CredSSP to
 /// the service host `host`.
 async fn winrm_credssp_session(
