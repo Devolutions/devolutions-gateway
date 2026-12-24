@@ -1383,7 +1383,7 @@ pub mod dto {
         Debug,
         /// Verbose logging for TLS troubleshooting
         Tls,
-        /// Show all traces
+        /// Show all traces, but for the content of the WebSocket messages
         All,
         /// Only show warnings and errors
         Quiet,
@@ -1399,7 +1399,8 @@ pub mod dto {
                 VerbosityProfile::Tls => {
                     "info,devolutions_gateway=debug,devolutions_gateway::tls=trace,rustls=trace,tokio_rustls=debug"
                 }
-                VerbosityProfile::All => "trace",
+                // At the trace level, tungstenite writes whole messages: tokens, and the passwords of clients.
+                VerbosityProfile::All => "trace,tungstenite=debug",
                 VerbosityProfile::Quiet => "warn",
             }
         }

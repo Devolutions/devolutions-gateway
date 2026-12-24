@@ -304,7 +304,7 @@ Stable options are:
     * `Default` (default): The default profile.
     * `Debug`: Recommended profile for developers.
     * `Tls`: Verbose logging for TLS troubleshooting.
-    * `All`: Extra-verbose profile, showing all traces.
+    * `All`: Extra-verbose profile, showing all traces but the content of the WebSocket messages.
     * `Quiet`: Only show warnings and errors.
 
 [phc-string]: https://github.com/P-H-C/phc-string-format/blob/5f1e4ec633845d43776849f503f8ce8314b5290c/phc-sf-spec.md

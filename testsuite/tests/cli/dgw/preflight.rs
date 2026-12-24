@@ -203,3 +203,51 @@ async fn provision_credentials_passwords_not_logged() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+// oracle: the association token authorizes whoever reads it in the log
+#[rstest::rstest]
+#[tokio::test]
+async fn the_token_of_a_session_is_not_logged(
+    #[values(VerbosityProfile::DEBUG, VerbosityProfile::ALL)] verbosity_profile: VerbosityProfile,
+) -> anyhow::Result<()> {
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let token = super::jet_fwd::unsigned_token(
+        "ASSOCIATION",
+        &serde_json::json!({
+            "dst_hst": target.local_addr()?.to_string(),
+            "exp": 9999999999u64,
+            "jet_aid": super::jet_fwd::SESSION_ID,
+            "jet_ap": "unknown",
+            "jet_cm": "fwd",
+            "jet_rec": "none",
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "nbf": 0,
+        }),
+    );
+    let config_handle = DgwConfig::builder()
+        .disable_token_validation(true)
+        .verbosity_profile(verbosity_profile)
+        .build()
+        .init()
+        .context("init config")?;
+    let (mut process, stdout_handle) = start_gateway_with_logs(&config_handle).await?;
+    let http_port = config_handle.http_port();
+
+    let forward = super::jet_fwd::websocket(&format!(
+        "ws://127.0.0.1:{http_port}/jet/fwd/tcp/{}?token={token}",
+        super::jet_fwd::SESSION_ID
+    ))
+    .await?;
+    let (_forwarded, _) = target.accept().await?;
+    let clean_path = super::clean_path::session_stream(http_port, &token).await?;
+    let (_clean, _) = target.accept().await?;
+    drop((forward, clean_path));
+
+    let _ = process.start_kill();
+    let logs = stdout_handle.await.context("wait for stdout collection")?.join("");
+    assert!(logs.contains(super::jet_fwd::SESSION_ID), "no session in the logs");
+    let (claims, _) = token.rsplit_once('.').expect("claims");
+    let lines = logs.lines().filter(|line| line.contains(claims)).collect::<Vec<_>>();
+    assert!(lines.is_empty(), "the token is in the logs: {lines:#?}");
+    Ok(())
+}
