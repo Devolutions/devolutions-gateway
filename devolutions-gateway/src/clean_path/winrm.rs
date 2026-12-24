@@ -14,12 +14,10 @@ use ironwmi_server::{CredSspService, KerberosService, ServerConfig};
 use ironwmi_tokio::{AuthPackage, Credentials, WinRmConnector};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
-
+use tokio::sync::{Notify, OnceCell};
 use uuid::Uuid;
 
 use super::credentials::MappedCredentials;
-use tokio::sync::{Notify, OnceCell};
-
 use super::session_end::unless_login_is_late;
 use super::session_kdc::SessionKdc;
 use super::sspi_acceptor::InProcessKdc;
@@ -308,6 +306,9 @@ mod tests {
     // oracle: mutant without a limit on the login of the client
     #[tokio::test(start_paused = true)]
     async fn a_client_has_to_log_in_but_may_then_stay_idle() {
+        // Another test may be generating the certificate, and the paused clock would not wait for it.
+        credssp_service().await.expect("CredSSP service");
+
         for logs_in in [false, true] {
             let injection = WinRmInjection {
                 credentials: MappedCredentials::for_test("proxy", "secret"),
