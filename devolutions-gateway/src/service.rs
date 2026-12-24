@@ -51,7 +51,6 @@ impl GatewayService {
         info!(version = env!("CARGO_PKG_VERSION"));
 
         let conf_file = conf_handle.get_conf_file();
-        trace!(?conf_file);
 
         devolutions_gateway::plugin_manager::load_plugins(&conf).context("failed to load plugins")?;
 

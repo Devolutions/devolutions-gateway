@@ -34,13 +34,13 @@ use super::preflight::start_gateway_with_logs;
 const END: Duration = Duration::from_secs(25);
 
 #[derive(Clone, Copy, Debug)]
-enum Route {
+pub(super) enum Route {
     Forward,
     CleanPath,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Protocol {
+pub(super) enum Protocol {
     Ssh,
     Tds,
     Ldap,
@@ -51,7 +51,7 @@ enum Protocol {
     Msrpc,
 }
 
-const PROTOCOLS: [Protocol; 7] = [
+pub(super) const PROTOCOLS: [Protocol; 7] = [
     Protocol::Ssh,
     Protocol::Tds,
     Protocol::Ldap,
@@ -62,7 +62,7 @@ const PROTOCOLS: [Protocol; 7] = [
 ];
 
 /// A client logged in through the Gateway, whose `request` waits for the target.
-struct LoggedIn {
+pub(super) struct LoggedIn {
     request: tokio::task::JoinHandle<()>,
 }
 
@@ -86,7 +86,7 @@ impl Protocol {
     }
 
     /// Starts a server for the protocol; it runs until the returned value is dropped.
-    async fn target(self) -> anyhow::Result<(u16, Box<dyn Any>)> {
+    pub(super) async fn target(self) -> anyhow::Result<(u16, Box<dyn Any>)> {
         Ok(match self {
             Self::Ssh => {
                 let target = SshTarget::start().await?;
@@ -116,7 +116,7 @@ impl Protocol {
     }
 
     /// Logs in over `stream` and makes a request, silences `target`, then makes another one.
-    async fn log_in(self, stream: tokio::io::DuplexStream, target: &Relay) -> anyhow::Result<LoggedIn> {
+    pub(super) async fn log_in(self, stream: tokio::io::DuplexStream, target: &Relay) -> anyhow::Result<LoggedIn> {
         let request = match self {
             Self::Ssh => {
                 let config = ironssh_tokio::Config::new(
@@ -205,7 +205,7 @@ impl Protocol {
 
 /// Stands between two sides: it can silence the one it connects to, such as a target, and counts the connections
 /// that the other one, such as the Gateway, holds open.
-struct Relay {
+pub(super) struct Relay {
     address: SocketAddr,
     silent: watch::Sender<bool>,
     cut: watch::Sender<Option<Cut>>,
@@ -214,7 +214,7 @@ struct Relay {
 }
 
 impl Relay {
-    async fn start(target: u16) -> anyhow::Result<Self> {
+    pub(super) async fn start(target: u16) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let silent = watch::Sender::new(false);
@@ -347,7 +347,7 @@ async fn wait_for_end(http_port: u16, target: &Relay) -> anyhow::Result<()> {
 /// Opens a session with injection to `target` over `route`.
 ///
 /// The WebSocket goes to `ws_port`: that of the Gateway, or of a [`Relay`] to it.
-async fn connect(
+pub(super) async fn connect(
     http_port: u16,
     ws_port: u16,
     route: Route,

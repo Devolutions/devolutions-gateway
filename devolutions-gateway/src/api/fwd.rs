@@ -650,8 +650,6 @@ async fn fwd_http(
     // <METHOD> <TARGET>
     let request_target = REQUEST_TARGET_PARAM.extract(&mut query_params, request.headers_mut())?;
 
-    debug!(%request_target, %dangerous_tls, "HTTP forwarding request");
-
     // 2. Compute the target URI from the Request-Target parameter and the token claim.
 
     // <TARGET>
@@ -692,7 +690,17 @@ async fn fwd_http(
         // 4.b Open a WebSocket connection to the target.
 
         let request = axum::http::Request::from_parts(parts, ());
-        let request_uri = request.uri().clone();
+        // The query of the URL may hold a token.
+        let request_url = format!(
+            "{}://{}{}",
+            request.uri().scheme_str().unwrap_or_default(),
+            request
+                .uri()
+                .authority()
+                .map(|authority| authority.as_str())
+                .unwrap_or_default(),
+            request.uri().path(),
+        );
 
         let tls_connector = if dangerous_tls {
             Some(DANGEROUS_TLS_CONNECTOR.clone())
@@ -717,7 +725,7 @@ async fn fwd_http(
             Duration::from_secs(conf.debug.ws_keep_alive_interval),
         );
 
-        debug!(?server_ws_response, %dangerous_tls, "Connected to target server");
+        debug!(status = %server_ws_response.status(), %dangerous_tls, "Connected to target server");
 
         // 4.c Start WebSocket forwarding.
 
@@ -735,7 +743,7 @@ async fn fwd_http(
             let client_addr = source_addr;
 
             async move {
-                info!(target = %request_uri, "WebSocket-WebSocket forwarding");
+                info!(target = %request_url, "WebSocket-WebSocket forwarding");
 
                 let info = SessionInfo::builder()
                     .id(claims.jet_aid)
@@ -786,16 +794,24 @@ async fn fwd_http(
         let request = axum::http::Request::from_parts(parts, body);
         let request = reqwest::Request::try_from(request).map_err(HttpError::internal().err())?;
 
-        debug!(?request);
-
-        info!(target = %request.url(), %dangerous_tls, "Forward HTTP request");
+        // The query of the URL may hold a token.
+        info!(
+            method = %request.method(),
+            target = %&request.url()[..url::Position::AfterPath],
+            %dangerous_tls,
+            "Forward HTTP request"
+        );
 
         let client = if dangerous_tls { &*DANGEROUS_CLIENT } else { &*CLIENT };
 
-        let response = client.execute(request).await.map_err(HttpError::bad_gateway().err())?;
+        let response = client
+            .execute(request)
+            .await
+            .map_err(|error| HttpError::bad_gateway().err()(error.without_url()))?;
 
-        if let Err(error) = response.error_for_status_ref() {
-            info!(%error, host = claims.target_host.host(), "Service responded with a failure HTTP status code");
+        let status = response.status();
+        if status.is_client_error() || status.is_server_error() {
+            info!(%status, host = claims.target_host.host(), "Service responded with a failure HTTP status code");
         }
 
         // 4.b Convert the response into the expected type and return it.

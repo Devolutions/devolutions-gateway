@@ -10,8 +10,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 use devolutions_gateway_task::{ShutdownSignal, Task};
 use tokio::fs;
 use tokio::time::{Duration, sleep};
+use tracing::{Level, Metadata};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -58,6 +60,33 @@ impl<'a, C: StaticLogConfig> LogPathCfg<'a, C> {
     }
 }
 
+/// Whether the records of `metadata` never hold login data, such as passwords, tokens and login messages.
+///
+/// It applies whatever the filtering directives are: they come from support instructions, and a log leaves the
+/// machine with the support request.
+fn may_log(metadata: &Metadata<'_>) -> bool {
+    let is_in = |module: &str| {
+        metadata
+            .target()
+            .strip_prefix(module)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    };
+    let level = *metadata.level();
+
+    if is_in("sspi") {
+        // The spans hold arguments, and the `return` events hold results.
+        let is_message = metadata.is_event() && metadata.fields().field("return").is_none();
+        level <= Level::INFO || (level == Level::DEBUG && is_message)
+    } else if is_in("ironrdp_connector::credssp") || is_in("ironrdp_acceptor::credssp") || is_in("ngrok") {
+        level <= Level::INFO
+    } else if is_in("tungstenite") {
+        // Whole messages, and the headers of requests.
+        level <= Level::DEBUG
+    } else {
+        true
+    }
+}
+
 pub fn init<C: StaticLogConfig>(
     path: &Utf8Path,
     log_filter: &str,
@@ -91,6 +120,7 @@ pub fn init<C: StaticLogConfig>(
         .with(file_layer)
         .with(stdio_layer)
         .with(env_filter)
+        .with(filter_fn(may_log))
         .init();
 
     Ok(LoggerGuard {
@@ -272,4 +302,62 @@ async fn log_deleter_task<C: StaticLogConfig>(
     debug!("Task terminated");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Output {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().expect("not poisoned").write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tracing::instrument(target = "sspi::ntlm", level = "debug", ret)]
+    fn call(argument: &str) -> &'static str {
+        info!("The span of the caller holds its argument");
+        "secret 3"
+    }
+
+    // oracle: reference the records of the `sspi`, `ironrdp-connector`, `ironrdp-acceptor`, `ngrok` and `tungstenite` crates
+    #[test]
+    fn login_data_is_left_out_whatever_the_directives_are() {
+        let output = Output::default();
+        let writer = output.clone();
+        let directives =
+            "trace,sspi=trace,ironrdp_connector=trace,ironrdp_acceptor=trace,ngrok=trace,tungstenite=trace";
+        let subscriber = tracing_subscriber::registry()
+            .with(fmt::layer().with_ansi(false).with_writer(move || writer.clone()))
+            .with(EnvFilter::new(directives))
+            .with(filter_fn(may_log));
+
+        tracing::subscriber::with_default(subscriber, || {
+            trace!(target: "sspi::ntlm", "secret 1");
+            call("secret 2");
+            debug!(target: "ironrdp_connector::credssp", "secret 4");
+            debug!(target: "ironrdp_acceptor::credssp", "secret 5");
+            debug!(target: "ngrok::internals::raw_session", "secret 6");
+            trace!(target: "tungstenite::protocol", "secret 7");
+
+            debug!(target: "sspi::ntlm", "kept 1");
+            debug!(target: "ironrdp_connector::connection", "kept 2");
+            info!(target: "ngrok", "kept 3");
+            debug!(target: "tungstenite::protocol", "kept 4");
+            trace!(target: "sspi_other", "kept 5");
+        });
+
+        let output = String::from_utf8(output.0.lock().expect("not poisoned").clone()).expect("UTF-8");
+        assert!(!output.contains("secret"), "{output}");
+        assert_eq!(output.matches("kept").count(), 5, "{output}");
+    }
 }

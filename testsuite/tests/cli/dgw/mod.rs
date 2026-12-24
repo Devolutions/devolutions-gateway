@@ -8,6 +8,7 @@ mod jet_fwd;
 mod jrec_push;
 mod kdc_proxy;
 pub(crate) mod last_bytes;
+mod login_log;
 mod preflight;
 mod recording_search;
 mod session_end;

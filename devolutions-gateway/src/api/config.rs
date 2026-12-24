@@ -34,7 +34,7 @@ async fn patch_config(
     State(DgwState { conf_handle, .. }): State<DgwState>,
     Json(patch): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<(), HttpError> {
-    trace!(?patch, "received JSON config patch");
+    trace!(keys = ?patch.keys().collect::<Vec<_>>(), "Received JSON config patch");
 
     if !patch.iter().all(|(key, _)| KEY_ALLOWLIST.contains(&key.as_str())) {
         return Err(HttpError::bad_request().msg("patch request contains a key that is not allowed"));

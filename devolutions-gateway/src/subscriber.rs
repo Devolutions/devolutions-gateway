@@ -106,6 +106,8 @@ pub async fn send_message(
             .json(message)
             .send()
             .await
+            // The query of the URL may hold a token.
+            .map_err(|error| error.without_url())
             .context("failed to post message at the subscriber URL")
             .map_err(backoff::Error::permanent)?;
 
@@ -253,7 +255,7 @@ async fn subscriber_task(
                 };
 
                 if let Some(subscriber) = conf.subscriber.clone() {
-                    debug!(?msg, %subscriber.url, "Send message");
+                    debug!(?msg, subscriber.host = subscriber.url.host_str(), "Send message");
 
                     let proxy_conf = conf.proxy.clone();
                     ChildTask::spawn(async move {
@@ -276,7 +278,7 @@ async fn subscriber_task(
         debug!("Task is stopping; notify the subscriber that there is no session running anymore");
 
         let msg = Message::session_list(Vec::new());
-        debug!(?msg, %subscriber.url, "Send message");
+        debug!(?msg, subscriber.host = subscriber.url.host_str(), "Send message");
 
         if let Err(error) = send_message(&subscriber, &msg, &conf.proxy).await {
             warn!(error = format!("{error:#}"), "Couldn't send message to the subscriber");

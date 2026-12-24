@@ -2143,11 +2143,15 @@ async fn winrm_injection_accepts_credssp_with_the_proxy_credential() -> anyhow::
 // thread of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn winrm_injection_accepts_credssp_with_kerberos_from_the_gateway_kdc() -> anyhow::Result<()> {
+    let (config_handle, _process) = start_gateway().await?;
+    winrm_queries_with_credssp_and_kerberos(config_handle.http_port()).await
+}
+
+/// Queries a target over CredSSP, with Kerberos tickets from the Gateway's KDC.
+pub(super) async fn winrm_queries_with_credssp_and_kerberos(http_port: u16) -> anyhow::Result<()> {
     const PROXY_PRINCIPAL: &str = "proxy-user@PROXY.TEST";
 
     let target = WinRmTarget::start(None).await?;
-    let (config_handle, _process) = start_gateway().await?;
-    let http_port = config_handle.http_port();
     // The client's Negotiate tries Kerberos for a host name only, not for an address.
     let jti = uuid::Uuid::new_v4();
     let token = association_token_with_jti(&format!("localhost:{}", target.address.port()), "winrm-http", jti);
@@ -3822,6 +3826,12 @@ fn ntlm_negotiate_ts_request() -> Vec<u8> {
 // oracle: spec [MS-CSSP] 3.1.5
 #[tokio::test]
 async fn rdp_injection_over_tcp_logs_in_on_both_sides() -> anyhow::Result<()> {
+    let (config, _gateway) = start_gateway().await?;
+    rdp_logins_over_tcp(&config).await
+}
+
+/// Starts the logins of both sides of an RDP session with credential injection, up to the first NTLM message of each.
+pub(super) async fn rdp_logins_over_tcp(config: &DgwConfigHandle) -> anyhow::Result<()> {
     /// Reads one TSRequest and returns whether it carries an NTLM message of type `kind`.
     async fn reads_ntlm(kind: u8, mut stream: impl tokio::io::AsyncRead + Unpin) -> anyhow::Result<bool> {
         let mut received = vec![0; 4096];
@@ -3845,7 +3855,6 @@ async fn rdp_injection_over_tcp_logs_in_on_both_sides() -> anyhow::Result<()> {
         let negotiates = reads_ntlm(1, &mut tls).await?;
         anyhow::Ok((negotiates, tls))
     });
-    let (config, _gateway) = start_gateway().await?;
     provision_target(config.http_port(), &token, ("user", TARGET_PASSWORD), None).await?;
 
     let mut client = TcpStream::connect(("127.0.0.1", config.tcp_port())).await?;

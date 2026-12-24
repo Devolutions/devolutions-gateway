@@ -74,6 +74,9 @@ pub struct DgwConfig {
     disable_token_validation: bool,
     #[builder(default = VerbosityProfile::DEFAULT)]
     verbosity_profile: VerbosityProfile,
+    /// Filtering directives added to those of the verbosity profile.
+    #[builder(default, setter(into))]
+    log_directives: Option<String>,
     /// Enable unstable features.
     #[builder(default = false)]
     enable_unstable: bool,
@@ -116,6 +119,7 @@ impl DgwConfigHandle {
             http_port,
             disable_token_validation,
             verbosity_profile,
+            log_directives,
             enable_unstable,
             recording_path,
             agent_tunnel,
@@ -178,6 +182,15 @@ impl DgwConfigHandle {
             })
             .unwrap_or_default();
 
+        let log_directives_json = log_directives
+            .map(|directives| {
+                format!(
+                    r#"
+        "log_directives": "{directives}","#
+                )
+            })
+            .unwrap_or_default();
+
         let hostname_json = hostname
             .map(|hostname| {
                 format!(
@@ -206,7 +219,7 @@ impl DgwConfigHandle {
         }}
     ],
     "VerbosityProfile": "{verbosity_profile}",
-    "__debug__": {{
+    "__debug__": {{{log_directives_json}
         "disable_token_validation": {disable_token_validation},
         "enable_unstable": {enable_unstable}
     }}{recording_path_json}{agent_tunnel_json}{subscriber_json}{proxy_json}

@@ -42,8 +42,8 @@ async fn kdc_proxy(
 
     let kdc_proxy_message = KdcProxyMessage::from_raw(&body).map_err(HttpError::bad_request().err())?;
 
-    trace!(?kdc_proxy_message, "Received KDC message");
     debug!(
+        length = kdc_proxy_message.kerb_message.0.0.len(),
         ?kdc_proxy_message.target_domain,
         ?kdc_proxy_message.dclocator_hint,
         "KDC message",
@@ -139,7 +139,7 @@ async fn forward_to_real_kdc(
     let reply = KdcProxyMessage::from_raw_kerb_message(&kdc_reply_bytes)
         .map_err(HttpError::internal().with_msg("couldn't create KDC proxy reply").err())?;
 
-    trace!(?reply, "Sending back KDC reply");
+    trace!(length = reply.kerb_message.0.0.len(), "Sending back KDC reply");
 
     reply.to_vec().map_err(HttpError::internal().err())
 }
