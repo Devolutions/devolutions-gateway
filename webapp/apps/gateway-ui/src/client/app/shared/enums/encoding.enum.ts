@@ -6,6 +6,10 @@ enum Encoding {
   Hextile = 'hextile',
   Tight = 'tight',
   TightPng = 'tight-png',
+  ZRLE = 'zrle',
+  ZlibHex = 'zlibhex',
+  RRE = 'rre',
+  CoRRE = 'corre',
 }
 
 namespace Encoding {
