@@ -41,6 +41,27 @@ pub fn handle(
     }
 }
 
+/// Like [`handle`], but the returned handle waits for the closing handshake.
+///
+/// A connection that is closed with unread data is reset, and the client may then lose the last bytes it
+/// was sent, the close frame included.
+pub fn handle_with_closing_handshake(
+    ws: WebSocket,
+    shutdown_signal: impl transport::KeepAliveShutdown,
+    keep_alive_interval: time::Duration,
+) -> (
+    impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    ClosingHandshakeHandle,
+) {
+    let (ws, sentinel) = with_sentinel(ws, shutdown_signal, keep_alive_interval);
+    let close_handle = ClosingHandshakeHandle {
+        sentinel,
+        ws: ws.shared(),
+    };
+
+    (websocket_compat(ws, ReceivedClose::default()), close_handle)
+}
+
 /// Like [`handle`], but drops the text messages instead of reading their bytes.
 pub fn handle_binary(
     ws: WebSocket,
@@ -79,10 +100,10 @@ pub fn handle_messages(
     + Unpin
     + Send
     + 'static,
-    MessageCloseHandle,
+    ClosingHandshakeHandle,
 ) {
     let (ws, sentinel) = with_sentinel(ws, shutdown_signal, keep_alive_interval);
-    let close_handle = MessageCloseHandle {
+    let close_handle = ClosingHandshakeHandle {
         sentinel,
         ws: ws.shared(),
     };
@@ -105,12 +126,12 @@ pub fn handle_messages(
 }
 
 /// Retains the WebSocket until the closing exchange completes or its drain deadline expires.
-pub struct MessageCloseHandle {
+pub struct ClosingHandshakeHandle {
     sentinel: transport::CloseWebSocketHandle,
     ws: transport::Shared<WebSocket>,
 }
 
-impl MessageCloseHandle {
+impl ClosingHandshakeHandle {
     pub async fn normal_close(self) {
         self.sentinel.normal_close().await;
         wait_for_close(self.ws, time::Duration::from_secs(5)).await;

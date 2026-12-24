@@ -9,12 +9,14 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use futures_util::future::join_all;
+use futures_util::{SinkExt as _, StreamExt as _};
 use rstest::rstest;
 use testsuite::dgw_config::DgwConfig;
 use testsuite::loopback;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::Message;
 
 use super::clean_path::{
     LdapTarget, MsrpcTarget, PROXY_PASSWORD, PROXY_USERNAME, SmbTarget, SshTarget, TARGET_PASSWORD, TIMEOUT, TdsTarget,
@@ -570,5 +572,33 @@ async fn an_rpc_call_fails_when_the_target_does_not_answer_the_bind(
         answer.context("the call still waits")?.is_err(),
         "a silent target answered"
     );
+    Ok(())
+}
+
+// oracle: RFC 6455 §7.4.1: 1011 tells the client that the server failed; a reset connection tells nothing
+#[tokio::test]
+async fn an_rdp_client_that_is_still_sending_learns_why_the_gateway_closes() -> anyhow::Result<()> {
+    let (config, _gateway) = start_gateway().await?;
+    let stream = loopback::connect(config.http_port()).await?;
+    let url = format!("ws://127.0.0.1:{}/jet/rdp", config.http_port());
+    let (mut ws, _) = tokio::time::timeout(TIMEOUT, tokio_tungstenite::client_async(url, stream)).await??;
+
+    // The first message is no RDCleanPath request; the others are still unread when the Gateway gives up.
+    for _ in 0..16 {
+        ws.feed(Message::Binary(vec![0xFF; 16 * 1024].into())).await?;
+    }
+    ws.flush().await?;
+    // The end of the connection arrives before the client reads.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let close = loop {
+        let message = tokio::time::timeout(TIMEOUT, ws.next())
+            .await?
+            .context("no close frame")??;
+        if let Message::Close(frame) = message {
+            break frame.context("no close code")?;
+        }
+    };
+    assert_eq!(u16::from(close.code), 1011);
     Ok(())
 }
