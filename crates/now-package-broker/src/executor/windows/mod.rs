@@ -598,7 +598,11 @@ fn run_plan(
     // UNTESTED: Elevated plans pass this environment to every process they create.
     // Tests can't obtain an elevated token, and a call that passed `ChildEnvironment::User` would run an elevated process with the user's environment, or fail in `create_process`; check that each `create_process` call below passes `child_env`.
     let elevated_env = if requires_elevation {
-        Some(ElevatedEnvironment::create(None, requester.lookup())?)
+        let mut environment = ElevatedEnvironment::create(None, requester.lookup())?;
+        if executable_is(&ctx.command, "winget.exe") {
+            environment.set_var("NO_COLOR", "1");
+        }
+        Some(environment)
     } else {
         None
     };
@@ -924,7 +928,7 @@ fn prepare_main_command_in(
     }
 
     if executable_is(command, "winget.exe") {
-        return prepare_winget_script(command, temp_dir, user_env, requires_elevation);
+        return prepare_winget_command(command, temp_dir, user_env, requires_elevation);
     }
 
     if executable_is(command, "choco.exe") {
@@ -1323,17 +1327,12 @@ fn powershell_inline_command(script: &str) -> String {
     format!("{POWERSHELL_UTF8_ENCODING_PREAMBLE}\r\n$global:LASTEXITCODE = 1\r\n{script}\r\nexit $LASTEXITCODE")
 }
 
-fn prepare_winget_script(
+fn prepare_winget_command(
     command: &[String],
     temp_dir: Option<&Path>,
     user_env: Option<&UserEnv<'_>>,
     requires_elevation: bool,
 ) -> anyhow::Result<PreparedCommand> {
-    let mut script = String::new();
-    script.push_str("@echo off\r\n");
-    script.push_str(BATCH_UTF8_PREAMBLE);
-    script.push_str("\r\nset \"NO_COLOR=1\"\r\nset \"ERRORLEVEL=\"\r\n");
-
     let (executable, args) = command.split_first().context("empty WinGet command")?;
     let (executable, exe_guard) = user_env.map_or_else(
         || Ok((executable.clone(), None)),
@@ -1341,6 +1340,20 @@ fn prepare_winget_script(
             resolve_winget_executable(env, requires_elevation).map(|(path, guard)| (path.display().to_string(), guard))
         },
     )?;
+    // A launcher started with the private profile can fail to start App Installer with access denied.
+    // Launch the pinned executable itself and pass the private environment to it as before.
+    if requires_elevation {
+        crate::command_builder::validate_batch_arguments("WinGet", args)?;
+        let mut prepared = PreparedCommand::raw(command);
+        prepared.command[0] = executable;
+        return Ok(prepared.with_exe_guard(exe_guard));
+    }
+
+    let mut script = String::new();
+    script.push_str("@echo off\r\n");
+    script.push_str(BATCH_UTF8_PREAMBLE);
+    script.push_str("\r\nset \"NO_COLOR=1\"\r\nset \"ERRORLEVEL=\"\r\n");
+
     append_batch_executable(&mut script, &executable)?;
     for arg in args {
         script.push(' ');
@@ -2239,7 +2252,7 @@ fn append_batch_set_value(script: &mut String, name: &str, value: &str) -> anyho
 struct PreparedCommand {
     command: Vec<String>,
     _script: Option<TmpFileGuard>,
-    /// Keeps a verified elevated executable embedded in the generated script locked
+    /// Keeps the verified elevated executable locked
     /// against modification and replacement until the command has finished running.
     _exe_guard: Option<policy_security::VerifiedExecutable>,
     /// A folder the command uses, removed once the command has finished running.
@@ -3325,7 +3338,7 @@ mod tests {
     #[test]
     fn winget_batch_preserves_exit_with_inherited_errorlevel() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let command = super::prepare_winget_script(&manager_exit_probe(), Some(temp_dir.path()), None, false)
+        let command = super::prepare_winget_command(&manager_exit_probe(), Some(temp_dir.path()), None, false)
             .expect("prepare WinGet batch");
         assert_batch_preserves_manager_exit(&command);
     }
@@ -3336,7 +3349,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let missing = temp_dir.path().join("missing-winget.exe");
         let command =
-            super::prepare_winget_script(&[missing.display().to_string()], Some(temp_dir.path()), None, false)
+            super::prepare_winget_command(&[missing.display().to_string()], Some(temp_dir.path()), None, false)
                 .expect("prepare WinGet batch");
         let output = std::process::Command::new(&command.args()[0])
             .args(&command.args()[1..])
@@ -3450,6 +3463,62 @@ mod tests {
         )
         .expect("prepare Chocolatey batch");
         assert_batch_preserves_manager_exit(&command);
+    }
+
+    // oracle: regression #2325
+    #[test]
+    fn elevated_winget_starts_without_an_intermediate_launcher() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let command = [r"C:\Program Files\WindowsApps\AppInstaller\winget.exe", "--version"].map(str::to_owned);
+        let prepared = prepare_main_command_in(&command, Some(temp_dir.path()), None, true).expect("prepare WinGet");
+        assert_eq!(prepared.args(), command);
+    }
+
+    // oracle: mutant direct launch omits the broker's argument validation
+    #[test]
+    fn elevated_winget_rejects_batch_metacharacters_without_a_shell() {
+        let command = ["winget.exe", "install", "--id", "Vendor&Package"].map(str::to_owned);
+        assert!(prepare_main_command_in(&command, None, None, true).is_err());
+    }
+
+    // oracle: regression #2325
+    #[test]
+    #[ignore = "requires LocalSystem and a logged-on administrator with App Installer and the WinGet alias"]
+    fn service_launches_elevated_winget_with_a_private_profile() {
+        use win_api_wrappers::security::privilege;
+        use win_api_wrappers::token::Token;
+        use win_api_wrappers::wts;
+
+        assert!(super::detect_running_as_system(), "this test must run as LocalSystem");
+        let mut ctx = plan_context(&["winget.exe", "--version"], Elevation::Elevated);
+        ctx.session_id = wts::get_sessions()
+            .expect("enumerate sessions")
+            .iter()
+            .find(|session| session.session_id != 0 && session.state == wts::WTSConnectState::Active)
+            .map(|session| session.session_id)
+            .expect("no user is logged on to an active session");
+        ctx.user_sid = {
+            let _privileges = super::SharedPrivileges::acquire(&[privilege::SE_TCB_NAME]).expect("enable TCB");
+            Token::for_session(ctx.session_id)
+                .expect("query the session's user token")
+                .sid_and_attributes()
+                .expect("query the session's user")
+                .sid
+        };
+        ctx.elevated_account = ElevatedAccount::RequesterLinkedToken;
+        ctx.token_elevation_check = TokenElevationCheck::Exact;
+        ctx.capture_output = true;
+
+        let version = super::execute_as_system(&ctx, None).expect("run WinGet");
+        assert_eq!(version.exit_code, 0, "{}", version.stdout);
+        assert!(version.stdout.trim().starts_with('v'));
+
+        // The direct launch no longer runs chcp. Check captured output beyond ASCII as well.
+        let invalid_option = "--Grüße-東京";
+        ctx.command[1] = invalid_option.to_owned();
+        let error = super::execute_as_system(&ctx, None).expect("run WinGet with an invalid option");
+        assert_eq!(error.exit_code.cast_unsigned(), 0x8A15_0002, "{}", error.stdout);
+        assert!(error.stdout.contains(invalid_option), "{}", error.stdout);
     }
 
     #[test]

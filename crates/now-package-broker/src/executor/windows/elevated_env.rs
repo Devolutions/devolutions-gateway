@@ -104,7 +104,6 @@ impl ElevatedEnvironment {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(super) fn set_var(&mut self, name: &str, value: &str) {
         set_var(&mut self.vars, name, value);
     }

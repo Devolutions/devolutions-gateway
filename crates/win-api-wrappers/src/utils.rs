@@ -255,9 +255,8 @@ impl CommandLine {
                 while let Some(c) = chars.next() {
                     match c {
                         '\\' => {
-                            if chars.peek().is_some() {
-                                backslashes += 1
-                            } else {
+                            backslashes += 1;
+                            if chars.peek().is_none() {
                                 std::iter::repeat_n('\\', backslashes * 2).for_each(|x| command_line.push(x));
 
                                 backslashes = 0;
@@ -924,4 +923,24 @@ pub fn nul_slice_wide_str(slice: &[u16]) -> &[u16] {
 #[expect(clippy::cast_possible_truncation)]
 pub(crate) const fn u32size_of<T>() -> u32 {
     size_of::<T>() as u32
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use rstest::rstest;
+
+    use super::CommandLine;
+
+    // oracle: property round-trip
+    #[rstest]
+    #[case::no_spaces(r"C:\Tools\")]
+    #[case::no_trailing_separator(r"C:\Program Files\Editor")]
+    #[case::one_separator(r"C:\Program Files\Editor\")]
+    #[case::two_separators(r"C:\Program Files\Editor\\")]
+    #[case::unicode(r"C:\Grüße 東京\Editor\\\")]
+    fn preserves_separators_before_the_next_argument(#[case] path: &str) {
+        let args = ["setup.exe", "--location", path, "--silent"].map(str::to_owned);
+        let line = CommandLine::new(args.to_vec()).to_command_line();
+        assert_eq!(CommandLine::from_command_line(&line).args().as_slice(), args);
+    }
 }
