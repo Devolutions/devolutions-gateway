@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
+import { AfterViewInit, Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
@@ -17,6 +17,7 @@ import {
   ardControlStateCallback,
   ardCurtainFailedCallback,
   ardHideCurtain,
+  ardMagnify,
   ardOnlyInputEncryption,
   ardQualityMode,
   ardShowCurtain,
@@ -74,6 +75,13 @@ const ArdPendingTimeoutMs = 10_000;
 // Each resize under scale to fit renegotiates the server scale factor, so a window drag sends only its final size.
 const ViewportResizeDebounceMs = 100;
 
+type PinchPhase = 'start' | 'move' | 'end';
+
+interface PinchZoomDetail {
+  phase: PinchPhase;
+  scaleFactor: number;
+}
+
 const Utf8Encoder = new TextEncoder();
 
 const CurtainFailureMessages: Record<ArdCurtainFailure, string> = {
@@ -91,7 +99,7 @@ const CurtainFailureMessages: Record<ArdCurtainFailure, string> = {
 })
 export class WebClientArdComponent
   extends DesktopWebClientBaseComponent<ArdFormDataInput>
-  implements OnInit, OnDestroy
+  implements OnInit, AfterViewInit, OnDestroy
 {
   backendRef = Backend;
 
@@ -149,6 +157,8 @@ export class WebClientArdComponent
   private viewportResizeObserver: ResizeObserver | undefined;
   private readonly viewportWatch = new AbortController();
 
+  private removePinchZoomEventListener: (() => void) | undefined;
+
   constructor(
     protected renderer: Renderer2,
     protected utils: UtilsService,
@@ -167,7 +177,17 @@ export class WebClientArdComponent
     super.ngOnInit();
   }
 
+  ngAfterViewInit(): void {
+    super.ngAfterViewInit();
+    this.removePinchZoomEventListener = this.renderer.listen(
+      this.ironRemoteDesktopElement.nativeElement,
+      'pinch-zoom',
+      (event: Event) => this.onPinchZoom((event as CustomEvent).detail),
+    );
+  }
+
   ngOnDestroy(): void {
+    this.removePinchZoomEventListener?.();
     clearTimeout(this.ardPendingTimeout);
     clearTimeout(this.ardDisplayPendingTimeout);
     this.viewportResizeObserver?.disconnect();
@@ -209,6 +229,20 @@ export class WebClientArdComponent
     this.wheelSpeed = factor;
     if (this.remoteClient) {
       this.remoteClient.invokeExtension(wheelSpeedFactor(factor));
+    }
+  }
+
+  private onPinchZoom({ phase, scaleFactor }: PinchZoomDetail): void {
+    if (!this.remoteClient) {
+      return;
+    }
+
+    try {
+      // The session multiplies the scale by 1 + magnification, so a start or end (scaleFactor 1) sends 0.
+      this.remoteClient.invokeExtension(ardMagnify(scaleFactor - 1, phase));
+    } catch (err) {
+      // Pinch events are high-frequency, so log without a toast per event.
+      console.error(err);
     }
   }
 
