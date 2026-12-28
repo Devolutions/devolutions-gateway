@@ -63,6 +63,8 @@ export interface ArdFormDataInput {
   ardStartMode: ArdControlMode;
   autoClipboard?: boolean;
   ardOnlyInputEncryption: boolean;
+  // Absent when the form does not show the control, which it does only in secure contexts.
+  ardAutomaticPasteboard?: boolean;
 }
 
 export interface TelnetFormDataInput {

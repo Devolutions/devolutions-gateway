@@ -13,6 +13,7 @@ import { EMPTY, from, Observable, of, Subject } from 'rxjs';
 import { catchError, debounceTime, map, switchMap, takeUntil, tap } from 'rxjs/operators';
 import '@devolutions/iron-remote-desktop/iron-remote-desktop.js';
 import {
+  ardAutomaticPasteboard,
   ardControlMode,
   ardControlStateCallback,
   ardCurtainFailedCallback,
@@ -483,7 +484,14 @@ export class WebClientArdComponent
   }
 
   private fetchParameters(formData: ArdFormDataInput): Observable<IronARDConnectionParameters> {
-    const { hostname, ardQualityMode, wheelSpeedFactor = 1, ardOnlyInputEncryption, ardStartMode } = formData;
+    const {
+      hostname,
+      ardQualityMode,
+      wheelSpeedFactor = 1,
+      ardOnlyInputEncryption,
+      ardAutomaticPasteboard = true,
+      ardStartMode,
+    } = formData;
     const extractedData: ExtractedHostnamePort = this.utils.string.extractHostnameAndPort(hostname, DefaultArdPort);
 
     const sessionId: string = uuidv4();
@@ -500,6 +508,7 @@ export class WebClientArdComponent
       wheelSpeedFactor,
       sessionId,
       ardOnlyInputEncryption,
+      ardAutomaticPasteboard,
     };
     return of(connectionParameters);
   }
@@ -528,6 +537,7 @@ export class WebClientArdComponent
     }
 
     configBuilder.withExtension(ardOnlyInputEncryption(connectionParameters.ardOnlyInputEncryption));
+    configBuilder.withExtension(ardAutomaticPasteboard(connectionParameters.ardAutomaticPasteboard));
     configBuilder.withExtension(wheelSpeedFactor(connectionParameters.wheelSpeedFactor));
 
     this.ardStartMode = connectionParameters.ardStartMode;

@@ -55,6 +55,7 @@ export interface IronARDConnectionParameters {
   wheelSpeedFactor: number;
   sessionId?: string;
   ardOnlyInputEncryption: boolean;
+  ardAutomaticPasteboard: boolean;
 }
 
 export interface TelnetConnectionParameters {

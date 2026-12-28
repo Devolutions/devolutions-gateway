@@ -17,6 +17,8 @@ export class ArdFormComponent extends BaseComponent implements OnInit {
 
   showMoreSettings = false;
   showAutoClipboardCheckbox = false;
+  // Browsers expose the clipboard only in secure contexts.
+  readonly showAutomaticPasteboardCheckbox = window.isSecureContext;
 
   constructor() {
     super();

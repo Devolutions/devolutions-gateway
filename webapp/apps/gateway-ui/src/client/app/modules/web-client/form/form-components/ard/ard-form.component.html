@@ -29,6 +29,13 @@
         </div>
       }
 
+      @if (showAutomaticPasteboardCheckbox) {
+        <div class="col-12 gateway-form-group">
+          <web-client-ard-automatic-pasteboard-control [parentForm]="form"
+                                                       [inputFormData]="inputFormData"></web-client-ard-automatic-pasteboard-control>
+        </div>
+      }
+
       <div class="col-12 gateway-form-group">
          <web-client-ard-only-input-encryption-control [parentForm]="form"
                                           [inputFormData]="inputFormData"></web-client-ard-only-input-encryption-control>
