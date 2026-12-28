@@ -88,6 +88,18 @@
     }
   }
 
+  /* add to panelStyleClass and wrap the item template in .select-option-content so the whole option area is hoverable (e.g. for tooltips) */
+  &.full-area-options {
+    .p-select-list-container .p-select-list .p-select-option {
+      padding: 0;
+
+      .select-option-content {
+        flex: 1;
+        padding: $listItemPadding;
+      }
+    }
+  }
+
   /* need to be add to panelStyleClass when in inputgroup, because the hack to simulate a thin line is not necessary */
   &.inputgroup {
     margin-top: 0px;
