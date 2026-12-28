@@ -140,6 +140,7 @@ export class FloatingSessionToolbarComponent implements OnDestroy {
 
   // ── Session actions ───────────────────────────────────────────────────────
   @Input() sessionActions: ToolbarAction[] = [];
+  @Input() specialKeyActions: ToolbarAction[] = [];
 
   /** Session actions grouped by optional `section`, preserving first-seen order. */
   protected get groupedSessionActions(): Array<{ section: string | null; actions: ToolbarAction[] }> {
