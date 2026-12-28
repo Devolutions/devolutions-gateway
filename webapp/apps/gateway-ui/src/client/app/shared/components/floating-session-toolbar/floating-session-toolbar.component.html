@@ -106,6 +106,23 @@
     </div>
   }
 
+  @if (specialKeyActions.length > 0) {
+    <div class="toolbar-divider" aria-hidden="true"></div>
+    <div class="toolbar-btn-section" role="group" aria-label="Special keys">
+      @for (btn of specialKeyActions; track btn.id ?? btn.label) {
+        <button
+          type="button"
+          class="toolbar-button"
+          [attr.aria-label]="btn.label"
+          [disabled]="!btn.enabled()"
+          [title]="btn.tooltip"
+          (click)="btn.action()">
+          <i [class]="btn.icon" aria-hidden="true"></i>
+        </button>
+      }
+    </div>
+  }
+
   @if (select) {
     <div class="toolbar-divider" aria-hidden="true"></div>
     <div class="toolbar-select">

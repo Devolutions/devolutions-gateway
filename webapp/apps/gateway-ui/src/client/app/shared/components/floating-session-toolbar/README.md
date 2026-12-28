@@ -101,7 +101,8 @@ container without consuming layout space.
 | `clipboardActionButtons` | `ClipboardActionButton[]` | `[]` | Action buttons rendered in the dropdown Clipboard section. |
 | `sessionActions` | `ToolbarAction[]` | `[]` | Action buttons rendered in the dropdown above Clipboard, grouped by `section` (heading defaults to **Session**). |
 | `modeToggle` | `ToolbarModeToggle \| null` | `null` | Icon toggle rendered after the screen-mode group. |
-| `select` | `ToolbarSelect \| null` | `null` | Dropdown list rendered after the mode toggle; its button shows the active option, e.g. the shown display. |
+| `specialKeyActions` | `ToolbarAction[]` | `[]` | Icon buttons rendered on the toolbar itself, after the mode toggle. |
+| `select` | `ToolbarSelect \| null` | `null` | Dropdown list rendered after the special-key buttons; its button shows the active option, e.g. the shown display. |
 | `statusBadges` | `ToolbarStatusBadge[]` | `[]` | Read-only icon indicators rendered after the mode toggle and the select. |
 | `sessionInfo` | `ToolbarSessionInfo \| null` | `null` | Data source for the Session info popover default renderer. |
 | `sessionInfoTemplate` | `TemplateRef<ToolbarSessionInfoTemplateContext> \| null` | `null` | Optional custom popover template. When omitted, the default key/value renderer is used. |

@@ -20,6 +20,8 @@ import {
   ardOnlyInputEncryption,
   ardQualityMode,
   ardShowCurtain,
+  ardVendorKeysym,
+  ardVendorKeysymsCallback,
   Backend,
   credentialsCallback,
   displaysCallback,
@@ -37,6 +39,7 @@ import {
 } from '@gateway/modules/web-client/ard/ard-control.model';
 import { buildArdModeToggle, buildArdStatusBadges } from '@gateway/modules/web-client/ard/ard-control-toolbar';
 import { ArdDisplays, buildArdDisplaySelect } from '@gateway/modules/web-client/ard/ard-display';
+import { ArdVendorKeysym, buildArdVendorKeyActions } from '@gateway/modules/web-client/ard/ard-vendor-keysyms';
 import { AnalyticService, ProtocolString } from '@gateway/shared/services/analytic.service';
 import {
   ClipboardActionButton,
@@ -123,6 +126,10 @@ export class WebClientArdComponent
   ardModeToggle: ToolbarModeToggle | null = null;
   ardStatusBadges: ToolbarStatusBadge[] = [];
   ardSessionActions: ToolbarAction[] = [];
+  ardVendorKeyActions: ToolbarAction[] = [];
+
+  // Reported by the session. Empty when the Mac offers none.
+  private ardVendorKeysyms: ArdVendorKeysym[] = [];
 
   // ── ARD displays ──────────────────────────────────────────────────────────
   // UNTESTED: only onArdDisplays() assigns ardDisplays, so the toolbar shows a display active only once the Mac has
@@ -348,11 +355,31 @@ export class WebClientArdComponent
     this.webClientWarning(ArdControlTimedOutMessage);
   }
 
+  private onArdVendorKeysyms(keysyms: ArdVendorKeysym[]): void {
+    this.ardVendorKeysyms = keysyms;
+    this.refreshArdToolbar();
+  }
+
+  private invokeArdVendorKeysym(keysym: ArdVendorKeysym): void {
+    try {
+      this.remoteClient.invokeExtension(ardVendorKeysym(keysym));
+    } catch (err) {
+      this.webClientError(ArdControlRequestFailedMessage);
+      console.error(err);
+    }
+  }
+
   private refreshArdToolbar(): void {
     const state = this.ardControl;
     if (!state) {
       return;
     }
+
+    this.ardVendorKeyActions = buildArdVendorKeyActions(
+      this.ardVendorKeysyms,
+      (keysym) => this.invokeArdVendorKeysym(keysym),
+      () => state.mode !== 'observe',
+    );
     this.ardModeToggle = buildArdModeToggle(state, this.ardPending);
     this.ardStatusBadges = buildArdStatusBadges(state);
 
@@ -534,6 +561,7 @@ export class WebClientArdComponent
     configBuilder.withExtension(ardControlMode(connectionParameters.ardStartMode));
     configBuilder.withExtension(ardControlStateCallback((state) => this.onArdControlState(state)));
     configBuilder.withExtension(ardCurtainFailedCallback((failure) => this.onArdCurtainFailed(failure)));
+    configBuilder.withExtension(ardVendorKeysymsCallback((keysyms) => this.onArdVendorKeysyms(keysyms)));
     configBuilder.withExtension(displaysCallback((displays) => this.onArdDisplays(displays)));
 
     const config = configBuilder.build();

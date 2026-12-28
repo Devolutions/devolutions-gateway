@@ -28,6 +28,7 @@ import {
       [wheelSpeedControl]="wheelSpeedControl"
       [clipboardActionButtons]="actions"
       [sessionActions]="sessionActions"
+      [specialKeyActions]="vendorKeyActions"
       [modeToggle]="modeToggle"
       [select]="displaySelect"
       [statusBadges]="statusBadges"
@@ -45,6 +46,7 @@ import {
 export class ArdToolbarWrapperComponent {
   @Input() actions: ToolbarAction[] = [];
   @Input() sessionActions: ToolbarAction[] = [];
+  @Input() vendorKeyActions: ToolbarAction[] = [];
   @Input() modeToggle: ToolbarModeToggle | null = null;
   @Input() displaySelect: ToolbarSelect | null = null;
   @Input() statusBadges: ToolbarStatusBadge[] = [];
