@@ -4,12 +4,15 @@
     <p-select id="colorFormat"
                 class="full-width-dropdown"
                 appendTo="body"
+                panelStyleClass="full-area-options"
                 formControlName="colorFormat"
                 [options]="colorFormatOptions"
                 pTooltip="{{ getSelectedTooltip() }}">
         <ng-template let-item pTemplate="item">
-            <div pTooltip="{{ item.tooltipText }}" tooltipPosition="right">
-                {{ item.label }}
+            <div class="select-option-content"
+                 pTooltip="{{ item.tooltipText }}"
+                 tooltipPosition="right">
+              {{ item.label }}
             </div>
         </ng-template>
     </p-select>
