@@ -19,6 +19,7 @@ import {
   ardHideCurtain,
   ardOnlyInputEncryption,
   ardQualityMode,
+  ardSecurityType,
   ardShowCurtain,
   Backend,
   credentialsCallback,
@@ -50,6 +51,7 @@ import {
   WheelSpeedControl,
 } from '@shared/components/floating-session-toolbar/models/floating-session-toolbar-config.model';
 import { ArdControlMode, ArdControlModes, DefaultArdStartMode } from '@shared/interfaces/ard-control.interfaces';
+import { DefaultArdSecurityType } from '@shared/interfaces/ard-security.interfaces';
 import { ExtractedHostnamePort } from '@shared/services/utils/string.service';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -483,7 +485,14 @@ export class WebClientArdComponent
   }
 
   private fetchParameters(formData: ArdFormDataInput): Observable<IronARDConnectionParameters> {
-    const { hostname, ardQualityMode, wheelSpeedFactor = 1, ardOnlyInputEncryption, ardStartMode } = formData;
+    const {
+      hostname,
+      ardQualityMode,
+      wheelSpeedFactor = 1,
+      ardOnlyInputEncryption,
+      ardStartMode,
+      ardSecurityType = DefaultArdSecurityType,
+    } = formData;
     const extractedData: ExtractedHostnamePort = this.utils.string.extractHostnameAndPort(hostname, DefaultArdPort);
 
     const sessionId: string = uuidv4();
@@ -497,6 +506,7 @@ export class WebClientArdComponent
       gatewayAddress,
       ardQualityMode,
       ardStartMode,
+      ardSecurityType,
       wheelSpeedFactor,
       sessionId,
       ardOnlyInputEncryption,
@@ -527,6 +537,7 @@ export class WebClientArdComponent
       configBuilder.withExtension(ardQualityMode(connectionParameters.ardQualityMode));
     }
 
+    configBuilder.withExtension(ardSecurityType(connectionParameters.ardSecurityType));
     configBuilder.withExtension(ardOnlyInputEncryption(connectionParameters.ardOnlyInputEncryption));
     configBuilder.withExtension(wheelSpeedFactor(connectionParameters.wheelSpeedFactor));
 

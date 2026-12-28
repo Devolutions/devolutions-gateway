@@ -1,0 +1,19 @@
+<div [formGroup]="parentForm">
+  <label for="ardSecurityType">Security Type</label>
+  <div class="gateway-form-input">
+    <p-select id="ardSecurityType"
+                class="full-width-dropdown"
+                appendTo="body"
+                panelStyleClass="full-area-options"
+                formControlName="ardSecurityType"
+                [options]="ardSecurityTypeOptions"
+                pTooltip="{{ getSelectedTooltip() }}">
+        <ng-template let-item pTemplate="item">
+            <div class="select-option-content"
+                 [pTooltip]="item.tooltipText"
+                 tooltipPosition="right"
+                 appendTo="body">{{ item.label }}</div>
+        </ng-template>
+    </p-select>
+  </div>
+</div>

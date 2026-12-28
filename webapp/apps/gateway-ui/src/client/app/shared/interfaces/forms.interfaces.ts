@@ -3,6 +3,7 @@ import { ScreenSize } from '@shared/enums/screen-size.enum';
 import { ArdQualityMode } from '../enums/ard-quality-mode.enum';
 import { Encoding } from '../enums/encoding.enum';
 import { ArdControlMode } from './ard-control.interfaces';
+import { ArdSecurityType } from './ard-security.interfaces';
 
 export interface HostnameObject {
   hostname: string;
@@ -61,6 +62,7 @@ export interface ArdFormDataInput {
   wheelSpeedFactor: number;
   ardQualityMode: ArdQualityMode;
   ardStartMode: ArdControlMode;
+  ardSecurityType: ArdSecurityType;
   autoClipboard?: boolean;
   ardOnlyInputEncryption: boolean;
 }
