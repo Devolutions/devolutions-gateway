@@ -1,0 +1,15 @@
+<div [formGroup]="parentForm">
+  <div class="gateway-form-input">
+    <p-checkbox
+      formControlName="ardAutomaticPasteboard"
+      inputId="ardAutomaticPasteboard"
+      [binary]="true"
+    ></p-checkbox>
+    <label
+      for="ardAutomaticPasteboard"
+      pTooltip="The Mac sends its clipboard whenever it changes. Turn off to stop receiving it; sending your clipboard to the Mac still works."
+    >
+      Fetch Mac clipboard automatically
+    </label>
+  </div>
+</div>

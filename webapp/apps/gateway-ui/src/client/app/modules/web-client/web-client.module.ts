@@ -36,6 +36,7 @@ import { SharedModule } from '@shared/shared.module';
 import { CheckboxModule } from 'primeng/checkbox';
 import { KeyFilterModule } from 'primeng/keyfilter';
 import { WebClientActiveDirectoryComponent } from './active-directory/web-client-active-directory.component';
+import { ArdAutomaticPasteboardControlComponent } from './form/form-controls/ard-automatic-pasteboard-control/ard-automatic-pasteboard-control.component';
 import { ArdOnlyInputEncryptionComponent } from './form/form-controls/ard-only-input-encryption/ard-only-input-encryption.component';
 import { ArdQualityModeControlComponent } from './form/form-controls/ard-quality-mode-control/ard-quality-mode-control.component';
 import { ArdStartModeControlComponent } from './form/form-controls/ard-start-mode-control/ard-start-mode-control.component';
@@ -120,6 +121,7 @@ const routes: Routes = [
     ArdQualityModeControlComponent,
     ArdStartModeControlComponent,
     ArdOnlyInputEncryptionComponent,
+    ArdAutomaticPasteboardControlComponent,
     TabViewComponent,
     DynamicTabComponent,
     FileControlComponent,
