@@ -34,7 +34,8 @@ A logical session is established when Gateway accepts its association token for 
 
 As long as Gateway would authorize an initial connection or reconnect for that logical session, the same connection must remain possible with credential injection.
 
-When Gateway can no longer authorize any connection or reconnect for that logical session, it must immediately remove all credential-injection material owned by the session.
+When the association token can no longer be accepted, at `exp` plus the clock-skew leeway, Gateway must immediately remove all credential-injection material owned by the session.
+When the reconnection rules refuse the token before that, such as when the `jet_reuse` window has passed or the session was killed, the material may stay in memory until that deadline, but no new connection can check it out.
 
 This DOES NOT mean that the injected credentials should live as long as the logical session continues.
 A session's lifetime is defined by `jet_ttl`, but whether it can establish a connection or reconnection is defined by `jet_reuse` and `exp`.
