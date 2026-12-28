@@ -28,7 +28,7 @@ Invoke-WebRequest -Uri "$WintunBaseUrl/wintun-$WintunVersion.zip" -OutFile $Wint
 Expand-Archive $WintunZipFile -Destination $Scratch -Force
 Move-Item (Join-Path $Scratch "wintun/bin/$WintunArch/wintun.dll") (Join-Path $Destination "wintun.dll") -Force
 
-$Tun2SocksVersion = "v2.5.2"
+$Tun2SocksVersion = "v2.7.0"
 $Tun2SocksArch = @{'x64'='amd64';'arm64'='arm64'}[$Architecture]
 $Tun2SocksBaseUrl = "https://github.com/xjasonlyu/tun2socks/releases/download/$Tun2SocksVersion"
 $Tun2SocksZipFileName = "tun2socks-windows-$Tun2SocksArch.zip"
