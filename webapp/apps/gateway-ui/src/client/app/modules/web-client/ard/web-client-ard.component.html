@@ -11,6 +11,10 @@
 
   <iron-remote-desktop #ironRemoteDesktopElement targetplatform="web" verbose="true" scale="fit" flexcenter="true" [module]="backendRef"></iron-remote-desktop>
 
+  @if (!loading && !currentStatus.isDisabled && remoteStateNotice) {
+    <div class="remote-state-notice" role="status">{{ remoteStateNotice }}</div>
+  }
+
   @if (!loading && !currentStatus.isDisabled) {
     <div class="toolbar-overlay-anchor">
       <ard-toolbar-wrapper
