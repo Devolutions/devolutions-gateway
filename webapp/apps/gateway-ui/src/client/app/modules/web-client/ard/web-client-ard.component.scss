@@ -72,6 +72,32 @@
   font-size: 11px;
 }
 
+.remote-state-notice {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 10;
+  width: max-content;
+  max-width: min(90%, 640px);
+  padding: 20px 32px;
+  border-radius: 12px;
+  border: 2px solid var(--status-warning-text-color);
+  background:
+    linear-gradient(var(--status-warning-bg-color), var(--status-warning-bg-color)),
+    var(--main-body-bg);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  color: var(--status-warning-text-color);
+  font-size: 20px;
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
+
+  :host-context(.light-theme) & {
+    color: #7a4b00;
+  }
+}
+
 .toolbar-overlay-anchor {
   position: absolute;
   inset: 0;

@@ -20,6 +20,8 @@ import {
   ardOnlyInputEncryption,
   ardQualityMode,
   ardShowCurtain,
+  ardStateChangeCallback,
+  ArdStateChange,
   Backend,
   credentialsCallback,
   displaysCallback,
@@ -134,6 +136,9 @@ export class WebClientArdComponent
   private ardDisplayPendingTimeout: ReturnType<typeof setTimeout> | undefined;
   ardDisplaySelect: ToolbarSelect | null = null;
   // ──
+
+  private displaysSleeping = false;
+  private sessionPaused = false;
 
   curtainDialogVisible = false;
   curtainMessage = '';
@@ -400,6 +405,39 @@ export class WebClientArdComponent
     this.webClientWarning(CurtainFailureMessages[failure]);
   }
 
+  private onArdStateChange(event: ArdStateChange): void {
+    switch (event) {
+      case 'closed':
+        this.sessionTerminationMessage = {
+          summary: 'Session closed',
+          detail: 'The remote user ended the session.',
+          severity: 'info',
+        };
+        this.sendTerminateSessionCmd();
+        this.handleSessionTerminated();
+        break;
+      case 'displays-sleeping':
+        this.displaysSleeping = true;
+        break;
+      case 'displays-active':
+        this.displaysSleeping = false;
+        break;
+      case 'paused':
+        this.sessionPaused = true;
+        break;
+      case 'resumed':
+        this.sessionPaused = false;
+        break;
+    }
+  }
+
+  get remoteStateNotice(): string | null {
+    if (this.sessionPaused) {
+      return "The remote user has paused the session. You'll be able to continue when they resume it.";
+    }
+    return this.displaysSleeping ? "The remote display is asleep. You'll see the screen again when it wakes up." : null;
+  }
+
   private onArdControlState(state: ArdControlState): void {
     const previous = this.ardControl;
     const pending = this.ardPending;
@@ -533,6 +571,7 @@ export class WebClientArdComponent
     this.ardStartMode = connectionParameters.ardStartMode;
     configBuilder.withExtension(ardControlMode(connectionParameters.ardStartMode));
     configBuilder.withExtension(ardControlStateCallback((state) => this.onArdControlState(state)));
+    configBuilder.withExtension(ardStateChangeCallback((event) => this.onArdStateChange(event)));
     configBuilder.withExtension(ardCurtainFailedCallback((failure) => this.onArdCurtainFailed(failure)));
     configBuilder.withExtension(displaysCallback((displays) => this.onArdDisplays(displays)));
 
