@@ -1,0 +1,83 @@
+// The dialog is appended outside this component's host, so its parts are styled through the dialog's own class.
+::ng-deep .server-key-prompt-dialog {
+  .p-dialog-header {
+    border-bottom: 1px solid var(--border-secondary-color);
+  }
+
+  .p-dialog-content {
+    padding-top: 12px;
+  }
+
+  .p-dialog-footer {
+    border-top: 1px solid var(--border-secondary-color);
+    padding-top: 12px;
+  }
+
+  .server-key-prompt-title {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 20px;
+    font-weight: 700;
+
+    .dvl-icon {
+      font-size: 28px;
+      color: rgb(var(--base-accent-rgb));
+    }
+
+    &.server-key-prompt-changed .dvl-icon {
+      color: var(--warning-message-border-color);
+    }
+  }
+
+  .server-key-prompt-warning {
+    padding: 10px 12px;
+    border: 1px solid var(--warning-message-border-color);
+    border-radius: 4px;
+    background: var(--warning-message-background-color);
+  }
+
+  .server-key-prompt-actions {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+
+    p-button {
+      flex: 1 1 0;
+    }
+
+    .p-button {
+      width: 100%;
+      white-space: nowrap;
+    }
+
+    .p-button-warn {
+      background: var(--warning-message-border-color);
+      border-color: var(--warning-message-border-color);
+      color: #1b1b1b;
+
+      &:hover:not(.p-disabled):not([disabled]) {
+        background: var(--warning-message-border-color);
+        filter: brightness(0.9);
+      }
+    }
+  }
+
+  .server-key-prompt-body p {
+    margin: 0 0 12px;
+  }
+
+  .server-key-prompt-fingerprint {
+    margin: 0 0 12px;
+
+    dt {
+      font-weight: 700;
+    }
+
+    dd {
+      margin: 0 0 8px;
+      font-family: monospace;
+      word-break: break-all;
+    }
+  }
+}

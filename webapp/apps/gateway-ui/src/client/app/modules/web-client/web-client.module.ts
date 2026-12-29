@@ -6,6 +6,7 @@ import { WebActiveDirectoryComponent } from '@devolutions/web-active-directory-g
 import { ArdToolbarWrapperComponent } from '@gateway/modules/web-client/ard/ard-toolbar-wrapper.component';
 import { WebClientArdComponent } from '@gateway/modules/web-client/ard/web-client-ard.component';
 import { CredentialsPromptComponent } from '@gateway/modules/web-client/credentials-prompt/credentials-prompt.component';
+import { ServerKeyPromptComponent } from '@gateway/modules/web-client/server-key-prompt/server-key-prompt.component';
 import { ActiveDirectoryFormComponent } from '@gateway/modules/web-client/form/form-components/active-directory/active-directory-form.component';
 import { ArdFormComponent } from '@gateway/modules/web-client/form/form-components/ard/ard-form.component';
 import { RdpFormComponent } from '@gateway/modules/web-client/form/form-components/rdp/rdp-form.component';
@@ -80,6 +81,7 @@ const routes: Routes = [
     VncToolbarWrapperComponent,
     WebActiveDirectoryComponent,
     CredentialsPromptComponent,
+    ServerKeyPromptComponent,
     FullScreenAlertsComponent,
   ],
   schemas: [CUSTOM_ELEMENTS_SCHEMA],
