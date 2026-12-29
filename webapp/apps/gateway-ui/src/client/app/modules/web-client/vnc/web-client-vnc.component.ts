@@ -1,4 +1,6 @@
-import { Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
+import { Component, OnDestroy, OnInit, Renderer2, ViewChild } from '@angular/core';
+import { ServerKeyPromptComponent } from '@gateway/modules/web-client/server-key-prompt/server-key-prompt.component';
+import { TrustedServerKeysService } from '@shared/services/trusted-server-keys.service';
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
@@ -21,6 +23,7 @@ import {
   enableExtendedClipboard,
   jpegQualityLevel,
   pixelFormat,
+  serverKeyCallback,
   ultraVirtualDisplay,
   wheelSpeedFactor,
 } from '@devolutions/iron-remote-desktop-vnc';
@@ -58,6 +61,11 @@ export class WebClientVncComponent
   };
   // ──
 
+  @ViewChild(ServerKeyPromptComponent) private serverKeyPrompt: ServerKeyPromptComponent;
+
+  /** Set when the user rejects the server key, so the resulting connection failure reads as that rejection. */
+  private serverKeyRejected = false;
+
   private componentResizeObserverDisconnect?: () => void;
   private dynamicComponentResizeSubscription?: Subscription;
 
@@ -69,6 +77,7 @@ export class WebClientVncComponent
     private webClientService: WebClientService,
     private componentResizeService: ComponentResizeObserverService,
     protected analyticService: AnalyticService,
+    private trustedServerKeys: TrustedServerKeysService,
   ) {
     super(renderer, webSessionService, gatewayAlertMessageService, analyticService);
   }
@@ -219,6 +228,9 @@ export class WebClientVncComponent
         credentialsCallback((requirement) => this.promptCredentials(requirement, connectionParameters.host)),
       )
       .withExtension(
+        serverKeyCallback((key) => this.verifyServerKey(connectionParameters.host, connectionParameters.port, key)),
+      )
+      .withExtension(
         dynamicResizingSupportedCallback(() => {
           this.dynamicResizeSupported = true;
         }),
@@ -261,6 +273,44 @@ export class WebClientVncComponent
         next: (sessionTerminationInfo) => this.handleSessionTerminatedGracefully(sessionTerminationInfo),
         error: (err) => this.handleSessionTerminatedWithError(err),
       });
+  }
+
+  /**
+   * Accepts a registered key silently, and otherwise asks the user whether to trust it and whether to register it.
+   * Keys are registered per host and port, since each server on a machine presents its own.
+   */
+  private async verifyServerKey(
+    host: string,
+    port: number | undefined,
+    key: { sha256: string; thumbprint: string },
+  ): Promise<boolean> {
+    const id = `${host}:${port ?? DefaultVncPort}`;
+    if (this.trustedServerKeys.isTrusted(id, key.sha256)) {
+      return true;
+    }
+
+    const changed = this.trustedServerKeys.get(id) !== undefined;
+    const decision = await this.serverKeyPrompt.request(id, key, changed);
+
+    if (decision === 'register') {
+      this.trustedServerKeys.add(id, key.sha256);
+    }
+    this.serverKeyRejected = decision === 'abort';
+    return decision !== 'abort';
+  }
+
+  protected override handleSessionTerminatedWithError(error: unknown): void {
+    if (!this.serverKeyRejected) {
+      super.handleSessionTerminatedWithError(error);
+      return;
+    }
+
+    this.serverKeyRejected = false;
+    this.sessionTerminationMessage = {
+      summary: 'Server key was rejected by the user',
+      severity: 'warn',
+    };
+    this.handleSessionTerminated();
   }
 
   protected getProtocol(): ProtocolString {

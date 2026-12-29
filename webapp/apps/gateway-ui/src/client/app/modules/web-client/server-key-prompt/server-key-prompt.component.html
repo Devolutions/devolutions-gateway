@@ -1,0 +1,40 @@
+<p-dialog #dialog [modal]="true" [visible]="visible" (visibleChange)="!$event && decide('abort')" [style]="{ width: '620px' }" [breakpoints]="{ '660px': '90vw' }" [appendTo]="appendTo" styleClass="server-key-prompt-dialog">
+  <ng-template #header>
+    <div class="server-key-prompt-title" [class.server-key-prompt-changed]="changed">
+      <i class="dvl-icon dvl-icon-warning" aria-hidden="true"></i>
+      <!-- The dialog's aria-labelledby points at this id; a custom header drops PrimeNG's own title element. -->
+      <span [id]="dialog.ariaLabelledBy">{{ changed ? 'Server key has changed' : 'Unknown server key' }}</span>
+    </div>
+  </ng-template>
+
+  <div class="server-key-prompt-body">
+    @if (changed) {
+      <p class="server-key-prompt-warning">
+        The RSA key of <strong>{{ host }}</strong> differs from the one you registered.
+        The server may have been reinstalled, or someone may be impersonating it.
+      </p>
+    } @else {
+      <p>
+        The RSA key of <strong>{{ host }}</strong> is not yet registered.
+        You have no guarantee that the server is the computer you think it is.
+      </p>
+    }
+
+    <dl class="server-key-prompt-fingerprint">
+      <dt>Fingerprint (SHA-256)</dt>
+      <dd>{{ key.sha256 }}</dd>
+      <dt>Server signature</dt>
+      <dd>{{ key.thumbprint }}</dd>
+    </dl>
+
+    <p>Register the fingerprint only if you trust this server; otherwise, abort the connection.</p>
+  </div>
+
+  <ng-template #footer>
+    <div class="server-key-prompt-actions">
+      <p-button [label]="changed ? 'Replace and continue' : 'Register and continue'" [severity]="changed ? 'warn' : 'primary'" (onClick)="decide('register')"></p-button>
+      <p-button label="Continue without saving" severity="secondary" (onClick)="decide('continue')"></p-button>
+      <p-button label="Abort" severity="secondary" (onClick)="decide('abort')"></p-button>
+    </div>
+  </ng-template>
+</p-dialog>
