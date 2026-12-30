@@ -1,0 +1,198 @@
+// The dialogs are appended outside this component's host, so their parts are styled through the dialogs' own class.
+::ng-deep .certificate-prompt-dialog {
+  .p-dialog-header {
+    height: auto;
+    min-height: 4rem;
+    padding-block: 4px;
+    border-bottom: 1px solid var(--border-secondary-color);
+  }
+
+  .p-dialog-content {
+    padding-top: 12px;
+  }
+
+  .p-dialog-footer {
+    border-top: 1px solid var(--border-secondary-color);
+  }
+
+  .certificate-prompt-title {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 16px;
+    overflow-wrap: anywhere;
+
+    .dvl-icon {
+      flex: none;
+      font-size: 32px;
+    }
+
+    &.certificate-viewer-title {
+      font-size: 20px;
+      font-weight: 700;
+    }
+  }
+
+  .certificate-prompt-warning {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--warning-message-border-color);
+    border-radius: 4px;
+    background: var(--warning-message-background-color);
+  }
+
+  .certificate-prompt-choices {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+
+    button {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 16px 12px;
+      border: 1px solid var(--border-secondary-color);
+      border-radius: 4px;
+      color: rgb(var(--base-accent-rgb));
+      font: inherit;
+      font-size: 18px;
+      text-align: left;
+      cursor: pointer;
+
+      &:hover {
+        background: rgba(var(--base-accent-rgb), 0.1);
+      }
+
+      &:focus-visible {
+        outline: 2px solid rgb(var(--base-accent-rgb));
+      }
+    }
+  }
+
+  .p-tablist-tab-list {
+    gap: 4px;
+    border-bottom: 1px solid var(--border-color-primary);
+  }
+
+  .p-tab {
+    margin-bottom: -1px;
+    padding: 10px 20px;
+    border: 1px solid var(--border-color-primary);
+    border-radius: 4px 4px 0 0;
+    background: transparent;
+    color: var(--text-color-primary);
+    font-size: 15px;
+    font-weight: 600;
+
+    &:hover {
+      background: rgba(var(--base-accent-rgb), 0.1);
+    }
+
+    &.p-tab-active {
+      border-bottom-color: rgb(var(--base-accent-rgb));
+      background: rgba(var(--base-accent-rgb), 0.1);
+      box-shadow: inset 0 -2px 0 rgb(var(--base-accent-rgb));
+      color: rgb(var(--base-accent-rgb));
+    }
+
+    &:focus-visible {
+      outline: 2px solid rgb(var(--base-accent-rgb));
+      outline-offset: -2px;
+    }
+  }
+
+  .p-tabpanels {
+    margin-top: 12px;
+  }
+
+  h3 {
+    margin: 16px 0 8px;
+    color: rgb(var(--base-accent-rgb));
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  .certificate-viewer-general {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    align-items: center;
+    gap: 6px 12px;
+    margin: 0;
+  }
+
+  .certificate-viewer-general dd,
+  .certificate-viewer-value {
+    min-height: 30px;
+    margin: 0;
+    padding: 5px 8px;
+    border: 1px solid var(--border-secondary-color);
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .certificate-viewer-thumbprint {
+    display: flex;
+    gap: 6px;
+
+    .certificate-viewer-value {
+      flex: 1;
+      font-family: monospace;
+    }
+  }
+
+  .certificate-viewer-table {
+    max-height: 340px;
+    overflow: auto;
+    border: 1px solid var(--border-secondary-color);
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    th,
+    td {
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border-secondary-color);
+      text-align: left;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+
+    td:first-child {
+      width: 200px;
+    }
+
+    td button {
+      padding: 0;
+      border: 0;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    tbody tr {
+      cursor: pointer;
+
+      &:hover {
+        background: rgba(var(--base-accent-rgb), 0.1);
+      }
+
+      &.certificate-viewer-selected {
+        background: rgba(var(--base-accent-rgb), 0.2);
+      }
+    }
+  }
+
+  .certificate-viewer-selection {
+    height: 90px;
+    margin-top: 8px;
+    overflow: auto;
+  }
+
+  .certificate-viewer-copy {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 8px;
+  }
+}

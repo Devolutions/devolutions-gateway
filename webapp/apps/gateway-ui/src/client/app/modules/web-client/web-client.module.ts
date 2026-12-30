@@ -5,8 +5,8 @@ import { RouterModule, Routes } from '@angular/router';
 import { WebActiveDirectoryComponent } from '@devolutions/web-active-directory-gui';
 import { ArdToolbarWrapperComponent } from '@gateway/modules/web-client/ard/ard-toolbar-wrapper.component';
 import { WebClientArdComponent } from '@gateway/modules/web-client/ard/web-client-ard.component';
+import { CertificatePromptComponent } from '@gateway/modules/web-client/certificate-prompt/certificate-prompt.component';
 import { CredentialsPromptComponent } from '@gateway/modules/web-client/credentials-prompt/credentials-prompt.component';
-import { ServerKeyPromptComponent } from '@gateway/modules/web-client/server-key-prompt/server-key-prompt.component';
 import { ActiveDirectoryFormComponent } from '@gateway/modules/web-client/form/form-components/active-directory/active-directory-form.component';
 import { ArdFormComponent } from '@gateway/modules/web-client/form/form-components/ard/ard-form.component';
 import { RdpFormComponent } from '@gateway/modules/web-client/form/form-components/rdp/rdp-form.component';
@@ -21,6 +21,7 @@ import { ScreenSizeControlComponent } from '@gateway/modules/web-client/form/for
 import { UsernameControlComponent } from '@gateway/modules/web-client/form/form-controls/username-control/username-control.component';
 import { WebClientFormComponent } from '@gateway/modules/web-client/form/web-client-form.component';
 import { RdpToolbarWrapperComponent } from '@gateway/modules/web-client/rdp/rdp-toolbar-wrapper.component';
+import { ServerKeyPromptComponent } from '@gateway/modules/web-client/server-key-prompt/server-key-prompt.component';
 import { WebClientSshComponent } from '@gateway/modules/web-client/ssh/web-client-ssh.component';
 import { WebClientTelnetComponent } from '@gateway/modules/web-client/telnet/web-client-telnet.component';
 import { VncToolbarWrapperComponent } from '@gateway/modules/web-client/vnc/vnc-toolbar-wrapper.component';
@@ -82,6 +83,7 @@ const routes: Routes = [
     WebActiveDirectoryComponent,
     CredentialsPromptComponent,
     ServerKeyPromptComponent,
+    CertificatePromptComponent,
     FullScreenAlertsComponent,
   ],
   schemas: [CUSTOM_ELEMENTS_SCHEMA],

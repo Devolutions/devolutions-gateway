@@ -1,12 +1,14 @@
 import { Component, OnDestroy, OnInit, Renderer2, ViewChild } from '@angular/core';
+import { CertificatePromptComponent } from '@gateway/modules/web-client/certificate-prompt/certificate-prompt.component';
 import { ServerKeyPromptComponent } from '@gateway/modules/web-client/server-key-prompt/server-key-prompt.component';
-import { TrustedServerKeysService } from '@shared/services/trusted-server-keys.service';
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
 import { IronVNCConnectionParameters } from '@shared/interfaces/connection-params.interfaces';
 import { VncFormDataInput } from '@shared/interfaces/forms.interfaces';
 import { DesktopSize } from '@shared/models/desktop-size';
+import { TrustedCertificatesService } from '@shared/services/trusted-certificates.service';
+import { TrustedServerKeysService } from '@shared/services/trusted-server-keys.service';
 import { UtilsService } from '@shared/services/utils.service';
 import { DefaultVncPort, WebClientService } from '@shared/services/web-client.service';
 import { WebSessionService } from '@shared/services/web-session.service';
@@ -23,6 +25,8 @@ import {
   enableExtendedClipboard,
   jpegQualityLevel,
   pixelFormat,
+  type ServerCertificate,
+  serverCertificateCallback,
   serverKeyCallback,
   ultraVirtualDisplay,
   wheelSpeedFactor,
@@ -63,8 +67,10 @@ export class WebClientVncComponent
 
   @ViewChild(ServerKeyPromptComponent) private serverKeyPrompt: ServerKeyPromptComponent;
 
-  /** Set when the user rejects the server key, so the resulting connection failure reads as that rejection. */
-  private serverKeyRejected = false;
+  @ViewChild(CertificatePromptComponent) private certificatePrompt: CertificatePromptComponent;
+
+  /** Set when the user rejects the server's key or certificate, so the connection failure reads as that rejection. */
+  private rejectionSummary?: string;
 
   private componentResizeObserverDisconnect?: () => void;
   private dynamicComponentResizeSubscription?: Subscription;
@@ -78,6 +84,7 @@ export class WebClientVncComponent
     private componentResizeService: ComponentResizeObserverService,
     protected analyticService: AnalyticService,
     private trustedServerKeys: TrustedServerKeysService,
+    private trustedCertificates: TrustedCertificatesService,
   ) {
     super(renderer, webSessionService, gatewayAlertMessageService, analyticService);
   }
@@ -231,6 +238,11 @@ export class WebClientVncComponent
         serverKeyCallback((key) => this.verifyServerKey(connectionParameters.host, connectionParameters.port, key)),
       )
       .withExtension(
+        serverCertificateCallback((certificate) =>
+          this.verifyCertificate(connectionParameters.host, connectionParameters.port, certificate),
+        ),
+      )
+      .withExtension(
         dynamicResizingSupportedCallback(() => {
           this.dynamicResizeSupported = true;
         }),
@@ -295,21 +307,49 @@ export class WebClientVncComponent
     if (decision === 'register') {
       this.trustedServerKeys.add(id, key.sha256);
     }
-    this.serverKeyRejected = decision === 'abort';
+    this.rejectionSummary = decision === 'abort' ? 'Server key was rejected by the user' : undefined;
+    return decision !== 'abort';
+  }
+
+  /**
+   * Silently accepts a certificate the user chose to always trust; otherwise asks whether to trust it.
+   * Certificates are trusted per host and port, since each server on a machine presents its own.
+   */
+  // UNTESTED: only a certificate whose SHA-256 is stored for this host and port skips the prompt.
+  // Only the 'always' decision stores one.
+  // Nothing else validates the certificate, so any other silent accept lets an impersonator receive the credentials.
+  // When changing this, check a first connection, a changed certificate, and a reconnection after each choice.
+  private async verifyCertificate(
+    host: string,
+    port: number | undefined,
+    certificate: ServerCertificate,
+  ): Promise<boolean> {
+    const id = `${host}:${port ?? DefaultVncPort}`;
+    if (this.trustedCertificates.isTrusted(id, certificate.sha256)) {
+      return true;
+    }
+
+    const changed = this.trustedCertificates.get(id) !== undefined;
+    const decision = await this.certificatePrompt.request(id, certificate, changed);
+
+    if (decision === 'always') {
+      this.trustedCertificates.add(id, certificate.sha256);
+    }
+    this.rejectionSummary = decision === 'abort' ? 'Server certificate was rejected by the user' : undefined;
     return decision !== 'abort';
   }
 
   protected override handleSessionTerminatedWithError(error: unknown): void {
-    if (!this.serverKeyRejected) {
+    if (!this.rejectionSummary) {
       super.handleSessionTerminatedWithError(error);
       return;
     }
 
-    this.serverKeyRejected = false;
     this.sessionTerminationMessage = {
-      summary: 'Server key was rejected by the user',
+      summary: this.rejectionSummary,
       severity: 'warn',
     };
+    this.rejectionSummary = undefined;
     this.handleSessionTerminated();
   }
 

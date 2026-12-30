@@ -1,0 +1,110 @@
+<!-- The dialog would focus its first button, which accepts the certificate, so a repeated Enter could approve it unread. -->
+<p-dialog #prompt [modal]="true" [focusOnShow]="false" (onShow)="reject.focus()" [visible]="visible" (visibleChange)="!$event && decide('abort')" [style]="{ width: '620px' }" [breakpoints]="{ '660px': '90vw' }" [appendTo]="appendTo" styleClass="certificate-prompt-dialog">
+  <ng-template #header>
+    <div class="certificate-prompt-title">
+      <i class="dvl-icon dvl-icon-entry-certificate" aria-hidden="true"></i>
+      <!-- The dialog's aria-labelledby points at this id; a custom header drops PrimeNG's own title element. -->
+      <span [id]="prompt.ariaLabelledBy">The certificate for {{ host }} couldn't be verified. Do you want to continue?</span>
+    </div>
+  </ng-template>
+
+  @if (changed) {
+    <p class="certificate-prompt-warning">
+      This certificate differs from the one you chose to always trust.
+      The server may have been reinstalled, or someone may be impersonating it.
+    </p>
+  }
+
+  <div class="certificate-prompt-choices">
+    <button type="button" (click)="decide('once')">
+      <i class="dvl-icon dvl-icon-arrow-right" aria-hidden="true"></i>Connect this time only
+    </button>
+    <button type="button" (click)="decide('always')">
+      <i class="dvl-icon dvl-icon-arrow-right" aria-hidden="true"></i>Connect and always trust this certificate
+    </button>
+    <button #reject type="button" (click)="decide('abort')">
+      <i class="dvl-icon dvl-icon-arrow-right" aria-hidden="true"></i>Do not connect
+    </button>
+  </div>
+
+  <ng-template #footer>
+    <p-button label="View certificate" severity="secondary" (onClick)="viewCertificate()"></p-button>
+  </ng-template>
+</p-dialog>
+
+<p-dialog #viewer [modal]="true" [(visible)]="certificateVisible" [style]="{ width: '760px' }" [breakpoints]="{ '800px': '95vw' }" [appendTo]="appendTo" styleClass="certificate-prompt-dialog">
+  <ng-template #header>
+    <div class="certificate-prompt-title certificate-viewer-title">
+      <i class="dvl-icon dvl-icon-entry-certificate" aria-hidden="true"></i>
+      <span [id]="viewer.ariaLabelledBy">View certificate</span>
+    </div>
+  </ng-template>
+
+  <!-- Rendered only while the viewer is open, so it always opens on the first tab. -->
+  <ng-template #content>
+    <p-tabs value="general">
+      <p-tablist>
+        <p-tab value="general">General</p-tab>
+        <p-tab value="details">Details</p-tab>
+      </p-tablist>
+      <p-tabpanels>
+        <p-tabpanel value="general">
+          @if (details) {
+            <dl class="certificate-viewer-general">
+              <dt>Issued to</dt>
+              <dd>{{ details.issuedTo }}</dd>
+              <dt>Issued by</dt>
+              <dd>{{ details.issuedBy }}</dd>
+              <dt>Valid from</dt>
+              <dd>{{ formatShortDate(details.validFrom) }}</dd>
+              <dt>Valid to</dt>
+              <dd>{{ formatShortDate(details.validTo) }}</dd>
+            </dl>
+            <h3>Intended purposes</h3>
+            <div class="certificate-viewer-value">{{ details.intendedPurposes.join(', ') || 'All' }}</div>
+          } @else {
+            <p class="certificate-prompt-warning">The certificate couldn't be read.</p>
+          }
+          <h3>Thumbprint</h3>
+          <div class="certificate-viewer-thumbprint">
+            <div class="certificate-viewer-value">{{ thumbprint }}</div>
+            @if (canCopy) {
+              <p-button icon="dvl-icon dvl-icon-copy" severity="secondary" ariaLabel="Copy thumbprint" (onClick)="copy(thumbprint)"></p-button>
+            }
+          </div>
+        </p-tabpanel>
+
+        <p-tabpanel value="details">
+          <div class="certificate-viewer-table">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Name</th>
+                  <th scope="col">Value</th>
+                </tr>
+              </thead>
+              <tbody>
+                @for (field of fields; track $index) {
+                  <tr [class.certificate-viewer-selected]="field === selectedField" (click)="selectedField = field">
+                    <td><button type="button" [attr.aria-pressed]="field === selectedField">{{ field.name }}</button></td>
+                    <td>{{ field.value }}</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+          </div>
+          <div class="certificate-viewer-value certificate-viewer-selection" aria-live="polite">{{ selectedField?.value }}</div>
+          @if (canCopy) {
+            <div class="certificate-viewer-copy">
+              <p-button label="Copy" severity="secondary" [disabled]="!selectedField" (onClick)="selectedField && copy(selectedField.value)"></p-button>
+            </div>
+          }
+        </p-tabpanel>
+      </p-tabpanels>
+    </p-tabs>
+  </ng-template>
+
+  <ng-template #footer>
+    <p-button label="Close" severity="secondary" (onClick)="certificateVisible = false"></p-button>
+  </ng-template>
+</p-dialog>
