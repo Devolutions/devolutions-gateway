@@ -29,8 +29,9 @@
     </div>
   }
 
-  <!-- UNTESTED: the prompt is appended to the element that requestFullscreen() targets, because the browser draws nothing outside it while fullscreen.
+  <!-- UNTESTED: each prompt is appended to the element that requestFullscreen() targets, because the browser draws nothing outside it while fullscreen.
        Appended elsewhere, a fullscreen session waits on a prompt nobody can see; keep appendTo on that element. -->
   <credentials-prompt [appendTo]="sessionsContainerElement.nativeElement"></credentials-prompt>
   <server-key-prompt [appendTo]="sessionsContainerElement.nativeElement"></server-key-prompt>
+  <certificate-prompt [appendTo]="sessionsContainerElement.nativeElement"></certificate-prompt>
 </div>
