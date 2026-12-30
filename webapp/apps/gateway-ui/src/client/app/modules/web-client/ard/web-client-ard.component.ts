@@ -1,4 +1,4 @@
-import { Component, OnDestroy, OnInit, Renderer2 } from '@angular/core';
+import { Component, NgZone, OnDestroy, OnInit, Renderer2 } from '@angular/core';
 import { DesktopWebClientBaseComponent } from '@shared/bases/desktop-web-client-base.component';
 import { GatewayAlertMessageService } from '@shared/components/gateway-alert-message/gateway-alert-message.service';
 import { ScreenScale } from '@shared/enums/screen-scale.enum';
@@ -20,6 +20,7 @@ import {
   ardOnlyInputEncryption,
   ardQualityMode,
   ardShowCurtain,
+  ardTrackpadScroll,
   Backend,
   credentialsCallback,
   displaysCallback,
@@ -37,6 +38,7 @@ import {
 } from '@gateway/modules/web-client/ard/ard-control.model';
 import { buildArdModeToggle, buildArdStatusBadges } from '@gateway/modules/web-client/ard/ard-control-toolbar';
 import { ArdDisplays, buildArdDisplaySelect } from '@gateway/modules/web-client/ard/ard-display';
+import { ArdTrackpadScroll } from '@gateway/modules/web-client/ard/ard-trackpad-scroll';
 import { AnalyticService, ProtocolString } from '@gateway/shared/services/analytic.service';
 import {
   ClipboardActionButton,
@@ -147,7 +149,11 @@ export class WebClientArdComponent
   // A mismatch ignores the first Fit to screen or Full screen press; check the package default when updating it.
   private resolutionQuality: ArdResolutionQuality = 'scale-to-fit';
   private viewportResizeObserver: ResizeObserver | undefined;
-  private readonly viewportWatch = new AbortController();
+  private readonly destroyWatch = new AbortController();
+
+  private readonly trackpadScroll = new ArdTrackpadScroll((step) =>
+    this.remoteClient?.invokeExtension(ardTrackpadScroll(step)),
+  );
 
   constructor(
     protected renderer: Renderer2,
@@ -156,6 +162,7 @@ export class WebClientArdComponent
     protected webSessionService: WebSessionService,
     private webClientService: WebClientService,
     protected analyticService: AnalyticService,
+    private ngZone: NgZone,
   ) {
     super(renderer, webSessionService, gatewayAlertMessageService, analyticService);
   }
@@ -171,7 +178,8 @@ export class WebClientArdComponent
     clearTimeout(this.ardPendingTimeout);
     clearTimeout(this.ardDisplayPendingTimeout);
     this.viewportResizeObserver?.disconnect();
-    this.viewportWatch.abort();
+    this.destroyWatch.abort();
+    this.trackpadScroll.dispose();
     super.ngOnDestroy();
   }
 
@@ -300,6 +308,8 @@ export class WebClientArdComponent
       return;
     }
     this.ardRequestedMode = requested;
+    // The session sends no input while observing, not even the end of a scroll.
+    this.trackpadScroll.end();
     this.invokeArdControl('mode', ardControlMode(requested));
   }
 
@@ -545,6 +555,7 @@ export class WebClientArdComponent
         takeUntil(this.destroyed$),
         switchMap((newSessionInfo) => {
           this.handleSessionStarted();
+          this.captureTrackpadScroll();
           return from(newSessionInfo.run());
         }),
       )
@@ -552,6 +563,23 @@ export class WebClientArdComponent
         next: (sessionTerminationInfo) => this.handleSessionTerminatedGracefully(sessionTerminationInfo),
         error: (err) => this.handleSessionTerminatedWithError(err),
       });
+  }
+
+  // The remote desktop element reduces a wheel event to a single axis without momentum, so trackpad scrolls are taken before it sees them.
+  private captureTrackpadScroll(): void {
+    // Outside the zone, because wheel events arrive at the display rate and change nothing Angular renders.
+    this.ngZone.runOutsideAngular(() => {
+      this.ironRemoteDesktopElement.nativeElement.addEventListener(
+        'wheel',
+        (event: WheelEvent) => {
+          const isOverScreen = event.composedPath().some((target) => target instanceof HTMLCanvasElement);
+          if (isOverScreen && this.trackpadScroll.handle(event)) {
+            event.stopPropagation();
+          }
+        },
+        { capture: true, passive: true, signal: this.destroyWatch.signal },
+      );
+    });
   }
 
   // UNTESTED: must stay in CSS pixels: the session converts the desktop size and each resize to device pixels, and the remote desktop element sizes its viewer from each resize.
@@ -564,7 +592,7 @@ export class WebClientArdComponent
   private followViewportResizes(): void {
     // UNTESTED: the session can report resizing as supported after the component is destroyed, and this guard stops it from starting a watcher nothing stops.
     // Keep it when changing the teardown in ngOnDestroy().
-    if (this.viewportResizeObserver || this.viewportWatch.signal.aborted) {
+    if (this.viewportResizeObserver || this.destroyWatch.signal.aborted) {
       return;
     }
 
@@ -591,7 +619,7 @@ export class WebClientArdComponent
         onChange();
         this.watchDevicePixelRatio(onChange);
       },
-      { once: true, signal: this.viewportWatch.signal },
+      { once: true, signal: this.destroyWatch.signal },
     );
   }
 
